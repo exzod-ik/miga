@@ -71,7 +71,9 @@
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
-  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Label="UserMacros">
+    <MigaWinDivertDirectory Condition="'$(MigaWinDivertDirectory)' == ''">$(ProjectDir)windivert\$(Platform)</MigaWinDivertDirectory>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <LibraryPath>D:\miga\miga_client;$(LibraryPath)</LibraryPath>
     <OutDir>$(MigaOutputRoot)$(ProjectName)\bin\$(Platform)\$(Configuration)\</OutDir>
@@ -108,7 +110,7 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(ProjectDir)windivert\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <Version>
       </Version>
     </Link>
@@ -131,15 +133,15 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(ProjectDir)windivert\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
       <Version>
       </Version>
     </Link>
     <PostBuildEvent>
-      <Command>copy /y "$(ProjectDir)windivert\$(Platform)\WinDivert.dll" "$(OutDir)"
-copy /y "$(ProjectDir)windivert\$(Platform)\WinDivert64.sys" "$(OutDir)"</Command>
+      <Command>copy /y "$(MigaWinDivertDirectory)\WinDivert.dll" "$(OutDir)"
+copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -160,7 +162,7 @@ copy /y "$(ProjectDir)windivert\$(Platform)\WinDivert64.sys" "$(OutDir)"</Comman
       <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
       <OptimizeReferences>false</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
-      <AdditionalLibraryDirectories>$(ProjectDir)windivert\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <Version>
       </Version>
     </Link>
@@ -183,15 +185,15 @@ copy /y "$(ProjectDir)windivert\$(Platform)\WinDivert64.sys" "$(OutDir)"</Comman
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(ProjectDir)windivert\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
       <Version>
       </Version>
     </Link>
     <PostBuildEvent>
-      <Command>copy /y "$(ProjectDir)windivert\$(Platform)\WinDivert.dll" "$(OutDir)"
-copy /y "$(ProjectDir)windivert\$(Platform)\WinDivert64.sys" "$(OutDir)"</Command>
+      <Command>copy /y "$(MigaWinDivertDirectory)\WinDivert.dll" "$(OutDir)"
+copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>

@@ -28,6 +28,7 @@ class SettingsMigrationTest {
                     out.writeInt(2000)
                     out.writeInt(3000)
                     out.writeUTF(secret)
+                    if (version >= 6) out.writeBoolean(false)
                 }
             out.writeBoolean(true)
             out.writeUTF(first)
@@ -61,10 +62,12 @@ class SettingsMigrationTest {
         var writes = 0
         var failBefore = false
         var failAfter = false
-        override suspend fun read() = value
-        override suspend fun write(value: String) {
+        override suspend fun read() = StoredSettings(value, preferences)
+        var preferences = FullPreferences()
+        override suspend fun write(document: String, full: FullPreferences) {
             if (failBefore) error("write failed")
-            this.value = value
+            this.value = document
+            preferences = full
             writes++
             if (failAfter) error("acknowledgement failed")
         }
@@ -80,6 +83,20 @@ class SettingsMigrationTest {
         }
         override suspend fun put(ref: String, keys: InvitationSecret) { values[ref] = keys }
         override suspend fun delete(ref: String) { deleted.add(ref); values.remove(ref) }
+    }
+
+    @Test fun schemaSixOpensInSplitModeWithWorkingProfilesAndAllRules() = runBlocking {
+        val store = Store(document(6))
+        val saved = SettingsRepository(store, Secrets()) { false }.load()
+        assertEquals(6, saved.schemaVersion)
+        assertEquals(CaptureMode.PUBLIC_IPV4_RULES, saved.captureMode)
+        assertFalse(saved.full.strict)
+        assertNull(saved.full.profileId)
+        assertEquals(setOf(first, second), saved.assignments.values.toSet())
+        assertEquals(second, saved.ipv4Rules.single().profileId)
+        assertEquals(first, saved.domainRules.single().profileId)
+        assertFalse(saved.profiles.any { it.requiresInvitation })
+        assertEquals(saved, SettingsCodec.decode(store.value))
     }
 
     @Test fun allLegacySchemasPreserveRulesAndRequireInvitationsWithoutReadingKeys() = runBlocking<Unit> {

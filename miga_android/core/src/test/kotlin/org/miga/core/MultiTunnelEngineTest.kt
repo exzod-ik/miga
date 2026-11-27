@@ -83,6 +83,45 @@ class MultiTunnelEngineTest {
     private fun server(id: String, generation: Long, transport: Transport, ip: Int, port: Int) =
         ServerTransport(id, generation, transport, TestCodec(port), ip)
 
+    @Test fun fullModePinsDnsAndDataToOneServerWithoutOwnerOrFallback() {
+        val device = Device()
+        val chosen = Transport()
+        val other = Transport()
+        val engine = MultiTunnelEngine(device, { error("Full mode must skip the UID lookup") },
+            emptyMap(), "", { 1000L }, { _, _, _ -> }, { _, _ -> }, fullProfileId = "chosen")
+        val local = 0x0afe5302
+        val resolver = 0x01010101
+        engine.start()
+        try {
+            engine.attach(server("chosen", 1, chosen, 7, 6000))
+            engine.attach(server("other", 1, other, 8, 6001))
+            device.input.add(packet(local, 0x0a000001, 35001, 443))
+            for ((protocol, port) in listOf(17 to 53, 6 to 53, 17 to 443, 6 to 443)) {
+                val destination = if (port == 53) resolver else 0x08080808
+                val request = packet(local, destination, 35000, port, protocol)
+                device.input.add(request)
+                val sent = chosen.output.poll(2, TimeUnit.SECONDS) ?: error("Missing request")
+                assertTrue(request.contentEquals(codec.decode(sent, codec.port)))
+                val reply = packet(destination, local, port, 35000, protocol)
+                chosen.input.add(ReceivedDatagram(codec.encode(reply, codec.port), 7, 6000))
+                assertTrue(reply.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+            }
+            engine.detach("chosen", 1)
+            device.input.add(packet(local, resolver, 35000, 53))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (engine.directCounters.serverUnavailable == 0L) {
+                check(System.nanoTime() < deadline)
+                Thread.yield()
+            }
+            assertTrue(other.output.isEmpty())
+        } finally { engine.close() }
+    }
+
+    @Test fun defaultFullRoutesPreserveSystemLanAndStrictCapturesIt() {
+        assertTrue(PublicRoutes.fullCaptureCidrs(true) == listOf(Ipv4Cidr(0, 0)))
+        assertTrue(PublicRoutes.fullCaptureCidrs(false) == PublicRoutes.publicCidrs())
+    }
+
     private fun awaitStat(queue: LinkedBlockingQueue<TunnelStats>, predicate: (TunnelStats) -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         while (true) {

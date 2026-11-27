@@ -68,6 +68,11 @@
           <Shortcut Id="ClientStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA Client" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
           <Shortcut Id="ClientDesktopShortcut" Directory="DesktopFolder" Name="MIGA Client" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
         </File>
+        <ProgId Id="MIGA.Client.Invitation.2" Description="Приглашение MIGA" Icon="ClientGuiExe" Advertise="no">
+          <Extension Id="miga" ContentType="application/vnd.miga.invitation" Advertise="no">
+            <Verb Id="open" Command="Открыть в MIGA Client" TargetFile="ClientGuiExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
       </Component>
     </ComponentGroup>
     <ComponentGroup Id="AdminPayload" Directory="INSTALLFOLDER">

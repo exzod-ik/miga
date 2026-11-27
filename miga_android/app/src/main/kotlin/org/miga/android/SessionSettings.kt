@@ -12,6 +12,7 @@ class SessionSettings(
     val captureMode: CaptureMode = CaptureMode.ASSIGNED_APPS,
     ipv4Rules: List<StaticIpv4Rule> = emptyList(),
     domainRules: List<DomainRule> = emptyList(),
+    val strictFullMode: Boolean = false,
 ) {
     private val profileSnapshot = profiles.toMap()
     private val assignmentSnapshot = assignments.toMap()

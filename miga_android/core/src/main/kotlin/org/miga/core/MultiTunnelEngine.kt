@@ -48,6 +48,7 @@ class MultiTunnelEngine(
     private val allowDirect: Boolean = false,
     domainRules: DomainRuleSet? = null,
     private val auxiliaryDnsTcp: ((DnsRouting.TcpQuery) -> Unit)? = null,
+    private val fullProfileId: String? = null,
 ) : Closeable {
     init { require(queueCapacity > 0 && maxFlows > 0 && flowTtlMillis > 0) }
 
@@ -223,7 +224,8 @@ class MultiTunnelEngine(
         if (packet == null) { queueDrops.incrementAndGet(); return }
         val key = FlowKey.from(packet)
         val now = clock.elapsedMillis()
-        if (packet.protocol == 17 && key.destinationPort == 53 &&
+        if (fullProfileId != null && !PublicRoutes.isPublic(key.destinationIp)) return
+        if (fullProfileId == null && packet.protocol == 17 && key.destinationPort == 53 &&
             key.destinationIp == DNS_ADDRESS) {
             val message = DnsParser.parse(packet.bytes.copyOfRange(packet.headerLength + 8, packet.bytes.size))
             if (message == null || message.response || message.truncated) return
@@ -274,7 +276,7 @@ class MultiTunnelEngine(
         val actualIp = synchronized(lock) { pins[key]?.actualIp }
         val payload = if (actualIp != null && actualIp != key.destinationIp)
             PacketRewrite.address(Ipv4Packet.parse(clamped) ?: return, actualIp, true) else clamped
-        if (packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
+        if (fullProfileId == null && packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
             val generations = synchronized(lock) { active.mapValues { it.value.server.generation } }
             val observation = dnsRouting.observeTcpChecked(packet, true, server.generation,
                 generations, server.profileId, applicationRule = true)
@@ -317,7 +319,8 @@ class MultiTunnelEngine(
         val auxiliary = if (key.protocol == 6 && key.destinationPort == 53 &&
             key.destinationIp == DNS_ADDRESS && key.sourceIp == VPN_ADDRESS)
             synchronized(lock) { auxiliaryPorts[key.sourcePort] } else null
-        val decision = if (auxiliary != null) RouteDecision.Server(auxiliary.profileId)
+        val decision = if (fullProfileId != null) RouteDecision.Server(fullProfileId)
+            else if (auxiliary != null) RouteDecision.Server(auxiliary.profileId)
             else if (key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
                 val uid = try { owner.ownerUid(key) } catch (_: Exception) { -1 }
                 when {
@@ -433,7 +436,7 @@ class MultiTunnelEngine(
         val decoded = server.codec.decode(datagram.bytes, datagram.sourcePort) ?: return
         val packet = Ipv4Packet.parse(decoded)
         if (packet == null) { update(event.id, event.generation) { it.copy(malformed = it.malformed + 1) }; return }
-        if (packet.protocol == 17 && packet.sourcePort == 53 &&
+        if (fullProfileId == null && packet.protocol == 17 && packet.sourcePort == 53 &&
             FlowKey.from(packet).sourceIp == DNS_ADDRESS) {
             val answer = dnsRouting.answer(packet, event.id, event.generation)
             if (answer != null) {
@@ -465,7 +468,7 @@ class MultiTunnelEngine(
             else { pin.seen = now; true }
         }
         if (!stillOwned) return
-        if (packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
+        if (fullProfileId == null && packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
             if (!dnsRouting.observeTcpChecked(packet, false, event.generation,
                 primary = event.id).accepted) return
         }

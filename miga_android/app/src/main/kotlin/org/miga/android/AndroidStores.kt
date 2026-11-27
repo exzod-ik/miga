@@ -3,6 +3,7 @@ package org.miga.android
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -36,9 +37,21 @@ class ThemePreference(private val context: Context) {
 
 class DataStoreSettings(private val context: Context) : SettingsStore {
     private val document = stringPreferencesKey("document")
-    override suspend fun read(): String? = context.settingsDataStore.data.first()[document]
-    override suspend fun write(value: String) {
-        context.settingsDataStore.edit { it[document] = value }
+    private val fullEnabled = booleanPreferencesKey("full_enabled")
+    private val fullProfile = stringPreferencesKey("full_profile")
+    private val fullStrict = booleanPreferencesKey("full_strict")
+    override suspend fun read(): StoredSettings {
+        val preferences = context.settingsDataStore.data.first()
+        return StoredSettings(preferences[document], FullPreferences(preferences[fullEnabled] ?: false,
+            preferences[fullProfile], preferences[fullStrict] ?: false))
+    }
+    override suspend fun write(document: String, full: FullPreferences) {
+        context.settingsDataStore.edit {
+            it[this.document] = document
+            it[fullEnabled] = full.enabled
+            if (full.profileId == null) it.remove(fullProfile) else it[fullProfile] = full.profileId
+            it[fullStrict] = full.strict
+        }
     }
 }
 

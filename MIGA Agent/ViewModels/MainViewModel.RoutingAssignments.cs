@@ -1,0 +1,218 @@
+namespace MIGA_Agent.ViewModels;
+
+public sealed record RoutingAssignment(string Value, string Servers);
+
+public partial class MainViewModel
+{
+    public IReadOnlyList<RoutingAssignment> GetRoutingAssignments(RedirectKind kind) =>
+        IndexRoutingAssignments(kind)
+            .Select(entry => new RoutingAssignment(entry.Key,
+                string.Join(", ", entry.Value.Select(owner => owner.Server).Distinct().Select(RoutingServerLabel))))
+            .ToList();
+
+    public bool AssignRoutingRules(RedirectKind kind, ServerTabViewModel target,
+        IEnumerable<string> selected, string pasted, Func<string, IReadOnlyList<string>, bool> confirmTransfer, out string report)
+    {
+        if (!CanEditRules || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
+            !Servers.Contains(target) || !target.CanUseForFullRouting)
+        {
+            report = "Выберите доступный сервер в режиме раздельного перенаправления.";
+            return false;
+        }
+
+        var indexed = IndexRoutingAssignments(kind);
+        var values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int duplicates = 0;
+        int invalid = 0;
+        int retained = 0;
+        int added = 0;
+        int moved = 0;
+        var conflicts = new List<string>();
+        var insertions = new List<string>();
+        var removals = new List<(ServerTabViewModel Server, int Index)>();
+
+        var input = selected.Select(value => (Value: value, Selected: true)).Concat(
+            pasted.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(value => (Value: value, Selected: false)));
+
+        foreach (var entry in input)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Value)) continue;
+            var value = RoutingRuleInput.Normalize(kind, entry.Value);
+            if (value == null) { invalid++; continue; }
+            if (!values.Add(value)) { duplicates++; continue; }
+
+            if (!indexed.TryGetValue(value, out var owners))
+            {
+                insertions.Add(value);
+                added++;
+                continue;
+            }
+
+            var otherServers = owners.Select(owner => owner.Server).Where(server => server != target).Distinct().ToArray();
+            if (otherServers.Length > 0)
+            {
+                if (!entry.Selected && kind != RedirectKind.Process) { retained++; continue; }
+                conflicts.Add($"{value}: {string.Join(", ", otherServers.Select(RoutingServerLabel))} → {RoutingServerLabel(target)}");
+                moved++;
+            }
+            else
+            {
+                duplicates++;
+            }
+
+            bool keep = false;
+            foreach (var owner in owners)
+            {
+                if (owner.Server == target && !keep && ItemsOf(target, kind)[owner.Index].Value == value) keep = true;
+                else removals.Add(owner);
+            }
+            if (!keep) insertions.Add(value);
+        }
+
+        report = $"Добавлено: {added}. Перенесено: {moved}. Повторы: {duplicates}. Некорректные строки: {invalid}.";
+        if (retained > 0) report += $" Прежние назначения сохранены: {retained}.";
+        if (values.Count == 0 && invalid == 0) report = "Выберите или введите хотя бы одно правило.";
+        if (insertions.Count == 0 && removals.Count == 0) return false;
+
+        int targetCount = ItemsOf(target, kind).Count + insertions.Count - removals.Count(owner => owner.Server == target);
+        if (targetCount > Services.ClientConfigCodec.MaxRuleCount)
+        {
+            report = $"На одном сервере может быть до {Services.ClientConfigCodec.MaxRuleCount} правил каждого типа.";
+            return false;
+        }
+
+        if (conflicts.Count > 0 && !confirmTransfer(RoutingServerLabel(target), conflicts))
+        {
+            report = "Перенос отменён. Назначения прежние.";
+            return false;
+        }
+
+        ApplyRoutingChanges(kind, removals, () =>
+        {
+            foreach (string value in insertions)
+                ItemsOf(target, kind).Add(new RedirectItemViewModel(value));
+        });
+        return true;
+    }
+
+    public string GetRoutingRuleList(RedirectKind kind, ServerTabViewModel server) =>
+        string.Join(Environment.NewLine, ItemsOf(server, kind).Select(rule => rule.Value));
+
+    public bool ReplaceRoutingRules(RedirectKind kind, ServerTabViewModel target, string replacement,
+        Func<string, IReadOnlyList<string>, bool> confirmReplacement, out string report)
+    {
+        report = string.Empty;
+        if (!CanEditRules || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
+            !Servers.Contains(target)) return false;
+
+        var items = ItemsOf(target, kind);
+        var original = items.Select(item => item.Value).ToList();
+        var originalValues = original.ToHashSet(StringComparer.Ordinal);
+        var originalKeys = original.Select(value => RoutingRuleInput.Normalize(kind, value) ?? value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var replacementKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var newRules = new List<string>();
+        var invalidLines = new List<int>();
+
+        var lines = replacement.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            bool alreadyPresent = originalValues.Contains(line);
+            string? key = RoutingRuleInput.Normalize(kind, line);
+            if (key == null && !alreadyPresent) { invalidLines.Add(i + 1); continue; }
+
+            if (replacementKeys.Add(key ?? line))
+                newRules.Add(alreadyPresent ? line : key!);
+        }
+
+        if (invalidLines.Count > 0)
+        {
+            report = $"Исправьте строки: {string.Join(", ", invalidLines.Take(12))}. " +
+                $"Некорректных строк: {invalidLines.Count}.";
+            return false;
+        }
+        if (newRules.Count > Services.ClientConfigCodec.MaxRuleCount)
+        {
+            report = $"На одном сервере может быть до {Services.ClientConfigCodec.MaxRuleCount} правил каждого типа.";
+            return false;
+        }
+        if (original.SequenceEqual(newRules)) return false;
+
+        var preview = original.Where(value => !replacementKeys.Contains(RoutingRuleInput.Normalize(kind, value) ?? value))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Select(value => $"Удалить: {value}").ToList();
+        var indexed = IndexRoutingAssignments(kind);
+        var transfers = new List<(ServerTabViewModel Server, int Index)>();
+        foreach (string value in newRules)
+        {
+            string key = RoutingRuleInput.Normalize(kind, value) ?? value;
+            if (originalKeys.Contains(key)) continue;
+            if (indexed.TryGetValue(key, out var owners))
+            {
+                transfers.AddRange(owners);
+                preview.Add($"Перенести: {value} · {string.Join(", ", owners.Select(owner => owner.Server).Distinct().Select(RoutingServerLabel))} → {RoutingServerLabel(target)}");
+            }
+            else
+            {
+                preview.Add($"Добавить: {value}");
+            }
+        }
+
+        if (preview.Count == 0) preview.Add("Обновить порядок или запись правил в списке.");
+        bool clear = newRules.Count == 0;
+        if (!confirmReplacement(clear ? "Удалить все правила" : "Заменить список", preview)) return false;
+
+        ApplyRoutingChanges(kind, transfers, () =>
+        {
+            items.Clear();
+            foreach (string value in newRules) items.Add(new RedirectItemViewModel(value));
+        });
+        report = clear ? "Список очищен." : $"Список заменён. Правил: {newRules.Count}.";
+        return true;
+    }
+
+    private void ApplyRoutingChanges(RedirectKind kind, List<(ServerTabViewModel Server, int Index)> removals, Action updateTarget)
+    {
+        _editingRoutingBatch = true;
+        try
+        {
+            foreach (var group in removals.GroupBy(owner => owner.Server))
+                foreach (int index in group.Select(owner => owner.Index).OrderDescending())
+                    ItemsOf(group.Key, kind).RemoveAt(index);
+
+            updateTarget();
+        }
+        finally
+        {
+            _editingRoutingBatch = false;
+            RecalculateConflicts();
+        }
+    }
+
+    internal string RoutingServerLabel(ServerTabViewModel server)
+    {
+        if (Servers.Count(other => other.TabTitle == server.TabTitle) == 1) return server.TabTitle;
+        if (Servers.Count(other => other.TabTitle == server.TabTitle && other.ServerIp == server.ServerIp) == 1)
+            return $"{server.TabTitle} · {server.ServerIp}";
+        return $"{server.TabTitle} · вкладка {Servers.IndexOf(server) + 1}";
+    }
+
+    private Dictionary<string, List<(ServerTabViewModel Server, int Index)>> IndexRoutingAssignments(RedirectKind kind)
+    {
+        var index = new Dictionary<string, List<(ServerTabViewModel, int)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var server in Servers)
+        {
+            var items = ItemsOf(server, kind);
+            for (int i = 0; i < items.Count; i++)
+            {
+                string? key = RoutingRuleInput.Normalize(kind, items[i].Value);
+                if (key == null) continue;
+                if (!index.TryGetValue(key, out var owners)) index.Add(key, owners = []);
+                owners.Add((server, i));
+            }
+        }
+        return index;
+    }
+}

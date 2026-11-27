@@ -8,7 +8,7 @@ using MIGA_Agent.Models;
 
 namespace MIGA_Agent.Services;
 
-public sealed class ProtocolV2ProfileService
+public sealed partial class ProtocolV2ProfileService
 {
     public static async Task EnsureReadyAsync(ILocalServiceManager service)
     {
@@ -54,7 +54,7 @@ public sealed class ProtocolV2ProfileService
             throw new InvalidDataException("Неверная ссылка на профиль.");
         using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = "status", profile_id = profileId }), TimeSpan.FromSeconds(5), cancellationToken);
         if (!reply.RootElement.GetProperty("ok").GetBoolean())
-            throw new IOException("Профиль не настроен в работающей конфигурации службы.");
+            throw new ProfileNotPublishedException();
         string state = reply.RootElement.GetProperty("state").GetString() ?? "";
         if (state is not ("ready" or "connecting" or "unavailable" or "recovering"))
             throw new IOException("Неизвестное состояние подключения.");

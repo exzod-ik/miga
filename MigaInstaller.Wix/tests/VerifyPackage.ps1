@@ -15,7 +15,8 @@ New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
 $source = Join-Path $ReportDirectory 'package.wxs'
 $extracted = Join-Path $ReportDirectory 'files'
-& $wix msi decompile $MsiPath -o $source -x $extracted
+$acceptance = if ($env:AcceptEula) { @('-acceptEula', $env:AcceptEula) }
+& $wix msi decompile @acceptance $MsiPath -o $source -x $extracted
 if ($LASTEXITCODE -ne 0) { throw 'MSI extraction failed.' }
 [xml]$xml = Get-Content -LiteralPath $source
 $stage = (Resolve-Path -LiteralPath $PayloadDir).ProviderPath
@@ -75,7 +76,7 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     $files += [pscustomobject]@{ name=$name; path=$relative; feature=$expectedFeature; sha256=$hash; version=$version }
 }
 $runtimeFiles = @($files | Where-Object path -Like 'Runtime\*')
-if ($runtimeFiles.Count -ne @(Get-ChildItem -LiteralPath (Join-Path $stage Runtime) -Recurse -File -Force).Count -or 'ZXing-LICENSE.txt' -notin $files.name -or 'ServerVersion.inc' -notin $files.name) { throw 'Missing runtime files or package license.' }
+if ($runtimeFiles.Count -ne @(Get-ChildItem -LiteralPath (Join-Path $stage Runtime) -Recurse -File -Force).Count -or 'ZXing-LICENSE.txt' -notin $files.name -or 'WinDivert-LICENSE.txt' -notin $files.name -or 'ServerVersion.inc' -notin $files.name) { throw 'Missing runtime files or package license.' }
 foreach ($required in @('Runtime\LICENSE.txt', 'Runtime\ThirdPartyNotices.txt', "Runtime\host\fxr\$runtimeVersion\hostfxr.dll", "Runtime\shared\Microsoft.NETCore.App\$runtimeVersion\coreclr.dll", "Runtime\shared\Microsoft.WindowsDesktop.App\$runtimeVersion\PresentationFramework.dll")) {
     if (!$targetPaths.ContainsKey($required)) { throw "Missing private runtime file: $required" }
 }
@@ -115,7 +116,7 @@ function Query([string]$Sql, [int]$Count) {
     $view = $database.OpenView($Sql)
     [void]$view.Execute()
     while ($record = $view.Fetch()) {
-        $values = for ($index=1; $index -le $Count; $index++) { $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,$index) }
+        $values = @(for ($index=1; $index -le $Count; $index++) { $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,$index) })
         ,$values
     }
 }
@@ -123,8 +124,22 @@ $level = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''INSTALLLEV
 if ($level[0][0] -ne '1') { throw 'INSTALLLEVEL is not 1.' }
 $commonFeature = @(Query 'SELECT `Attributes` FROM `Feature` WHERE `Feature` = ''Common''' 1)
 if (($commonFeature[0][0] -band 16) -eq 0) { throw 'Common runtime feature can be removed separately.' }
+$registry = @(Query 'SELECT `Key`, `Value`, `Component_` FROM `Registry`' 3)
+$association = @($registry | Where-Object {
+    $_[0] -in @('.miga', 'Software\Classes\.miga') -and $_[1] -eq 'MIGA.Client.Invitation.2' -and
+    $componentFeatures[[string]$_[2]] -eq 'Client'
+})
+$openCommand = @($registry | Where-Object {
+    $_[0] -in @('MIGA.Client.Invitation.2\shell\open\command', 'Software\Classes\MIGA.Client.Invitation.2\shell\open\command') -and
+    $_[1].Contains('[#ClientGuiExe]') -and $_[1].Contains('"%1"') -and
+    $componentFeatures[[string]$_[2]] -eq 'Client'
+})
+if ($association.Count -ne 1 -or $openCommand.Count -ne 1) { throw 'Missing or malformed .miga file association.' }
+
 $upgrades = @(Query 'SELECT `VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' 4)
-$inclusive = @($upgrades | Where-Object { $_[1] -eq '1.3.0' -and ([int]$_[2] -band 512) -ne 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
+$productVersion = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0][0]
+$productCode = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1)[0][0]
+$inclusive = @($upgrades | Where-Object { $_[1] -eq $productVersion -and ([int]$_[2] -band 512) -ne 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
 if ($inclusive.Count -ne 1) { throw 'Same-version replacement range missing.' }
 $sequence = @(Query 'SELECT `Action`,`Sequence` FROM `InstallExecuteSequence`' 2)
 $remove = [int](@($sequence | Where-Object { $_[0] -eq 'RemoveExistingProducts' })[0][1])
@@ -132,12 +147,15 @@ $initialize = [int](@($sequence | Where-Object { $_[0] -eq 'InstallInitialize' }
 if ($remove -ne $initialize + 1) { throw 'Unexpected legacy package removal sequence.' }
 $result = [pscustomobject]@{
     msi=[IO.Path]::GetFullPath($MsiPath)
+    product_version=$productVersion
+    product_code=$productCode
     sha256=(Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash
     size=(Get-Item -LiteralPath $MsiPath).Length
     features=$features
     verified_file_count=$files.Count
     files=$files
     shortcut_count=$shortcuts.Count
+    miga_file_association=$true
     client_has_no_ssh_dependency=$true
     admin_has_no_client_service_dependency=$true
     common_runtime_file_count=$runtimeFiles.Count

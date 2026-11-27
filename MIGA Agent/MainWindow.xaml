@@ -1,12 +1,16 @@
 <Window x:Class="MIGA_Agent.Views.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         xmlns:helpers="clr-namespace:MIGA_Agent.Helpers"
         xmlns:services="clr-namespace:MIGA_Agent.Services"
         Title="{Binding WindowTitle}"
-        Height="650" Width="1060" MinHeight="645" MinWidth="855"
-        Icon="/Icon.ico"
+        Height="570" Width="1000" MinHeight="530" MinWidth="855" WindowStyle="None" Background="#F2F5FC" UseLayoutRounding="True"
+        Icon="/MIGA Client;component/Icon.ico"
         WindowStartupLocation="CenterScreen">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="52" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="16" UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
     <Window.Resources>
         <Style x:Key="RefreshButtonStyle" TargetType="Button"
                BasedOn="{StaticResource {x:Type Button}}">
@@ -52,7 +56,7 @@
         </Style>
         <Style x:Key="RedirectListStyle" TargetType="ListBox" BasedOn="{StaticResource {x:Type ListBox}}">
             <Setter Property="MinHeight" Value="60"/>
-            <Setter Property="MaxHeight" Value="Infinity"/>
+            <Setter Property="MaxHeight" Value="150"/>
             <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
             <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
             <Setter Property="BorderThickness" Value="1"/>
@@ -68,7 +72,7 @@
                 </DataTrigger>
             </Style.Triggers>
         </Style>
-        <Style x:Key="RedirectActionsStyle" TargetType="StackPanel">
+        <Style x:Key="RedirectActionsStyle" TargetType="WrapPanel">
             <Setter Property="Orientation" Value="Horizontal"/>
             <Setter Property="IsEnabled"
                     Value="{Binding DataContext.CanEditRules, RelativeSource={RelativeSource AncestorType=Window}}"/>
@@ -83,9 +87,435 @@
         <DataTemplate x:Key="RedirectRuleTemplate">
             <TextBlock Text="{Binding Value}" TextWrapping="Wrap"/>
         </DataTemplate>
+        <BooleanToVisibilityConverter x:Key="BooleanVisibility"/>
+        <SolidColorBrush x:Key="ShellInk" Color="#182442"/>
+        <SolidColorBrush x:Key="ShellPurple" Color="#4338BA"/>
+        <SolidColorBrush x:Key="ShellLine" Color="#CFD8EB"/>
+        <SolidColorBrush x:Key="ShellMuted" Color="#53617B"/>
+        <Style x:Key="ShellNavStyle" TargetType="RadioButton">
+            <Setter Property="Height" Value="40"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#384665"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="NavBackground" Background="Transparent" CornerRadius="8" Padding="9,0">
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="NavBackground" Property="Background" Value="#E9E5FC"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="NavBackground" Property="BorderBrush" Value="#7669FA"/>
+                                <Setter TargetName="NavBackground" Property="BorderThickness" Value="1"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="NavBackground" Property="Background" Value="#E1DCFF"/>
+                                <Setter Property="Foreground" Value="#312587"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ShellCaptionButton" TargetType="Button">
+            <Setter Property="Width" Value="22"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Foreground" Value="#384665"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="shell:WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CaptionBackground" Background="{TemplateBinding Background}" CornerRadius="5">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CaptionBackground" Property="Background" Value="#DCE3F3"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ShellActionStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Foreground" Value="#312587"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="MinHeight" Value="36"/>
+            <Setter Property="Margin" Value="0,0,8,8"/>
+            <Setter Property="Padding" Value="12,5"/>
+        </Style>
+        <Style x:Key="ShellCardStyle" TargetType="Border">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="{StaticResource ShellLine}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="13"/>
+            <Setter Property="Padding" Value="15"/>
+        </Style>
+        <Style x:Key="ShellChoiceStyle" TargetType="Button">
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="Padding" Value="12,8"/>
+            <Setter Property="Margin" Value="0,0,0,7"/>
+            <Setter Property="MinHeight" Value="46"/>
+            <Setter Property="Foreground" Value="{StaticResource ShellInk}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Card" Background="#F9FAFF" BorderBrush="#D9E0EC" BorderThickness="1"
+                                Padding="{TemplateBinding Padding}" CornerRadius="9">
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Right" Text="›" FontSize="19" VerticalAlignment="Center" Foreground="{StaticResource ShellMuted}"/>
+                                <ContentPresenter VerticalAlignment="Center"/>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Card" Property="BorderBrush" Value="#B5ADEF"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Card" Property="BorderBrush" Value="#7669FA"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="HomeActionStyle" TargetType="Button">
+            <Setter Property="Width" Value="208"/>
+            <Setter Property="Height" Value="208"/>
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Background" Value="{StaticResource ShellPurple}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Circle" CornerRadius="104" BorderThickness="8"
+                                BorderBrush="#E6E1FA" Background="{TemplateBinding Background}">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="22" Direction="270" ShadowDepth="8" Color="#4338BA" Opacity=".12"/>
+                            </Border.Effect>
+                            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                <Path x:Name="Power" Width="30" Height="30" Stretch="Uniform" StrokeThickness="2.2"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,0,16"
+                                      Stroke="{TemplateBinding Foreground}" Data="M 12,0 V 12 M 5,4 A 10,10 0 1 0 19,4"/>
+                                <ContentPresenter HorizontalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Tag" Value="Add">
+                                <Setter TargetName="Power" Property="Data" Value="M 12,0 V 24 M 0,12 H 24"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Circle" Property="BorderBrush" Value="#D8D0FA"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Circle" Property="BorderBrush" Value="#B8A9F3"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Circle" Property="Opacity" Value=".55"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding HomeSessionConfirmed}" Value="True">
+                                <Setter TargetName="Circle" Property="Background" Value="#12755F"/>
+                                <Setter TargetName="Circle" Property="BorderBrush" Value="#CDECDD"/>
+                            </DataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="HomeProfileStyle" TargetType="ComboBox">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{StaticResource ShellInk}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent"/>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <Path IsHitTestVisible="False" Data="M 1,1 L 4,4 L 7,1" Width="9" Height="6"
+                                  Stretch="None" Stroke="#182442" StrokeThickness="1.8"
+                                  HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <ContentPresenter IsHitTestVisible="False" Margin="0,0,20,0" VerticalAlignment="Center"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"/>
+                            <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" PopupAnimation="Fade"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}" Focusable="False">
+                                <Border Background="White" BorderBrush="{StaticResource ShellLine}" BorderThickness="1"
+                                        CornerRadius="8" Margin="0,4,0,0" Padding="4"
+                                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="260">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
     </Window.Resources>
 
-    <Grid Margin="10" TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <Border x:Name="ShellFrame" BorderBrush="#CBD4E5" BorderThickness="1" CornerRadius="16" Background="#F2F5FC"
+            TextElement.Foreground="{StaticResource ShellInk}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="52"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Border Background="#E7ECF8" BorderBrush="#D6DFF0" BorderThickness="0,0,0,1" CornerRadius="15,15,0,0" Padding="16,0,10,0">
+                <DockPanel>
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                        <Border Background="{StaticResource ShellPurple}" Width="29" Height="29" CornerRadius="9">
+                            <TextBlock Text="M" Foreground="White" FontWeight="ExtraBold" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <TextBlock Text="M I G A" FontWeight="ExtraBold" FontSize="17" Margin="9,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                        <Button x:Name="GearButton" shell:WindowChrome.IsHitTestVisibleInChrome="True" Click="ShowSettings_Click"
+                                Width="106" Height="36" Margin="0,0,9,0" Background="#F7F7FF" Foreground="#362B86"
+                                BorderBrush="#D2D7ED" BorderThickness="1" FontWeight="SemiBold" FontSize="12">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="GearBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                            BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="9">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="GearBorder" Property="Background" Value="#E9E3FE"/>
+                                        </Trigger>
+                                        <Trigger Property="IsKeyboardFocused" Value="True">
+                                            <Setter TargetName="GearBorder" Property="BorderBrush" Value="#7669FA"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="" FontFamily="Segoe MDL2 Assets" FontSize="15" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="Настройки" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Content="─" Style="{StaticResource ShellCaptionButton}" Click="Minimize_Click" AutomationProperties.Name="Свернуть"/>
+                        <Button Content="□" Style="{StaticResource ShellCaptionButton}" Click="Maximize_Click" AutomationProperties.Name="Размер окна"/>
+                        <Button Content="×" Style="{StaticResource ShellCaptionButton}" Click="Close_Click" AutomationProperties.Name="Закрыть"/>
+                    </StackPanel>
+                    <Grid/>
+                </DockPanel>
+            </Border>
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="170"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Border Background="#EBEFF9" BorderBrush="#D6DFF0" BorderThickness="0,0,1,0" CornerRadius="0,0,0,15">
+                    <StackPanel Margin="8,15,8,0">
+                        <RadioButton x:Name="NavTunnel" Tag="Tunnel" IsChecked="True" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="⏻" Width="24" FontSize="17" VerticalAlignment="Center"/>
+                                <TextBlock Text="Туннель" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </RadioButton>
+                        <RadioButton x:Name="NavServers" Tag="Servers" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="▤" Width="24" FontSize="16" VerticalAlignment="Center"/>
+                                <TextBlock Text="Серверы" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </RadioButton>
+                        <RadioButton x:Name="NavShare" Tag="Share" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="↗" Width="24" FontSize="16" VerticalAlignment="Center"/>
+                                <TextBlock Text="Поделиться" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </RadioButton>
+                        <RadioButton x:Name="NavRoutes" Tag="Routes" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="⑂" Width="24" FontSize="16" VerticalAlignment="Center"/>
+                                <TextBlock Text="Маршрутизация" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </RadioButton>
+                    </StackPanel>
+                </Border>
+                <Grid Grid.Column="1">
+                    <Grid x:Name="HomePanel">
+                        <TextBlock Text="Туннель" FontSize="22" FontWeight="Bold" Margin="24,24,0,0" VerticalAlignment="Top"/>
+                        <StackPanel Width="420" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,95,0,0"
+                                    IsEnabled="{Binding CanInteractWithConfiguration}">
+                            <Grid HorizontalAlignment="Center" Margin="0,0,3,0">
+                                <Button Content="Добавить сервер" Tag="Add" Style="{StaticResource HomeActionStyle}" Click="OpenProfileFile_Click"
+                                        Visibility="{Binding HomeNeedsProfile, Converter={StaticResource BooleanVisibility}}"/>
+                                <Button Content="{Binding HomeActionText}" Style="{StaticResource HomeActionStyle}" Command="{Binding HomeToggleCommand}"
+                                        Visibility="{Binding HomeShowTunnelAction, Converter={StaticResource BooleanVisibility}}"/>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,24">
+                                <Ellipse Width="7" Height="7" Fill="#7886A3" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                <TextBlock Text="{Binding HomeSessionText}" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="#384665" TextWrapping="Wrap" MaxWidth="380" AutomationProperties.LiveSetting="Polite"/>
+                            </StackPanel>
+                            <Border Style="{StaticResource ShellCardStyle}" Padding="11,7,10,7" Width="275" Height="56"
+                                    Visibility="{Binding HomeHasProfiles, Converter={StaticResource BooleanVisibility}}">
+                                <DockPanel>
+                                    <Border Width="31" Height="31" Background="#EEEAFE" CornerRadius="8" DockPanel.Dock="Left"
+                                            VerticalAlignment="Center" Margin="0,0,11,0">
+                                        <TextBlock Text="▤" Foreground="#312587" FontSize="15" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                                    </Border>
+                                    <Grid>
+                                        <Grid.RowDefinitions><RowDefinition Height="16"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                                        <TextBlock Text="Основной сервер" FontSize="11" Foreground="{StaticResource ShellMuted}"/>
+                                        <ComboBox x:Name="HomeProfileBox" Grid.Row="1" Style="{StaticResource HomeProfileStyle}"
+                                                  ItemsSource="{Binding HomeProfiles}" DisplayMemberPath="DisplayName"
+                                                  SelectedItem="{Binding HomePrimary, Mode=TwoWay}" IsSynchronizedWithCurrentItem="False"
+                                                  AutomationProperties.Name="Основной сервер"/>
+                                    </Grid>
+                                </DockPanel>
+                            </Border>
+                            <Border HorizontalAlignment="Center" Background="#EEEAFE" CornerRadius="11" Padding="9,4" Margin="0,10,0,0"
+                                    Visibility="{Binding ShowSplitBadge, Converter={StaticResource BooleanVisibility}}">
+                                <TextBlock Text="Разделение включено" FontSize="11" FontWeight="SemiBold" Foreground="#312587"/>
+                            </Border>
+                            <Button Content="Применить конфигурацию" Style="{StaticResource ShellActionStyle}"
+                                    HorizontalAlignment="Center" Margin="0,12,0,0" Command="{Binding ApplyConfigurationCommand}"
+                                    Visibility="{Binding HomeShowApply, Converter={StaticResource BooleanVisibility}}"/>
+                        </StackPanel>
+                    </Grid>
+                    <StackPanel x:Name="ServersPanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
+                        <TextBlock Text="Серверы" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
+                        <WrapPanel>
+                            <Button Content="Добавить сервер" Style="{StaticResource ShellActionStyle}" Click="OpenProfileFile_Click"/>
+                            <Button Content="Настроить вручную" Style="{StaticResource ShellActionStyle}" Click="AddServerManually_Click"/>
+                            <Button x:Name="OpenAdminButton" Content="Настроить свой VPS по SSH" Click="OpenAdmin_Click"
+                                    Visibility="Collapsed" Style="{StaticResource ShellActionStyle}"/>
+                        </WrapPanel>
+                        <ScrollViewer MaxHeight="350" VerticalScrollBarVisibility="Auto">
+                            <ItemsControl ItemsSource="{Binding SavedClientProfiles}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Style="{StaticResource ShellCardStyle}" Margin="0,0,0,8">
+                                            <DockPanel>
+                                                <Button DockPanel.Dock="Right" Content="Поделиться" Click="ShareServer_Click" Style="{StaticResource ShellActionStyle}" Margin="8,0,0,0"/>
+                                                <Button DockPanel.Dock="Right" Content="Настройки VPS" Click="OpenServerSettings_Click"
+                                                        Style="{StaticResource ShellActionStyle}" Margin="8,0,0,0"/>
+                                                <StackPanel>
+                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" FontSize="15"/>
+                                                    <TextBlock Text="{Binding DisplayedConnectionStatus}" Foreground="{StaticResource ShellMuted}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </StackPanel>
+                    <StackPanel x:Name="SharePanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
+                        <TextBlock Text="Поделиться" FontSize="22" FontWeight="Bold" Margin="0,0,0,7"/>
+                        <TextBlock Text="Выберите, что получит другой человек." Foreground="{StaticResource ShellMuted}" Margin="0,0,0,16"/>
+                        <Border x:Name="ShareContextCard" Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460">
+                            <StackPanel>
+                                <TextBlock Text="Профиль" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,9"/>
+                                <Label Content="Выбранный профиль" Target="{Binding ElementName=ShareProfileBox}" Padding="0,0,0,5"/>
+                                <ComboBox x:Name="ShareProfileBox" DisplayMemberPath="Label" SelectionChanged="ShareProfile_Changed" Margin="0,0,0,12"/>
+                                <Button x:Name="ShareAccessButton" Tag="Access" Click="ShareUserPackage_Click"
+                                        Style="{StaticResource ShellChoiceStyle}" Visibility="Collapsed">
+                                    <StackPanel>
+                                        <TextBlock Text="Поделиться текущим доступом" FontWeight="Bold"/>
+                                        <TextBlock Text="Копия VPN-приглашения · общий лимит и отзыв" Foreground="{StaticResource ShellMuted}" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="ShareSettingsButton" Tag="Settings" Click="ShareUserPackage_Click" Style="{StaticResource ShellChoiceStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Поделиться настройками" FontWeight="Bold"/>
+                                        <TextBlock Text="Правила и параметры VPN" Foreground="{StaticResource ShellMuted}" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="ShareEmptyCard" Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="420" Visibility="Collapsed">
+                            <StackPanel>
+                                <TextBlock Text="Добавьте сервер, чтобы поделиться профилем." Margin="0,0,0,10"/>
+                                <Button Content="Добавить сервер" Click="OpenProfileFile_Click" Style="{StaticResource ShellActionStyle}" HorizontalAlignment="Left"/>
+                            </StackPanel>
+                        </Border>
+                        <Button Content="Открыть файл .miga…" Style="{StaticResource ShellActionStyle}" Click="OpenProfileFile_Click"
+                                HorizontalAlignment="Left" Margin="0,12,0,0"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="RoutesPanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
+                        <TextBlock Text="Маршрутизация" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
+                        <Border Style="{StaticResource ShellCardStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="{Binding HomeRoutingLabel}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <TextBlock Text="Назначения сохранены и приостановлены в полном режиме." Margin="0,0,0,8"
+                                           Visibility="{Binding IsFullRouting, Converter={StaticResource BooleanVisibility}}"/>
+                                <WrapPanel Visibility="{Binding CanAssignRoutes, Converter={StaticResource BooleanVisibility}}">
+                                    <Button Content="Приложения и процессы" Tag="Process" Style="{StaticResource ShellActionStyle}" Click="OpenRoutingAssignments_Click"/>
+                                    <Button Content="IP-адреса" Tag="Ip" Style="{StaticResource ShellActionStyle}" Click="OpenRoutingAssignments_Click"/>
+                                    <Button Content="Домены" Tag="Domain" Style="{StaticResource ShellActionStyle}" Click="OpenRoutingAssignments_Click"/>
+                                </WrapPanel>
+                                <Button Content="Режим и полные настройки" Tag="Advanced" Click="NavigateSection_Click"
+                                        HorizontalAlignment="Left" Style="{StaticResource ShellActionStyle}"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <StackPanel x:Name="PreferencesPanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
+                        <TextBlock Text="Настройки" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
+                        <Border Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460">
+                            <StackPanel>
+                                <Button Tag="Connection" Click="NavigateSection_Click" Style="{StaticResource ShellChoiceStyle}">
+                                    <StackPanel><TextBlock Text="Соединение" FontWeight="Bold"/>
+                                        <TextBlock Text="Расширенные параметры туннеля" Foreground="{StaticResource ShellMuted}" FontSize="12"/></StackPanel>
+                                </Button>
+                                <Button Tag="Routes" Click="NavigateSection_Click" Style="{StaticResource ShellChoiceStyle}">
+                                    <StackPanel><TextBlock Text="Маршруты" FontWeight="Bold"/>
+                                        <TextBlock Text="Разделение, основной сервер и правила" Foreground="{StaticResource ShellMuted}" FontSize="12"/></StackPanel>
+                                </Button>
+                                <Button Click="OpenHomeDiagnostics_Click" Style="{StaticResource ShellChoiceStyle}"
+                                        Visibility="{Binding HomeHasProfiles, Converter={StaticResource BooleanVisibility}}">
+                                    <StackPanel><TextBlock Text="Диагностика" FontWeight="Bold"/>
+                                        <TextBlock Text="Локальная служба, VPN-сессия и проверка трафика" Foreground="{StaticResource ShellMuted}" FontSize="12"/></StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+                        <Button Content="К подключению" Tag="Tunnel" Click="NavigateSection_Click" Style="{StaticResource ShellActionStyle}"
+                                HorizontalAlignment="Left" Margin="0,12,0,0"/>
+                    </StackPanel>
+                    <StackPanel x:Name="ConnectionPanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
+                        <TextBlock Text="Соединение" FontSize="22" FontWeight="Bold" Margin="0,0,0,7"/>
+                        <TextBlock Text="Расширенные параметры туннеля." Foreground="{StaticResource ShellMuted}" Margin="0,0,0,16"/>
+                        <Border Style="{StaticResource ShellCardStyle}" MaxWidth="600" MinWidth="460" HorizontalAlignment="Left">
+                            <StackPanel>
+                                <TextBlock Text="Параметры Windows" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,9"/>
+                                <CheckBox Content="Встроенный DNS" IsChecked="{Binding DnsResolverEnabled}" IsEnabled="{Binding CanEditRules}"/>
+                                <TextBlock Text="Используется в раздельном режиме." Foreground="{StaticResource ShellMuted}" FontSize="12" Margin="0,0,0,8"/>
+                                <Label Content="MSS, байт" Target="{Binding ElementName=ConnectionMssBox}" Padding="0,0,0,4"/>
+                                <TextBox x:Name="ConnectionMssBox" Width="140" HorizontalAlignment="Left"
+                                         Text="{Binding TunnelMaxMss, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}" Margin="0,0,0,8"/>
+                                <Label Content="Журнал" Target="{Binding ElementName=ConnectionLogBox}" Padding="0,0,0,4"/>
+                                <ComboBox x:Name="ConnectionLogBox" ItemsSource="{Binding LogLevels}" SelectedItem="{Binding LogLevel}" Width="140"
+                                          HorizontalAlignment="Left" Margin="0,0,0,10"/>
+                                <TextBlock Text="{Binding ServiceStatus, StringFormat=Служба MIGA · {0}}" Foreground="{StaticResource ShellMuted}" Margin="0,0,0,8"/>
+                                <WrapPanel>
+                                    <Button Content="Применить конфигурацию" Command="{Binding ApplyConfigurationCommand}" Style="{StaticResource ShellActionStyle}"/>
+                                    <Button Content="Все настройки" Tag="Advanced" Click="NavigateSection_Click" Style="{StaticResource ShellActionStyle}"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                        <WrapPanel Margin="0,12,0,0">
+                            <Button Content="К настройкам" Tag="Preferences" Click="NavigateSection_Click" Style="{StaticResource ShellActionStyle}"/>
+                            <Button Content="К подключению" Tag="Tunnel" Click="NavigateSection_Click" Style="{StaticResource ShellActionStyle}"/>
+                        </WrapPanel>
+                    </StackPanel>
+
+
+    <Grid x:Name="SettingsPanel" Visibility="Collapsed" Margin="24,14" IsEnabled="{Binding CanInteractWithConfiguration}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="1*"/>
@@ -153,7 +583,12 @@
                             </ScrollViewer>
                         </DockPanel>
                         <Border Grid.Row="1">
-                            <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"/>
+                            <ScrollViewer x:Name="AdvancedTabScroller" Focusable="False" PanningMode="VerticalOnly"
+                                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                          PreviewMouseWheel="AdvancedTabScroller_PreviewMouseWheel"
+                                          GotKeyboardFocus="AdvancedTabScroller_GotKeyboardFocus">
+                                <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"/>
+                            </ScrollViewer>
                         </Border>
                     </Grid>
                 </ControlTemplate>
@@ -222,7 +657,8 @@
                                             <MenuItem Header="Изображение QR-кода" Command="{Binding ImportQrCommand}"/>
                                         </MenuItem>
                                     </Menu>
-                                    <Button Content="Поделиться" Command="{Binding ShareInvitationCommand}" IsEnabled="{Binding IsNotBusy}"
+                                    <Button Content="Поделиться" Click="ShareServer_Click" IsEnabled="{Binding IsNotBusy}"
+                                            Visibility="{Binding CanShareProfile, Converter={StaticResource BooleanVisibility}}"
                                             Padding="12,5" MinHeight="32" Margin="0,0,6,0"/>
                                     <Button Content="Диагностика подключения" Command="{Binding OpenDiagnosticsCommand}"
                                             Padding="12,5" MinHeight="32" Margin="0,0,6,0"/>
@@ -238,82 +674,71 @@
                                 </Grid.RowDefinitions>
                                 <TextBlock Text="Правила раздельного перенаправления" FontSize="17" FontWeight="SemiBold"
                                            Margin="0,0,0,8" Style="{StaticResource RedirectHeadingStyle}"/>
-                                <Grid Grid.Row="1">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition/>
-                                        <ColumnDefinition/>
-                                        <ColumnDefinition/>
-                                    </Grid.ColumnDefinitions>
-                                    <Grid Grid.Column="0" Margin="0,0,10,0">
+                                <UniformGrid Grid.Row="1" Columns="3" SizeChanged="RuleColumns_SizeChanged">
+                                    <Grid Margin="0,0,10,6">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="*"/>
                                             <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
-                                        <TextBlock Text="Процессы" TextWrapping="NoWrap" Margin="0,0,0,5" Style="{StaticResource RedirectHeadingStyle}"/>
+                                        <TextBlock Text="Приложения и процессы" TextWrapping="Wrap" Margin="0,0,0,5" Style="{StaticResource RedirectHeadingStyle}"/>
                                         <ListBox Grid.Row="1" x:Name="RedirectProcessesListBox" ItemsSource="{Binding RedirectProcesses}"
                                                  Style="{StaticResource RedirectListStyle}" ItemTemplate="{StaticResource RedirectRuleTemplate}">
                                             <ListBox.ContextMenu>
                                                 <ContextMenu>
-                                                    <MenuItem Header="Добавить" Command="{Binding AddProcessCommand}"/>
-                                                    <MenuItem Header="Изменить" Command="{Binding EditProcessCommand}"/>
                                                     <MenuItem Header="Удалить" Command="{Binding RemoveProcessCommand}" CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                 </ContextMenu>
                                             </ListBox.ContextMenu>
                                         </ListBox>
-                                        <StackPanel Grid.Row="2" Style="{StaticResource RedirectActionsStyle}">
-                                            <Button Content="Добавить" Command="{Binding AddProcessCommand}" Style="{StaticResource RedirectButtonStyle}"/>
-                                            <Button Content="Изменить" Command="{Binding EditProcessCommand}" Style="{StaticResource RedirectButtonStyle}"/>
+                                        <WrapPanel Grid.Row="2" Style="{StaticResource RedirectActionsStyle}">
+                                            <Button Content="Назначить…" Tag="Process" Click="OpenRoutingAssignments_Click" Style="{StaticResource RedirectButtonStyle}"/>
+                                            <Button Content="Редактировать…" Tag="Process" Click="EditRoutingRules_Click" Style="{StaticResource RedirectButtonStyle}"/>
                                             <Button Content="Удалить" Command="{Binding RemoveProcessCommand}" CommandParameter="{Binding SelectedItem, ElementName=RedirectProcessesListBox}" Style="{StaticResource RedirectButtonStyle}" Margin="0"/>
-                                        </StackPanel>
+                                        </WrapPanel>
                                     </Grid>
-                                    <Grid Grid.Column="1" Margin="0,0,10,0">
+                                    <Grid Margin="0,0,10,6">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="*"/>
                                             <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
-                                        <TextBlock Text="Доменные имена" TextWrapping="NoWrap" Margin="0,0,0,5" Style="{StaticResource RedirectHeadingStyle}"/>
+                                        <TextBlock Text="Доменные имена" TextWrapping="Wrap" Margin="0,0,0,5" Style="{StaticResource RedirectHeadingStyle}"/>
                                         <ListBox Grid.Row="1" x:Name="RedirectDomainsListBox" ItemsSource="{Binding RedirectDomains}"
                                                  Style="{StaticResource RedirectListStyle}" ItemTemplate="{StaticResource RedirectRuleTemplate}">
                                             <ListBox.ContextMenu>
                                                 <ContextMenu>
-                                                    <MenuItem Header="Добавить" Command="{Binding AddDomainCommand}"/>
-                                                    <MenuItem Header="Изменить" Command="{Binding EditDomainCommand}"/>
                                                     <MenuItem Header="Удалить" Command="{Binding RemoveDomainCommand}" CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                 </ContextMenu>
                                             </ListBox.ContextMenu>
                                         </ListBox>
-                                        <StackPanel Grid.Row="2" Style="{StaticResource RedirectActionsStyle}">
-                                            <Button Content="Добавить" Command="{Binding AddDomainCommand}" Style="{StaticResource RedirectButtonStyle}"/>
-                                            <Button Content="Изменить" Command="{Binding EditDomainCommand}" Style="{StaticResource RedirectButtonStyle}"/>
+                                        <WrapPanel Grid.Row="2" Style="{StaticResource RedirectActionsStyle}">
+                                            <Button Content="Назначить домены…" Tag="Domain" Click="OpenRoutingAssignments_Click" Style="{StaticResource RedirectButtonStyle}"/>
+                                            <Button Content="Редактировать…" Tag="Domain" Click="EditRoutingRules_Click" Style="{StaticResource RedirectButtonStyle}"/>
                                             <Button Content="Удалить" Command="{Binding RemoveDomainCommand}" CommandParameter="{Binding SelectedItem, ElementName=RedirectDomainsListBox}" Style="{StaticResource RedirectButtonStyle}" Margin="0"/>
-                                        </StackPanel>
+                                        </WrapPanel>
                                     </Grid>
-                                    <Grid Grid.Column="2">
+                                    <Grid Margin="0,0,0,6">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="*"/>
                                             <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
-                                        <TextBlock Text="IP адреса (IP или диапазоны)" TextWrapping="NoWrap" Margin="0,0,0,5" Style="{StaticResource RedirectHeadingStyle}"/>
+                                        <TextBlock Text="IP адреса (IP или диапазоны)" TextWrapping="Wrap" Margin="0,0,0,5" Style="{StaticResource RedirectHeadingStyle}"/>
                                         <ListBox Grid.Row="1" x:Name="RedirectIpsListBox" ItemsSource="{Binding RedirectIps}"
                                                  Style="{StaticResource RedirectListStyle}" ItemTemplate="{StaticResource RedirectRuleTemplate}">
                                             <ListBox.ContextMenu>
                                                 <ContextMenu>
-                                                    <MenuItem Header="Добавить" Command="{Binding AddIpCommand}"/>
-                                                    <MenuItem Header="Изменить" Command="{Binding EditIpCommand}"/>
                                                     <MenuItem Header="Удалить" Command="{Binding RemoveIpCommand}" CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                 </ContextMenu>
                                             </ListBox.ContextMenu>
                                         </ListBox>
-                                        <StackPanel Grid.Row="2" Style="{StaticResource RedirectActionsStyle}">
-                                            <Button Content="Добавить" Command="{Binding AddIpCommand}" Style="{StaticResource RedirectButtonStyle}"/>
-                                            <Button Content="Изменить" Command="{Binding EditIpCommand}" Style="{StaticResource RedirectButtonStyle}"/>
+                                        <WrapPanel Grid.Row="2" Style="{StaticResource RedirectActionsStyle}">
+                                            <Button Content="Назначить IP…" Tag="Ip" Click="OpenRoutingAssignments_Click" Style="{StaticResource RedirectButtonStyle}"/>
+                                            <Button Content="Редактировать…" Tag="Ip" Click="EditRoutingRules_Click" Style="{StaticResource RedirectButtonStyle}"/>
                                             <Button Content="Удалить" Command="{Binding RemoveIpCommand}" CommandParameter="{Binding SelectedItem, ElementName=RedirectIpsListBox}" Style="{StaticResource RedirectButtonStyle}" Margin="0"/>
-                                        </StackPanel>
+                                        </WrapPanel>
                                     </Grid>
-                                </Grid>
+                                </UniformGrid>
                             </Grid>
                         </Grid>
                     </Border>
@@ -423,4 +848,8 @@
             </ItemsControl>
         </ScrollViewer>
     </Grid>
+        </Grid>
+            </Grid>
+        </Grid>
+    </Border>
 </Window>

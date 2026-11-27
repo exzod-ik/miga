@@ -1,5 +1,6 @@
 #include "V2Server.h"
 #include "ClientStore.h"
+#include "ControlPortSignature.h"
 #include "DiagnosticControl.h"
 #include "InterfaceIpCache.h"
 #include "Logger.h"
@@ -25,6 +26,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -334,6 +336,12 @@ bool SecureRead(const std::string &path, Bytes &bytes, size_t expected)
     close(file);
     return valid;
 }
+bool PortRecoveryPending(const std::string &directory)
+{
+    struct stat marker{};
+    return lstat((directory + "/.miga-control-ports.journal").c_str(), &marker) == 0 || errno != ENOENT;
+}
+
 bool LoadIdentity(const std::string &directory, Key &privateKey, Key &publicKey, Key &shared)
 {
     Bytes bytes;
@@ -812,6 +820,12 @@ V2Server::V2Server() : impl_(std::make_unique<Impl>())
 V2Server::~V2Server() = default;
 bool V2Server::Initialize(const std::string &path)
 {
+    const auto slash = path.find_last_of('/');
+    if (PortRecoveryPending(slash == std::string::npos ? "." : path.substr(0, slash)))
+    {
+        std::cerr << "control_port_recovery_required" << std::endl;
+        return false;
+    }
     return impl_->Initialize(path);
 }
 void V2Server::Run(const std::atomic<bool> &running)
@@ -1636,15 +1650,29 @@ Json V2Server::Impl::AdminCommand(const Json &command)
             return Json{{"max_sessions", maxSessions}};
         if (operation != "set")
             return Json{{"error", "unknown_operation"}};
-        const auto limit = command.at("max_sessions").get<uint32_t>();
-        if (!limit || limit > 512 || std::min(limit * 8, 1024u) > 64512u - (uint32_t(portEnd) - portStart + 1))
-            return Json{{"error", "invalid_limit"}};
+        // Both the daemon socket and the offline CLI enter here.
+        struct UpdateLock {
+            int fd = open("/run/miga-update.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            ~UpdateLock() { if (fd >= 0) close(fd); }
+        } lock;
+        if (lock.fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
+            return Json{{"error", "settings_update_busy"}};
+        const auto slash = configPath.find_last_of('/');
+        const auto parentPath = slash == std::string::npos ? "." : configPath.substr(0, slash);
+        if (PortRecoveryPending(parentPath))
+            return Json{{"error", "control_port_recovery_required"}};
         Json updated;
         {
             std::ifstream input(configPath);
-            if (!input || !(input >> updated))
+            if (!input || !(input >> updated) || updated.value("protocol", 0) != 2)
                 return Json{{"error", "config_read_failed"}};
         }
+        const auto ports = updated.value("control_ports", Json::array({10000, 15000}));
+        const auto first = ports.at(0).get<int>(), last = ports.at(1).get<int>();
+        const auto limit = command.at("max_sessions").get<uint32_t>();
+        if (first < 1024 || last > 65535 || first > last || !limit || limit > 512 ||
+            limit * 8 > static_cast<uint32_t>(64512 - (last - first + 1)))
+            return Json{{"error", "invalid_limit"}};
         updated["max_sessions"] = limit;
         const auto bytes = updated.dump(2) + "\n";
         const std::string temporary = configPath + ".v2.new";
@@ -1659,8 +1687,6 @@ Json V2Server::Impl::AdminCommand(const Json &command)
             unlink(temporary.c_str());
             return Json{{"error", "config_write_failed"}};
         }
-        const auto slash = configPath.find_last_of('/');
-        const auto parentPath = slash == std::string::npos ? "." : configPath.substr(0, slash);
         const int parent = open(parentPath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
         const bool durable = parent >= 0 && fsync(parent) == 0;
         if (parent >= 0)
@@ -1875,6 +1901,43 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
     dataRunning = false;
     if (dataWorker.joinable())
         dataWorker.join();
+}
+
+int V2Server::SignControlPortUpdate(const std::string &path, const std::string &message)
+{
+    try
+    {
+        if (geteuid() != 0 || !miga::v2::Initialize() || message.size() > 512 ||
+            message.compare(0, ControlPortDomain.size(), ControlPortDomain) != 0)
+            return 1;
+        std::ifstream input(path);
+        Json config;
+        if (!input || !(input >> config) || config.value("protocol", 0) != 2)
+            return 1;
+        struct Credentials {
+            Bytes raw;
+            Key privateKey{};
+            ~Credentials() {
+                if (!raw.empty()) sodium_memzero(raw.data(), raw.size());
+                sodium_memzero(privateKey.data(), privateKey.size());
+            }
+        } credentials;
+        const auto directory = config.value("state_directory", std::string("/var/lib/miga"));
+        if (!SecureRead(directory + "/identity", credentials.raw, 96))
+            return 1;
+        Key publicKey{};
+        std::copy_n(credentials.raw.begin(), 32, credentials.privateKey.begin());
+        std::copy_n(credentials.raw.begin() + 32, 32, publicKey.begin());
+        ControlPortSignature proof{};
+        if (!SignControlPorts(credentials.privateKey, message, proof) || !VerifyControlPorts(publicKey, message, proof))
+            return 1;
+        std::cout << Base64(proof.data(), proof.size()) << std::endl;
+        return 0;
+    }
+    catch (const std::exception &)
+    {
+        return 1;
+    }
 }
 
 int V2Server::Admin(int argc, char **argv, const std::string &path)

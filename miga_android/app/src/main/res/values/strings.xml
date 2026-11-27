@@ -52,10 +52,22 @@
     <string name="state_partial">Частичный отказ</string><string name="state_network_wait">Нет сети · ожидание подключения</string>
     <string name="state_retrying">Восстановление подключения</string><string name="state_unavailable">Не удалось запустить туннель</string>
     <string name="state_revoked">Разрешение VPN отозвано</string>
-    <string name="migration_rules_kept">Правила приложений, IP и доменов сохранены. Откройте перенесённый сервер и введите новое приглашение miga2 от администратора.</string>
+    <string name="migration_rules_kept">Правила приложений, IP и доменов сохранены. Для подключения к профилю без доступа добавьте действующее приглашение miga2.</string>
     <string name="invitation_required">Требуется приглашение miga2</string>
     <string name="enter_invitation">Ввести приглашение</string>
-    <string name="open_invitation_file">Загрузить файл .miga</string>
+    <string name="open_invitation_file">Загрузить одиночное приглашение .miga</string>
     <string name="error_invitation_file">Не удалось прочитать приглашение. Выберите действительный файл .miga.</string>
     <string name="replace_migrated_invitation">Приглашение будет добавлено в сервер «%1$s». Его правила сохранятся.</string>
+    <string name="full_mode">Весь публичный IPv4 через сервер</string>
+    <string name="split_mode">По правилам</string>
+    <string name="select_full_server">Выберите сервер для полного режима</string>
+    <string name="full_strict">Блокировать IPv6 и локальные сети</string>
+    <string name="full_scope">Публичный IPv4 TCP/UDP и системный DNS идут через сервер. IPv6 и локальная сеть идут напрямую. Запрос приложения к локальному DNS также может идти напрямую. При обрыве туннельный трафик блокируется.</string>
+    <string name="full_scope_strict">Публичный IPv4 TCP/UDP и системный DNS идут через сервер. IPv6 и локальная сеть заблокированы. При обрыве туннельный трафик блокируется.</string>
+    <string name="await_server_reply">Ожидаем подтверждённый ответ сервера</string>
+    <string name="split_traffic">Разделение трафика</string>
+    <string name="disable_split">Выключить разделение трафика?</string>
+    <string name="rules_paused">В полном режиме правила сохранены и приостановлены.</string>
+    <string name="full_server">Основной сервер</string>
+    <string name="server_replied">Ответ сервера подтверждён</string>
 </resources>

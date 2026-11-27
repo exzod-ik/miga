@@ -2,7 +2,9 @@ using Microsoft.Win32;
 using MIGA_Agent.Models;
 using System;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text.Encodings.Web;
+using System.Threading;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -10,6 +12,13 @@ namespace MIGA_Agent.Services
 {
     public class ClientConfigService : IClientConfigService
     {
+        private static readonly SemaphoreSlim WriteGate = new(1, 1);
+        private static readonly JsonSerializerOptions SerializerOptions = new()
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
         private string _configFilePath;
 
         public string ConfigFilePath
@@ -88,48 +97,78 @@ namespace MIGA_Agent.Services
 
         public async Task<ClientConfig> LoadAsync()
         {
-            if (!File.Exists(ConfigFilePath))
+            var path = Path.GetFullPath(ConfigFilePath);
+            var snapshot = await ReadSnapshotAsync(path);
+            if (snapshot.Revision == null || snapshot.RequiresMigration)
             {
-                var defaultConfig = new ClientConfig();
-                await SaveAsync(defaultConfig);
-                return defaultConfig;
+                if (!await SaveAsync(path, snapshot.Config, expected: snapshot))
+                    throw new IOException("Конфигурация изменилась при чтении. Откройте её повторно.");
             }
-
-            string json = await File.ReadAllTextAsync(ConfigFilePath);
-            var config = ClientConfigCodec.Decode(json, out bool migrated);
-            if (migrated)
-            {
-                if (await File.ReadAllTextAsync(ConfigFilePath) != json)
-                    throw new IOException("Конфигурация изменилась во время миграции. Откройте её повторно.");
-                await SaveAsync(config);
-            }
-            return config;
+            return snapshot.Config;
         }
 
-        public async Task SaveAsync(ClientConfig config)
+        public Task<ClientConfigSnapshot> ReadSnapshotAsync() => ReadSnapshotAsync(Path.GetFullPath(ConfigFilePath));
+
+        private static async Task<ClientConfigSnapshot> ReadSnapshotAsync(string path)
+        {
+            var data = await ReadConfigBytesAsync(path);
+            if (data == null) return new(new ClientConfig(), null, false);
+
+            using var reader = new StreamReader(new MemoryStream(data, writable: false));
+            var config = ClientConfigCodec.Decode(reader.ReadToEnd(), out bool migrated);
+            return new(config, Revision(data), migrated);
+        }
+
+        public async Task SaveAsync(ClientConfig config) =>
+            await SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected: null);
+
+        public Task<bool> TrySaveAsync(ClientConfig config, ClientConfigSnapshot expected) =>
+            SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected);
+
+        private static async Task<bool> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
         {
             ClientConfigCodec.Validate(config);
-            string? directory = Path.GetDirectoryName(ConfigFilePath);
-            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                Directory.CreateDirectory(directory);
+            string json = JsonSerializer.Serialize(config, SerializerOptions);
 
-            var options = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            };
-            string json = JsonSerializer.Serialize(config, options);
-            string temporary = ConfigFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            await WriteGate.WaitAsync();
             try
             {
-                await File.WriteAllTextAsync(temporary, json);
-                if (File.Exists(ConfigFilePath)) File.Replace(temporary, ConfigFilePath, null);
-                else File.Move(temporary, ConfigFilePath);
+                if (expected != null && expected.Revision != Revision(await ReadConfigBytesAsync(path)))
+                    return false;
+
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    await File.WriteAllTextAsync(temporary, json);
+                    if (expected != null)
+                    {
+                        string? current = Revision(await ReadConfigBytesAsync(path));
+                        if (current != expected.Revision) return false;
+                        if (current != null) File.Replace(temporary, path, null);
+                        else File.Move(temporary, path);
+                    }
+                    else if (File.Exists(path)) File.Replace(temporary, path, null);
+                    else File.Move(temporary, path);
+                    return true;
+                }
+                finally
+                {
+                    if (File.Exists(temporary)) File.Delete(temporary);
+                }
             }
-            finally
-            {
-                if (File.Exists(temporary)) File.Delete(temporary);
-            }
+            finally { WriteGate.Release(); }
         }
+
+        private static async Task<byte[]?> ReadConfigBytesAsync(string path)
+        {
+            try { return await File.ReadAllBytesAsync(path); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private static string? Revision(byte[]? data) =>
+            data == null ? null : Convert.ToHexString(SHA256.HashData(data));
+
     }
 }

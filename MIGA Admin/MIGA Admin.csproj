@@ -27,5 +27,7 @@
     <Page Include="..\MIGA Agent\Views\Dialogs\*.xaml" Link="Views\Dialogs\%(Filename)%(Extension)" />
     <Page Include="..\MIGA Agent\Views\TabPages.xaml" Link="Views\TabPages.xaml"/>
     <Resource Include="Icon.ico" />
+    <EmbeddedResource Include="control-ports.py" LogicalName="MIGA.Admin.ControlPorts" />
+    <EmbeddedResource Include="server-lifecycle.py" LogicalName="MIGA.Admin.ServerLifecycle" />
   </ItemGroup>
 </Project>

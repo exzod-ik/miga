@@ -36,6 +36,61 @@ class SettingsRepositoryTest {
             repository.snapshot(setOf("org.example.app"), true).captureMode)
     }
 
+    @Test fun fullModeUsesOnlySelectedProfileAndPreservesSplitRules() = runBlocking {
+        val store = MemorySettings()
+        val repository = SettingsRepository(store, MemorySecrets()) { false }
+        suspend fun add(name: String, ip: String) = repository.saveProfile(null, name, ip, "12000", "12000",
+            InvitationSecret(testInvitation(ip, 12000, 12000))).profiles.last().id
+        val first = add("One", "8.8.8.8")
+        val second = add("Two", "9.9.9.9")
+        val apps = setOf("org.example.app")
+        repository.assignPackage(apps.single(), first)
+        repository.saveIpv4Rule(null, first, "4.4.4.0/24")
+        repository.saveDomainRule(null, first, "example.org")
+        val split = repository.snapshot(apps, true)
+        val legacyDocument = store.value
+        repository.setFullMode(true)
+        repository.setFullProfile(second)
+        assertFalse(repository.snapshot(emptySet(), false).strictFullMode)
+        repository.setStrictFullMode(true)
+        val full = repository.snapshot(emptySet(), false)
+        assertEquals(CaptureMode.FULL_PUBLIC_IPV4, full.captureMode)
+        assertEquals(setOf(second), full.profiles.keys)
+        assertTrue(full.packages.isEmpty() && full.domainRules.isEmpty() && full.ipv4Rules.isEmpty())
+        assertTrue(full.strictFullMode)
+        assertEquals(legacyDocument, store.value)
+        assertFalse(SettingsCodec.decode(store.value).full.enabled)
+        repository.setFullMode(false)
+        val restored = repository.snapshot(apps, true)
+        assertEquals(split.assignments, restored.assignments)
+        assertEquals(split.ipv4Rules, restored.ipv4Rules)
+        assertEquals(split.domainRules, restored.domainRules)
+        repository.setFullMode(true)
+        assertEquals(second, repository.snapshot(emptySet(), true).profiles.keys.single())
+    }
+
+    @Test fun newFullModeWorksWithoutRulesAndHandlesChangesFromOldApk() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val repository = SettingsRepository(store, secrets) { false }
+        repository.setFullMode(true)
+        val id = repository.saveProfile(null, "One", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation("8.8.8.8", 12000, 12000))).profiles.single().id
+        assertEquals(setOf(id), repository.snapshot(emptySet(), false).profiles.keys)
+        // Simulate the old APK editing only its schema 6 key.
+        val legacy = SettingsCodec.decode(store.value)
+        store.value = SettingsCodec.encode(legacy.copy(assignments = mapOf("org.example.app" to id)))
+        val reopened = SettingsRepository(store, secrets) { false }
+        assertTrue(reopened.snapshot(emptySet(), false).assignments.isEmpty())
+        reopened.setFullMode(false)
+        assertEquals(id, reopened.snapshot(setOf("org.example.app"), false).assignments["org.example.app"])
+        reopened.setFullMode(true)
+        store.value = SettingsCodec.encode(SavedSettings())
+        assertNull(reopened.load().full.profileId)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { reopened.snapshot(emptySet(), false) } }
+        Unit
+    }
+
     @Test fun publicModeDoesNotRequireAssignedAppsButAssignedModeDoes() = runBlocking {
         val store = MemorySettings()
         val repository = SettingsRepository(store, MemorySecrets()) { false }
@@ -70,13 +125,15 @@ class SettingsRepositoryTest {
         var failWrite = false
         var beforeRead: (suspend () -> Unit)? = null
         var afterCommit: (suspend () -> Unit)? = null
-        override suspend fun read(): String? {
+        override suspend fun read(): StoredSettings {
             beforeRead?.invoke()
-            return value
+            return StoredSettings(value, preferences)
         }
-        override suspend fun write(value: String) {
+        var preferences = FullPreferences()
+        override suspend fun write(document: String, full: FullPreferences) {
             if (failWrite) error("simulated write failure")
-            this.value = value
+            this.value = document
+            preferences = full
             afterCommit?.invoke()
         }
     }

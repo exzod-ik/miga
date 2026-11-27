@@ -1,5 +1,7 @@
 # M.I.G.A. Android
 
+Full public IPv4 mode sends TCP/UDP and system DNS through one selected v2 server. IPv6 and the excluded IPv4 ranges (including LAN) use Android system routing by default. Applications querying a private resolver explicitly may reach it directly. Strict mode blocks IPv6 and captures then drops non-public IPv4 destinations. While the VPN is active, transport loss drops tunnel-bound packets until reconnection. Stop, revocation and process death restore Android routing. The Linux DNS override applies to UDP/53 only. Full-mode preferences are separate DataStore keys alongside the schema 6 document, which remains readable by existing clients. Full mode has no runtime dependency on DIRECT.
+
 Standalone Android Studio project. Open this directory, not the repository solution.
 
 The Kotlin/Java compile toolchain is 17. The Gradle daemon uses JDK 25 as specified by `gradle/gradle-daemon-jvm.properties`; these are separate settings. Android SDK 37, Gradle 9.6.0 and Android Gradle Plugin 9.4.1 are pinned. Run `gradlew.bat :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` on Windows.

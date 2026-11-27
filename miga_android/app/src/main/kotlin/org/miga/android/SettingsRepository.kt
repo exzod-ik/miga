@@ -30,7 +30,7 @@ data class ServerProfile(
     val requiresInvitation: Boolean = false,
 )
 
-enum class CaptureMode { ASSIGNED_APPS, PUBLIC_IPV4_RULES }
+enum class CaptureMode { ASSIGNED_APPS, PUBLIC_IPV4_RULES, FULL_PUBLIC_IPV4 }
 
 data class SavedIpv4Rule(val id: String, val profileId: String, val expression: String)
 data class SavedDomainRule(val id: String, val profileId: String, val pattern: String)
@@ -44,15 +44,26 @@ data class SavedSettings(
     val captureMode: CaptureMode = CaptureMode.ASSIGNED_APPS,
     val ipv4Rules: List<SavedIpv4Rule> = emptyList(),
     val domainRules: List<SavedDomainRule> = emptyList(),
+    val full: FullPreferences = FullPreferences(),
 ) {
     val selectedPackages: Set<String> get() = assignments.keys
 }
 
 data class InvitationSecret(val invitation: String)
 
+data class FullPreferences(val enabled: Boolean = false, val profileId: String? = null, val strict: Boolean = false)
+
+data class StoredSettings(val document: String?, val full: FullPreferences = FullPreferences()) {
+    fun decode(): SavedSettings {
+        val settings = SettingsCodec.decode(document)
+        // A previous APK may have removed the selected profile without knowing about this preference.
+        return settings.copy(full = full.copy(profileId = full.profileId?.takeIf { id -> settings.profiles.any { it.id == id } }))
+    }
+}
+
 interface SettingsStore {
-    suspend fun read(): String?
-    suspend fun write(value: String)
+    suspend fun read(): StoredSettings
+    suspend fun write(document: String, full: FullPreferences)
 }
 
 interface SecretStore {
@@ -150,7 +161,7 @@ object SettingsCodec {
     }
 
     fun validate(settings: SavedSettings) {
-        if (settings.schemaVersion != 6) throw SettingsCorrupt("Unsupported settings version; settings were kept")
+        if (settings.schemaVersion != 6 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
         if (settings.profiles.size > 100 || settings.profiles.map { it.id }.toSet().size != settings.profiles.size ||
             settings.profiles.map { it.secretRef }.toSet().size != settings.profiles.size) throw SettingsCorrupt("Invalid profiles")
         settings.profiles.forEach {
@@ -199,12 +210,12 @@ class SettingsRepository(
     private val mutex = Mutex()
     suspend fun load(): SavedSettings = mutex.withLock {
         val raw = settingsStore.read()
-        val saved = SettingsCodec.decode(raw)
+        val saved = raw.decode()
         val encoded = SettingsCodec.encode(saved)
-        if (raw != null && raw != encoded) {
+        if (raw.document != null && raw.document != encoded) {
             requireDisconnected()
             currentCoroutineContext().ensureActive()
-            withContext(NonCancellable) { settingsStore.write(encoded) }
+            withContext(NonCancellable) { settingsStore.write(encoded, saved.full) }
         }
         saved
     }
@@ -216,7 +227,7 @@ class SettingsRepository(
     suspend fun saveProfile(id: String?, name: String, address: String, first: String, last: String,
                             replacement: InvitationSecret?): SavedSettings = mutex.withLock {
         requireDisconnected()
-        val old = SettingsCodec.decode(settingsStore.read())
+        val old = settingsStore.read().decode()
         val existing = old.profiles.firstOrNull { it.id == id }
         require(id == null || existing != null) { "Profile no longer exists" }
         require(name.isNotBlank() && name.length <= 80) { "Enter a profile name (up to 80 characters)" }
@@ -231,14 +242,15 @@ class SettingsRepository(
         val profile = ServerProfile(existing?.id ?: UUID.randomUUID().toString(), name.trim(), endpoint.first,
             endpoint.second, endpoint.third, newRef, existing?.requiresInvitation == true && replacement == null)
         val profiles = if (existing == null) old.profiles + profile else old.profiles.map { if (it.id == id) profile else it }
-        val updated = old.copy(profiles = profiles, activeProfileId = old.activeProfileId ?: profile.id)
+        val updated = old.copy(profiles = profiles, activeProfileId = old.activeProfileId ?: profile.id,
+            full = if (old.full.enabled && old.profiles.isEmpty()) old.full.copy(profileId = profile.id) else old.full)
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
         // Once a new key may exist, finish the write before observing caller cancellation.
         // A write exception does not prove that DataStore did not commit: keep the new key.
         withContext(NonCancellable) {
             if (replacement != null) secretStore.put(newRef, replacement)
-            settingsStore.write(encoded)
+            settingsStore.write(encoded, updated.full)
             if (existing != null && replacement != null) {
                 try { secretStore.delete(existing.secretRef) }
                 catch (ex: CancellationException) { throw ex }
@@ -250,7 +262,7 @@ class SettingsRepository(
 
     suspend fun renameProfile(id: String, name: String, address: String): SavedSettings = mutex.withLock {
         requireDisconnected()
-        val old = SettingsCodec.decode(settingsStore.read())
+        val old = settingsStore.read().decode()
         val existing = old.profiles.firstOrNull { it.id == id }
             ?: throw IllegalArgumentException("Profile no longer exists")
         require(name.isNotBlank() && name.length <= 80) { "Enter a profile name (up to 80 characters)" }
@@ -260,24 +272,24 @@ class SettingsRepository(
         val updated = old.copy(profiles = old.profiles.map { if (it.id == id) it.copy(name = name.trim()) else it })
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
-        withContext(NonCancellable) { settingsStore.write(encoded); updated }
+        withContext(NonCancellable) { settingsStore.write(encoded, updated.full); updated }
     }
 
     suspend fun deleteProfile(id: String): SavedSettings = mutex.withLock {
         requireDisconnected()
-        val old = SettingsCodec.decode(settingsStore.read())
+        val old = settingsStore.read().decode()
         val profile = old.profiles.firstOrNull { it.id == id } ?: throw IllegalArgumentException("Profile no longer exists")
         require(id !in old.assignments.values && old.ipv4Rules.none { it.profileId == id } &&
             old.domainRules.none { it.profileId == id }) {
             "Remove application assignments, IPv4 rules, and domain rules before deleting this profile"
         }
         val remaining = old.profiles.filterNot { it.id == id }
-        val updated = old.copy(profiles = remaining,
+        val updated = old.copy(profiles = remaining, full = old.full.copy(profileId = old.full.profileId?.takeUnless { it == id }),
             activeProfileId = if (old.activeProfileId == id) remaining.firstOrNull()?.id else old.activeProfileId)
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) {
-            settingsStore.write(encoded)
+            settingsStore.write(encoded, updated.full)
             // If write throws, its commit status is unknown. Retain the old key.
             try { secretStore.delete(profile.secretRef) }
             catch (ex: CancellationException) { throw ex }
@@ -285,6 +297,17 @@ class SettingsRepository(
             updated
         }
     }
+
+    suspend fun setFullMode(enabled: Boolean) = mutate {
+        it.copy(full = it.full.copy(enabled = enabled, profileId = it.full.profileId ?: it.activeProfileId))
+    }
+
+    suspend fun setFullProfile(id: String) = mutate {
+        require(it.profiles.any { profile -> profile.id == id }) { "Profile no longer exists" }
+        it.copy(full = it.full.copy(profileId = id))
+    }
+
+    suspend fun setStrictFullMode(strict: Boolean) = mutate { it.copy(full = it.full.copy(strict = strict)) }
 
     suspend fun selectProfile(id: String): SavedSettings = mutate {
         require(it.profiles.any { profile -> profile.id == id }) { "Profile no longer exists" }
@@ -358,19 +381,87 @@ class SettingsRepository(
             ?: old.activeProfileId?.takeIf { it in used } ?: used.sorted().firstOrNull())
     }
 
+    internal suspend fun exportPackage(ids: Set<String>, withAccess: Set<String>): ByteArray = mutex.withLock {
+        val saved = settingsStore.read().decode()
+        val profiles = saved.profiles.filter { it.id in ids }
+        require(profiles.isNotEmpty() && profiles.size == ids.size && ids.containsAll(withAccess)) { "Проверьте выбор серверов" }
+        val rows = profiles.map { profile ->
+            val invitation = if (profile.id in withAccess) {
+                require(!profile.requiresInvitation) { "У профиля нет действующего приглашения" }
+                SessionValidator.server(profile, secretStore.get(profile.secretRef)).invitation
+            } else null
+            SharedServer(profile.id, profile.name, profile.address, profile.firstPort, profile.lastPort,
+                saved.assignments.filterValues { it == profile.id }.keys.sorted(),
+                saved.ipv4Rules.filter { it.profileId == profile.id }.map { it.expression }.distinctBy(Ipv4Interval::parse),
+                saved.domainRules.filter { it.profileId == profile.id }.map { it.pattern }, invitation)
+        }
+        val primary = saved.full.profileId ?: saved.activeProfileId
+        val routing = primary?.takeIf { it in ids }?.let { SharedRouting(it, !saved.full.enabled) }
+        val bytes = UserPackageCodec.encode(UserPackage(rows, "android", routing))
+        UserPackageCodec.read(bytes.inputStream()) // Ensure legacy local values satisfy the portable contract.
+        bytes
+    }
+
+    internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean): PackagePreview = mutex.withLock {
+        requireDisconnected()
+        planImport(settingsStore.read().decode(), pack, replace, routing) { secretStore.get(it) }
+    }
+
+    internal suspend fun applyPackage(preview: PackagePreview): SavedSettings = mutex.withLock {
+        requireDisconnected()
+        check(settingsStore.read().decode() == preview.before) { "Настройки изменились. Повторите предпросмотр." }
+        val updated = preview.after
+        val document = SettingsCodec.encode(updated)
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) {
+            val staged = mutableListOf<String>()
+            suspend fun discard(refs: Iterable<String>) {
+                for (ref in refs) try { secretStore.delete(ref) } catch (_: Exception) { /* Unreferenced fresh file. */ }
+            }
+            try {
+                for ((ref, value) in preview.secrets) {
+                    staged += ref
+                    secretStore.put(ref, value)
+                }
+            } catch (ex: Exception) {
+                discard(staged)
+                throw ex
+            }
+            try {
+                settingsStore.write(document, updated.full)
+            } catch (ex: Exception) {
+                // A failed acknowledgement can follow a durable commit.
+                val stored = runCatching { settingsStore.read().decode() }.getOrNull()
+                if (stored != updated) {
+                    if (stored == preview.before) discard(staged)
+                    throw ex
+                }
+            }
+            discard(preview.replacedRefs)
+            updated
+        }
+    }
+
     private suspend fun mutate(change: (SavedSettings) -> SavedSettings): SavedSettings = mutex.withLock {
         requireDisconnected()
-        val updated = change(SettingsCodec.decode(settingsStore.read()))
+        val updated = change(settingsStore.read().decode())
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) {
-            settingsStore.write(encoded)
+            settingsStore.write(encoded, updated.full)
             updated
         }
     }
 
     suspend fun snapshot(availablePackages: Set<String>, directAvailable: Boolean): SessionSettings = mutex.withLock {
-        val saved = SettingsCodec.decode(settingsStore.read())
+        val saved = settingsStore.read().decode()
+        if (saved.full.enabled) {
+            val profile = requireNotNull(saved.profiles.find { it.id == saved.full.profileId }) { "Выберите сервер" }
+            require(!profile.requiresInvitation) { "Введите новое приглашение miga2 для сервера ${profile.name}" }
+            val session = SessionValidator.server(profile, secretStore.get(profile.secretRef))
+            return@withLock SessionSettings(mapOf(profile.id to session), emptyMap(), captureMode = CaptureMode.FULL_PUBLIC_IPV4,
+                strictFullMode = saved.full.strict)
+        }
         // App-only routing must leave unassigned UIDs on their physical network.
         val mode = if (directAvailable && (saved.ipv4Rules.isNotEmpty() || saved.domainRules.isNotEmpty()))
             CaptureMode.PUBLIC_IPV4_RULES else CaptureMode.ASSIGNED_APPS

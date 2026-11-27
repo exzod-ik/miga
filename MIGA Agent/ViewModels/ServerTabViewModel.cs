@@ -45,7 +45,7 @@ namespace MIGA_Agent.ViewModels
         private async Task ImportInvitation()
         {
             if (IsBusy) return;
-            var dialog = new OpenFileDialog { Title = "Загрузить приглашение", Filter = "Приглашение MIGA (*.miga)|*.miga|Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*" };
+            var dialog = new OpenFileDialog { Title = "Открыть файл MIGA", Filter = "Файлы MIGA (*.miga;*.miga-ports)|*.miga;*.miga-ports|Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*" };
             if (dialog.ShowDialog() != true) return;
             IsBusy = true;
             try
@@ -53,7 +53,10 @@ namespace MIGA_Agent.ViewModels
                 if (new FileInfo(dialog.FileName).Length > 16384)
                     throw new InvalidDataException("Файл приглашения слишком большой.");
                 var value = (await File.ReadAllTextAsync(dialog.FileName)).Trim();
-                await ApplyInvitationAsync(value);
+                if (Path.GetExtension(dialog.FileName).Equals(".miga-ports", StringComparison.OrdinalIgnoreCase))
+                    await ApplyControlPortUpdateAsync(value);
+                else
+                    await ApplyInvitationAsync(value);
             }
             catch (Exception error)
             {
@@ -109,22 +112,6 @@ namespace MIGA_Agent.ViewModels
         {
             if (IsBusy) return;
             new InvitationWindow(ApplyInvitationAsync, false) { Owner = Application.Current.MainWindow }.ShowDialog();
-        }
-
-        [RelayCommand]
-        private async Task ShareInvitation()
-        {
-            if (IsBusy) return;
-            if (string.IsNullOrWhiteSpace(ProfileId)) { _dialogService.ShowWarning("Сначала добавьте приглашение."); return; }
-            IsBusy = true;
-            try
-            {
-                await ProtocolV2ProfileService.EnsureReadyAsync(_localService);
-                string value = await new ProtocolV2ProfileService().ExportAsync(ProfileId);
-                new InvitationWindow(null, true, value) { Owner = Application.Current.MainWindow }.ShowDialog();
-            }
-            catch { _dialogService.ShowError("Не удалось получить сохранённое приглашение. Проверьте службу и права администратора."); }
-            finally { IsBusy = false; }
         }
 
         [ObservableProperty]
@@ -188,6 +175,10 @@ namespace MIGA_Agent.ViewModels
                     _ => "Сервер недоступен, приглашение недействительно либо расходится время"
                 };
             }
+            catch (ProfileNotPublishedException)
+            {
+                ConnectionStatus = "Ожидаем применения профиля службой.";
+            }
             catch
             {
                 ConnectionStatus = "Не удалось проверить подключение. Проверьте службу и права администратора.";
@@ -238,30 +229,37 @@ namespace MIGA_Agent.ViewModels
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(DisplayName))]
+        [NotifyPropertyChangedFor(nameof(SelectionLabel))]
         [NotifyPropertyChangedFor(nameof(TabTitle))]
         private string _connectionName = string.Empty;
 
         [ObservableProperty]
         private string? _profileId;
 
+        public string? SharedId { get; private set; }
+
         public string InvitationMenuTitle => RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Настроить" : "Изменить приглашение";
+        public bool CanShareProfile => RequiresInvitation || !string.IsNullOrWhiteSpace(ProfileId);
         public bool CanUseForFullRouting => Enabled && !RequiresInvitation && !string.IsNullOrWhiteSpace(ProfileId);
 
         partial void OnProfileIdChanged(string? value)
         {
             OnPropertyChanged(nameof(InvitationMenuTitle));
+            OnPropertyChanged(nameof(CanShareProfile));
             OnPropertyChanged(nameof(CanUseForFullRouting));
         }
 
         partial void OnRequiresInvitationChanged(bool value)
         {
             OnPropertyChanged(nameof(InvitationMenuTitle));
+            OnPropertyChanged(nameof(CanShareProfile));
             OnPropertyChanged(nameof(CanUseForFullRouting));
         }
 
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(DisplayName))]
+        [NotifyPropertyChangedFor(nameof(SelectionLabel))]
         [NotifyPropertyChangedFor(nameof(TabTitle))]
         private string _serverIp = string.Empty;
 
@@ -308,6 +306,8 @@ namespace MIGA_Agent.ViewModels
         public string DisplayName =>
             string.IsNullOrWhiteSpace(ConnectionName) ? (string.IsNullOrWhiteSpace(ServerIp) ? "Новый сервер" : ServerIp) : ConnectionName;
 
+        public string SelectionLabel => DisplayName == ServerIp ? DisplayName : $"{DisplayName} · {ServerIp}";
+
         public string TabTitle => Enabled ? DisplayName : DisplayName + " · отключён";
 
         public List<string> LogLevels { get; }
@@ -326,6 +326,7 @@ namespace MIGA_Agent.ViewModels
             {
                 Enabled = entry.Enabled;
                 ProfileId = entry.ProfileId;
+                SharedId = entry.SharedId;
                 RequiresInvitation = entry.RequiresInvitation;
                 ConnectionStatus = RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Не настроен: добавьте приглашение" : "Подключение не проверено";
                 ConnectionName = entry.ConnectionName;
@@ -350,6 +351,7 @@ namespace MIGA_Agent.ViewModels
             Protocol = 2,
             Enabled = Enabled,
             ProfileId = ProfileId,
+            SharedId = SharedId,
             RequiresInvitation = RequiresInvitation,
             ConnectionName = ConnectionName,
             ServerIp = ServerIp,
@@ -373,77 +375,15 @@ namespace MIGA_Agent.ViewModels
 
         // Работа со списками
         [RelayCommand]
-        private void AddProcess() => AddItem(RedirectProcesses, "Введите имя процесса (например, chrome.exe):", "Добавление процесса");
-
-        [RelayCommand]
-        private void EditProcess(object? _) => EditItem(RedirectProcesses, "Редактирование процессов", "Введите список процессов (каждый с новой строки):");
-
-        [RelayCommand]
         private void RemoveProcess(object? item) => RemoveItem(RedirectProcesses, item, "Удалить процесс");
-
-        [RelayCommand]
-        private void AddIp() => AddItem(RedirectIps, "Введите IP-адрес или диапазон (например, 192.168.1.1 или 192.168.1.1-192.168.3.255):", "Добавление IP");
-
-        [RelayCommand]
-        private void EditIp(object? _) => EditItem(RedirectIps, "Редактирование IP", "Введите список IP-адресов или диапазонов (каждый с новой строки):");
 
         [RelayCommand]
         private void RemoveIp(object? item) => RemoveItem(RedirectIps, item, "Удалить IP");
 
         [RelayCommand]
-        private void AddDomain() => AddItem(RedirectDomains, "Введите доменное имя (например, example.com):", "Добавление домена");
-
-        [RelayCommand]
-        private void EditDomain(object? _) => EditItem(RedirectDomains, "Редактирование доменов", "Введите список доменных имён (каждый с новой строки):");
-
-        [RelayCommand]
         private void RemoveDomain(object? item) => RemoveItem(RedirectDomains, item, "Удалить домен");
 
         // ========== Приватные методы ==========
-
-        private static List<string> ParseInput(string input)
-        {
-            return input.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
-                        .Select(s => s.Trim())
-                        .Where(s => !string.IsNullOrEmpty(s))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-        }
-
-        private void AddItem(ObservableCollection<RedirectItemViewModel> collection, string prompt, string title)
-        {
-            string? input = _dialogService.ShowMultiLineInputDialog(prompt, title, "");
-            if (string.IsNullOrWhiteSpace(input))
-                return;
-
-            var values = ParseInput(input);
-            if (collection == RedirectIps && values.Any(value => !ClientConfigCodec.IsValidIpRule(value)))
-            {
-                _dialogService.ShowError("Введите корректный IPv4-адрес или диапазон IPv4 от меньшего адреса к большему.");
-                return;
-            }
-            foreach (var value in values)
-            {
-                if (!collection.Any(i => string.Equals(i.Value, value, StringComparison.OrdinalIgnoreCase)))
-                    collection.Add(new RedirectItemViewModel(value));
-            }
-        }
-
-        private void EditItem(ObservableCollection<RedirectItemViewModel> collection, string title, string prompt)
-        {
-            string currentText = string.Join(Environment.NewLine, collection.Select(i => i.Value));
-            string? input = _dialogService.ShowMultiLineInputDialog(prompt, title, currentText);
-            if (string.IsNullOrWhiteSpace(input))
-                return;
-
-            var values = ParseInput(input);
-            if (collection == RedirectIps && values.Any(value => !ClientConfigCodec.IsValidIpRule(value)))
-            {
-                _dialogService.ShowError("Введите корректный IPv4-адрес или диапазон IPv4 от меньшего адреса к большему.");
-                return;
-            }
-            SetItems(collection, values);
-        }
 
         private void RemoveItem(ObservableCollection<RedirectItemViewModel> collection, object? item, string title)
         {

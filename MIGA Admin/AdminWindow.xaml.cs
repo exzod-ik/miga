@@ -129,7 +129,8 @@ public partial class AdminWindow : Window
 
     private async void Remove_Click(object sender, RoutedEventArgs e)
     {
-        if (!ready || Tabs.SelectedItem is not ManagedServerViewModel server || !dialogs.ShowYesNo("Удалить сервер из списка Admin? Клиентские подключения сохранятся.", "MIGA Admin")) return;
+        if (!ready || Tabs.SelectedItem is not ManagedServerViewModel server || !server.IsNotBusy ||
+            !dialogs.ShowYesNo("Убрать запись из списка Admin на этом ПК? Служба и подключения на VPS продолжат работать.", "Убрать из списка")) return;
         server.DisconnectSsh();
         server.PropertyChanged -= ServerChanged;
         servers.Remove(server);

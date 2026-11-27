@@ -6,6 +6,8 @@ namespace MIGA_Agent.Services;
 
 public static class ClientConfigCodec
 {
+    internal const int MaxRuleCount = 10000;
+
     public static ClientConfig Decode(string json, out bool migrated)
     {
         using var document = JsonDocument.Parse(json);
@@ -19,9 +21,15 @@ public static class ClientConfigCodec
             DnsResolverEnabled = ReadBoolean(root, "dns_resolver_enabled", true),
             RoutingMode = ReadString(root, "routing_mode", "split"),
             FullRoutingProfileId = ReadString(root, "full_routing_profile_id", ""),
+            PrimaryProfileId = ReadString(root, "primary_profile_id", ""),
             TunnelMaxMss = root.TryGetProperty("tunnel_max_mss", out var mss) && mss.ValueKind == JsonValueKind.Number && mss.TryGetInt32(out var value)
                 ? value : root.TryGetProperty("tunnel_max_mss", out _) ? throw Invalid() : 1400
         };
+        if (root.TryGetProperty("pending_package_routing", out var routing))
+        {
+            CheckObject(routing);
+            config.PendingPackageRouting = new() { Primary = ReadString(routing, "primary", ""), Split = ReadBoolean(routing, "split", true) };
+        }
         if (root.TryGetProperty("servers", out var servers))
         {
             if (servers.ValueKind != JsonValueKind.Array || servers.GetArrayLength() > 1000) throw Invalid();
@@ -58,6 +66,7 @@ public static class ClientConfigCodec
             ConnectionName = ReadString(element, "connection_name", ""),
             ProfileId = legacy ? null : ReadString(element, "profile_id", ""),
             RequiresInvitation = pending,
+            SharedId = !legacy && element.TryGetProperty("shared_id", out _) ? ReadString(element, "shared_id", "") : null,
             RedirectProcesses = ReadRules(element, "redirect_processes"),
             RedirectIps = ReadRules(element, "redirect_ips"),
             RedirectDomains = ReadRules(element, "redirect_domains")
@@ -73,12 +82,15 @@ public static class ClientConfigCodec
             config.TunnelMaxMss is < 1 or > 65535 || config.Servers == null || config.Servers.Count > 1000) throw Invalid();
         if (config.RoutingMode is not ("split" or "full") || config.FullRoutingProfileId == null ||
             (config.RoutingMode == "split" && config.FullRoutingProfileId.Length != 0)) throw Invalid();
+        var sharedIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var server in config.Servers)
         {
             if (server == null || server.Protocol != 2 || string.IsNullOrWhiteSpace(server.ServerIp) ||
                 server.ServerIp.Length > 253 || server.ConnectionName == null || server.ControlPorts == null ||
                 server.ControlPorts.Start is < 1 or > 65535 || server.ControlPorts.End < server.ControlPorts.Start ||
                 server.ControlPorts.End > 65535) throw Invalid();
+            if (server.SharedId is { } sharedId && (!Guid.TryParseExact(sharedId, "D", out var uuid) ||
+                uuid.ToString("D") != sharedId || !sharedIds.Add(sharedId))) throw Invalid();
             if (server.RequiresInvitation)
             {
                 if (!string.IsNullOrEmpty(server.ProfileId)) throw Invalid();
@@ -88,8 +100,11 @@ public static class ClientConfigCodec
             if (server.RedirectIps != null && server.RedirectIps.Any(value => value == null || !IsValidIpRule(value)))
                 throw new InvalidDataException("Правило IP должно содержать IPv4-адрес или диапазон IPv4 от меньшего адреса к большему.");
             foreach (var rules in new[] { server.RedirectProcesses, server.RedirectIps, server.RedirectDomains })
-                if (rules == null || rules.Count > 10000 || rules.Any(string.IsNullOrWhiteSpace)) throw Invalid();
+                if (rules == null || rules.Count > MaxRuleCount || rules.Any(string.IsNullOrWhiteSpace)) throw Invalid();
         }
+        if (config.PendingPackageRouting is { } pending && !sharedIds.Contains(pending.Primary)) throw Invalid();
+        if (config.PrimaryProfileId == null || (config.PrimaryProfileId.Length > 0 &&
+            !config.Servers.Any(server => server.Enabled && !server.RequiresInvitation && server.ProfileId == config.PrimaryProfileId))) throw Invalid();
         if (config.RoutingMode == "full" && (config.FullRoutingProfileId.Length == 0 ||
             config.Servers.Any(server => server.Enabled && server.RequiresInvitation) ||
             config.Servers.Count(server => server.Enabled && server.ProfileId == config.FullRoutingProfileId) != 1)) throw Invalid();
@@ -102,7 +117,7 @@ public static class ClientConfigCodec
         return endpoints.Length == 1 || TryReadIpv4(endpoints[1], out uint last) && first <= last;
     }
 
-    private static bool TryReadIpv4(string value, out uint address)
+    internal static bool TryReadIpv4(string value, out uint address)
     {
         address = 0;
         var octets = value.Split('.');
@@ -128,7 +143,7 @@ public static class ClientConfigCodec
     private static List<string> ReadRules(JsonElement element, string name)
     {
         if (!element.TryGetProperty(name, out var value)) return new();
-        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 10000) throw Invalid();
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > MaxRuleCount) throw Invalid();
         return value.EnumerateArray().Select(item => item.ValueKind == JsonValueKind.String ? item.GetString()! : throw Invalid()).ToList();
     }
 

@@ -26,6 +26,16 @@ object DomainNames {
             name == suffix || name.endsWith(".$suffix")
         } else name == pattern
     }
+    fun overlap(a: String, b: String): Boolean {
+        val aw = a.startsWith("*."); val bw = b.startsWith("*.")
+        val an = a.removePrefix("*."); val bn = b.removePrefix("*.")
+        return when {
+            aw && bw -> an == bn || an.endsWith(".$bn") || bn.endsWith(".$an")
+            aw -> bn == an || bn.endsWith(".$an")
+            bw -> an == bn || an.endsWith(".$bn")
+            else -> an == bn
+        }
+    }
 }
 
 class DomainRuleSet(rules: List<DomainRule>) {
@@ -38,7 +48,7 @@ class DomainRuleSet(rules: List<DomainRule>) {
         for (i in rows.indices) for (j in i + 1 until rows.size) {
             val a = rows[i]; val b = rows[j]
             require(a.pattern != b.pattern) { "Duplicate domain rule" }
-            if (a.profileId != b.profileId) require(!overlap(a.pattern, b.pattern)) {
+            if (a.profileId != b.profileId) require(!DomainNames.overlap(a.pattern, b.pattern)) {
                 "Domain rules for different profiles overlap"
             }
         }
@@ -46,14 +56,4 @@ class DomainRuleSet(rules: List<DomainRule>) {
 
     fun profileFor(domain: String): String? = rows.firstOrNull { DomainNames.matches(it.pattern, domain) }?.profileId
 
-    private fun overlap(a: String, b: String): Boolean {
-        val aw = a.startsWith("*."); val bw = b.startsWith("*.")
-        val an = a.removePrefix("*."); val bn = b.removePrefix("*.")
-        return when {
-            aw && bw -> an == bn || an.endsWith(".$bn") || bn.endsWith(".$an")
-            aw -> bn == an || bn.endsWith(".$an")
-            bw -> an == bn || an.endsWith(".$bn")
-            else -> an == bn
-        }
-    }
 }

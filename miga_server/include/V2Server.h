@@ -16,6 +16,7 @@ class V2Server
     ~V2Server();
     bool Initialize(const std::string &configPath);
     void Run(const std::atomic<bool> &running);
+    static int SignControlPortUpdate(const std::string &path, const std::string &message);
     static int Admin(int argc, char **argv, const std::string &configPath);
 
   private:

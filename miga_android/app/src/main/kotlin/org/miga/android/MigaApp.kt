@@ -79,6 +79,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     val needInvitation = stringResource(R.string.invitation_required)
     val needRoutes = stringResource(R.string.need_routes)
     val needPublicRules = stringResource(R.string.need_public_rules)
+    val selectFullServer = stringResource(R.string.select_full_server)
     val startFailed = stringResource(R.string.state_unavailable)
     val githubOpenFailed = stringResource(R.string.github_open_failed)
     val page = Page.valueOf(pageName)
@@ -131,11 +132,36 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         settingsReturnPage = Page.TUNNEL.name; pageName = Page.SETTINGS.name
                     })
                     if (saved?.profiles?.any { it.requiresInvitation } == true) Text(stringResource(R.string.migration_rules_kept))
+                    saved?.let { settings ->
+                        val full = settings.full.enabled
+                        TextButton(onClick = { pageName = Page.ROUTES.name }) {
+                            Text(stringResource(if (full) R.string.full_mode else R.string.split_mode))
+                        }
+                        if (full) {
+                            Text(stringResource(R.string.full_server))
+                            ProfileSelector(settings, settings.full.profileId, locked) { it?.let(model::setFullProfile) }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(settings.full.strict, model::setStrictFullMode, enabled = !locked)
+                                Text(stringResource(R.string.full_strict))
+                            }
+                            Text(stringResource(if (settings.full.strict) R.string.full_scope_strict else R.string.full_scope))
+                            if (locked) Text(if (status.phase == Phase.RUNNING)
+                                stringResource(R.string.await_server_reply) else phaseLabel(status.phase))
+                        }
+                    }
                     TunnelScreen(status.phase, saved,
                         onStart = {
                             val settings = saved
                             when {
                                 settings == null || settings.profiles.isEmpty() -> { pageName = Page.SERVERS.name; scope.launch { snack.showSnackbar(needServer) } }
+                                settings.full.enabled -> {
+                                    val selected = settings.profiles.find { it.id == settings.full.profileId }
+                                    when {
+                                        selected == null -> scope.launch { snack.showSnackbar(selectFullServer) }
+                                        selected.requiresInvitation -> { pageName = Page.SERVERS.name; scope.launch { snack.showSnackbar(needInvitation) } }
+                                        else -> onStart()
+                                    }
+                                }
                                 settings.assignments.isEmpty() && (!directAvailable ||
                                     settings.ipv4Rules.isEmpty() && settings.domainRules.isEmpty()) -> {
                                     pageName = Page.ROUTES.name
@@ -155,6 +181,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.SERVERS -> PageColumn(base) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = Page.SERVERS.name; pageName = Page.SETTINGS.name })
+                    saved?.let { PackageActions(it, locked, model) }
                     if (saved == null) Text(stringResource(R.string.settings_unavailable))
                     else ServersScreen(saved!!, status, locked,
                         onEdit = { id -> editingId = id; editorName = Editor.SERVER.name }, model = model,
@@ -164,6 +191,25 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.ROUTES -> Column(base.padding(20.dp)) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
+                    saved?.let { settings ->
+                        var confirmFull by rememberSaveable { mutableStateOf(false) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(checked = !settings.full.enabled, enabled = !locked, onCheckedChange = { split ->
+                                if (split) model.setFullMode(false) else confirmFull = true
+                            })
+                            Text(stringResource(R.string.split_traffic))
+                        }
+                        if (settings.full.enabled) Text(stringResource(R.string.rules_paused))
+                        if (confirmFull && !locked) AlertDialog(onDismissRequest = { confirmFull = false },
+                            title = { Text(stringResource(R.string.disable_split)) },
+                            text = { Text(stringResource(if (settings.full.strict) R.string.full_scope_strict else R.string.full_scope)
+                                + " " + stringResource(R.string.rules_paused)) },
+                            confirmButton = { TextButton(onClick = {
+                                confirmFull = false
+                                model.setFullMode(true)
+                            }) { Text(stringResource(R.string.full_mode)) } },
+                            dismissButton = { TextButton(onClick = { confirmFull = false }) { Text(stringResource(R.string.cancel)) } })
+                    }
                     if (saved == null) Text(stringResource(R.string.settings_unavailable))
                     else RoutesScreen(saved!!, catalog, locked, directAvailable, model, search, { search = it },
                         assignedOnly, { assignedOnly = it },
@@ -307,6 +353,7 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     saved.profiles.forEach { profile ->
         val assignmentCount = saved.assignments.values.count { it == profile.id }
         val ruleCount = saved.ipv4Rules.count { it.profileId == profile.id } + saved.domainRules.count { it.profileId == profile.id }
+        val usedInMode = if (saved.full.enabled) profile.id == saved.full.profileId else assignmentCount + ruleCount > 0
         var deleteConfirm by remember { mutableStateOf(false) }
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -316,7 +363,7 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
                 Text(if (profile.requiresInvitation) stringResource(R.string.invitation_required) else status.servers[profile.id]?.let { server ->
                     when { server.noResponse -> stringResource(R.string.no_server_reply)
                         else -> connectionLabel(server.state) }
-                } ?: if (assignmentCount + ruleCount == 0) stringResource(R.string.not_used)
+                } ?: if (!usedInMode) stringResource(R.string.not_used)
                     else if (locked) stringResource(R.string.state_connecting)
                     else stringResource(R.string.tunnel_state_off))
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -538,7 +585,8 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     Phase.IDLE, Phase.STOPPED -> stringResource(R.string.tunnel_state_off)
     Phase.PREPARING -> stringResource(R.string.state_preparing)
     Phase.STARTING -> stringResource(R.string.state_connecting)
-    Phase.RUNNING, Phase.REPLIED -> stringResource(R.string.state_running)
+    Phase.RUNNING -> stringResource(R.string.state_running)
+    Phase.REPLIED -> stringResource(R.string.server_replied)
     Phase.PARTIAL -> stringResource(R.string.state_partial)
     Phase.NO_RESPONSE -> stringResource(R.string.no_server_reply)
     Phase.NETWORK_LOST, Phase.WAITING -> stringResource(R.string.state_network_wait)

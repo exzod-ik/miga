@@ -50,6 +50,9 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         change(onSuccess, onFailure) { repository.renameProfile(id, name, address) }
 
     fun deleteProfile(id: String) = change { repository.deleteProfile(id) }
+    fun setFullMode(enabled: Boolean) = change { repository.setFullMode(enabled) }
+    fun setFullProfile(id: String) = change { repository.setFullProfile(id) }
+    fun setStrictFullMode(strict: Boolean) = change { repository.setStrictFullMode(strict) }
     fun selectProfile(id: String) = change { repository.selectProfile(id) }
     fun togglePackage(name: String) = change { repository.togglePackage(name) }
     fun assignPackage(name: String, profileId: String?) = change { repository.assignPackage(name, profileId) }
@@ -63,6 +66,13 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         repository.saveIpv4Rule(id, profileId, expression)
     }
     fun deleteIpv4Rule(id: String) = change { repository.deleteIpv4Rule(id) }
+
+    internal var pendingPackageExport: ByteArray? = null
+    internal suspend fun exportPackage(ids: Set<String>, access: Set<String>) = repository.exportPackage(ids, access)
+    internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean) =
+        repository.previewPackage(pack, replace, routing)
+    internal fun applyPackage(preview: PackagePreview, success: () -> Unit, failure: (String) -> Unit) =
+        change(success, failure) { repository.applyPackage(preview) }
 
     private fun change(onSuccess: () -> Unit = {}, onFailure: (String) -> Unit = {},
                        action: suspend () -> SavedSettings) {

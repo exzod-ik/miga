@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace MIGA_Agent.Services
@@ -50,7 +50,7 @@ namespace MIGA_Agent.Services
         /// <summary>
         /// Показать диалог многострочного ввода текста
         /// </summary>
-        string? ShowMultiLineInputDialog(string prompt, string title, string defaultValue = "");
+        string? ShowMultiLineInputDialog(string prompt, string title, string defaultValue = "", string acceptLabel = "OK");
 
         /// <summary>
         /// Показать "липкое" уведомление

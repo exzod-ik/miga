@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../MIGA Agent.csproj"/>
+    <None Include="../../../miga_android/app/src/test/resources/user-package-v1.json" Link="user-package-v1.json" CopyToOutputDirectory="PreserveNewest"/>
   </ItemGroup>
 </Project>

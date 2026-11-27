@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <array>
 #include "ProtocolProfiles.h"
+#include "ProtocolPortUpdate.h"
 #include "nlohmann/json.hpp"
 #include <filesystem>
 #include <fstream>
@@ -33,6 +34,16 @@ bool TrustedOwner(const std::filesystem::path &path) {
     LocalFree(descriptor);
     return trusted;
 }
+bool TrustNewProfilePath(const std::filesystem::path& path) {
+    if (TrustedOwner(path)) return true;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BA", SDDL_REVISION_1, &descriptor, nullptr))
+        return false;
+    const bool assigned = SetFileSecurityW(path.c_str(), OWNER_SECURITY_INFORMATION, descriptor) != FALSE;
+    LocalFree(descriptor);
+    return assigned && TrustedOwner(path);
+}
+
 bool ValidId(const std::string &id) {
     return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
@@ -45,6 +56,35 @@ bool Secure(const std::filesystem::path &path, bool directory) {
         SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor) != FALSE;
     LocalFree(descriptor);
     return result;
+}
+
+bool WriteProfile(const std::filesystem::path& root, const std::string& text, const std::string& id, bool replace)
+{
+    DATA_BLOB input{static_cast<DWORD>(text.size()), reinterpret_cast<BYTE *>(const_cast<char *>(text.data()))}, output{};
+    if (!CryptProtectData(&input, L"MIGA protocol profile v2", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &output))
+        return false;
+    miga::v2::Id random{};
+    miga::v2::Random(random.data(), random.size());
+    const auto temporary = root / (miga::v2::Base64(random.data(), random.size()) + ".tmp");
+    const auto path = root / (id + ".dpapi");
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool success = false;
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        success = WriteFile(file, output.pbData, output.cbData, &written, nullptr) && written == output.cbData && FlushFileBuffers(file);
+        if (!CloseHandle(file)) success = false;
+    }
+    SecureZeroMemory(output.pbData, output.cbData);
+    LocalFree(output.pbData);
+    if (success)
+        success = TrustNewProfilePath(temporary) && Secure(temporary, false) &&
+            MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0));
+    if (!success && file != INVALID_HANDLE_VALUE) {
+        std::error_code error;
+        std::filesystem::remove(temporary, error);
+    }
+    return success;
 }
 }
 ProtocolProfiles::~ProtocolProfiles() {
@@ -72,7 +112,6 @@ bool ProtocolProfiles::Save(const std::string &text, std::string &id) {
     auto root = Root();
     if (root.empty())
         return false;
-    std::error_code error;
     const auto parent = root.parent_path();
     const auto create = [](const std::filesystem::path &path) {
         const auto attributes = GetFileAttributesW(path.c_str());
@@ -85,7 +124,7 @@ bool ProtocolProfiles::Save(const std::string &text, std::string &id) {
         SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
         const bool created = CreateDirectoryW(path.c_str(), &security) != FALSE;
         LocalFree(descriptor);
-        return created && RegularPath(path) && TrustedOwner(path);
+        return created && RegularPath(path) && TrustNewProfilePath(path);
     };
     if (!RegularPath(parent.parent_path()) || !create(parent) || !create(root))
         return false;
@@ -96,26 +135,34 @@ bool ProtocolProfiles::Save(const std::string &text, std::string &id) {
         id += hex[byte >> 4];
         id += hex[byte & 15];
     }
-    DATA_BLOB input{static_cast<DWORD>(text.size()), reinterpret_cast<BYTE *>(const_cast<char *>(text.data()))}, output{};
-    if (!CryptProtectData(&input, L"MIGA protocol profile v2", nullptr, nullptr, nullptr,
-                          CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &output))
-        return false;
-    const auto temporary = root / (id + ".tmp"), path = root / (id + ".dpapi");
-    bool success = false;
-    {
-        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-        file.write(reinterpret_cast<char *>(output.pbData), output.cbData);
-        file.flush();
-        success = file.good();
-    }
-    SecureZeroMemory(output.pbData, output.cbData);
-    LocalFree(output.pbData);
-    if (success)
-        success = TrustedOwner(temporary) && Secure(temporary, false) && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
-    if (!success)
-        std::filesystem::remove(temporary, error);
-    return success;
+    return WriteProfile(root, text, id, false);
 }
+bool ProtocolProfiles::RemoveUnreferenced(const std::string& id) {
+    if (!ValidId(id)) return false;
+    std::filesystem::path config = "config.json";
+    std::error_code error;
+    const bool configExists = std::filesystem::exists(config, error);
+    if (error) return false;
+    if (configExists) {
+        std::ifstream input(config, std::ios::binary);
+        auto document = nlohmann::json::parse(input, nullptr, false);
+        if (!document.is_object() || !document.contains("servers") || !document["servers"].is_array()) return false;
+        for (const auto& row : document["servers"]) {
+            if (!row.is_object()) return false;
+            const auto ref = row.find("profile_id");
+            if (ref != row.end() && (!ref->is_string() || *ref == id)) return false;
+        }
+    }
+
+    const auto root = Root();
+    if (root.empty() || !RegularPath(root.parent_path()) || !TrustedOwner(root.parent_path()) ||
+        !RegularPath(root) || !TrustedOwner(root)) return false;
+    const auto path = root / (id + ".dpapi");
+    if (!RegularPath(path) || !TrustedOwner(path)) return false;
+    return DeleteFileW(path.c_str()) != FALSE;
+}
+
+
 bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitation) {
     if (!ValidId(id))
         return false;
@@ -177,6 +224,15 @@ void ProtocolProfiles::Serve() {
                     if (Save(invitation, id))
                         response = {{"ok", true}, {"profile_id", id}};
                     SecureZeroMemory(invitation.data(), invitation.size());
+                } else if (operation == "update_ports") {
+                    const auto profile = request.value("profile_id", "");
+                    miga::v2::Invitation invitation;
+                    if (Load(profile, invitation) && miga::v2::ApplyControlPortUpdate(request.at("update"), invitation)) {
+                        auto text = miga::v2::FormatInvitation(invitation);
+                        if (WriteProfile(Root(), text, profile, true))
+                            response = {{"ok", true}};
+                        SecureZeroMemory(text.data(), text.size());
+                    }
                 } else if (operation == "export") {
                     const auto profile = request.value("profile_id", "");
                     miga::v2::Invitation invitation;

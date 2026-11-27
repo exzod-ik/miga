@@ -75,8 +75,12 @@ class MigaVpnService : VpnService() {
             startForeground(NOTIFICATION_ID, notification())
             val builder = Builder().setSession("M.I.G.A.").setMtu(TunnelPacketLimits.TUN_MTU)
                 .setBlocking(false).addAddress("10.254.83.2", 32).addDnsServer("1.1.1.1")
-                .allowFamily(OsConstants.AF_INET6).setUnderlyingNetworks(emptyArray())
-            for (route in PublicRoutes.publicCidrs()) builder.addRoute(route.address.toAddress(), route.prefix)
+                .setUnderlyingNetworks(emptyArray())
+            val full = settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4
+            val strict = full && settings.strictFullMode
+            if (!strict) builder.allowFamily(OsConstants.AF_INET6)
+            val routes = if (full) PublicRoutes.fullCaptureCidrs(strict) else PublicRoutes.publicCidrs()
+            for (route in routes) builder.addRoute(route.address.toAddress(), route.prefix)
             for (name in if (settings.captureMode == CaptureMode.ASSIGNED_APPS) settings.packages else emptySet()) {
                 try { builder.addAllowedApplication(name) }
                 catch (_: PackageManager.NameNotFoundException) {
@@ -110,7 +114,8 @@ class MigaVpnService : VpnService() {
                 if (generation == session && controllers[id]?.token == token) {
                     val noResponse = VpnState.status.value.servers[id]?.noResponse == true
                     VpnState.updateServerStats(id, stats)
-                    if (noResponse && VpnState.status.value.servers[id]?.noResponse == false) updateOverall()
+                    if (captureMode == CaptureMode.FULL_PUBLIC_IPV4 ||
+                        noResponse && VpnState.status.value.servers[id]?.noResponse == false) updateOverall()
                 }
             }, { id, token ->
                 if (generation == session) safeConnectionEvent { controllers[id]?.failed(token) }
@@ -132,6 +137,7 @@ class MigaVpnService : VpnService() {
                 allowDirect = settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES,
                 domainRules = org.miga.core.DomainRuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
                     settings.domainRules else emptyList()),
+                fullProfileId = if (full) settings.profiles.keys.single() else null,
                 auxiliaryDnsTcp = { query -> auxiliaryDnsTcp?.submit(query) })
             engine = created
             created.start()
@@ -265,6 +271,9 @@ class MigaVpnService : VpnService() {
             states.all { it == ConnectionState.WAITING_NETWORK } -> Phase.WAITING
             states.all { it == ConnectionState.RUNNING } && noReply == states.size -> Phase.NO_RESPONSE
             states.all { it == ConnectionState.RUNNING } && noReply > 0 -> Phase.PARTIAL
+            captureMode == CaptureMode.FULL_PUBLIC_IPV4 && servers.singleOrNull()?.let {
+                it.state == ConnectionState.RUNNING && it.stats.received > 0
+            } == true -> Phase.REPLIED
             states.all { it == ConnectionState.RUNNING } -> Phase.RUNNING
             states.any { it == ConnectionState.RUNNING } -> Phase.PARTIAL
             states.any { it == ConnectionState.RETRYING } -> Phase.RETRYING

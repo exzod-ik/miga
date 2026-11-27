@@ -3,7 +3,7 @@
     <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,12">
       <Button Content="Добавить сервер" Click="Add_Click" Padding="12,6" Margin="0,0,8,0"/>
       <Button Content="Сохранить сейчас" Click="Save_Click" Padding="12,6" Margin="0,0,8,0"/>
-      <Button Content="Удалить сервер из списка" Click="Remove_Click" Padding="12,6"/>
+      <Button Content="Убрать из списка" Click="Remove_Click" Padding="12,6"/>
 
     </StackPanel>
     <TextBlock DockPanel.Dock="Bottom" TextAlignment="Right" Margin="0,8,0,0">
@@ -78,10 +78,11 @@
                 <Button Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6"/>
               </WrapPanel>
               <WrapPanel Margin="0,0,0,8">
-                <Button Content="Клиенты, приглашения и лимиты" Command="{Binding ManageClientsCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="Подключить это устройство" Command="{Binding ConnectThisDeviceCommand}" IsEnabled="{Binding CanIssueDevice}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="Клиенты, приглашения и лимиты" Command="{Binding ManageClientsCommand}" IsEnabled="{Binding CanManageInstalled}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button Content="Диагностика сервера" Command="{Binding OpenDiagnosticsCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6"/>
               </WrapPanel>
-              <GroupBox Header="Настройки сервера" IsEnabled="{Binding IsSshConnected}">
+              <GroupBox Header="Настройки сервера" IsEnabled="{Binding CanManageInstalled}">
                 <StackPanel Margin="10">
                   <StackPanel.Style>
                     <Style TargetType="StackPanel">
@@ -107,8 +108,13 @@
                       <TextBox Text="{Binding DnsServer, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,0,0" MaxWidth="280" HorizontalAlignment="Left" MinWidth="180"/>
                     </StackPanel>
                   </Grid>
+                  <Button Content="Порты MIGA…" Command="{Binding OpenControlPortsCommand}" HorizontalAlignment="Left" Padding="12,6" Margin="0,0,0,8"/>
                   <Button Content="Применить настройки к серверу" Command="{Binding ApplyServerSettingsCommand}" HorizontalAlignment="Left" Padding="12,6"/>
                 </StackPanel>
+              </GroupBox>
+              <GroupBox Header="Удаление с VPS" IsEnabled="{Binding CanManageInstalled}" Margin="0,12,0,0">
+                <Button Content="Удалить MIGA с VPS…" Command="{Binding RemoveFromVpsCommand}"
+                        HorizontalAlignment="Left" Margin="10" Padding="12,6"/>
               </GroupBox>
             </StackPanel>
           </ScrollViewer>
