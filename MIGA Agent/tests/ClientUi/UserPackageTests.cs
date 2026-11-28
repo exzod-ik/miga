@@ -176,6 +176,8 @@ internal static class UserPackageTests
         public System.ServiceProcess.ServiceControllerStatus? GetStatus() => System.ServiceProcess.ServiceControllerStatus.Stopped;
         public void Start() => throw new InvalidOperationException("profile exchange attempted to start a service");
         public void Stop() => throw new InvalidOperationException("profile exchange attempted to stop a service");
+        public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token) { ReloadConfig(); return Task.CompletedTask; }
+
         public void ReloadConfig() { ReloadCount++; }
     }
 

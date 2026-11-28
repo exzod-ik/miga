@@ -7,6 +7,8 @@ namespace MIGA_Agent.Models;
 
 public sealed record ProtocolV2Invitation(string Host, int FirstPort, int LastPort)
 {
+    public string? ServerKeyFingerprint { get; init; }
+
     public static ProtocolV2Invitation Parse(string value)
     {
         if (value.Length > 4096 || !value.StartsWith("miga2:", StringComparison.Ordinal))
@@ -38,7 +40,10 @@ public sealed record ProtocolV2Invitation(string Host, int FirstPort, int LastPo
             foreach (var name in expected.Skip(3))
                 if (Decode(root.GetProperty(name).GetString() ?? "").Length != (name == "client_id" ? 16 : 32))
                     throw new InvalidDataException();
-            return new(host, first, last);
+            return new(host, first, last)
+            {
+                ServerKeyFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Decode(root.GetProperty("server_key").GetString()!)))
+            };
         }
         catch (Exception error) when (error is JsonException or FormatException or InvalidOperationException or KeyNotFoundException or InvalidDataException or OverflowException)
         {

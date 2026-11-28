@@ -13,6 +13,7 @@ class SessionSettings(
     ipv4Rules: List<StaticIpv4Rule> = emptyList(),
     domainRules: List<DomainRule> = emptyList(),
     val strictFullMode: Boolean = false,
+    val source: SavedSettings? = null,
 ) {
     private val profileSnapshot = profiles.toMap()
     private val assignmentSnapshot = assignments.toMap()
@@ -23,6 +24,11 @@ class SessionSettings(
     val ipv4Rules: List<StaticIpv4Rule> get() = rulesSnapshot.toList()
     private val domainsSnapshot = domainRules.toList()
     val domainRules: List<DomainRule> get() = domainsSnapshot.toList()
+    internal fun withoutUnusedProfile(id: String): SessionSettings {
+        require(id !in profileSnapshot)
+        return SessionSettings(profileSnapshot, assignmentSnapshot, dnsProfileId, captureMode,
+            rulesSnapshot, domainsSnapshot, strictFullMode, source?.withoutProfile(id))
+    }
     // Compatibility accessors for the single-profile validator and its regression tests.
     private val first: ServerSession get() = profiles.values.first()
     val serverAddress: String get() = first.serverAddress

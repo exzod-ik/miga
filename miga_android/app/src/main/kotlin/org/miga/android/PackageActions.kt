@@ -19,7 +19,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaViewModel) {
+internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaViewModel,
+    adding: Boolean = false, externalFile: android.net.Uri? = null,
+    onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {}) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf("") }
@@ -40,18 +42,32 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             finally { busy = false }
         }
     }
-    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
-            busy = true
-            try {
-                pack = withContext(Dispatchers.IO) { requireNotNull(resolver.openInputStream(uri)).use(UserPackageCodec::read) }
-                message = ""
-            } catch (ex: CancellationException) { throw ex }
-            catch (_: Exception) { message = "Файл повреждён, превышает 1 МиБ или имеет неподдерживаемый формат" }
-            finally { busy = false }
+    suspend fun read(uri: android.net.Uri) {
+        pack = null
+        busy = true
+        try {
+            pack = withContext(Dispatchers.IO) {
+                require(uri.scheme == "content")
+                requireNotNull(resolver.openInputStream(uri)).use(UserPackageCodec::read)
+            }
+            message = ""
+        } catch (ex: CancellationException) { throw ex }
+        catch (_: Exception) { message = "Не удалось прочитать файл .miga. Проверьте формат, доступ и размер (до 1 МиБ)." }
+        finally { busy = false }
+    }
+    val open = rememberLauncherForActivityResult(OpenMigaDocument()) { uri ->
+        if (uri != null) scope.launch { read(uri) }
+    }
+    LaunchedEffect(externalFile) {
+        if (externalFile != null) {
+            read(externalFile)
+            onFileConsumed()
         }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (adding) {
+        Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy && !locked,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Открыть файл .miga") }
+    } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy && !locked) { Text("Импорт .miga") }
         OutlinedButton(onClick = { exporting = true }, enabled = !busy && saved.profiles.isNotEmpty()) { Text("Экспорт .miga") }
     }
@@ -139,7 +155,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
                 confirmButton = { TextButton(enabled = preview != null && !busy && !locked, onClick = {
                     val p = preview ?: return@TextButton
                     busy = true
-                    model.applyPackage(p, { busy = false; pack = null; message = "Импорт завершён" },
+                    model.applyPackage(p, { busy = false; pack = null; message = "Импорт завершён"; onFinish() },
                         { busy = false; error = it })
                 }) { Text(if (replace) "Подтвердить замену" else "Применить дополнение") } },
                 dismissButton = { TextButton(enabled = !busy, onClick = { pack = null }) { Text("Отмена") } })

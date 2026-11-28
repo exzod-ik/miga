@@ -16,6 +16,10 @@ data class VpnStatus(val phase: Phase, val message: String, val stats: TunnelSta
                      val dns: DnsCounters = DnsCounters())
 
 object VpnState {
+    private val mutableApplied = MutableStateFlow<SavedSettings?>(null)
+    val applied = mutableApplied.asStateFlow()
+    internal fun applied(settings: SavedSettings?) { mutableApplied.value = settings }
+
     private var offlineDrops = 0L
     private var observedReplies = 0L
     private val mutable = MutableStateFlow(VpnStatus(Phase.IDLE, "VPN is off"))

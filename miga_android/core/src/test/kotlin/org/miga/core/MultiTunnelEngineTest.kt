@@ -11,12 +11,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MultiTunnelEngineTest {
-    private class Device : PacketDevice {
+    private class Device(private val onRead: () -> Unit = {}) : PacketDevice {
         val input = LinkedBlockingQueue<ByteArray>()
         val output = LinkedBlockingQueue<ByteArray>()
         val readObserved = LinkedBlockingQueue<Unit>()
         @Volatile var closed = false
         override fun read(): ByteArray? {
+            onRead()
             while (!closed) input.poll(10, TimeUnit.MILLISECONDS)?.let { readObserved.add(Unit); return it }
             return null
         }
@@ -596,6 +597,14 @@ class MultiTunnelEngineTest {
                 answer(primary, 0x04040404, 6000, port, address, domain)
                 assertNotNull(device.output.poll(2, TimeUnit.SECONDS))
             }
+            // Delivery of the primary reply does not synchronize the auxiliary UDP readers.
+            // Each question must have a mapping for each of the three servers before pinning data.
+            val expectedRecords = 2 * 3
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (engine.dnsCounters.active < expectedRecords) {
+                check(System.nanoTime() < deadline) { "Timed out waiting for the DNS mappings" }
+                Thread.yield()
+            }
             device.input.add(packet(vpnIp, first, 12346, 443))
             device.input.add(packet(vpnIp, second, 12346, 443))
             val sentOne = codec.decode(one.output.poll(2, TimeUnit.SECONDS), 7000)
@@ -851,13 +860,22 @@ class MultiTunnelEngineTest {
     }
 
     @Test fun fullPacketQueueStillDeliversReceiveFailureAndAllowsRetry() {
-        val device = Device()
+        // Entry into the third read proves that the preceding two queue offers have returned.
+        val reads = CountDownLatch(3)
+        val device = Device { reads.countDown() }
+        val fillerConsumed = CountDownLatch(1)
+        val fillerPort = 1003
         val gate = CountDownLatch(1)
         val first = Transport().apply { sendGate = gate }
         val replacement = Transport()
         val failures = LinkedBlockingQueue<Pair<String, Long>>()
         val scheduled = mutableListOf<() -> Unit>()
-        val engine = MultiTunnelEngine(device, { 11 }, mapOf(11 to "one"), "one", { 1000 },
+        val engine = MultiTunnelEngine(device, { flow ->
+            if (flow.sourcePort == fillerPort) {
+                fillerConsumed.countDown()
+                -1
+            } else 11
+        }, mapOf(11 to "one"), "one", { 1000 },
             { _, _, _ -> }, { id, token -> failures.add(id to token) }, queueCapacity = 1)
         engine.start()
         var opens = 0
@@ -873,15 +891,17 @@ class MultiTunnelEngineTest {
             controller.available(1, 0)
             device.input.add(packet(0x0afe5302, 0x04040404, 1001, 443))
             assertTrue(first.sendEntered.await(2, TimeUnit.SECONDS))
-            assertNotNull(device.readObserved.poll(2, TimeUnit.SECONDS))
-            device.input.add(byteArrayOf(1)) // Worker is blocked; this fills its one-slot queue.
-            assertNotNull(device.readObserved.poll(2, TimeUnit.SECONDS))
+            device.input.add(packet(0x0afe5302, 0x04040404, fillerPort, 443))
+            assertTrue("The filler must occupy the only queue slot", reads.await(2, TimeUnit.SECONDS))
             first.failReceive = true
             val failure = failures.poll(2, TimeUnit.SECONDS)
             assertEquals("one" to controller.token, failure)
             controller.failed(failure!!.second)
             assertEquals(1, scheduled.size)
             scheduled.single().invoke()
+            // Reattaching the transport does not drain the queue. Do not submit the retry packet
+            // until the worker takes the filler, otherwise dropping it is the expected behavior.
+            assertTrue("The queue must have room for the retry", fillerConsumed.await(2, TimeUnit.SECONDS))
             device.input.add(packet(0x0afe5302, 0x05050505, 1002, 443))
             assertNotNull(replacement.output.poll(2, TimeUnit.SECONDS))
         } finally { controller.close(); engine.close() }

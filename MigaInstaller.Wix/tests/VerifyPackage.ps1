@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.0-x64.msi' }
+if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.5-x64.msi' }
 if (!$ReportDirectory) { $ReportDirectory = Join-Path $repo 'Artifacts\msi-verification' }
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
@@ -30,7 +30,7 @@ foreach ($feature in $xml.SelectNodes('//*[local-name()="Feature"]')) {
         $componentFeatures[$reference.Id] = [string]$feature.Id
     }
 }
-if ($features.Count -ne 3 -or $features.Client -ne 1 -or $features.Admin -ne 2 -or $features.Common -ne 1) { throw 'Unexpected default/optional features.' }
+if ($features.Count -ne 2 -or $features.Client -ne 1 -or $features.Common -ne 1) { throw 'Unexpected installation features.' }
 $files = @()
 $targetPaths = @{}
 function RelativeDirectory([string]$Id) {
@@ -52,16 +52,15 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     if ($targetPaths.ContainsKey($relative)) { throw "Duplicate installed path: $relative" }
     $targetPaths[$relative] = [string]$component.Id
     $runtime = $relative.StartsWith('Runtime\', [StringComparison]::OrdinalIgnoreCase)
-    if ($name -match '(?i)\.(log|pdb|p12|pem|key|dpapi)$' -or $name -eq 'MIGA Agent.exe' -or ($name -match '(?i)\.json$' -and (!$runtime -or $name -notin @('Microsoft.NETCore.App.deps.json', 'Microsoft.NETCore.App.runtimeconfig.json', 'Microsoft.WindowsDesktop.App.deps.json', 'Microsoft.WindowsDesktop.App.runtimeconfig.json')))) { throw "Forbidden payload: $relative" }
+    if ($name -match '(?i)\.(log|pdb|p12|pem|key|dpapi)$' -or $name -in @('MIGA Agent.exe','MIGA Client.exe','MIGA Admin.exe') -or ($name -match '(?i)\.json$' -and (!$runtime -or $name -notin @('Microsoft.NETCore.App.deps.json', 'Microsoft.NETCore.App.runtimeconfig.json', 'Microsoft.WindowsDesktop.App.deps.json', 'Microsoft.WindowsDesktop.App.runtimeconfig.json')))) { throw "Forbidden payload: $relative" }
     $expectedFeature = switch -Regex ($name) {
-        '^(MIGA Client\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
-        '^(MIGA Admin\.exe|miga_server|install\.sh|install-v2\.sh|update-v2\.py|ServerVersion\.inc|prepare-dependencies\.sh)$' { 'Admin'; break }
+        '^(MIGA\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
+        '^(miga_server|install\.sh|install-v2\.sh|update-v2\.py|ServerVersion\.inc|prepare-dependencies\.sh)$' { 'Client'; break }
         default { 'Common' }
     }
     if ($componentFeatures[[string]$file.ParentNode.Id] -ne $expectedFeature) { throw "Wrong feature: $name" }
     $input = if ($runtime) { Join-Path $stage $relative } else { switch ($name) {
-        'MIGA Client.exe' { Join-Path $stage "Client\$name" }
-        'MIGA Admin.exe' { Join-Path $stage "Admin\$name" }
+        'MIGA.exe' { Join-Path $stage "Client\$name" }
         'miga_diagnostics.exe' { Join-Path $stage "Diagnostics\$name" }
         default { Join-Path $stage $name }
     } }
@@ -69,9 +68,9 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
     if ($hash -ne (Get-FileHash -LiteralPath $input -Algorithm SHA256).Hash) { throw "Payload hash mismatch: $name" }
     $version = $null
-    if ($name -in @('MIGA Client.exe','MIGA Admin.exe','miga_client.exe','miga_diagnostics.exe')) {
+    if ($name -in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe')) {
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($output).FileVersion
-        if ($version -ne '1.3.0.0') { throw "Unexpected version: $name $version" }
+        if ($version -ne ($(if ($name -eq 'MIGA.exe') { '1.3.5.0' } else { '1.3.0.0' }))) { throw "Unexpected version: $name $version" }
     }
     $files += [pscustomobject]@{ name=$name; path=$relative; feature=$expectedFeature; sha256=$hash; version=$version }
 }
@@ -81,13 +80,14 @@ foreach ($required in @('Runtime\LICENSE.txt', 'Runtime\ThirdPartyNotices.txt', 
     if (!$targetPaths.ContainsKey($required)) { throw "Missing private runtime file: $required" }
 }
 $shortcuts = @($xml.SelectNodes('//*[local-name()="Shortcut"]'))
-if ($shortcuts.Count -ne 4 -or @($shortcuts | Where-Object Name -eq 'MIGA Client').Count -ne 2 -or @($shortcuts | Where-Object Name -eq 'MIGA Admin').Count -ne 2) { throw 'Unexpected shortcuts.' }
+if ($shortcuts.Count -ne 1 -or $shortcuts[0].Name -ne 'MIGA' -or $shortcuts[0].Directory -ne 'ProgramMenuFolder') { throw 'Expected one MIGA shortcut in the Start menu.' }
+foreach ($required in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe','miga_server','install.sh','install-v2.sh','update-v2.py','ServerVersion.inc','prepare-dependencies.sh')) {
+    if (!$targetPaths.ContainsKey($required)) { throw "Missing unified payload: $required" }
+}
 $service = $xml.SelectSingleNode('//*[local-name()="ServiceInstall" and @Name="MigaClient"]')
-if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client') { throw 'Service is outside Client.' }
-$clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA Client.deps.json') -Raw
-$adminDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Admin\bin\Release\net10.0-windows\win-x64\MIGA Admin.deps.json') -Raw
-if ($clientDeps -match 'SSH.NET|Renci.Ssh') { throw 'SSH dependency in Client.' }
-if ($adminDeps -match 'System.ServiceProcess.ServiceController|MIGA Client') { throw 'Client service dependency in Admin.' }
+if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client') { throw 'Service is outside the mandatory application feature.' }
+$clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA.deps.json') -Raw
+if ($clientDeps -notmatch 'SSH.NET' -or $clientDeps -notmatch 'System.ServiceProcess.ServiceController') { throw 'MIGA does not reference both SSH and the local service.' }
 $sdkVersion = (& dotnet --version).Trim()
 $dotnetRoot = Split-Path (Get-Command dotnet).Source -Parent
 $hostModel = [Reflection.Assembly]::LoadFrom((Join-Path $dotnetRoot "sdk\$sdkVersion\Microsoft.NET.HostModel.dll"))
@@ -96,7 +96,7 @@ $searchOptions.Location = [Enum]::Parse($hostModel.GetType('Microsoft.NET.HostMo
 $searchOptions.AppRelativeDotNet = 'Runtime'
 $searchBytes = $hostModel.GetType('Microsoft.NET.HostModel.AppHost.HostWriter').GetMethod('GetSearchOptionBytes', [Reflection.BindingFlags]'NonPublic,Static').Invoke($null, @($searchOptions))
 if (!('MigaBundleSearch' -as [type])) { Add-Type 'using System; public static class MigaBundleSearch { public static int Find(byte[] data, byte[] pattern) => data.AsSpan().IndexOf(pattern); }' }
-foreach ($application in @(@('MIGA Client', 'MIGA Agent', 'Client'), @('MIGA Admin', 'MIGA Admin', 'Admin'), @('miga_diagnostics', 'miga_diagnostics', 'Diagnostics'))) {
+foreach ($application in @(@('MIGA', 'MIGA Agent', 'Client'), @('miga_diagnostics', 'miga_diagnostics', 'Diagnostics'))) {
     $name = $application[0]
     $configuration = Join-Path $BuildOutputRoot ( $application[1] + "\bin\Release\net10.0-windows\win-x64\$name.runtimeconfig.json")
     $bytes = [IO.File]::ReadAllBytes((Join-Path $stage ($application[2] + "\$name.exe")))
@@ -124,6 +124,13 @@ $level = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''INSTALLLEV
 if ($level[0][0] -ne '1') { throw 'INSTALLLEVEL is not 1.' }
 $commonFeature = @(Query 'SELECT `Attributes` FROM `Feature` WHERE `Feature` = ''Common''' 1)
 if (($commonFeature[0][0] -band 16) -eq 0) { throw 'Common runtime feature can be removed separately.' }
+$applicationFeature = @(Query 'SELECT `Attributes` FROM `Feature` WHERE `Feature` = ''Client''' 1)
+if (($applicationFeature[0][0] -band 16) -eq 0) { throw 'Main application feature can be removed separately.' }
+$lookup = @(Query 'SELECT `ComponentId`,`Type` FROM `CompLocator` WHERE `Signature_` = ''InstalledMigaServiceDirectory''' 2)
+$search = @(Query 'SELECT `Property` FROM `AppSearch` WHERE `Signature_` = ''InstalledMigaServiceDirectory''' 1)
+if ($lookup.Count -ne 1 -or $search.Count -ne 1 -or $lookup[0][0] -ne $service.ParentNode.Guid -or $lookup[0][1] -ne 1 -or $search[0][0] -ne 'INSTALLFOLDER') {
+    throw 'Upgrade does not reuse the service directory.'
+}
 $registry = @(Query 'SELECT `Key`, `Value`, `Component_` FROM `Registry`' 3)
 $association = @($registry | Where-Object {
     $_[0] -in @('.miga', 'Software\Classes\.miga') -and $_[1] -eq 'MIGA.Client.Invitation.2' -and
@@ -139,7 +146,7 @@ if ($association.Count -ne 1 -or $openCommand.Count -ne 1) { throw 'Missing or m
 $upgrades = @(Query 'SELECT `VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' 4)
 $productVersion = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0][0]
 $productCode = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1)[0][0]
-$inclusive = @($upgrades | Where-Object { $_[1] -eq $productVersion -and ([int]$_[2] -band 512) -ne 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
+$inclusive = @($upgrades | Where-Object { $_[1] -eq $productVersion -and ([int]$_[2] -band 512) -ne 0 -and ([int]$_[2] -band 1) -eq 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
 if ($inclusive.Count -ne 1) { throw 'Same-version replacement range missing.' }
 $sequence = @(Query 'SELECT `Action`,`Sequence` FROM `InstallExecuteSequence`' 2)
 $remove = [int](@($sequence | Where-Object { $_[0] -eq 'RemoveExistingProducts' })[0][1])
@@ -156,8 +163,8 @@ $result = [pscustomobject]@{
     files=$files
     shortcut_count=$shortcuts.Count
     miga_file_association=$true
-    client_has_no_ssh_dependency=$true
-    admin_has_no_client_service_dependency=$true
+    unified_gui_contains_client_and_ssh=$true
+    upgrade_reuses_service_directory=$true
     common_runtime_file_count=$runtimeFiles.Count
     unique_installed_paths=$true
     common_runtime_required_for_all_feature_selections=$true

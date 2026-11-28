@@ -58,6 +58,7 @@ android {
 }
 
 dependencies {
+    implementation("com.github.mwiede:jsch:2.28.0")
     implementation("com.google.code.gson:gson:2.13.2")
     implementation(project(":core"))
     implementation(platform("androidx.compose:compose-bom:2026.02.01"))

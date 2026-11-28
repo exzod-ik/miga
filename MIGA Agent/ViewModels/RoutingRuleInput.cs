@@ -28,7 +28,7 @@ internal static class RoutingRuleInput
         var cidr = value.Split('/');
         if (cidr.Length == 1)
         {
-            var endpoints = value.Split('-').Select(endpoint => endpoint.Trim()).ToArray();
+            var endpoints = value.Replace('–', '-').Replace('—', '-').Split('-').Select(endpoint => endpoint.Trim()).ToArray();
             var rule = string.Join("-", endpoints);
             if (!ClientConfigCodec.IsValidIpRule(rule)) return null;
             return endpoints.Length == 2 && endpoints[0] == endpoints[1] ? endpoints[0] : rule;

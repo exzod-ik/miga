@@ -133,24 +133,12 @@ namespace MIGA_Agent.Services
             await WriteGate.WaitAsync();
             try
             {
-                if (expected != null && expected.Revision != Revision(await ReadConfigBytesAsync(path)))
-                    return false;
-
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
                     await File.WriteAllTextAsync(temporary, json);
-                    if (expected != null)
-                    {
-                        string? current = Revision(await ReadConfigBytesAsync(path));
-                        if (current != expected.Revision) return false;
-                        if (current != null) File.Replace(temporary, path, null);
-                        else File.Move(temporary, path);
-                    }
-                    else if (File.Exists(path)) File.Replace(temporary, path, null);
-                    else File.Move(temporary, path);
-                    return true;
+                    return await CommitTemporaryAsync(temporary, path, expected);
                 }
                 finally
                 {
@@ -160,9 +148,40 @@ namespace MIGA_Agent.Services
             finally { WriteGate.Release(); }
         }
 
+        private static async Task<bool> CommitTemporaryAsync(string temporary, string path, ClientConfigSnapshot? expected)
+        {
+            const int maxRetries = 5;
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    string? revision = expected == null ? null : Revision(await ReadConfigBytesAsync(path));
+                    if (expected != null && revision != expected.Revision) return false;
+                    bool exists = expected == null ? File.Exists(path) : revision != null;
+                    if (exists) File.Replace(temporary, path, destinationBackupFileName: null, ignoreMetadataErrors: false);
+                    else File.Move(temporary, path);
+                    return true;
+                }
+                catch (IOException error) when (error.HResult is unchecked((int)0x80070020)  // ERROR_SHARING_VIOLATION
+                    or unchecked((int)0x80070021)  // ERROR_LOCK_VIOLATION
+                    or unchecked((int)0x80070497)) // ERROR_UNABLE_TO_REMOVE_REPLACED
+                {
+                    if (attempt == maxRetries)
+                        throw new IOException("Не удалось заменить файл конфигурации. Закройте программы, которые используют этот файл, и повторите действие.", error);
+                    await Task.Delay(50 * (attempt + 1));
+                }
+            }
+        }
+
         private static async Task<byte[]?> ReadConfigBytesAsync(string path)
         {
-            try { return await File.ReadAllBytesAsync(path); }
+            try
+            {
+                await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, useAsync: true);
+                using var output = new MemoryStream();
+                await input.CopyToAsync(output);
+                return output.ToArray();
+            }
             catch (FileNotFoundException) { return null; }
             catch (DirectoryNotFoundException) { return null; }
         }

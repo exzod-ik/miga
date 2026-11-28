@@ -42,14 +42,30 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         change(onSuccess, onFailure) {
             val invitation = parseServerQr(value.trim())
             repository.saveProfile(id, name, invitation.address, invitation.firstPort.toString(),
-                invitation.lastPort.toString(), InvitationSecret(invitation.invitation))
+                invitation.lastPort.toString(), InvitationSecret(invitation.invitation), firstInvitation = true)
         }
     }
 
     fun renameProfile(id: String, name: String, address: String, onSuccess: () -> Unit, onFailure: (String) -> Unit) =
         change(onSuccess, onFailure) { repository.renameProfile(id, name, address) }
 
-    fun deleteProfile(id: String) = change { repository.deleteProfile(id) }
+    internal suspend fun administers(id: String): Boolean {
+        val known = VpsAccess.confirmed(getApplication())
+        if (known.isEmpty()) return false
+        return repository.invitationIdentity(id) in known
+    }
+
+    internal suspend fun deleteConnection(id: String) {
+        val updated = repository.deleteConnection(id) {
+            val service = MigaVpnService.current
+            VpnState.applied.value != null && service != null && !service.usesProfile(id)
+        }
+        val raw = getApplication<Application>().getSharedPreferences("route_input", 0).edit()
+        RouteTab.entries.forEach { raw.remove("$id/${it.name}") }
+        raw.apply()
+        MigaVpnService.current?.forgetUnusedProfile(id)
+        mutableSettings.value = updated
+    }
     fun setFullMode(enabled: Boolean) = change { repository.setFullMode(enabled) }
     fun setFullProfile(id: String) = change { repository.setFullProfile(id) }
     fun setStrictFullMode(strict: Boolean) = change { repository.setStrictFullMode(strict) }
@@ -66,6 +82,22 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         repository.saveIpv4Rule(id, profileId, expression)
     }
     fun deleteIpv4Rule(id: String) = change { repository.deleteIpv4Rule(id) }
+
+    internal suspend fun configureRouting(profile: String?, full: Boolean) {
+        mutableSettings.value = repository.configureRouting(profile, full)
+    }
+
+    internal suspend fun confirmMode(mode: FullPreferences) {
+        mutableSettings.value = try { repository.confirmMode(mode) }
+        catch (e: Exception) {
+            // A storage failure may arrive after the write was committed.
+            repository.load().takeIf { it.full == mode } ?: throw e
+        }
+    }
+
+    internal fun editRules(profile: String, type: RouteTab, values: Set<String>, add: Boolean,
+                           success: () -> Unit, failure: (String) -> Unit) =
+        change(success, failure) { repository.editRules(profile, type, values, add) }
 
     internal var pendingPackageExport: ByteArray? = null
     internal suspend fun exportPackage(ids: Set<String>, access: Set<String>) = repository.exportPackage(ids, access)
@@ -89,7 +121,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun snapshot(availablePackages: Set<String>): SessionSettings =
-        repository.snapshot(availablePackages, DirectSupport.available(getApplication()))
+    suspend fun snapshot(availablePackages: Set<String>, source: SavedSettings? = null): SessionSettings =
+        repository.snapshot(availablePackages, DirectSupport.available(getApplication()), source)
     fun report(ex: Exception) { mutableMessage.value = safeMessage(ex) }
 }

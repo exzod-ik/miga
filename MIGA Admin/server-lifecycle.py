@@ -140,10 +140,19 @@ def installation(restore=False):
     database = regular(f"{STATE}/clients.sqlite3", private=True)
     if identity.stat().st_size != 96:
         raise Rejected("private_state")
+    with os.fdopen(os.open(identity, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_size != 96:
+            raise Rejected("private_state")
+        stream.seek(32)
+        public_key = stream.read(32)
+    if len(public_key) != 32:
+        raise Rejected("private_state")
     version = command(BINARY, "--version").stdout.strip()
     if not version or len(version) > 64 or any(c not in "0123456789." for c in version):
         raise Rejected("unsupported")
     reply = {"status": "installed", "host": host, "version": version, "active": details["ActiveState"] == "active",
+             "server_fingerprint": hashlib.sha256(public_key).hexdigest(),
              "ports": ports, "max_sessions": maximum, "pending_ports": present(JOURNAL),
              "dns": config.get("dns_server", ""), "log": config.get("log_level", "none")}
     if restore:

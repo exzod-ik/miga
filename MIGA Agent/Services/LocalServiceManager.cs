@@ -1,7 +1,6 @@
-﻿using System;
-using System.Collections.Generic;
+using System;
+using System.IO;
 using System.ServiceProcess;
-using System.Text;
 
 namespace MIGA_Agent.Services
 {
@@ -48,6 +47,32 @@ namespace MIGA_Agent.Services
             }
             const int reloadCommand = 128;
             sc.ExecuteCommand(reloadCommand);
+        }
+
+        public async Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token)
+        {
+            string receipt = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "config.applied.sha256");
+            async Task<string?> ReadReceiptAsync()
+            {
+                try
+                {
+                    using var stream = new FileStream(receipt, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new StreamReader(stream);
+                    return await reader.ReadToEndAsync(token).ConfigureAwait(false);
+                }
+                catch (IOException) { return null; }
+            }
+
+            var previous = await ReadReceiptAsync().ConfigureAwait(false);
+            await Task.Run(ReloadConfig, token).ConfigureAwait(false);
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var value = await ReadReceiptAsync().ConfigureAwait(false);
+                if (value != null && value != previous &&
+                    value.StartsWith(revision + "\n", StringComparison.OrdinalIgnoreCase)) return;
+                await Task.Delay(150, token).ConfigureAwait(false);
+            }
         }
     }
 }

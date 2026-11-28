@@ -43,7 +43,7 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
     val errorInvitationFile = stringResource(R.string.error_invitation_file)
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
-    val openInvitationFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val openInvitationFile = rememberLauncherForActivityResult(OpenMigaDocument()) { uri ->
         if (uri == null || locked || saving) return@rememberLauncherForActivityResult
         saving = true
         error = ""

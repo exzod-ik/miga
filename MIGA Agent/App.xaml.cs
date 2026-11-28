@@ -33,12 +33,12 @@ namespace MIGA_Agent
                 {
                     string? invitation = await ReadActivationAsync(e.Args);
                     if (invitation != null) await ClientFileActivation.ForwardAsync(invitation);
-                    else MessageBox.Show("MIGA Client уже открыт.", "MIGA Client");
+                    else MessageBox.Show("MIGA уже открыт.", "MIGA");
                 }
                 catch
                 {
-                    MessageBox.Show("Не удалось передать приглашение в открытое окно MIGA Client. Откройте файл из этого окна.",
-                        "MIGA Client", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show("Не удалось передать приглашение в открытое окно MIGA. Откройте файл из этого окна.",
+                        "MIGA", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
                 Shutdown();
                 return;

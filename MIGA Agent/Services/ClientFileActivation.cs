@@ -44,7 +44,7 @@ internal static class ClientFileActivation
         await pipe.WriteAsync(bytes, timeout.Token);
         var ack = new byte[1];
         await pipe.ReadExactlyAsync(ack, timeout.Token);
-        if (ack[0] != 1) throw new IOException("Открытое окно MIGA Client не подтвердило получение.");
+        if (ack[0] != 1) throw new IOException("Открытое окно MIGA не подтвердило получение.");
     }
 
     internal static async Task ListenAsync(Func<string, Task> open, CancellationToken stopping)

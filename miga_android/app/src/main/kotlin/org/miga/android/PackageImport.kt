@@ -9,7 +9,7 @@ internal class PackagePreview(
 )
 
 internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: Boolean, applyRouting: Boolean,
-    getSecret: suspend (String) -> InvitationSecret): PackagePreview {
+    firstImport: Boolean, getSecret: suspend (String) -> InvitationSecret): PackagePreview {
     val profiles = old.profiles.toMutableList()
     val mapping = mutableMapOf<String, String>()
     val secrets = mutableMapOf<String, InvitationSecret>()
@@ -100,6 +100,14 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
         full = full.copy(enabled = !pack.routing.split, profileId = active)
         changes += "Основной сервер «${profiles.first { it.id == active }.name}», режим " +
             if (pack.routing.split) "по правилам" else "полный"
+    }
+    if (firstImport && pack.routing == null && pack.servers.size == 1) {
+        val server = pack.servers.single()
+        if (server.invitation != null && server.apps.isEmpty() && server.domains.isEmpty() && server.ipv4.isEmpty()) {
+            active = mapping.getValue(server.id)
+            full = full.copy(enabled = true, profileId = active)
+            changes += "Основной сервер «${server.name}», полный режим для публичного IPv4 TCP/UDP"
+        }
     }
     val result = old.copy(profiles = profiles, assignments = apps, ipv4Rules = ip, domainRules = domains,
         activeProfileId = active, full = full)

@@ -33,7 +33,7 @@ $previousWinDivert = $env:MigaWinDivertDirectory
 try {
     $env:MigaWorkRoot = $work + '\'
     $managed = switch ($Target) {
-        Windows { 'MIGA Agent\MIGA Agent.csproj'; 'MIGA Admin\MIGA Admin.csproj'; 'miga_diagnostics\miga_diagnostics.csproj' }
+        Windows { 'MIGA Agent\MIGA Agent.csproj'; 'miga_diagnostics\miga_diagnostics.csproj' }
         Admin { 'MIGA Admin\MIGA Admin.csproj' }
         Diagnostics { 'miga_diagnostics\miga_diagnostics.csproj' }
     }

@@ -46,7 +46,34 @@ data class SavedSettings(
     val domainRules: List<SavedDomainRule> = emptyList(),
     val full: FullPreferences = FullPreferences(),
 ) {
+    val vpnProfiles get() = profiles.filterNot { it.requiresInvitation }
+    val primaryVpnProfile get() = vpnProfiles.let { available ->
+        available.find { it.id == full.profileId } ?: available.find { it.id == activeProfileId } ?: available.firstOrNull()
+    }
     val selectedPackages: Set<String> get() = assignments.keys
+}
+
+// Local row IDs and insertion order are not part of a routing decision.
+internal fun SavedSettings.sameRoutes(other: SavedSettings): Boolean =
+    assignments == other.assignments &&
+        ipv4Rules.map { it.profileId to Ipv4Interval.parse(it.expression) }.toSet() ==
+        other.ipv4Rules.map { it.profileId to Ipv4Interval.parse(it.expression) }.toSet() &&
+        domainRules.map { it.profileId to it.pattern }.toSet() == other.domainRules.map { it.profileId to it.pattern }.toSet()
+
+internal fun SavedSettings.withRoutesFrom(other: SavedSettings) = copy(assignments = other.assignments,
+    ipv4Rules = other.ipv4Rules, domainRules = other.domainRules, dnsProfileId = other.dnsProfileId)
+
+internal fun SavedSettings.withoutProfile(id: String): SavedSettings {
+    val remaining = profiles.filterNot { it.id == id }
+    val apps = assignments.filterValues { it != id }
+    val ips = ipv4Rules.filterNot { it.profileId == id }
+    val domains = domainRules.filterNot { it.profileId == id }
+    val used = apps.values.toSet() + ips.map { it.profileId } + domains.map { it.profileId }
+    val fallback = remaining.firstOrNull { !it.requiresInvitation }?.id ?: remaining.firstOrNull()?.id
+    return copy(profiles = remaining, assignments = apps, ipv4Rules = ips, domainRules = domains,
+        full = full.copy(profileId = if (full.profileId == id) null else full.profileId),
+        activeProfileId = if (activeProfileId == id) fallback else activeProfileId,
+        dnsProfileId = dnsProfileId?.takeIf { it in used } ?: used.sorted().firstOrNull())
 }
 
 data class InvitationSecret(val invitation: String)
@@ -225,9 +252,10 @@ class SettingsRepository(
     }
 
     suspend fun saveProfile(id: String?, name: String, address: String, first: String, last: String,
-                            replacement: InvitationSecret?): SavedSettings = mutex.withLock {
+                            replacement: InvitationSecret?, firstInvitation: Boolean = false): SavedSettings = mutex.withLock {
         requireDisconnected()
-        val old = settingsStore.read().decode()
+        val stored = settingsStore.read()
+        val old = stored.decode()
         val existing = old.profiles.firstOrNull { it.id == id }
         require(id == null || existing != null) { "Profile no longer exists" }
         require(name.isNotBlank() && name.length <= 80) { "Enter a profile name (up to 80 characters)" }
@@ -243,7 +271,11 @@ class SettingsRepository(
             endpoint.second, endpoint.third, newRef, existing?.requiresInvitation == true && replacement == null)
         val profiles = if (existing == null) old.profiles + profile else old.profiles.map { if (it.id == id) profile else it }
         val updated = old.copy(profiles = profiles, activeProfileId = old.activeProfileId ?: profile.id,
-            full = if (old.full.enabled && old.profiles.isEmpty()) old.full.copy(profileId = profile.id) else old.full)
+            full = when {
+                firstInvitation && replacement != null && stored.document == null -> old.full.copy(enabled = true, profileId = profile.id)
+                old.full.enabled && old.profiles.isEmpty() -> old.full.copy(profileId = profile.id)
+                else -> old.full
+            })
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
         // Once a new key may exist, finish the write before observing caller cancellation.
@@ -275,17 +307,26 @@ class SettingsRepository(
         withContext(NonCancellable) { settingsStore.write(encoded, updated.full); updated }
     }
 
-    suspend fun deleteProfile(id: String): SavedSettings = mutex.withLock {
-        requireDisconnected()
+    suspend fun deleteProfile(id: String): SavedSettings = deleteProfile(id, cascade = false) { false }
+
+    internal suspend fun invitationIdentity(id: String): VpnIdentity? = mutex.withLock {
+        val profile = settingsStore.read().decode().profiles.singleOrNull { it.id == id }
+            ?: error("Профиль уже удалён")
+        if (profile.requiresInvitation) return@withLock null
+        val qr = parseServerQr(secretStore.get(profile.secretRef).invitation)
+        VpnIdentity(qr.address, qr.publicKey)
+    }
+
+    internal suspend fun deleteConnection(id: String, unusedBySession: () -> Boolean) =
+        deleteProfile(id, cascade = true, unusedBySession)
+
+    private suspend fun deleteProfile(id: String, cascade: Boolean, unusedBySession: () -> Boolean): SavedSettings = mutex.withLock {
         val old = settingsStore.read().decode()
-        val profile = old.profiles.firstOrNull { it.id == id } ?: throw IllegalArgumentException("Profile no longer exists")
-        require(id !in old.assignments.values && old.ipv4Rules.none { it.profileId == id } &&
-            old.domainRules.none { it.profileId == id }) {
-            "Remove application assignments, IPv4 rules, and domain rules before deleting this profile"
-        }
-        val remaining = old.profiles.filterNot { it.id == id }
-        val updated = old.copy(profiles = remaining, full = old.full.copy(profileId = old.full.profileId?.takeUnless { it == id }),
-            activeProfileId = if (old.activeProfileId == id) remaining.firstOrNull()?.id else old.activeProfileId)
+        if (!cascade || !unusedBySession()) requireDisconnected()
+        val profile = old.profiles.firstOrNull { it.id == id } ?: throw IllegalArgumentException("Профиль уже удалён")
+        if (!cascade) require(id !in old.assignments.values && old.ipv4Rules.none { it.profileId == id } &&
+            old.domainRules.none { it.profileId == id }) { "Remove rules before deleting this profile" }
+        val updated = old.withoutProfile(id)
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) {
@@ -307,6 +348,65 @@ class SettingsRepository(
         it.copy(full = it.full.copy(profileId = id))
     }
 
+    internal suspend fun configureRouting(profileId: String?, full: Boolean) = mutate { old ->
+        require(!full || profileId != null) { "Добавьте VPN-сервер" }
+        require(profileId == null || old.vpnProfiles.any { it.id == profileId }) { "Профиль недоступен" }
+        old.copy(full = old.full.copy(enabled = full, profileId = profileId))
+    }
+
+    internal suspend fun confirmMode(installed: FullPreferences) = mutate(allowDuringSession = true) {
+        it.copy(full = installed)
+    }
+
+    internal suspend fun editRules(profileId: String, type: RouteTab, values: Set<String>, add: Boolean) = mutate(allowDuringSession = true) { old ->
+        require(old.profiles.any { it.id == profileId }) { "Профиль удалён" }
+        val updated = when (type) {
+            RouteTab.APPS -> {
+                val own = old.assignments.filterValues { it == profileId }.keys
+                if (add) {
+                    values.forEach { name ->
+                        require(!name.endsWith(".exe", ignoreCase = true)) { "Файлы EXE относятся к Windows. Введите имя пакета Android." }
+                        require(name.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))) { "Недопустимое имя пакета Android: $name" }
+                    }
+                    values.firstOrNull { it in old.assignments && it !in own }?.let { error("Пакет уже назначен другому серверу: $it") }
+                    old.copy(assignments = old.assignments + values.associateWith { profileId })
+                } else old.copy(assignments = old.assignments - values.intersect(own))
+            }
+            RouteTab.IP -> {
+                val own = old.ipv4Rules.filter { it.profileId == profileId }
+                val rules = if (add) {
+                    val existing = own.map { Ipv4Interval.parse(it.expression) }.toMutableSet()
+                    val fresh = values.map { value ->
+                        try { Ipv4Interval.normalize(value) }
+                        catch (_: IllegalArgumentException) { throw IllegalArgumentException("Нужен публичный IPv4, CIDR или диапазон: $value") }
+                    }.filter { existing.add(Ipv4Interval.parse(it)) }
+                    val other = old.ipv4Rules.filter { it.profileId != profileId }.map { Ipv4Interval.parse(it.expression) }
+                    fresh.firstOrNull { value -> other.any { it.overlaps(Ipv4Interval.parse(value)) } }?.let {
+                        error("Диапазон пересекает правило другого сервера: $it")
+                    }
+                    old.ipv4Rules + fresh.map { SavedIpv4Rule(UUID.randomUUID().toString(), profileId, it) }
+                } else old.ipv4Rules.filterNot { it.profileId == profileId && it.expression in values }
+                old.copy(ipv4Rules = rules)
+            }
+            RouteTab.DOMAINS -> {
+                val own = old.domainRules.filter { it.profileId == profileId }
+                val rules = if (add) {
+                    val fresh = values.map { value ->
+                        try { DomainNames.pattern(value) }
+                        catch (_: IllegalArgumentException) { throw IllegalArgumentException("Недопустимый домен: $value") }
+                    }.toSet() - own.map { it.pattern }.toSet()
+                    fresh.firstOrNull { value -> old.domainRules.any { it.profileId != profileId && DomainNames.overlap(it.pattern, value) } }?.let {
+                        error("Домен пересекает правило другого сервера: $it")
+                    }
+                    old.domainRules + fresh.map { SavedDomainRule(UUID.randomUUID().toString(), profileId, it) }
+                } else old.domainRules.filterNot { it.profileId == profileId && it.pattern in values }
+                old.copy(domainRules = rules)
+            }
+        }
+        val used = updated.assignments.values.toSet() + updated.ipv4Rules.map { it.profileId } + updated.domainRules.map { it.profileId }
+        updated.copy(dnsProfileId = updated.dnsProfileId?.takeIf { it in used } ?: used.sorted().firstOrNull())
+    }
+
     suspend fun setStrictFullMode(strict: Boolean) = mutate { it.copy(full = it.full.copy(strict = strict)) }
 
     suspend fun selectProfile(id: String): SavedSettings = mutate {
@@ -325,7 +425,7 @@ class SettingsRepository(
             ?: id.takeIf { it in used } ?: used.sorted().firstOrNull())
     }
 
-    suspend fun assignPackage(name: String, profileId: String?): SavedSettings = mutate {
+    suspend fun assignPackage(name: String, profileId: String?): SavedSettings = mutate(allowDuringSession = true) {
         require(name.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))) { "Invalid package name" }
         require(profileId == null || it.profiles.any { profile -> profile.id == profileId }) { "Profile no longer exists" }
         val assignments = if (profileId == null) it.assignments - name else it.assignments + (name to profileId)
@@ -343,7 +443,7 @@ class SettingsRepository(
         it.copy(dnsProfileId = id)
     }
 
-    suspend fun saveIpv4Rule(id: String?, profileId: String, expression: String): SavedSettings = mutate { old ->
+    suspend fun saveIpv4Rule(id: String?, profileId: String, expression: String): SavedSettings = mutate(allowDuringSession = true) { old ->
         require(old.profiles.any { it.id == profileId }) { "Profile no longer exists" }
         val canonical = Ipv4Interval.normalize(expression)
         val existing = old.ipv4Rules.firstOrNull { it.id == id }
@@ -354,7 +454,7 @@ class SettingsRepository(
         old.copy(ipv4Rules = rules, dnsProfileId = old.dnsProfileId?.takeIf { it in used } ?: profileId)
     }
 
-    suspend fun deleteIpv4Rule(id: String): SavedSettings = mutate { old ->
+    suspend fun deleteIpv4Rule(id: String): SavedSettings = mutate(allowDuringSession = true) { old ->
         require(old.ipv4Rules.any { it.id == id }) { "Rule no longer exists" }
         val rules = old.ipv4Rules.filterNot { it.id == id }
         val used = old.assignments.values.toSet() + rules.map { it.profileId } + old.domainRules.map { it.profileId }
@@ -362,7 +462,7 @@ class SettingsRepository(
             ?: old.activeProfileId?.takeIf { it in used } ?: used.sorted().firstOrNull())
     }
 
-    suspend fun saveDomainRule(id: String?, profileId: String, pattern: String): SavedSettings = mutate { old ->
+    suspend fun saveDomainRule(id: String?, profileId: String, pattern: String): SavedSettings = mutate(allowDuringSession = true) { old ->
         require(old.profiles.any { it.id == profileId }) { "Profile no longer exists" }
         val existing = old.domainRules.firstOrNull { it.id == id }
         require(id == null || existing != null) { "Rule no longer exists" }
@@ -373,7 +473,7 @@ class SettingsRepository(
         old.copy(domainRules = rules, dnsProfileId = old.dnsProfileId?.takeIf { it in used } ?: profileId)
     }
 
-    suspend fun deleteDomainRule(id: String): SavedSettings = mutate { old ->
+    suspend fun deleteDomainRule(id: String): SavedSettings = mutate(allowDuringSession = true) { old ->
         require(old.domainRules.any { it.id == id }) { "Rule no longer exists" }
         val rules = old.domainRules.filterNot { it.id == id }
         val used = old.assignments.values.toSet() + old.ipv4Rules.map { it.profileId } + rules.map { it.profileId }
@@ -404,7 +504,8 @@ class SettingsRepository(
 
     internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean): PackagePreview = mutex.withLock {
         requireDisconnected()
-        planImport(settingsStore.read().decode(), pack, replace, routing) { secretStore.get(it) }
+        val stored = settingsStore.read()
+        planImport(stored.decode(), pack, replace, routing, stored.document == null) { secretStore.get(it) }
     }
 
     internal suspend fun applyPackage(preview: PackagePreview): SavedSettings = mutex.withLock {
@@ -442,8 +543,8 @@ class SettingsRepository(
         }
     }
 
-    private suspend fun mutate(change: (SavedSettings) -> SavedSettings): SavedSettings = mutex.withLock {
-        requireDisconnected()
+    private suspend fun mutate(allowDuringSession: Boolean = false, change: (SavedSettings) -> SavedSettings): SavedSettings = mutex.withLock {
+        if (!allowDuringSession) requireDisconnected()
         val updated = change(settingsStore.read().decode())
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
@@ -453,14 +554,14 @@ class SettingsRepository(
         }
     }
 
-    suspend fun snapshot(availablePackages: Set<String>, directAvailable: Boolean): SessionSettings = mutex.withLock {
-        val saved = settingsStore.read().decode()
+    suspend fun snapshot(availablePackages: Set<String>, directAvailable: Boolean, source: SavedSettings? = null): SessionSettings = mutex.withLock {
+        val saved = source ?: settingsStore.read().decode()
         if (saved.full.enabled) {
-            val profile = requireNotNull(saved.profiles.find { it.id == saved.full.profileId }) { "Выберите сервер" }
+            val profile = requireNotNull(saved.primaryVpnProfile) { "Выберите сервер" }
             require(!profile.requiresInvitation) { "Введите новое приглашение miga2 для сервера ${profile.name}" }
             val session = SessionValidator.server(profile, secretStore.get(profile.secretRef))
             return@withLock SessionSettings(mapOf(profile.id to session), emptyMap(), captureMode = CaptureMode.FULL_PUBLIC_IPV4,
-                strictFullMode = saved.full.strict)
+                strictFullMode = saved.full.strict, source = saved)
         }
         // App-only routing must leave unassigned UIDs on their physical network.
         val mode = if (directAvailable && (saved.ipv4Rules.isNotEmpty() || saved.domainRules.isNotEmpty()))
@@ -491,6 +592,6 @@ class SettingsRepository(
             saved.domainRules.map { DomainRule(it.id, it.profileId, it.pattern) }
         else emptyList()
         SessionSettings(profiles, saved.assignments.toMap(), captureMode = mode,
-            ipv4Rules = rules, domainRules = domains)
+            ipv4Rules = rules, domainRules = domains, source = saved)
     }
 }

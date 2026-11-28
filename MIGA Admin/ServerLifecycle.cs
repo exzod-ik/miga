@@ -25,6 +25,7 @@ internal static class ServerLifecycle
 
     internal sealed record Result(string Status, string? Reason = null, string? Host = null,
         string? Version = null, bool Active = false, int[]? Ports = null, int? Invitations = null,
+        [property: JsonPropertyName("server_fingerprint")] string? ServerFingerprint = null,
         [property: JsonPropertyName("max_sessions")] int MaxSessions = 0,
         [property: JsonPropertyName("pending_ports")] bool PendingPorts = false,
         string? Dns = null, string? Log = null,

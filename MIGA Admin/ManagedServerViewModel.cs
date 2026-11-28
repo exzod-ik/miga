@@ -23,6 +23,7 @@ namespace MIGA_Agent.ViewModels
     {
         private readonly IDialogService _dialogService;
         private readonly ISshManager _sshManager;
+        private readonly Func<string, Task<bool>> _importInvitation;
         private string? connectedHost;
         private string? connectedUser;
         private ServerState serverState;
@@ -45,7 +46,7 @@ namespace MIGA_Agent.ViewModels
         [RelayCommand]
         private void ManageClients()
         {
-            if (CanManageInstalled && CheckConnectedIdentity()) new ProtocolV2ClientsWindow(_sshManager, InvitationHandoff.SendAsync) { Owner = Application.Current.MainWindow }.ShowDialog();
+            if (CanManageInstalled && CheckConnectedIdentity()) new ProtocolV2ClientsWindow(_sshManager, ImportClientInvitationAsync) { Owner = Application.Current.MainWindow }.ShowDialog();
         }
 
         [RelayCommand]
@@ -67,6 +68,11 @@ namespace MIGA_Agent.ViewModels
             if (window.ApplyAttempted && _sshManager.IsConnected) await UpdateServerDemoStatusAsync();
         }
 
+        private async Task ImportClientInvitationAsync(string invitation)
+        {
+            if (!await _importInvitation(invitation)) throw new OperationCanceledException("Импорт приглашения отменён.");
+        }
+
         private const string InstalledServerBinary = "/usr/local/miga_server";
         private static string BundledServerBinary => Path.Combine(AppContext.BaseDirectory, "miga_server");
 
@@ -78,10 +84,11 @@ namespace MIGA_Agent.ViewModels
 
         };
 
-        public ManagedServerViewModel(IDialogService dialogService, ISshManager sshManager)
+        public ManagedServerViewModel(IDialogService dialogService, ISshManager sshManager, Func<string, Task<bool>> importInvitation)
         {
             _dialogService = dialogService;
             _sshManager = sshManager;
+            _importInvitation = importInvitation;
             LogLevels = new List<string> { "none", "error", "warning", "info", "debug" };
 
             PropertyChanged += OnSelfPropertyChanged;
@@ -102,6 +109,9 @@ namespace MIGA_Agent.ViewModels
 
         [ObservableProperty]
         private string _serverSshPassword = string.Empty;
+
+        [ObservableProperty]
+        private VerifiedVpsManagement? _verifiedManagement;
 
         [ObservableProperty]
         private bool _isSshConnected = false;
@@ -129,7 +139,18 @@ namespace MIGA_Agent.ViewModels
         private bool _isDirty;
 
 
-        partial void OnServerIpChanged(string value) => OnPropertyChanged(nameof(DisplayName));
+        partial void OnServerIpChanged(string value)
+        {
+            ServerSshPassword = string.Empty;
+            VerifiedManagement = null;
+            OnPropertyChanged(nameof(DisplayName));
+        }
+
+        partial void OnServerSshUserChanged(string value)
+        {
+            ServerSshPassword = string.Empty;
+            VerifiedManagement = null;
+        }
 
         private void OnSelfPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
@@ -158,6 +179,7 @@ namespace MIGA_Agent.ViewModels
 
         private async Task ToggleSshAsync()
         {
+            if (!IsNotBusy) return;
             if (!IsSshConnected)
             {
                 if (string.IsNullOrWhiteSpace(ServerIp))
@@ -175,11 +197,18 @@ namespace MIGA_Agent.ViewModels
                     _dialogService.ShowWarning("Введите пароль");
                     return;
                 }
+                IsBusy = true;
                 try
                 {
                     string host = ServerIp;
                     string user = ServerSshUser;
                     await _sshManager.ConnectAsync(host, 22, user, ServerSshPassword);
+                    if (host != ServerIp || user != ServerSshUser)
+                    {
+                        DisconnectSsh();
+                        return;
+                    }
+                    ServerSshPassword = string.Empty;
                     connectedHost = host;
                     connectedUser = user;
                     ResetLifecycle();
@@ -187,10 +216,14 @@ namespace MIGA_Agent.ViewModels
                     SshButtonText = "Отключить";
                     await UpdateServerDemoStatusAsync();
                 }
-                catch (Exception ex)
+                catch (Exception error)
                 {
-                    _dialogService.ShowError($"Ошибка SSH подключения: {ex.Message}");
+                    if (error is Renci.SshNet.Common.SshAuthenticationException or SshHostIdentityChangedException ||
+                        error.InnerException is SshHostIdentityChangedException) VerifiedManagement = null;
+                    DisconnectSsh();
+                    _dialogService.ShowError("Не удалось подключиться по SSH. Проверьте адрес, учётные данные и ключ сервера.");
                 }
+                finally { IsBusy = false; }
             }
             else
             {
@@ -232,6 +265,8 @@ namespace MIGA_Agent.ViewModels
             try { installation = await ServerLifecycle.ExecuteAsync(_sshManager, "inspect"); }
             catch { ResetLifecycle(); return ServerState.ServiceCheckFailed; }
 
+            if (installation.Reason == "root_required" || installation.Status == "clean") VerifiedManagement = null;
+            if (installation.Status == "installed") RememberManagementIdentity(installation);
             if (installation.Status != "installed")
             {
                 managementRestored = false;
@@ -521,7 +556,7 @@ namespace MIGA_Agent.ViewModels
         private async Task ApplyServerSettings()
         {
             if (!CanManageInstalled) return;
-            if (!_dialogService.ShowYesNo("Применить настройки сервера и перезапустить сервер?", "MIGA Admin")) return;
+            if (!_dialogService.ShowYesNo("Применить настройки сервера и перезапустить сервер?", "MIGA")) return;
             await ApplyServerConfigIfConnectedAsync();
         }
 
@@ -572,6 +607,7 @@ namespace MIGA_Agent.ViewModels
         }
         public void DisconnectSsh()
         {
+            ServerSshPassword = string.Empty;
             try
             {
                 _sshManager.Disconnect();

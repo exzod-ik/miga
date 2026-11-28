@@ -54,171 +54,208 @@ class MigaVpnService : VpnService() {
         }
         val settings = PendingSession.take(requestId)
         if (settings == null) { stopSelf(startId); return START_NOT_STICKY }
-        if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES && !DirectSupport.available(this)) {
-            VpnState.update(Phase.UNAVAILABLE, "DIRECT native library is missing for this ABI")
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-        if ((settings.captureMode == CaptureMode.ASSIGNED_APPS && settings.assignments.isEmpty()) ||
-            (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES &&
-                settings.assignments.isEmpty() && settings.ipv4Rules.isEmpty() && settings.domainRules.isEmpty())) {
-            VpnState.update(Phase.UNAVAILABLE, "Valid session settings are required")
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-        val session = ++generation
-        captureMode = settings.captureMode
-        VpnState.begin()
-        try {
-            if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
-                check(DirectSupport.available(this)) { "DIRECT native library is missing for this ABI" }
-            startForeground(NOTIFICATION_ID, notification())
-            val builder = Builder().setSession("M.I.G.A.").setMtu(TunnelPacketLimits.TUN_MTU)
-                .setBlocking(false).addAddress("10.254.83.2", 32).addDnsServer("1.1.1.1")
-                .setUnderlyingNetworks(emptyArray())
-            val full = settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4
-            val strict = full && settings.strictFullMode
-            if (!strict) builder.allowFamily(OsConstants.AF_INET6)
-            val routes = if (full) PublicRoutes.fullCaptureCidrs(strict) else PublicRoutes.publicCidrs()
-            for (route in routes) builder.addRoute(route.address.toAddress(), route.prefix)
-            for (name in if (settings.captureMode == CaptureMode.ASSIGNED_APPS) settings.packages else emptySet()) {
-                try { builder.addAllowedApplication(name) }
-                catch (_: PackageManager.NameNotFoundException) {
-                    throw IllegalArgumentException("A selected application is unavailable; review the selection")
-                }
-            }
-            // A shared UID with different profile assignments is explicitly ambiguous.
-            val uidProfiles = mutableMapOf<Int, String?>()
-            settings.assignments.forEach { (name, id) ->
-                val uid = packageManager.getPackageUid(name, 0)
-                if (uid in uidProfiles && uidProfiles[uid] != id) uidProfiles[uid] = null
-                else if (uid !in uidProfiles) uidProfiles[uid] = id
-            }
-            if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
-                uidProfiles.keys.toList().forEach { uid ->
-                    val packages = packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
-                    if (packages.isEmpty() || packages.any { settings.assignments[it] != uidProfiles[uid] })
-                        uidProfiles[uid] = null
-                }
-            }
-            tun = builder.establish() ?: error("VPN TUN was not established")
-            val duplicate = ParcelFileDescriptor.dup(tun!!.fileDescriptor)
-            val device = try { TunPacketDevice(duplicate) } catch (ex: Exception) { duplicate.close(); throw ex }
-            val manager = getSystemService(ConnectivityManager::class.java)
-            val adapter = AndroidConnectionOwnerResolver(manager)
-            val resolver = ConnectionOwnerResolver { flow -> adapter.ownerUid(flow) }
-            val delivery = ServerEventDispatcher(settings.profiles.keys, object : StatsTaskScheduler {
-                override fun post(task: Runnable, delayMillis: Long) { main.postDelayed(task, delayMillis) }
-                override fun remove(task: Runnable) { main.removeCallbacks(task) }
-            }, { id, token, stats ->
-                if (generation == session && controllers[id]?.token == token) {
-                    val noResponse = VpnState.status.value.servers[id]?.noResponse == true
-                    VpnState.updateServerStats(id, stats)
-                    if (captureMode == CaptureMode.FULL_PUBLIC_IPV4 ||
-                        noResponse && VpnState.status.value.servers[id]?.noResponse == false) updateOverall()
-                }
-            }, { id, token ->
-                if (generation == session) safeConnectionEvent { controllers[id]?.failed(token) }
-            })
-            eventDispatcher = delivery
-            val created = MultiTunnelEngine(device, resolver, uidProfiles.toMap(), "",
-                { SystemClock.elapsedRealtime() },
-                delivery::offerStats,
-                delivery::offerFailure,
-                { main.post {
-                    if (generation == session) {
-                        val cleanup = release()
-                        VpnState.update(Phase.UNAVAILABLE, "VPN TUN failed${cleanup?.let { "; $it" } ?: ""}")
-                        stopSelf()
-                    }
-                } },
-                rules = StaticIpv4RuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
-                    settings.ipv4Rules else emptyList()),
-                allowDirect = settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES,
-                domainRules = org.miga.core.DomainRuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
-                    settings.domainRules else emptyList()),
-                fullProfileId = if (full) settings.profiles.keys.single() else null,
-                auxiliaryDnsTcp = { query -> auxiliaryDnsTcp?.submit(query) })
-            engine = created
-            created.start()
-            if (settings.domainRules.isNotEmpty()) auxiliaryDnsTcp = AuxiliaryDnsTcpClient(created)
-            val scheduler = RetryScheduler { delay, task ->
-                val runnable = Runnable { task() }
-                main.postDelayed(runnable, delay)
-                Closeable { main.removeCallbacks(runnable) }
-            }
-            settings.profiles.forEach { (id, profile) ->
-                VpnState.updateServerState(id, ConnectionState.WAITING_NETWORK)
-                controllers[id] = ConnectionController(scheduler,
-                    { base -> ThreadLocalRandom.current().nextLong(-base / 5, base / 5 + 1) },
-                    { network: Network -> network.networkHandle },
-                    { network: Network, token: Long -> openTransport(id, profile, network, session, token) },
-                    { state, _ -> if (generation == session) {
-                        VpnState.updateServerState(id, state)
-                        updateOverall()
-                    } })
-            }
-            if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
-                VpnState.updateDirectState(ConnectionState.WAITING_NETWORK)
-                directController = ConnectionController(scheduler,
-                    { base -> ThreadLocalRandom.current().nextLong(-base / 5, base / 5 + 1) },
-                    { network: Network -> network.networkHandle },
-                    { network: Network, token: Long -> openDirect(network, created, session, token) },
-                    { state, _ -> if (generation == session) {
-                        VpnState.updateDirectState(state)
-                        updateOverall()
-                    } })
-            }
-            val seen = mutableSetOf<Network>()
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) { if (generation == session) seen.add(network) }
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    if (generation == session && network in seen) safeConnectionEvent {
-                        controllers.values.forEach { it.available(network, rank(caps)) }
-                        directController?.available(network, rank(caps))
-                    }
-                }
-                override fun onLost(network: Network) {
-                    if (generation == session) {
-                        seen.remove(network)
-                        safeConnectionEvent {
-                            controllers.values.forEach { it.lost(network) }
-                            directController?.lost(network)
-                        }
-                    }
-                }
-            }
-            val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
-            show(Phase.WAITING, "Waiting for a physical network")
-            manager.registerNetworkCallback(request, callback, main)
-            networkCallback = callback
-            replyCheck = object : Runnable {
-                override fun run() {
-                    if (generation != session) return
-                    val now = SystemClock.elapsedRealtime()
-                    VpnState.checkNoResponse(now)
-                    safeConnectionEvent {
-                        controllers.forEach { (id, controller) ->
-                            if (transports[id]?.checkDataPath(now) == true) controller.failed(controller.token)
-                        }
-                    }
-                    if (generation != session) return
-                    engine?.let {
-                        VpnState.addUnknownOwnerDrops(it.unknownOwnerDrops)
-                        VpnState.updateDirectCounters(it.directCounters)
-                        VpnState.updateDnsCounters(it.dnsCounters)
-                    }
-                    updateOverall()
-                    main.postDelayed(this, 5_000)
-                }
-            }.also { main.postDelayed(it, 5_000) }
-        } catch (ex: Exception) {
-            val cleanup = release()
-            VpnState.update(Phase.UNAVAILABLE, "VPN startup failed: ${ex.javaClass.simpleName}${cleanup?.let { "; $it" } ?: ""}")
+        try { install(settings) }
+        catch (ex: Exception) {
+            release()
+            VpnState.update(Phase.UNAVAILABLE, "VPN startup failed: ${ex.javaClass.simpleName}")
             stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    private var installed: SessionSettings? = null
+
+    internal fun usesProfile(id: String) = installed?.profiles?.containsKey(id) == true
+
+    internal fun forgetUnusedProfile(id: String) {
+        val previous = installed ?: return
+        installed = previous.withoutUnusedProfile(id)
+        VpnState.applied(installed?.source)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+    }
+
+    // UI and VpnService share the app process and main looper. Only an established service
+    // can replace its TUN; no stop/start intents or foreground-service deadline are involved.
+    internal fun replace(expected: SavedSettings, next: SessionSettings): SessionSettings {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val previous = checkNotNull(installed) { "VPN отключён" }
+        check(previous.source === expected && tun != null) { "Сессия уже изменилась" }
+        try {
+            install(next)
+        } catch (ex: Exception) {
+            if (installed !== previous) {
+                release(keepForeground = true)
+                try { install(previous) }
+                catch (rollback: Exception) {
+                    release()
+                    VpnState.update(Phase.UNAVAILABLE, "Не удалось восстановить VPN")
+                    stopSelf()
+                    throw IllegalStateException("VPN отключён. Восстановить прежний маршрут не удалось.", rollback)
+                }
+            }
+            throw IllegalStateException("Изменения не применены. Действует прежняя конфигурация VPN.", ex)
+        }
+        return previous
+    }
+
+    private fun install(settings: SessionSettings) {
+        if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
+            check(DirectSupport.available(this)) { "DIRECT native library is missing for this ABI" }
+        startForeground(NOTIFICATION_ID, notification())
+        val builder = Builder().setSession("M.I.G.A.").setMtu(TunnelPacketLimits.TUN_MTU)
+            .setBlocking(false).addAddress("10.254.83.2", 32).addDnsServer("1.1.1.1")
+            .setUnderlyingNetworks(emptyArray())
+        val full = settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4
+        val strict = full && settings.strictFullMode
+        if (!strict) builder.allowFamily(OsConstants.AF_INET6)
+        val routes = if (full) PublicRoutes.fullCaptureCidrs(strict) else PublicRoutes.publicCidrs()
+        for (route in routes) builder.addRoute(route.address.toAddress(), route.prefix)
+        for (name in if (settings.captureMode == CaptureMode.ASSIGNED_APPS) settings.packages else emptySet()) {
+            try { builder.addAllowedApplication(name) }
+            catch (_: PackageManager.NameNotFoundException) {
+                throw IllegalArgumentException("A selected application is unavailable; review the selection")
+            }
+        }
+        // A shared UID with different profile assignments is explicitly ambiguous.
+        val uidProfiles = mutableMapOf<Int, String?>()
+        settings.assignments.forEach { (name, id) ->
+            val uid = packageManager.getPackageUid(name, 0)
+            if (uid in uidProfiles && uidProfiles[uid] != id) uidProfiles[uid] = null
+            else if (uid !in uidProfiles) uidProfiles[uid] = id
+        }
+        if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
+            uidProfiles.keys.toList().forEach { uid ->
+                val packages = packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
+                if (packages.isEmpty() || packages.any { settings.assignments[it] != uidProfiles[uid] })
+                    uidProfiles[uid] = null
+            }
+        }
+        val replacement = builder.establish() ?: error("VPN TUN was not established")
+        // Android switches routing at establish(). Keep the previous TUN and readers
+        // alive up to that point; any subsequent setup error is handled by replace().
+        val cleanup = if (tun != null) release(keepForeground = true) else null
+        tun = replacement
+        check(cleanup == null) { cleanup.orEmpty() }
+        val session = ++generation
+        captureMode = settings.captureMode
+        VpnState.begin()
+        val duplicate = ParcelFileDescriptor.dup(tun!!.fileDescriptor)
+        val device = try { TunPacketDevice(duplicate) } catch (ex: Exception) { duplicate.close(); throw ex }
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val adapter = AndroidConnectionOwnerResolver(manager)
+        val resolver = ConnectionOwnerResolver { flow -> adapter.ownerUid(flow) }
+        val delivery = ServerEventDispatcher(settings.profiles.keys, object : StatsTaskScheduler {
+            override fun post(task: Runnable, delayMillis: Long) { main.postDelayed(task, delayMillis) }
+            override fun remove(task: Runnable) { main.removeCallbacks(task) }
+        }, { id, token, stats ->
+            if (generation == session && controllers[id]?.token == token) {
+                val noResponse = VpnState.status.value.servers[id]?.noResponse == true
+                VpnState.updateServerStats(id, stats)
+                if (captureMode == CaptureMode.FULL_PUBLIC_IPV4 ||
+                    noResponse && VpnState.status.value.servers[id]?.noResponse == false) updateOverall()
+            }
+        }, { id, token ->
+            if (generation == session) safeConnectionEvent { controllers[id]?.failed(token) }
+        })
+        eventDispatcher = delivery
+        val created = MultiTunnelEngine(device, resolver, uidProfiles.toMap(), "",
+            { SystemClock.elapsedRealtime() },
+            delivery::offerStats,
+            delivery::offerFailure,
+            { main.post {
+                if (generation == session) {
+                    val cleanup = release()
+                    VpnState.update(Phase.UNAVAILABLE, "VPN TUN failed${cleanup?.let { "; $it" } ?: ""}")
+                    stopSelf()
+                }
+            } },
+            rules = StaticIpv4RuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
+                settings.ipv4Rules else emptyList()),
+            allowDirect = settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES,
+            domainRules = org.miga.core.DomainRuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
+                settings.domainRules else emptyList()),
+            fullProfileId = if (full) settings.profiles.keys.single() else null,
+            auxiliaryDnsTcp = { query -> auxiliaryDnsTcp?.submit(query) })
+        engine = created
+        created.start()
+        if (settings.domainRules.isNotEmpty()) auxiliaryDnsTcp = AuxiliaryDnsTcpClient(created)
+        val scheduler = RetryScheduler { delay, task ->
+            val runnable = Runnable { task() }
+            main.postDelayed(runnable, delay)
+            Closeable { main.removeCallbacks(runnable) }
+        }
+        settings.profiles.forEach { (id, profile) ->
+            VpnState.updateServerState(id, ConnectionState.WAITING_NETWORK)
+            controllers[id] = ConnectionController(scheduler,
+                { base -> ThreadLocalRandom.current().nextLong(-base / 5, base / 5 + 1) },
+                { network: Network -> network.networkHandle },
+                { network: Network, token: Long -> openTransport(id, profile, network, session, token) },
+                { state, _ -> if (generation == session) {
+                    VpnState.updateServerState(id, state)
+                    updateOverall()
+                } })
+        }
+        if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
+            VpnState.updateDirectState(ConnectionState.WAITING_NETWORK)
+            directController = ConnectionController(scheduler,
+                { base -> ThreadLocalRandom.current().nextLong(-base / 5, base / 5 + 1) },
+                { network: Network -> network.networkHandle },
+                { network: Network, token: Long -> openDirect(network, created, session, token) },
+                { state, _ -> if (generation == session) {
+                    VpnState.updateDirectState(state)
+                    updateOverall()
+                } })
+        }
+        val seen = mutableSetOf<Network>()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { if (generation == session) seen.add(network) }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (generation == session && network in seen) safeConnectionEvent {
+                    controllers.values.forEach { it.available(network, rank(caps)) }
+                    directController?.available(network, rank(caps))
+                }
+            }
+            override fun onLost(network: Network) {
+                if (generation == session) {
+                    seen.remove(network)
+                    safeConnectionEvent {
+                        controllers.values.forEach { it.lost(network) }
+                        directController?.lost(network)
+                    }
+                }
+            }
+        }
+        val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        show(Phase.WAITING, "Waiting for a physical network")
+        manager.registerNetworkCallback(request, callback, main)
+        networkCallback = callback
+        replyCheck = object : Runnable {
+            override fun run() {
+                if (generation != session) return
+                val now = SystemClock.elapsedRealtime()
+                VpnState.checkNoResponse(now)
+                safeConnectionEvent {
+                    controllers.forEach { (id, controller) ->
+                        if (transports[id]?.checkDataPath(now) == true) controller.failed(controller.token)
+                    }
+                }
+                if (generation != session) return
+                engine?.let {
+                    VpnState.addUnknownOwnerDrops(it.unknownOwnerDrops)
+                    VpnState.updateDirectCounters(it.directCounters)
+                    VpnState.updateDnsCounters(it.dnsCounters)
+                }
+                updateOverall()
+                main.postDelayed(this, 5_000)
+            }
+        }.also { main.postDelayed(it, 5_000) }
+        installed = settings
+        VpnState.applied(settings.source)
     }
 
     private fun openTransport(id: String, profile: ServerSession, network: Network,
@@ -319,6 +356,7 @@ class MigaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         val cleanup = release()
         if (cleanup != null) VpnState.update(Phase.UNAVAILABLE, cleanup)
         super.onDestroy()
@@ -332,7 +370,9 @@ class MigaVpnService : VpnService() {
         stopSelf()
     }
 
-    private fun release(): String? {
+    private fun release(keepForeground: Boolean = false): String? {
+        installed = null
+        VpnState.applied(null)
         generation++
         val problems = mutableListOf<String>()
         val callback = networkCallback
@@ -357,7 +397,7 @@ class MigaVpnService : VpnService() {
         val original = tun
         tun = null
         runCatching { original?.close() }.onFailure { problems.add("TUN ${it.javaClass.simpleName}") }
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        if (!keepForeground) runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             .onFailure { problems.add("foreground ${it.javaClass.simpleName}") }
         return if (problems.isEmpty()) null else "Cleanup failed: ${problems.joinToString()}"
     }
@@ -392,6 +432,8 @@ class MigaVpnService : VpnService() {
         (this ushr 24).toByte(), (this ushr 16).toByte(), (this ushr 8).toByte(), toByte()))
 
     companion object {
+        internal var current: MigaVpnService? = null
+            private set
         const val ACTION_STOP = "org.miga.android.STOP"
         const val EXTRA_REQUEST_ID = "org.miga.android.REQUEST_ID"
         private const val CHANNEL = "miga_vpn"

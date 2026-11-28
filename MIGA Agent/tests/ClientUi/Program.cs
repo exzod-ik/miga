@@ -32,7 +32,11 @@ internal static class Program
                 await CheckClientAsync(directory.FullName);
                 await CheckHomeAsync(directory.FullName);
                 await UserPackageTests.RunAsync();
-                await AdvancedScrollTests.RunAsync(directory.FullName);
+                await DraftRoutingTests.RunAsync(directory.FullName);
+                await OptionDraftTests.RunAsync(directory.FullName);
+                await ProfileRemovalTests.RunAsync(directory.FullName);
+                await UnifiedServersTests.RunAsync(directory.FullName);
+                await HomeRoutingTests.RunAsync(directory.FullName);
                 await CheckShellVisualAsync(directory.FullName);
                 Console.WriteLine("Home: .miga, duplicate handling, multiserver split, and automatic session transition passed");
                 await CheckRoutingAssignmentsAsync(directory.FullName);
@@ -95,8 +99,12 @@ internal static class Program
         var restored = new MainViewModel(local, config, dialogs);
         await restored.Initialization;
         second = restored.Servers[1];
-        if (second.Enabled || second.RedirectProcesses.Single().Value != "demo.exe" || restored.HasUnsavedChanges)
-            throw new Exception("disabled tab and its rule were not restored");
+        var diskAfterClosing = await config.LoadAsync();
+        if (second.Enabled || second.RedirectProcesses.Single().Value != "demo.exe" || !restored.HasUnsavedChanges ||
+            restored.NeedsCloseConfirmation || diskAfterClosing.Servers[1].Enabled || diskAfterClosing.Servers[1].RedirectProcesses.Count != 0)
+            throw new Exception("disabled profile metadata and its separate draft were not restored");
+        if (!await restored.SaveAndApplyConfigurationAsync() || !((await config.LoadAsync()).Servers[1].RedirectProcesses.Contains("demo.exe")) || restored.HasUnsavedChanges)
+            throw new Exception("explicit settings commit did not apply the disabled profile draft");
         restored.RoutingMode = "full";
         restored.FullRoutingServer = second;
         if (await restored.ConfirmClosingAsync())
@@ -287,8 +295,9 @@ internal static class Program
         CheckRoutingWindow(reopened, dialogs, messages);
 
         reopened.RoutingMode = "full";
-        if (reopened.AssignRoutingRules(RedirectKind.Domain, saved, [], "new.example", Confirm, out _))
-            throw new Exception("batch assignment was available in full routing mode");
+        if (!reopened.AssignRoutingRules(RedirectKind.Domain, saved, [], "new.example", Confirm, out _) ||
+            (await config.LoadAsync()).Servers.Any(server => server.RedirectDomains.Contains("new.example")))
+            throw new Exception("full routing draft changed the applied configuration");
     }
 
 
@@ -299,7 +308,7 @@ internal static class Program
         {
             Source = new Uri("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml")
         };
-        var pages = new ResourceDictionary { Source = new Uri("/MIGA Client;component/Views/TabPages.xaml", UriKind.Relative) };
+        var pages = new ResourceDictionary { Source = new Uri("/MIGA;component/Views/TabPages.xaml", UriKind.Relative) };
         resources.Add(fluent);
         resources.Add(pages);
         var main = new MainWindow(model, new NotificationCenter(), dialogs);
@@ -319,22 +328,27 @@ internal static class Program
             main.UpdateLayout();
             if (!((FrameworkElement)main.FindName("PreferencesPanel")).IsVisible)
                 throw new Exception("settings gear did not show preferences");
-            VisualDescendants(main).OfType<Button>().Single(button => Equals(button.Tag, "Connection"))
+            VisualDescendants(main).OfType<Button>().Single(button => Equals(button.Tag, "Diagnostics"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            main.UpdateLayout();
+            if (!((FrameworkElement)main.FindName("DiagnosticsPanel")).IsVisible || main.FindName("DiagnosticsLogBox") == null)
+                throw new Exception("diagnostics and the client log level did not open from the gear");
+            ((RadioButton)main.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
+            main.UpdateLayout();
+            VisualDescendants(main).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Параметры подключения"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             main.UpdateLayout();
             if (!((FrameworkElement)main.FindName("ConnectionPanel")).IsVisible)
-                throw new Exception("connection page did not open from preferences");
-            VisualDescendants(main).OfType<Button>().Single(button => Equals(button.Content, "Все настройки") && button.IsVisible)
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                throw new Exception("common TCP MSS did not open from the VPN profiles page");
+            ((RadioButton)main.FindName("NavRoutes")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
             main.UpdateLayout();
-            var buttons = VisualDescendants(main).OfType<Button>().Where(button => Equals(button.Tag, "Process")).ToList();
-            var entry = buttons.Single(button => Equals(button.Content, "Назначить…"));
-            var edit = buttons.Single(button => Equals(button.Content, "Редактировать…"));
+            var router = (RoutingEditor)main.FindName("RoutesPanel");
+            var entry = (Button)router.FindName("PickButton");
+            var edit = (Button)router.FindName("EditListButton");
             bool openedEditor = false;
             messages.OnEditList = args => { openedEditor = (string)args[3]! == "Проверить замену"; return null; };
             edit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (!openedEditor) throw new Exception("separate routing editor did not open");
-            if (!entry.IsEnabled) throw new Exception("routing entry disabled in split mode");
+            if (!openedEditor || !entry.IsEnabled) throw new Exception("routing editor did not retain replacement and app selection");
 
             bool checkedDialog = false;
             Exception? error = null;
@@ -350,7 +364,7 @@ internal static class Program
                     var search = (TextBox)window.FindName("SearchBox");
                     var selectFound = (Button)window.FindName("SelectFoundButton");
                     search.Text = "browser.exe";
-                    if (target.Items.Count != 2 || target.SelectedIndex != 0 || assign.IsEnabled || choices.Items.Count != 1)
+                    if (target.Items.Count != 2 || target.SelectedIndex != 0 || target.IsEnabled || assign.IsEnabled || choices.Items.Count != 1)
                         throw new Exception("routing window did not load its servers and search results");
                     selectFound.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     search.Text = "no-such-app-53138";
@@ -433,7 +447,7 @@ internal static class Program
             throw new Exception("split primary profile was not restored");
         var resources = Application.Current.Resources.MergedDictionaries;
         var fluent = new ResourceDictionary { Source = new Uri("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml") };
-        var pages = new ResourceDictionary { Source = new Uri("/MIGA Client;component/Views/TabPages.xaml", UriKind.Relative) };
+        var pages = new ResourceDictionary { Source = new Uri("/MIGA;component/Views/TabPages.xaml", UriKind.Relative) };
         resources.Add(fluent);
         resources.Add(pages);
         var main = new MainWindow(restored, new NotificationCenter(), dialogs);
@@ -519,7 +533,7 @@ internal static class Program
         await model.Initialization;
         var resources = Application.Current.Resources.MergedDictionaries;
         var fluent = new ResourceDictionary { Source = new Uri("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml") };
-        var pages = new ResourceDictionary { Source = new Uri("/MIGA Client;component/Views/TabPages.xaml", UriKind.Relative) };
+        var pages = new ResourceDictionary { Source = new Uri("/MIGA;component/Views/TabPages.xaml", UriKind.Relative) };
         resources.Add(fluent);
         resources.Add(pages);
         var window = new MainWindow(model, new NotificationCenter(), dialogs);
@@ -556,48 +570,22 @@ internal static class Program
             Capture(At("wpf-share-settings-only.png"));
 
             Click("NavServers");
-            window.UpdateLayout();
-            VisualDescendants(window).OfType<Button>().First(button => button.IsVisible && Equals(button.Content, "Настройки VPS"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            window.UpdateLayout();
+            Capture(At("wpf-server-profiles.png"));
+            var row = VisualDescendants(window).OfType<Button>().First(button => button.IsVisible && Equals(button.Content, "⋯"));
+            row.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var details = (MenuItem)row.ContextMenu.Items[0];
+            details.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            row.ContextMenu.IsOpen = false;
             if (!((FrameworkElement)window.FindName("SettingsPanel")).IsVisible ||
-                ((RadioButton)window.FindName("NavServers")).IsChecked != true)
-                throw new Exception("nested server settings did not preserve the Servers navigation context");
+                VisualDescendants(window).OfType<Button>().Any(button => button.IsVisible &&
+                    (Equals(button.Content, "Поделиться") || Equals(button.Content, "Диагностика подключения"))))
+                throw new Exception("duplicate client actions remain in VPN profile details");
             Capture(At("wpf-server-settings.png"));
-
-            Click("NavServers");
-            window.UpdateLayout();
-            VisualDescendants(window).OfType<Button>().Single(button => button.IsVisible &&
-                Equals(button.Content, "Настройки VPS") && button.DataContext is ServerTabViewModel { RequiresInvitation: true })
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            window.UpdateLayout();
-            VisualDescendants(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Поделиться"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            window.UpdateLayout();
-            if (!((FrameworkElement)window.FindName("SharePanel")).IsVisible ||
-                ((Button)window.FindName("ShareAccessButton")).IsVisible ||
-                !((Button)window.FindName("ShareSettingsButton")).IsVisible ||
-                !((ComboBox)window.FindName("ShareProfileBox")).Text.StartsWith("Хельсинки", StringComparison.Ordinal))
-                throw new Exception("nested settings share did not preserve settings-only profile context");
-            Capture(At("wpf-share-from-server-settings.png"));
-
-            Click("NavServers");
-            window.UpdateLayout();
-            VisualDescendants(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Поделиться") &&
-                button.DataContext is ServerTabViewModel { RequiresInvitation: true })
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            window.UpdateLayout();
-            if (!((FrameworkElement)window.FindName("SharePanel")).IsVisible ||
-                ((Button)window.FindName("ShareAccessButton")).IsVisible ||
-                !((ComboBox)window.FindName("ShareProfileBox")).Text.StartsWith("Хельсинки", StringComparison.Ordinal))
-                throw new Exception("server card share did not reuse settings-only profile context");
-            Console.WriteLine("Both server share entry points preserve the settings-only profile and hide access export.");
-
             Click("GearButton");
             Capture(At("wpf-preferences.png"));
-            VisualDescendants(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Tag, "Connection"))
+            VisualDescendants(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Tag, "Diagnostics"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Capture(At("wpf-connection.png"));
+            Capture(At("wpf-diagnostics.png"));
         }
         finally
         {
@@ -617,6 +605,8 @@ internal static class Program
         private ServiceControllerStatus status = ServiceControllerStatus.Stopped;
 
         public ServiceControllerStatus? GetStatus() => status;
+        public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token) { ReloadConfig(); return Task.CompletedTask; }
+
         public void ReloadConfig() => throw new NotSupportedException();
 
         public void Start()

@@ -31,6 +31,8 @@
                 <WrapPanel Grid.Row="2" Margin="0,0,0,6">
                     <Button x:Name="SelectFoundButton" Content="Выбрать найденные" Click="SelectFound_Click"
                             Margin="0,0,6,4"/>
+                    <Button x:Name="DeleteSelectedButton" Content="Удалить выбранные" Click="DeleteSelected_Click" Visibility="Collapsed" Margin="0,0,6,4"/>
+                    <Button x:Name="DeleteAllButton" Content="Удалить все правила" Click="DeleteAll_Click" Visibility="Collapsed" Margin="0,0,6,4"/>
                     <Button x:Name="BrowseButton" Content="Выбрать .exe…" Click="Browse_Click" Margin="0,0,0,4"/>
                 </WrapPanel>
                 <ListBox x:Name="ChoicesList" Grid.Row="3" MaxHeight="Infinity" FontSize="13"
@@ -64,7 +66,10 @@
                 <Label Grid.Row="2" Content="Вставить список" Target="{Binding ElementName=PasteBox}" Padding="0,0,0,4"/>
                 <TextBox x:Name="PasteBox" Grid.Row="3" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
                          SpellCheck.IsEnabled="False" TextChanged="PasteBox_TextChanged"/>
-                <TextBlock x:Name="InputHelp" Grid.Row="4" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                <StackPanel Grid.Row="4">
+                    <TextBlock x:Name="InputHelp" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                    <Button x:Name="OpenPickerButton" Content="Выбрать из списка…" Click="OpenPicker_Click" Visibility="Collapsed" Margin="0,8,0,0"/>
+                </StackPanel>
             </Grid>
         </Grid>
         <TextBlock x:Name="Status" Grid.Row="2" TextWrapping="Wrap" Margin="0,10,0,0"
@@ -73,9 +78,9 @@
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <Button x:Name="AssignButton" Content="Назначить" IsDefault="True" Click="Assign_Click"
                         Margin="12,0,6,0" Padding="12,5"/>
-                <Button Content="Отмена" IsCancel="True" Padding="12,5"/>
+                <Button x:Name="CloseButton" Content="Отмена" IsCancel="True" Click="Close_Click" Padding="12,5"/>
             </StackPanel>
-            <TextBlock Text="Для записи нажмите «Применить конфигурацию» в главном окне."
+            <TextBlock x:Name="SaveHelp" Text="Правки сохраняются в черновике."
                        TextWrapping="Wrap" VerticalAlignment="Center"/>
         </DockPanel>
     </Grid>

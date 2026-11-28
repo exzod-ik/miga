@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">M.I.G.A.</string>
-    <string name="tunnel">Туннель</string><string name="servers">Серверы</string><string name="routes">Маршруты</string>
+    <string name="tunnel">Туннель</string><string name="servers">Серверы</string><string name="routes">Маршрутизация</string>
     <string name="settings">Настройки</string><string name="diagnostics">Диагностика</string><string name="back">Назад</string>
     <string name="turn_on">Включить</string><string name="turn_off">выключить</string><string name="cancel_start">Отменить</string><string name="stopping">Останавливаем</string>
     <string name="need_server">Добавьте сервер для запуска туннеля</string><string name="need_routes">Назначьте хотя бы одно приложение</string><string name="need_public_rules">Назначьте приложение или добавьте правило IP или домена</string>

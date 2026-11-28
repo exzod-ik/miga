@@ -63,7 +63,7 @@ bool NetworkRuntime::Start() {
     impl_->Stop(); return false;
 }
 void NetworkRuntime::Stop() { impl_->Stop(); }
-bool NetworkRuntime::ReloadConfig(const std::string& path) { return impl_->Reload(path); }
+bool NetworkRuntime::ReloadConfig(const std::string& path, std::string* revision) { return impl_->Reload(path, revision); }
 bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitForSingleObject(impl_->stop, 0) == WAIT_TIMEOUT; }
 
 NetworkRuntime::Impl::Receive::Receive() { operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
@@ -1412,13 +1412,15 @@ void NetworkRuntime::Impl::Stop() {
     if (active) logger->log(LOGGER_LEVEL_INFO, "network_runtime_stopped");
 }
 
-bool NetworkRuntime::Impl::Reload(const std::string& path) {
+bool NetworkRuntime::Impl::Reload(const std::string& path, std::string* revision) {
     if (!running.load()) return false;
     auto completion = std::make_shared<std::promise<bool>>();
     auto future = completion->get_future();
-    if (!classifierCommands.TryPush([this, path, completion] {
+    auto loadedRevision = std::make_shared<std::string>();
+    if (!classifierCommands.TryPush([this, path, completion, loadedRevision] {
         ConfigManager next(logger);
         if (!next.Load(path)) {completion->set_value(false); return;}
+        *loadedRevision = next.GetRevision();
         auto servers = next.GetServers(); const auto mss = next.GetTunnelMaxMss(); const auto level = next.GetLogLevel();
         auto previous = published.load();
         auto fullProfileId = next.GetFullRoutingProfileId();
@@ -1440,5 +1442,9 @@ bool NetworkRuntime::Impl::Reload(const std::string& path) {
         })) completion->set_value(false);
     })) return false;
     completion.reset();
-    try {return future.get();} catch (...) {return false;}
+    try {
+        if (!future.get()) return false;
+        if (revision) *revision = std::move(*loadedRevision);
+        return true;
+    } catch (...) { return false; }
 }

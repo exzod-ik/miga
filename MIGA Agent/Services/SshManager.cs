@@ -6,12 +6,29 @@ using Renci.SshNet;
 
 namespace MIGA_Agent.Services
 {
+    internal sealed class SshHostIdentityChangedException : IOException { }
+
     public class SshManager : ISshManager
     {
         private SshClient? _client;
         private byte[]? _hostKey;
 
         public bool IsConnected => _client?.IsConnected == true;
+        public string? ConnectedHostFingerprint => IsConnected && _hostKey != null ? Fingerprint(_hostKey) : null;
+
+        private static string Fingerprint(byte[] key) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(key));
+
+        private static string PinPath(string host, int port)
+        {
+            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MIGA", "SshHosts");
+            return Path.Combine(folder, Fingerprint(System.Text.Encoding.UTF8.GetBytes($"{host}:{port}")));
+        }
+
+        internal static bool MatchesPinnedIdentity(string host, int port, string expected)
+        {
+            try { return string.Equals(Fingerprint(File.ReadAllBytes(PinPath(host, port))), expected, StringComparison.OrdinalIgnoreCase); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+        }
 
         public async Task ConnectAsync(string host, int port, string username, string password)
         {
@@ -21,10 +38,8 @@ namespace MIGA_Agent.Services
                 _client = new SshClient(host, port, username, password);
                 _client.HostKeyReceived += (_, e) =>
                 {
-                    var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MIGA", "SshHosts");
-                    Directory.CreateDirectory(folder);
-                    var id = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{host}:{port}")));
-                    var path = Path.Combine(folder, id);
+                    string path = PinPath(host, port);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                     if (!File.Exists(path))
                     {
                         var temporary = path + "." + Guid.NewGuid().ToString("N");
@@ -37,7 +52,7 @@ namespace MIGA_Agent.Services
                         finally { File.Delete(temporary); }
                     }
                     e.CanTrust = File.ReadAllBytes(path).AsSpan().SequenceEqual(e.HostKey);
-                    if (!e.CanTrust) throw new InvalidOperationException($"Ключ SSH {host} изменился. Сверьте ключ сервер перед заменой записи {path}.");
+                    if (!e.CanTrust) throw new SshHostIdentityChangedException();
                     _hostKey = e.HostKey.ToArray();
                 };
                 _client.Connect();
@@ -49,6 +64,7 @@ namespace MIGA_Agent.Services
             _client?.Disconnect();
             _client?.Dispose();
             _client = null;
+            _hostKey = null;
         }
 
         public async Task<string> ExecuteCommandAsync(string command)

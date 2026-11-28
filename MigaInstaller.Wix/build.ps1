@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$ProductVersion = '1.3.0',
+    [string]$ProductVersion = '1.3.5',
     [string]$ServerBinary,
     [string]$ServerOpenSslLicense,
     [string]$VisualStudioPath,
@@ -77,9 +77,6 @@ try {
     $publishOptions = @('--configuration', 'Release', '--runtime', 'win-x64', '--self-contained', 'false', '/p:PublishSingleFile=true', '/p:IncludeNativeLibrariesForSelfExtract=true', '/p:EnableCompressionInSingleFile=false', '/p:AppHostDotNetSearch=AppRelative', '/p:AppHostRelativeDotNet=Runtime', "/p:RuntimeFrameworkVersion=$DotNetRuntimeVersion")
     & dotnet publish (Join-Path $repoRoot 'MIGA Agent\MIGA Agent.csproj') @publishOptions /p:PublishReadyToRun=true "/p:SolutionDir=$repoRoot\" --output $clientPublishDir
     if ($LASTEXITCODE -ne 0) { throw 'Client publication failed.' }
-    $adminPublishDir = Join-Path $payload 'Admin'
-    & dotnet publish (Join-Path $repoRoot 'MIGA Admin\MIGA Admin.csproj') @publishOptions /p:PublishReadyToRun=true --output $adminPublishDir
-    if ($LASTEXITCODE -ne 0) { throw 'Admin publication failed.' }
     $diagnosticsPublishDir = Join-Path $payload 'Diagnostics'
     & dotnet publish (Join-Path $repoRoot 'miga_diagnostics\miga_diagnostics.csproj') @publishOptions --output $diagnosticsPublishDir
     if ($LASTEXITCODE -ne 0) { throw 'Diagnostics publication failed.' }
@@ -102,7 +99,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE.txt') -Destination $payload
     Copy-Item -LiteralPath $ServerOpenSslLicense -Destination (Join-Path $payload 'OpenSSL-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ZXing-LICENSE.txt') -Destination $payload
-    & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:AdminPublishDir=$adminPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion"
+    & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion"
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed.' }
     $relativePackage = "MigaInstaller.Wix\bin\Release\ru-RU\MIGA-$ProductVersion-x64.msi"
     $package = Join-Path $env:MigaOutputRoot $relativePackage

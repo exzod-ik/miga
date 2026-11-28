@@ -183,5 +183,5 @@ struct NetworkRuntime::Impl {
     void NetworkLoop();
     bool Start();
     void Stop();
-    bool Reload(const std::string& path);
+    bool Reload(const std::string& path, std::string* revision = nullptr);
 };

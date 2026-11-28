@@ -1,4 +1,7 @@
 #include <ws2tcpip.h>
+#include <iterator>
+#include <sodium/crypto_hash_sha256.h>
+#include <sodium/utils.h>
 #include "ConfigManager.h"
 #include "ProtocolProfiles.h"
 
@@ -133,14 +136,18 @@ bool ConfigManager::Load(const string& configPath) {
 
     int logLevel = LOGGER_LEVEL_NONE;
     try {
-        ifstream configFile(configPath);
+        ifstream configFile(configPath, ios::binary);
         if (!configFile.is_open()) {
             m_Logger->log(LOGGER_LEVEL_ERROR, "config_open_failed");
             return false;
         }
 
-        json config;
-        configFile >> config;
+        const string bytes{istreambuf_iterator<char>(configFile), istreambuf_iterator<char>()};
+        auto config = json::parse(bytes);
+        unsigned char hash[crypto_hash_sha256_BYTES];
+        char hex[sizeof(hash) * 2 + 1];
+        crypto_hash_sha256(hash, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+        sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
 
         const auto dnsResolver = config.find("dns_resolver_enabled");
         if (dnsResolver != config.end() && !dnsResolver->is_boolean()) {
@@ -233,6 +240,7 @@ bool ConfigManager::Load(const string& configPath) {
         m_FullRoutingProfileId = std::move(fullProfileId);
         m_DnsResolverEnabled = dnsResolverEnabled && m_FullRoutingProfileId.empty() && !m_Servers.empty();
         m_ConfigPath = std::move(loadedPath);
+        m_Revision = hex;
 
         m_Logger->log(LOGGER_LEVEL_INFO, "config_loaded server_count=" +
             to_string(m_Servers.size()));

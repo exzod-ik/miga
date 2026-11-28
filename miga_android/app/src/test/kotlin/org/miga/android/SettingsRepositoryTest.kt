@@ -13,6 +13,41 @@ import java.io.DataOutputStream
 import java.util.concurrent.Executors
 
 class SettingsRepositoryTest {
+    @Test fun homeSelectionAndBulkRulesPersistAtomically() = runBlocking {
+        val store = MemorySettings()
+        var connected = false
+        val repository = SettingsRepository(store, MemorySecrets()) { connected }
+        suspend fun add(name: String, host: String) = repository.saveProfile(null, name, host, "12000", "12000",
+            InvitationSecret(testInvitation(host, 12000, 12000))).profiles.last().id
+        val first = add("A", "8.8.8.8")
+        val second = add("B", "9.9.9.9")
+        repository.configureRouting(second, true)
+        assertEquals(second, repository.load().primaryVpnProfile?.id)
+        assertEquals(setOf(second), repository.snapshot(emptySet(), true).profiles.keys)
+        repository.configureRouting(second, false)
+        repository.editRules(first, RouteTab.DOMAINS, setOf("one.example", "two.example"), true)
+        repository.editRules(second, RouteTab.DOMAINS, setOf("three.example"), true)
+        repository.editRules(first, RouteTab.APPS, setOf("org.example.one", "org.example.two"), true)
+        repository.editRules(first, RouteTab.IP, setOf("4.4.4.4", "8.8.4.4"), true)
+        val before = repository.load()
+        assertThrows(Exception::class.java) { runBlocking {
+            repository.editRules(first, RouteTab.IP, setOf("1.1.1.1", "bad"), true)
+        } }
+        assertEquals(before, repository.load())
+        repository.editRules(first, RouteTab.DOMAINS, setOf("one.example", "three.example"), false)
+        assertEquals(setOf("two.example","three.example"), repository.load().domainRules.map { it.pattern }.toSet())
+        val modified = repository.load()
+        assertEquals(before.ipv4Rules, modified.ipv4Rules)
+        assertEquals(before.assignments, modified.assignments)
+        connected = true
+        assertThrows(IllegalStateException::class.java) { runBlocking { repository.configureRouting(first, true) } }
+        assertEquals(modified, repository.load())
+        val placeholder = modified.profiles.last().copy(requiresInvitation = true)
+        val filtered = modified.copy(profiles = listOf(placeholder, modified.profiles.first()))
+        assertEquals(listOf(first), filtered.vpnProfiles.map { it.id })
+        assertEquals(first, filtered.primaryVpnProfile?.id)
+    }
+
     @Test fun nativeAvailabilitySelectsCombinedCaptureRegardlessOfSavedMode() = runBlocking {
         val store = MemorySettings()
         val repository = SettingsRepository(store, MemorySecrets()) { false }
@@ -264,7 +299,60 @@ class SettingsRepositoryTest {
         assertEquals(saved.profiles.single().id, repository.load().activeProfileId)
     }
 
-    @Test fun activeSessionBlocksAllMutations() = runBlocking {
+    @Test fun draftSurvivesReopenAndModeChangeUsesOnlyAppliedRules() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        var running = false
+        val repo = SettingsRepository(store, secrets) { running }
+        val id = repo.saveProfile(null, "QA", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation())).profiles.single().id
+        repo.editRules(id, RouteTab.IP, setOf("9.9.9.0/24"), true)
+        val live = requireNotNull(repo.snapshot(emptySet(), true).source)
+        running = true
+        repo.editRules(id, RouteTab.DOMAINS, setOf("sample.example"), true)
+        val reopened = SettingsRepository(store, secrets) { running }
+        val draft = reopened.load()
+        assertFalse(draft.sameRoutes(live))
+        val modeOnly = draft.withRoutesFrom(live).copy(full = FullPreferences(true, id))
+        val switched = requireNotNull(reopened.snapshot(emptySet(), true, modeOnly).source)
+        assertTrue(switched.sameRoutes(live))
+        assertEquals(draft, reopened.load())
+        reopened.editRules(id, RouteTab.DOMAINS, setOf("sample.example"), false)
+        reopened.editRules(id, RouteTab.IP, setOf("9.9.9.0/24"), false)
+        reopened.editRules(id, RouteTab.IP, setOf("9.9.9.0-9.9.9.255","9.9.9.0/24"), true)
+        assertEquals(1, reopened.load().ipv4Rules.size)
+        assertTrue(reopened.load().sameRoutes(live))
+        assertThrows(IllegalArgumentException::class.java) { runBlocking {
+            reopened.editRules(id, RouteTab.APPS, setOf("browser.exe","org.example.valid"), true)
+        } }
+        assertTrue(reopened.load().assignments.isEmpty())
+    }
+
+    @Test fun localRemovalCascadesOnlyTheChosenIDAndRespectsLiveUse() = runBlocking {
+        val store = MemorySettings()
+        var live = false
+        val repo = SettingsRepository(store, MemorySecrets()) { live }
+        suspend fun add(name: String, address: String) = repo.saveProfile(null, name, address, "12000", "12000",
+            InvitationSecret(testInvitation(address))).profiles.last().id
+        val a = add("Same", "8.8.8.8")
+        val b = add("Same", "9.9.9.9")
+        repo.editRules(a, RouteTab.DOMAINS, setOf("keep.example"), true)
+        val session = repo.snapshot(emptySet(), true)
+        live = true
+        repo.editRules(b, RouteTab.DOMAINS, setOf("remove.example"), true)
+        repo.editRules(b, RouteTab.IP, setOf("4.4.4.4"), true)
+        repo.editRules(b, RouteTab.APPS, setOf("org.example.one"), true)
+        assertThrows(IllegalStateException::class.java) { runBlocking { repo.deleteConnection(a) { a !in session.profiles } } }
+        val remaining = repo.deleteConnection(b) { b !in session.profiles }
+        assertEquals(a, remaining.profiles.single().id)
+        assertEquals("keep.example", remaining.domainRules.single().pattern)
+        assertTrue(remaining.ipv4Rules.isEmpty() && remaining.assignments.isEmpty())
+        assertTrue(remaining.sameRoutes(requireNotNull(session.withoutUnusedProfile(b).source)))
+        live = false
+        assertTrue(repo.deleteConnection(a) { false }.profiles.isEmpty())
+    }
+
+    @Test fun activeSessionBlocksProfileAndLegacyMutations() = runBlocking {
         val settings = MemorySettings()
         val secrets = MemorySecrets()
         var active = false

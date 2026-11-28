@@ -102,8 +102,8 @@ public static class InvitationHandoff
     {
         uint peer;
         bool verified = server ? GetNamedPipeServerProcessId(pipe, out peer) : GetNamedPipeClientProcessId(pipe, out peer);
-        if (!verified) throw new IOException("Не удалось проверить процесс MIGA Client.");
-        VerifyPeer(peer, Environment.ProcessPath ?? throw new IOException("Не удалось найти MIGA Client."));
+        if (!verified) throw new IOException("Не удалось проверить процесс MIGA.");
+        VerifyPeer(peer, Environment.ProcessPath ?? throw new IOException("Не удалось найти MIGA."));
     }
 
     internal static void VerifyPeer(uint processId, string executable)

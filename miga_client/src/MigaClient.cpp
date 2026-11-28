@@ -1,7 +1,22 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
+#include <fstream>
 
 using namespace std;
+
+namespace {
+constexpr wchar_t appliedConfig[] = L"config.applied.sha256";
+constexpr wchar_t temporaryReceipt[] = L"config.applied.sha256.tmp";
+
+void RecordAppliedConfig(const std::string& revision) {
+    std::ofstream receipt(temporaryReceipt, std::ios::binary | std::ios::trunc);
+    static unsigned long long sequence = 0;
+    receipt << revision << '\n' << GetCurrentProcessId() << ':' << ++sequence;
+    receipt.close();
+    if (!receipt || !MoveFileExW(temporaryReceipt, appliedConfig, MOVEFILE_REPLACE_EXISTING))
+        DeleteFileW(temporaryReceipt);
+}
+}
 
 CMigaClient::CMigaClient()
     : m_Config(&m_Logger)
@@ -42,6 +57,7 @@ void CMigaClient::RunConsole() {
 }
 
 void CMigaClient::RunService() {
+    DeleteFileW(appliedConfig);
     m_Logger.log(LOGGER_LEVEL_INFO, "client_starting mode=service");
     m_StopRequested = false;
     m_ReloadConfigRequested = false;
@@ -55,6 +71,7 @@ void CMigaClient::RunService() {
         const auto error = GetLastError();
         m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
     }
+    RecordAppliedConfig(m_Config.GetRevision());
     m_Logger.log(LOGGER_LEVEL_INFO, "client_running mode=service stop_action=signal");
 
     while (!m_StopRequested && m_NetworkRuntime.IsRunning()) {
@@ -65,6 +82,7 @@ void CMigaClient::RunService() {
     }
 
     Stop();
+    DeleteFileW(appliedConfig);
 }
 
 void CMigaClient::Stop() {
@@ -84,7 +102,8 @@ void CMigaClient::RequestReloadConfig() {
 
 void CMigaClient::ReloadConfig() {
     m_Logger.log(LOGGER_LEVEL_INFO, "config_reloading");
-    if (!m_NetworkRuntime.ReloadConfig(CONFIG_FILE_NAME)) {
+    std::string revision;
+    if (!m_NetworkRuntime.ReloadConfig(CONFIG_FILE_NAME, &revision)) {
         m_Logger.log(LOGGER_LEVEL_ERROR, "config_reload_failed");
         return;
     }
@@ -92,6 +111,7 @@ void CMigaClient::ReloadConfig() {
         const auto error = GetLastError();
         m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
     }
+    RecordAppliedConfig(revision);
     m_Logger.log(LOGGER_LEVEL_INFO, "config_reloaded");
 }
 extern CMigaClient* g_Client;

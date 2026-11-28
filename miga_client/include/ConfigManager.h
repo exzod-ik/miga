@@ -55,6 +55,7 @@ private:
     std::string m_FullRoutingProfileId;
     bool m_DnsResolverEnabled = false;
     std::string m_ConfigPath;
+    std::string m_Revision;
 
     bool ParseServer(const json& serverJson, ServerConfig& server);
     bool ParseProcessRules(const json& config, ServerConfig& server);
@@ -72,6 +73,7 @@ public:
     int GetLogLevel() const;
     uint16_t GetTunnelMaxMss() const;
     bool GetDnsResolverEnabled() const { return m_DnsResolverEnabled; }
+    const std::string& GetRevision() const { return m_Revision; }
     const std::string& GetConfigPath() const { return m_ConfigPath; }
     const std::string& GetFullRoutingProfileId() const { return m_FullRoutingProfileId; }
 };

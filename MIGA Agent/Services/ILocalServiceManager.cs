@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ServiceProcess;
 using System.Text;
@@ -11,5 +11,6 @@ namespace MIGA_Agent.Services
         void Start();
         void Stop();
         void ReloadConfig();
+        Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token);
     }
 }

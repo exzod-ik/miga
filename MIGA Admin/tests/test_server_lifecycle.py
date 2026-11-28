@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -5,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -83,7 +85,7 @@ class LifecycleTests(unittest.TestCase):
         }})
         self.write(lifecycle.CONFIG, json.dumps(CONFIG).encode())
         self.write(lifecycle.BINARY, b"fixture-binary")
-        self.write(f"{lifecycle.STATE}/identity", b"x" * 96)
+        self.write(f"{lifecycle.STATE}/identity", b"x" * 32 + b"y" * 32 + b"z" * 32)
         self.write(f"{lifecycle.SYSTEMD}/{CORE}", lifecycle.CORE_UNIT.encode())
         self.write(f"{lifecycle.SYSTEMD}/{RX}", lifecycle.RX_UNIT.encode())
         self.write(lifecycle.RX_HELPER, b"fixture helper")
@@ -98,6 +100,17 @@ class LifecycleTests(unittest.TestCase):
         adapter = self.redirect
         self.enterContext(patch.object(lifecycle, "path", side_effect=adapter))
         self.enterContext(patch.object(lifecycle.os, "geteuid", return_value=0, create=True))
+        self.enterContext(patch.object(lifecycle.os, "O_NOFOLLOW", getattr(lifecycle.os, "O_NOFOLLOW", 0), create=True))
+        identity_stat = self.redirect(f"{lifecycle.STATE}/identity").stat()
+        original_fstat = lifecycle.os.fstat
+
+        def fstat(fd):
+            result = original_fstat(fd)
+            if (result.st_dev, result.st_ino) == (identity_stat.st_dev, identity_stat.st_ino):
+                return SimpleNamespace(st_uid=0, st_mode=0o100600, st_size=result.st_size)
+            return result
+
+        self.enterContext(patch.object(lifecycle.os, "fstat", side_effect=fstat))
         self.enterContext(patch.object(lifecycle.os, "readlink", return_value=lifecycle.BINARY))
         self.enterContext(patch.object(lifecycle, "regular", side_effect=self.regular))
         self.enterContext(patch.object(lifecycle, "safe_directory", side_effect=self.safe_directory))
@@ -140,6 +153,7 @@ class LifecycleTests(unittest.TestCase):
         detected = lifecycle.run("inspect")
         self.assertEqual(detected["status"], "installed")
         self.assertTrue(detected["active"])
+        self.assertEqual(detected["server_fingerprint"], hashlib.sha256(b"y" * 32).hexdigest())
         recovered = lifecycle.run("recover")
         self.assertEqual((recovered["invitations"], recovered["ports"], recovered["max_sessions"]), (2, [10000, 15000], 32))
         self.assertEqual(database.read_bytes(), before)

@@ -31,6 +31,30 @@ class UserPackageTest {
             InvitationSecret(testInvitation(ip, 12000, 12000))).profiles.last().id
     }
     private fun decode(bytes: ByteArray) = UserPackageCodec.read(bytes.inputStream())
+    @Test fun firstInvitationCanStartWithoutRulesAndRespectsSavedRouting() = runBlocking {
+        val clean = Fixture()
+        val invitation = testInvitation()
+        val legacy = decode(invitation.toByteArray())
+        val applied = clean.repo.applyPackage(clean.repo.previewPackage(legacy, false, false))
+        val primary = applied.profiles.single().id
+        assertEquals(primary, applied.full.profileId)
+        assertEquals(CaptureMode.FULL_PUBLIC_IPV4, clean.repo.snapshot(emptySet(), true).captureMode)
+        clean.repo.configureRouting(primary, false)
+        assertFalse(clean.repo.applyPackage(clean.repo.previewPackage(legacy, false, false)).full.enabled)
+        val source = Fixture()
+        val a = source.add("A", "8.8.8.8")
+        val explicit = decode(source.repo.exportPackage(setOf(a), setOf(a)))
+        val target = Fixture()
+        assertFalse(target.repo.previewPackage(explicit, false, true).after.full.enabled)
+        source.repo.saveDomainRule(null, a, "example.org")
+        val withRules = decode(source.repo.exportPackage(setOf(a), setOf(a)))
+        val implicit = UserPackage(withRules.servers, withRules.platform, null)
+        assertFalse(target.repo.previewPackage(implicit, false, false).after.full.enabled)
+        val manual = Fixture()
+        assertTrue(manual.repo.saveProfile(null, "A", "8.8.8.8", "12000", "12000",
+            InvitationSecret(invitation), firstInvitation = true).full.enabled)
+    }
+
     @Test fun portableFixtureMatchesWindowsContract() {
         val pack = requireNotNull(javaClass.getResourceAsStream("/user-package-v1.json")).use(UserPackageCodec::read)
         val row = pack.servers.single()

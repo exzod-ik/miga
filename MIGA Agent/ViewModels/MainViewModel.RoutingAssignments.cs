@@ -13,10 +13,10 @@ public partial class MainViewModel
     public bool AssignRoutingRules(RedirectKind kind, ServerTabViewModel target,
         IEnumerable<string> selected, string pasted, Func<string, IReadOnlyList<string>, bool> confirmTransfer, out string report)
     {
-        if (!CanEditRules || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
-            !Servers.Contains(target) || !target.CanUseForFullRouting)
+        if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
+            !Servers.Contains(target) || !target.CanShareProfile)
         {
-            report = "Выберите доступный сервер в режиме раздельного перенаправления.";
+            report = "Выберите сохранённый профиль для редактирования правил.";
             return false;
         }
 
@@ -32,7 +32,7 @@ public partial class MainViewModel
         var removals = new List<(ServerTabViewModel Server, int Index)>();
 
         var input = selected.Select(value => (Value: value, Selected: true)).Concat(
-            pasted.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            pasted.Split(['\r', '\n', ';', ','], StringSplitOptions.RemoveEmptyEntries)
                 .Select(value => (Value: value, Selected: false)));
 
         foreach (var entry in input)
@@ -103,7 +103,7 @@ public partial class MainViewModel
         Func<string, IReadOnlyList<string>, bool> confirmReplacement, out string report)
     {
         report = string.Empty;
-        if (!CanEditRules || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
+        if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
             !Servers.Contains(target)) return false;
 
         var items = ItemsOf(target, kind);
@@ -173,6 +173,24 @@ public partial class MainViewModel
         return true;
     }
 
+    internal IReadOnlyList<RedirectItemViewModel> GetServerRoutingRules(RedirectKind kind, ServerTabViewModel server) =>
+        ItemsOf(server, kind).ToArray();
+
+    internal int DeleteServerRoutingRules(RedirectKind kind, ServerTabViewModel server,
+        IReadOnlyCollection<RedirectItemViewModel> selected, Func<int, bool>? confirm = null)
+    {
+        if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning ||
+            Servers.Any(tab => tab.IsBusy) || !Servers.Contains(server)) return 0;
+        var items = ItemsOf(server, kind);
+        var requested = selected.ToHashSet();
+        var removals = new List<(ServerTabViewModel, int)>();
+        for (int i = 0; i < items.Count; i++)
+            if (requested.Contains(items[i])) removals.Add((server, i));
+        if (removals.Count == 0 || confirm?.Invoke(removals.Count) == false) return 0;
+        ApplyRoutingChanges(kind, removals, () => { });
+        return removals.Count;
+    }
+
     private void ApplyRoutingChanges(RedirectKind kind, List<(ServerTabViewModel Server, int Index)> removals, Action updateTarget)
     {
         _editingRoutingBatch = true;
@@ -188,6 +206,7 @@ public partial class MainViewModel
         {
             _editingRoutingBatch = false;
             RecalculateConflicts();
+            PersistPreparedDraft();
         }
     }
 

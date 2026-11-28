@@ -20,29 +20,40 @@ namespace MIGA_Agent.Views
     public partial class MainWindow : Window
     {
         private bool _forceClose;
-        private readonly string _adminPath = Path.Combine(AppContext.BaseDirectory, "MIGA Admin.exe");
+        private AdminPanel? _adminPanel;
+        private bool _savingAdminOnClose;
         private readonly System.Windows.Threading.DispatcherTimer _homeRefreshTimer = new() { Interval = TimeSpan.FromSeconds(3) };
         private readonly NotificationCenter _notificationCenter;
         private readonly IDialogService _dialogService;
 
-        public MainWindow(MainViewModel viewModel, NotificationCenter notificationCenter, IDialogService dialogService)
+        private readonly AdminConfigService? _adminConfig;
+
+        public MainWindow(MainViewModel viewModel, NotificationCenter notificationCenter, IDialogService dialogService,
+            AdminConfigService? adminConfig = null)
         {
             InitializeComponent();
-            OpenAdminButton.Visibility = File.Exists(_adminPath) ? Visibility.Visible : Visibility.Collapsed;
             _notificationCenter = notificationCenter;
             _dialogService = dialogService;
+            RoutesPanel.Dialogs = dialogService;
+            _adminConfig = adminConfig;
             NotificationList.ItemsSource = notificationCenter.Items;
             DataContext = viewModel;
             viewModel.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName == nameof(MainViewModel.SavedClientProfiles) && SharePanel.IsVisible) RefreshShareChoices();
+                if (e.PropertyName == nameof(MainViewModel.ApplyPreparedError) && HomePanel.IsVisible && viewModel.ApplyPreparedError.Length > 0)
+                    _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(ApplyPreparedErrorText.BringIntoView));
             };
             _homeRefreshTimer.Tick += async (_, _) =>
             {
                 if (HomePanel.IsVisible && viewModel.Initialization.IsCompletedSuccessfully) await viewModel.RefreshHomeAsync();
             };
             Loaded += (_, _) => _homeRefreshTimer.Start();
-            Closed += (_, _) => _homeRefreshTimer.Stop();
+            Closed += (_, _) =>
+            {
+                _homeRefreshTimer.Stop();
+                _adminPanel?.Dispose();
+            };
         }
 
 
@@ -55,6 +66,8 @@ namespace MIGA_Agent.Views
             RoutesPanel.Visibility = section == "Routes" ? Visibility.Visible : Visibility.Collapsed;
             PreferencesPanel.Visibility = section == "Preferences" ? Visibility.Visible : Visibility.Collapsed;
             ConnectionPanel.Visibility = section == "Connection" ? Visibility.Visible : Visibility.Collapsed;
+            DnsPanel.Visibility = section == "Dns" ? Visibility.Visible : Visibility.Collapsed;
+            DiagnosticsPanel.Visibility = section == "Diagnostics" ? Visibility.Visible : Visibility.Collapsed;
             SettingsPanel.Visibility = section == "Advanced" ? Visibility.Visible : Visibility.Collapsed;
             string? nav = highlight ?? (section is "Tunnel" or "Servers" or "Share" or "Routes" ? section : null);
             if (nav != null)
@@ -87,11 +100,59 @@ namespace MIGA_Agent.Views
             model.AddServerCommand.Execute(null);
         }
 
-        private void OpenServerSettings_Click(object sender, RoutedEventArgs e)
+        private void OpenConnectionOptions_Click(object sender, RoutedEventArgs e) => SetSection("Connection", "Servers");
+
+        private void OpenVpnRowMenu_Click(object sender, RoutedEventArgs e)
         {
-            if (DataContext is not MainViewModel model || sender is not FrameworkElement { DataContext: ServerTabViewModel server }) return;
-            SetSection("Advanced", "Servers");
-            model.SelectedServer = server;
+            if (sender is not Button { DataContext: ServerTabViewModel server } button || DataContext is not MainViewModel model) return;
+            var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom };
+            var details = new MenuItem { Header = "Настроить профиль" };
+            details.Click += (_, _) => { model.SelectedServer = server; SetSection("Advanced", "Servers"); };
+            var routing = new MenuItem { Header = "Посмотреть правила маршрутизации" };
+            routing.Click += (_, _) =>
+            {
+                RoutesPanel.ShowProfile(MainViewModel.RuleProfileKey(server.ToServerEntry()));
+                SetSection("Routes");
+            };
+            var remove = new MenuItem { Header = "Удалить подключение с этого устройства" };
+            remove.Click += async (_, _) =>
+            {
+                try
+                {
+                    Task<string?> ReadFingerprint() => model.ReadProfileServerFingerprintAsync(server);
+                    bool admin = _adminPanel is { RecordsLoaded: true } adminPanel
+                        ? await adminPanel.HasVerifiedManagementAsync(server.ServerIp, ReadFingerprint)
+                        : await (_adminConfig ?? new AdminConfigService()).HasVerifiedManagementAsync(server.ServerIp, ReadFingerprint, SshManager.MatchesPinnedIdentity);
+                    await model.RemoveLocalProfileAsync(server, admin);
+                }
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                {
+                    _dialogService.ShowError("Не удалось прочитать список управления VPS. Подключение и правила маршрутизации сохранены.");
+                }
+            };
+            menu.Items.Add(details);
+            menu.Items.Add(routing);
+            menu.Items.Add(remove);
+            button.ContextMenu = menu;
+            menu.IsOpen = true;
+        }
+
+        private void OpenClientLog_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is not MainViewModel model) return;
+            try
+            {
+                if (!File.Exists(model.ClientLogPath))
+                {
+                    _dialogService.ShowInfo("Журнал появится после запуска службы.");
+                    return;
+                }
+                Process.Start(new ProcessStartInfo("notepad.exe") { ArgumentList = { model.ClientLogPath }, UseShellExecute = false })?.Dispose();
+            }
+            catch (Exception error) when (error is IOException or Win32Exception or InvalidOperationException)
+            {
+                _dialogService.ShowError("Не удалось открыть журнал клиента.");
+            }
         }
 
         private void OpenHomeDiagnostics_Click(object sender, RoutedEventArgs e)
@@ -100,13 +161,24 @@ namespace MIGA_Agent.Views
                 new DiagnosticsWindow(profile.ServerIp, profile.ProfileId) { Owner = this }.Show();
         }
 
-        private void OpenAdmin_Click(object sender, RoutedEventArgs e)
+        private void ShowVpnServers_Click(object sender, RoutedEventArgs e)
         {
-            if (!File.Exists(_adminPath)) return;
-            try { Process.Start(new ProcessStartInfo(_adminPath) { UseShellExecute = true })?.Dispose(); }
-            catch (Win32Exception) { _dialogService.ShowError("Не удалось открыть MIGA Admin."); }
+            ManagedServersPane.Visibility = Visibility.Collapsed;
+            VpnServersPane.Visibility = Visibility.Visible;
         }
 
+        private async void ShowManagedServers_Click(object sender, RoutedEventArgs e)
+        {
+            VpnServersPane.Visibility = Visibility.Collapsed;
+            ManagedServersPane.Visibility = Visibility.Visible;
+            if (_adminPanel is null)
+            {
+                var notifications = new NotificationCenter();
+                _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig);
+                ManagedServersPane.Content = _adminPanel;
+            }
+            await _adminPanel.ActivateAsync();
+        }
 
         private async void OpenProfileFile_Click(object sender, RoutedEventArgs e)
         {
@@ -121,25 +193,28 @@ namespace MIGA_Agent.Views
         }
 
 
-        internal async Task OpenUserPackageAsync(string payload)
+        internal async Task<bool> OpenUserPackageAsync(string payload)
         {
-            if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
+            if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return false;
             try
             {
                 var package = UserPackageCodec.Decode(UserPackageCodec.Utf8.GetBytes(payload));
                 var context = await model.ReadExchangeAsync();
-                var preview = PackageExchangeWindow.PreviewImport(this, model, context, package);
-                if (preview == null) return;
+                var owner = Application.Current.Windows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this;
+                var preview = PackageExchangeWindow.PreviewImport(owner, model, context, package);
+                if (preview == null) return false;
                 bool applied = await model.ApplyExchangeAsync(context, preview);
                 _notificationCenter.Show("Импорт .miga", applied
                     ? model.ExchangeNeedsReload ? "Изменения записаны. Примените конфигурацию к текущему подключению."
                       : "Изменения сохранены."
                     : "Конфигурация уже совпадает с выбранным дополнением.", NotificationKind.Information);
+                return true;
             }
             catch (Exception error)
             {
                 _dialogService.ShowError(error is InvalidDataException or IOException or InvalidOperationException
                     ? error.Message : "Не удалось импортировать файл .miga.");
+                return false;
             }
         }
 
@@ -170,14 +245,6 @@ namespace MIGA_Agent.Views
             ShareSettingsButton.Visibility = choice == null ? Visibility.Collapsed : Visibility.Visible;
         }
 
-        private void ShareServer_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is not FrameworkElement { DataContext: ServerTabViewModel server }) return;
-            SetSection("Share");
-            ShareProfileBox.SelectedItem = ShareProfileBox.Items.OfType<ShareChoice>().FirstOrDefault(choice => choice.Server == server);
-        }
-
-
         private async void ShareUserPackage_Click(object sender, RoutedEventArgs e)
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
@@ -204,123 +271,21 @@ namespace MIGA_Agent.Views
         }
 
 
-        private void RuleColumns_SizeChanged(object sender, SizeChangedEventArgs e)
+        private async void HomeProfile_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (e.WidthChanged && sender is UniformGrid rules)
-                rules.Columns = e.NewSize.Width < 620 ? 1 : 3;
+            if (DataContext is not MainViewModel model || sender is not ComboBox { SelectedItem: ServerTabViewModel profile } box ||
+                ReferenceEquals(profile, model.HomePrimary) || !model.HomeHasMultipleProfiles) return;
+            if (!await model.ChooseHomeProfileAsync(profile))
+                box.GetBindingExpression(ComboBox.SelectedItemProperty)?.UpdateTarget();
         }
 
-        private void AdvancedTabScroller_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        private async void HomeSplit_Click(object sender, RoutedEventArgs e)
         {
-            if (e.NewFocus is FrameworkElement control)
-                control.BringIntoView();
+            if (DataContext is not MainViewModel model || sender is not ToggleButton toggle) return;
+            bool split = toggle.IsChecked == true;
+            toggle.GetBindingExpression(ToggleButton.IsCheckedProperty)?.UpdateTarget();
+            await model.SetHomeSplitAsync(split);
         }
-
-        private void AdvancedTabScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-        {
-            if (sender is not ScrollViewer outer || outer.ScrollableHeight <= 0 || e.Delta == 0)
-                return;
-
-            for (var item = e.OriginalSource as DependencyObject; item != null && item != outer;
-                 item = item is Visual ? VisualTreeHelper.GetParent(item) : LogicalTreeHelper.GetParent(item))
-            {
-                if (item is not ScrollViewer inner)
-                    continue;
-
-                bool innerCanScroll = e.Delta < 0
-                    ? inner.VerticalOffset < inner.ScrollableHeight
-                    : inner.VerticalOffset > 0;
-
-                if (!innerCanScroll)
-                {
-                    e.Handled = true;
-                    outer.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
-                    {
-                        RoutedEvent = MouseWheelEvent,
-                        Source = outer
-                    });
-                }
-                return;
-            }
-        }
-
-
-        private void ServerTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (sender is not TabControl tabs || e.OriginalSource != tabs) return;
-            _ = Dispatcher.InvokeAsync(() =>
-            {
-                if (tabs.Template.FindName("AdvancedTabScroller", tabs) is ScrollViewer scroller)
-                    scroller.ScrollToTop();
-                if (tabs.SelectedItem is { } item && tabs.ItemContainerGenerator.ContainerFromItem(item) is TabItem tab)
-                    tab.BringIntoView();
-            }, System.Windows.Threading.DispatcherPriority.Loaded);
-        }
-
-        private void ProjectLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
-        {
-            e.Handled = true;
-            try
-            {
-                Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true })?.Dispose();
-            }
-            catch (Win32Exception)
-            {
-                _notificationCenter.Show("GitHub", "Не удалось открыть ссылку в браузере.", NotificationKind.Error);
-            }
-        }
-
-        private void OpenRoutingAssignments_Click(object sender, RoutedEventArgs e)
-        {
-            if (DataContext is not MainViewModel model ||
-                sender is not Button { Tag: string kind } || !Enum.TryParse(kind, out RedirectKind ruleKind) ||
-                !model.CanEditRules || model.ApplyConfigurationCommand.IsRunning || model.Servers.Any(server => server.IsBusy)) return;
-
-            var window = new RoutingAssignmentsWindow(model, ruleKind) { Owner = this };
-            if (window.ShowDialog() == true)
-                _notificationCenter.Show("Назначения обновлены", window.Report, NotificationKind.Information);
-        }
-
-        private void EditRoutingRules_Click(object sender, RoutedEventArgs e)
-        {
-            if (DataContext is not MainViewModel model ||
-                sender is not Button { Tag: string kind, DataContext: ServerTabViewModel server } ||
-                !Enum.TryParse(kind, out RedirectKind ruleKind) || !model.CanEditRules ||
-                model.ApplyConfigurationCommand.IsRunning || model.Servers.Any(tab => tab.IsBusy)) return;
-
-            var (title, format) = ruleKind switch
-            {
-                RedirectKind.Process => ("Редактировать процессы", "Одно имя файла .exe на строку."),
-                RedirectKind.Ip => ("Редактировать IP-адреса", "Один IPv4-адрес, диапазон или подсеть CIDR на строку."),
-                _ => ("Редактировать домены", "Один домен или маска *.example.org на строку.")
-            };
-            string serverLabel = model.RoutingServerLabel(server);
-            string prompt = $"Сервер «{serverLabel}». {format}\n" +
-                "Измените строки, чтобы заменить правила, или удалите строки, чтобы убрать правила из списка.";
-            string text = model.GetRoutingRuleList(ruleKind, server);
-            string error = string.Empty;
-            do
-            {
-                string? input = _dialogService.ShowMultiLineInputDialog(
-                    error.Length == 0 ? prompt : $"{error}\n{prompt}", title, text, "Проверить замену");
-                if (input == null) return;
-                text = input;
-                if (model.ReplaceRoutingRules(ruleKind, server, text, ConfirmReplacement, out error))
-                {
-                    _notificationCenter.Show("Назначения обновлены", error, NotificationKind.Information);
-                    return;
-                }
-            } while (error.Length > 0);
-
-            bool ConfirmReplacement(string action, IReadOnlyList<string> rules)
-            {
-                var dialog = new IssuesDialog("Подтвердите изменение списка",
-                    $"Список на сервере «{serverLabel}» изменится. Для записи нажмите «Применить конфигурацию» в главном окне.",
-                    rules, action) { Owner = this };
-                return dialog.ShowDialog() == true;
-            }
-        }
-
 
         private void DismissNotification_Click(object sender, RoutedEventArgs e)
         {
@@ -341,8 +306,30 @@ namespace MIGA_Agent.Views
                 return;
             }
 
+            if (_savingAdminOnClose || _adminPanel?.IsBusy == true)
+            {
+                e.Cancel = true;
+                _dialogService.ShowWarning("Дождитесь завершения операции управления VPS.");
+                return;
+            }
+
+            if (_adminPanel is { HasPendingChanges: true } admin)
+            {
+                e.Cancel = true;
+                _savingAdminOnClose = true;
+                admin.IsEnabled = false;
+                try
+                {
+                    await admin.SaveAsync();
+                    _ = Dispatcher.BeginInvoke(new Action(Close));
+                }
+                catch { _dialogService.ShowError("Не удалось сохранить список VPS. Окно остаётся открытым."); }
+                finally { _savingAdminOnClose = false; admin.IsEnabled = true; }
+                return;
+            }
+
             // При наличии несохранённых изменений спрашиваем пользователя
-            if (DataContext is MainViewModel vm && vm.HasUnsavedChanges)
+            if (DataContext is MainViewModel vm && vm.NeedsCloseConfirmation)
             {
                 e.Cancel = true;
 

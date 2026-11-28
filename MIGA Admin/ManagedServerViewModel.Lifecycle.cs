@@ -30,9 +30,17 @@ public partial class ManagedServerViewModel
         NotifyLifecycle();
     }
 
+    private void RememberManagementIdentity(ServerLifecycle.Result reply)
+    {
+        VerifiedManagement = reply.Host is { Length: > 0 } host && reply.ServerFingerprint is { Length: 64 } vpn &&
+            _sshManager.ConnectedHostFingerprint is { Length: 64 } ssh && connectedHost != null && connectedUser != null
+            ? new(host, vpn, connectedHost, 22, connectedUser, ssh) : null;
+    }
+
     private void AdoptInstallation(ServerLifecycle.Result reply)
     {
         installation = reply;
+        RememberManagementIdentity(reply);
         managementRestored = true;
         ServerLogLevel = LogLevels.Contains(reply.Log ?? "") ? reply.Log! : "none";
         DnsServer = reply.Dns ?? "";
@@ -56,7 +64,7 @@ public partial class ManagedServerViewModel
             if (!CanManageInstalled) return;
             _dialogService.ShowInfo(
                 $"Управление VPS восстановлено. UDP {reply.Ports[0]}–{reply.Ports[1]}, действующих приглашений {reply.Invitations}, лимит сессий {reply.MaxSessions}. " +
-                "Существующие клиенты сохранены. Локальные правила и секреты клиентов на этом ПК управляются в MIGA Client." +
+                "Существующие клиенты сохранены. Локальные правила и секреты клиентов на этом ПК управляются в разделе «Серверы»." +
                 (reply.PendingPorts ? "\nЗавершите восстановление портов в настройках." : ""));
         }
         catch
@@ -70,13 +78,8 @@ public partial class ManagedServerViewModel
     private async Task ConnectThisDevice()
     {
         if (!IsNotBusy || !CanIssueDevice || !CheckConnectedIdentity()) return;
-        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "MIGA Client.exe")))
-        {
-            _dialogService.ShowError("Для подключения установите MIGA Client рядом с Admin.");
-            return;
-        }
         if (pendingDeviceInvitation is null && !_dialogService.ShowYesNo(
-            $"Создать отдельное приглашение на одно подключение для этого устройства на «{DisplayName}» и открыть MIGA Client?", "Подключить это устройство"))
+            $"Создать отдельное приглашение на одно подключение для этого устройства на «{DisplayName}» и добавить профиль MIGA?", "Подключить это устройство"))
             return;
         bool creating = pendingDeviceInvitation is null;
         IsBusy = true;
@@ -98,14 +101,18 @@ public partial class ManagedServerViewModel
                     throw new InvalidDataException();
                 pendingDeviceInvitation = value;
             }
-            await InvitationHandoff.SendAsync(pendingDeviceInvitation!);
+            if (!await _importInvitation(pendingDeviceInvitation!))
+            {
+                _dialogService.ShowInfo("Приглашение готово. Повторно нажмите «Подключить это устройство», чтобы открыть его снова.");
+                return;
+            }
             pendingDeviceInvitation = null;
-            _dialogService.ShowInfo("MIGA Client получил приглашение. Подтвердите добавление профиля и подключитесь в окне клиента.");
+            _dialogService.ShowInfo("Импорт подтверждён. Профиль можно открыть в списке VPN.");
         }
         catch
         {
             _dialogService.ShowWarning(pendingDeviceInvitation is not null
-                ? "Приглашение создано. Получение в MIGA Client пока не подтверждено. Проверьте окно клиента. При необходимости закройте его и снова нажмите «Подключить это устройство» для отправки того же приглашения."
+                ? "Приглашение создано. Импорт пока не подтверждён. Снова нажмите «Подключить это устройство», чтобы открыть то же приглашение."
                 : "Выдача приглашения не подтверждена. Проверьте список приглашений на VPS перед повтором.");
         }
         finally { IsBusy = false; }

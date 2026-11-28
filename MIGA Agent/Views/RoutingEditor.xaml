@@ -1,0 +1,84 @@
+<UserControl x:Class="MIGA_Agent.Views.RoutingEditor" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:MIGA_Agent.Views"
+             DataContextChanged="Editor_DataContextChanged" IsVisibleChanged="Editor_VisibilityChanged">
+    <UserControl.Resources>
+        <Style x:Key="EditorCard" TargetType="Border">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="#D1DAED"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="12"/>
+            <Setter Property="Padding" Value="12"/>
+        </Style>
+        <Style x:Key="RuleAction" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="Margin" Value="0,0,5,5"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid Margin="24,20,24,20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="Маршрутизация" FontSize="22" FontWeight="Bold" Margin="0,0,0,10"/>
+        <DockPanel Grid.Row="1" Margin="0,0,0,10">
+            <Label Content="Сервер" Target="{Binding ElementName=ServerBox}" Padding="0,0,10,0" VerticalAlignment="Center"/>
+            <ComboBox x:Name="ServerBox" DisplayMemberPath="SelectionLabel" MaxWidth="410" HorizontalAlignment="Left"
+                      MinWidth="220" SelectionChanged="ServerBox_SelectionChanged" AutomationProperties.Name="Сервер для правил"/>
+        </DockPanel>
+        <WrapPanel Grid.Row="2" Margin="0,0,0,8">
+            <RadioButton x:Name="ApplicationTab" GroupName="RoutingKinds" Content="Приложения (0)" Tag="Process" IsChecked="True" Click="Category_Click" Margin="0,0,16,0"/>
+            <RadioButton x:Name="DomainTab" GroupName="RoutingKinds" Content="Домены (0)" Tag="Domain" Click="Category_Click" Margin="0,0,16,0"/>
+            <RadioButton x:Name="AddressTab" GroupName="RoutingKinds" Content="IP (0)" Tag="Ip" Click="Category_Click"/>
+        </WrapPanel>
+        <Grid x:Name="EditorFields" Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.2*"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Border Style="{StaticResource EditorCard}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Label x:Name="RuleCount" Content="Правила" Target="{Binding ElementName=FindRuleBox}" Padding="0,0,0,4"/>
+                    <TextBox x:Name="FindRuleBox" Grid.Row="1" TextChanged="FindRuleBox_TextChanged" AutomationProperties.Name="Поиск правил" Margin="0,0,0,8"/>
+                    <WrapPanel Grid.Row="2">
+                        <Button x:Name="EditListButton" Content="Редактировать список…" Style="{StaticResource RuleAction}" Click="EditList_Click"/>
+                        <Button x:Name="SelectButton" Content="Выбрать все" Style="{StaticResource RuleAction}" Click="Select_Click"/>
+                        <Button x:Name="DeleteButton" Content="Удалить выбранные" Style="{StaticResource RuleAction}" Click="Delete_Click"/>
+                        <Button x:Name="DeleteAllButton" Content="Удалить все (0)" Style="{StaticResource RuleAction}" Click="DeleteAll_Click"/>
+                    </WrapPanel>
+                    <ListBox x:Name="RuleList" Grid.Row="3" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             AutomationProperties.Name="Правила выбранного сервера">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <CheckBox Content="{Binding Item.Value}" IsChecked="{Binding Selected}" Click="RuleSelected_Click"/>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </Border>
+            <Border Grid.Column="2" Style="{StaticResource EditorCard}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <Label Content="Добавить правила" Target="{Binding ElementName=AddRuleBox}" FontWeight="SemiBold" Padding="0,0,0,5"/>
+                        <TextBlock x:Name="AddHelp" TextWrapping="Wrap" Foreground="#465675" Margin="0,0,0,8"/>
+                        <TextBox x:Name="AddRuleBox" Height="100" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                                 AutomationProperties.Name="Одно правило или список правил" TextChanged="AddRuleBox_TextChanged" Margin="0,0,0,8"/>
+                        <WrapPanel>
+                            <Button x:Name="AddButton" Content="Добавить" Click="Add_Click" Style="{StaticResource RuleAction}"/>
+                            <Button x:Name="PickButton" Content="Процессы и приложения…" Click="Pick_Click" Style="{StaticResource RuleAction}"/>
+                            <Button x:Name="BrowseExeButton" Content="Выбрать EXE…" Click="BrowseExe_Click" Style="{StaticResource RuleAction}"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+        <TextBlock x:Name="EditorStatus" Grid.Row="4" TextWrapping="Wrap" MaxHeight="54" Margin="0,8,0,0"
+                   Foreground="#465675" AutomationProperties.LiveSetting="Polite"/>
+    </Grid>
+</UserControl>

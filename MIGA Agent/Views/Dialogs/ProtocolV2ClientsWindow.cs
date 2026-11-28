@@ -153,7 +153,7 @@ public sealed class ProtocolV2ClientsWindow : Window
         export.Children.Add(new TextBlock { Text = "Передавайте учётные данные только получателю.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
         var share = new Button
         {
-            Content = "Поделиться / открыть в MIGA Client…",
+            Content = "Поделиться / добавить профиль VPN…",
             Padding = new Thickness(12, 5, 12, 5),
             IsEnabled = false
         };

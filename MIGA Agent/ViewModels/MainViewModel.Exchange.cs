@@ -12,7 +12,7 @@ public partial class MainViewModel
     private bool _exchangeBusy;
     private bool _exchangeNeedsReload;
     public bool ExchangeNeedsReload => _exchangeNeedsReload;
-    public bool HomeShowApply => HomeSelectionPending || _exchangeNeedsReload;
+    public bool HomeShowApply => _localState == System.ServiceProcess.ServiceControllerStatus.Running && HasPreparedChanges;
 
     internal async Task<ExchangeContext> ReadExchangeAsync()
     {
@@ -52,13 +52,25 @@ public partial class MainViewModel
                 UserPackageExchange.RemapProfileId(preview.Config, access.Target.ProfileId!, id);
                 access.Target.ProfileId = id;
             }
-            if (!await _configService.TrySaveAsync(preview.Config, context.Disk))
+            var installed = preview.Config;
+            ClientDraft? preserved = null;
+            if (!BuildPreparedDraft().IsEmpty)
+            {
+                installed = System.Text.Json.JsonSerializer.Deserialize<ClientConfig>(
+                    System.Text.Json.JsonSerializer.Serialize(preview.Config))!;
+                KeepEffectiveRulesAndOptions(installed, context.Disk.Config);
+                preserved = BuildDraft(installed, preview.Config.Servers, preview.Config.TunnelMaxMss.ToString(),
+                    preview.Config.LogLevel, preview.Config.DnsResolverEnabled);
+            }
+            if (!await _configService.TrySaveAsync(installed, context.Disk))
                 throw new IOException("Конфигурация изменилась. Откройте файл и подтвердите новый предпросмотр.");
 
             saved = true;
             var drafts = Servers.Where(tab => tab.IsDirty && !tab.RequiresInvitation && string.IsNullOrWhiteSpace(tab.ProfileId)).ToArray();
             var selectedDraft = drafts.FirstOrDefault(tab => tab == SelectedServer);
-            ShowClientConfig(preview.Config);
+            ShowClientConfig(installed);
+            if (preserved != null) RestoreDesiredRules(preserved);
+            PersistPreparedDraft();
             if (drafts.Length > 0 && Servers.Count == 1 && !Servers[0].RequiresInvitation && string.IsNullOrWhiteSpace(Servers[0].ProfileId))
             {
                 UnhookTabHandlers(Servers[0]);
