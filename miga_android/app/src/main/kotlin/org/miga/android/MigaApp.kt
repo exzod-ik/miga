@@ -445,7 +445,7 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
             contentAlignment = Alignment.Center) {
             BasicText(label, style = MaterialTheme.typography.titleSmall.copy(
                 color = LocalContentColor.current, textAlign = TextAlign.Center),
-                maxLines = 1, autoSize = TextAutoSize.StepBased(9.sp, 14.sp))
+                maxLines = 2, autoSize = TextAutoSize.StepBased(9.sp, 14.sp))
         }
     }
 }
