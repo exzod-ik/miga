@@ -75,6 +75,9 @@ class UserPackageTest {
         src.repo.saveDomainRule(null, a, "*.example.org")
         src.repo.saveDomainRule(null, b, "second.example")
         src.repo.setFullMode(true)
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { src.repo.exportPackage(setOf(a, b), setOf(a, b)) }
+        }
         val settingsOnly = src.repo.exportPackage(setOf(a), emptySet())
         assertEquals(0, src.secrets.reads)
         assertFalse(settingsOnly.decodeToString().contains("miga2:"))
@@ -127,6 +130,70 @@ class UserPackageTest {
         assertEquals(other, after.ipv4Rules.single().profileId)
         assertEquals(before.profiles.last(), after.profiles.last())
         assertEquals(before.profiles.first().secretRef,after.profiles.first().secretRef)
+    }
+
+    @Test fun twoSourcesCanShareOneTargetInBothModes() = runBlocking {
+        for (replace in listOf(false, true)) {
+            val fixture = Fixture()
+            val target = fixture.add("Destination", "8.8.8.8")
+            val outside = fixture.add("Outside", "4.4.4.4")
+            fixture.repo.saveDomainRule(null, target, "old.example")
+            fixture.repo.saveDomainRule(null, outside, "outside.example")
+            val access = fixture.repo.exportInvitation(target)
+            val a = SharedServer(newId(), "A", "1.1.1.1", 12000, 12000,
+                listOf("org.example.same"), listOf("8.8.4.4"), listOf("first.example"),
+                testInvitation("1.1.1.1"))
+            val b = SharedServer(newId(), "B", "9.9.9.9", 12000, 12000,
+                listOf("org.example.same"), listOf("8.8.4.4"), listOf("second.example"), null)
+            val pack = decode(UserPackageCodec.encode(UserPackage(listOf(a, b), "android", SharedRouting(b.id, false))))
+            val mapping = mapOf(a.id to ImportTarget.Local(target), b.id to ImportTarget.Local(target))
+            val before = fixture.repo.load()
+            val preview = fixture.repo.previewPackage(pack, replace, true, mapping)
+            assertEquals(before, fixture.repo.load())
+            assertTrue(preview.changes.any { it.contains("сохраняется локальное приглашение") })
+            val result = fixture.repo.applyPackage(preview)
+            assertEquals(before.profiles, result.profiles)
+            assertEquals(access, fixture.repo.exportInvitation(target))
+            assertEquals(target, result.activeProfileId)
+            assertEquals(target, result.full.profileId)
+            assertEquals(mapOf("org.example.same" to target), result.assignments)
+            assertEquals(listOf("8.8.4.4"), result.ipv4Rules.map { it.expression })
+            assertEquals(setOf("first.example", "second.example") + if (replace) emptySet() else setOf("old.example"),
+                result.domainRules.filter { it.profileId == target }.map { it.pattern }.toSet())
+            assertEquals("outside.example", result.domainRules.single { it.profileId == outside }.pattern)
+            assertEquals(result, fixture.repo.applyPackage(fixture.repo.previewPackage(pack, replace, true, mapping)))
+            assertThrows(IllegalArgumentException::class.java) { runBlocking {
+                fixture.repo.previewPackage(pack, replace, false,
+                    mapOf(a.id to ImportTarget.Local(target), b.id to ImportTarget.Local(outside)))
+            } }
+        }
+    }
+
+    @Test fun automaticTargetsUseUniqueEndpointAndRequestManualChoiceForAmbiguity() = runBlocking {
+        val fixture = Fixture()
+        val first = fixture.add("First", "8.8.8.8")
+        val endpoint = SharedServer(newId(), "Exact", "8.8.8.8", 12000, 12000, emptyList(), emptyList(), emptyList(), null)
+        val onlyIp = SharedServer(newId(), "IP", "8.8.8.8", 12002, 12002, emptyList(), emptyList(), emptyList(), null)
+        val pack = UserPackage(listOf(endpoint, onlyIp), "android", null)
+        val sameId = SharedServer(first, "From another address", "1.1.1.1", 12000, 12000,
+            emptyList(), emptyList(), emptyList(), null)
+        assertEquals(ImportTarget.Local(first),
+            fixture.repo.suggestPackageTargets(UserPackage(listOf(sameId), "android", null))[first])
+        val original = testInvitation("8.8.8.8").substringAfter("miga2:")
+        val base64 = java.util.Base64.getUrlEncoder().withoutPadding()
+        val json = org.json.JSONObject(java.util.Base64.getUrlDecoder().decode(original).decodeToString())
+        json.put("client_id", base64.encodeToString(ByteArray(16) { 42 }))
+        val contradictory = SharedServer(endpoint.id, "Different access", "8.8.8.8", 12000, 12000,
+            emptyList(), emptyList(), emptyList(), "miga2:" + base64.encodeToString(json.toString().encodeToByteArray()))
+        assertNull(fixture.repo.suggestPackageTargets(UserPackage(listOf(contradictory), "android", null))[endpoint.id])
+        assertEquals(mapOf(endpoint.id to ImportTarget.Local(first), onlyIp.id to ImportTarget.Local(first)),
+            fixture.repo.suggestPackageTargets(pack))
+        fixture.repo.saveProfile(null, "Second", "8.8.8.8", "12001", "12001",
+            InvitationSecret(testInvitation("8.8.8.8", 12001, 12001)))
+        assertEquals(ImportTarget.Local(first), fixture.repo.suggestPackageTargets(pack)[endpoint.id])
+        assertNull(fixture.repo.suggestPackageTargets(pack)[onlyIp.id])
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { fixture.repo.previewPackage(pack, false, false) } }
+        Unit
     }
 
     @Test fun malformedFilesAndForeignPlatform() = runBlocking {

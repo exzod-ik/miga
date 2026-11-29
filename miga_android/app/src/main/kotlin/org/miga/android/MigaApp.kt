@@ -325,7 +325,7 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     onPrimaryContainer = Color(0xFFF5F5F5), surfaceTint = Color.Transparent, outline = Color(0xFF292929))
 
 @Composable private fun pageTitle(page: Page) = when (page) {
-    Page.TRANSFER -> "Поделиться"
+    Page.TRANSFER -> "Обмен"
     Page.TUNNEL -> stringResource(R.string.tunnel)
     Page.SERVERS -> stringResource(R.string.servers)
     Page.ROUTES -> stringResource(R.string.routes)

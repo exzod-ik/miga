@@ -513,15 +513,24 @@ class SettingsRepository(
             ?: old.activeProfileId?.takeIf { it in used } ?: used.sorted().firstOrNull())
     }
 
+    internal suspend fun exportInvitation(id: String): String = mutex.withLock {
+        val profile = settingsStore.read().decode().profiles.singleOrNull { it.id == id }
+            ?: error("Выбранный профиль больше недоступен")
+        invitationForShare(profile)
+    }
+
+    private suspend fun invitationForShare(profile: ServerProfile): String {
+        require(!profile.requiresInvitation) { "У профиля нет действующего приглашения" }
+        return SessionValidator.server(profile, secretStore.get(profile.secretRef)).invitation
+    }
+
     internal suspend fun exportPackage(ids: Set<String>, withAccess: Set<String>): ByteArray = mutex.withLock {
         val saved = settingsStore.read().decode()
         val profiles = saved.profiles.filter { it.id in ids }
+        require(withAccess.size <= 1) { "Разрешена копия доступа только для одного профиля" }
         require(profiles.isNotEmpty() && profiles.size == ids.size && ids.containsAll(withAccess)) { "Проверьте выбор серверов" }
         val rows = profiles.map { profile ->
-            val invitation = if (profile.id in withAccess) {
-                require(!profile.requiresInvitation) { "У профиля нет действующего приглашения" }
-                SessionValidator.server(profile, secretStore.get(profile.secretRef)).invitation
-            } else null
+            val invitation = if (profile.id in withAccess) invitationForShare(profile) else null
             SharedServer(profile.id, profile.name, profile.address, profile.firstPort, profile.lastPort,
                 saved.assignments.filterValues { it == profile.id }.keys.sorted(),
                 saved.ipv4Rules.filter { it.profileId == profile.id }.map { it.expression }.distinctBy(Ipv4Interval::parse),
@@ -534,10 +543,15 @@ class SettingsRepository(
         bytes
     }
 
-    internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean): PackagePreview = mutex.withLock {
+    internal suspend fun suggestPackageTargets(pack: UserPackage): Map<String, ImportTarget?> = mutex.withLock {
+        suggestImportTargets(settingsStore.read().decode(), pack) { secretStore.get(it) }
+    }
+
+    internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean,
+        targets: Map<String, ImportTarget>? = null): PackagePreview = mutex.withLock {
         requireDisconnected()
         val stored = settingsStore.read()
-        planImport(stored.decode(), pack, replace, routing, stored.document == null) { secretStore.get(it) }
+        planImport(stored.decode(), pack, replace, routing, stored.document == null, targets) { secretStore.get(it) }
     }
 
     internal suspend fun applyPackage(preview: PackagePreview): SavedSettings = mutex.withLock {

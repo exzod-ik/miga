@@ -23,7 +23,9 @@ internal class UserPackage(val servers: List<SharedServer>, val platform: String
 internal object UserPackageCodec {
     const val MAX_BYTES = 1_048_576
 
-    fun read(input: InputStream): UserPackage {
+    fun read(input: InputStream): UserPackage = parse(readText(input))
+
+    fun readText(input: InputStream): String {
         val buffer = ByteArray(MAX_BYTES + 1)
         var size = 0
         while (size < buffer.size) {
@@ -32,7 +34,10 @@ internal object UserPackageCodec {
             size += count
         }
         require(size <= MAX_BYTES) { "Файл больше 1 МиБ" }
-        val raw = buffer.decodeToString(endIndex = size, throwOnInvalidSequence = true).removePrefix("\uFEFF").trim()
+        return buffer.decodeToString(endIndex = size, throwOnInvalidSequence = true).removePrefix("\uFEFF").trim()
+    }
+
+    fun parse(raw: String): UserPackage {
         if (raw.startsWith("miga2:")) {
             val qr = checkedInvitation(raw)
             // The invitation itself is never used as a public identifier.
@@ -70,13 +75,16 @@ internal object UserPackageCodec {
             }
             require(servers.sumOf { it.apps.size } <= 1000 && servers.sumOf { it.ipv4.size } <= 1000 &&
                 servers.sumOf { it.domains.size } <= 1000)
-            require(servers.flatMap { it.apps }.distinct().size == servers.sumOf { it.apps.size })
-            val check = SavedSettings(profiles = servers.map { ServerProfile(it.id, it.name, it.host, it.first, it.last, it.id) },
-                assignments = if (platform == "android") servers.flatMap { s -> s.apps.map { it to s.id } }.toMap() else emptyMap(),
-                ipv4Rules = servers.flatMap { s -> s.ipv4.map { SavedIpv4Rule(newId(), s.id, it) } },
-                domainRules = servers.flatMap { s -> s.domains.map { SavedDomainRule(newId(), s.id, it) } })
-            SettingsCodec.validate(check)
-            require(servers.all { s -> s.ipv4.distinctBy(Ipv4Interval::parse).size == s.ipv4.size })
+            val profiles = servers.map { ServerProfile(it.id, it.name, it.host, it.first, it.last, it.id) }
+            SettingsCodec.validate(SavedSettings(profiles = profiles))
+            for ((index, server) in servers.withIndex()) {
+                require(server.apps.distinct().size == server.apps.size)
+                require(server.ipv4.distinctBy(Ipv4Interval::parse).size == server.ipv4.size)
+                SettingsCodec.validate(SavedSettings(profiles = listOf(profiles[index]),
+                    assignments = if (platform == "android") server.apps.associateWith { server.id } else emptyMap(),
+                    ipv4Rules = server.ipv4.map { SavedIpv4Rule(newId(), server.id, it) },
+                    domainRules = server.domains.map { SavedDomainRule(newId(), server.id, it) }))
+            }
             val routing = root.get("routing")?.asJsonObject?.let {
                 it.fields(setOf("primary","split"))
                 require(it.getAsJsonPrimitive("split").isBoolean)

@@ -150,10 +150,12 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
                            success: () -> Unit, failure: (String) -> Unit) =
         change(success, failure) { repository.editRules(profile, type, values, add) }
 
+    internal suspend fun exportInvitation(id: String) = repository.exportInvitation(id)
     internal var pendingPackageExport: ByteArray? = null
     internal suspend fun exportPackage(ids: Set<String>, access: Set<String>) = repository.exportPackage(ids, access)
-    internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean) =
-        repository.previewPackage(pack, replace, routing)
+    internal suspend fun suggestPackageTargets(pack: UserPackage) = repository.suggestPackageTargets(pack)
+    internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean,
+        targets: Map<String, ImportTarget>? = null) = repository.previewPackage(pack, replace, routing, targets)
     internal fun applyPackage(preview: PackagePreview, success: () -> Unit, failure: (String) -> Unit) =
         change(success, failure) { repository.applyPackage(preview) }
 

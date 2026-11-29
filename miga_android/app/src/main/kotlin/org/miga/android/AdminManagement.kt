@@ -46,14 +46,15 @@ internal class AdminProfiles(context: Context) {
 }
 
 @Composable
-internal fun AdminManagementPanel(model: MigaViewModel) {
+internal fun AdminManagementPanel(model: MigaViewModel, incoming: AdminInvitation? = null,
+    onIncomingClosed: () -> Unit = {}) {
     val context = LocalContext.current
     val storage = remember { AdminProfiles(context) }
     val scope = rememberCoroutineScope()
     var profiles by remember { mutableStateOf(storage.list()) }
-    var showing by remember { mutableStateOf(false) }
+    var showing by remember { mutableStateOf(incoming != null) }
     var typed by remember { mutableStateOf("") }
-    var preview by remember { mutableStateOf<AdminInvitation?>(null) }
+    var preview by remember { mutableStateOf(incoming) }
     var request by remember { mutableStateOf<JSONObject?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
@@ -98,10 +99,15 @@ internal fun AdminManagementPanel(model: MigaViewModel) {
         }
     }
     val scan = rememberLauncherForActivityResult(ScanContract()) { it.contents?.let(::parse) }
-    TextButton(onClick = { profiles = storage.list(); showing = true }) { Text("Персональное управление MIGA") }
+    fun dismiss() {
+        showing = false
+        if (incoming != null) onIncomingClosed()
+    }
+    if (incoming == null)
+        TextButton(onClick = { profiles = storage.list(); showing = true }) { Text("Персональное управление MIGA") }
     if (!showing && message.isNotEmpty()) Text(message)
     if (showing && selected == null) AlertDialog(
-        onDismissRequest = { if (!busy) showing = false },
+        onDismissRequest = { if (!busy) dismiss() },
         title = { Text("Управление VPS") },
         text = {
             Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
@@ -162,7 +168,7 @@ internal fun AdminManagementPanel(model: MigaViewModel) {
                 if (message.isNotEmpty()) Text(message)
             }
         },
-        confirmButton = { TextButton(onClick = { showing = false }, enabled = !busy) { Text("Закрыть") } }
+        confirmButton = { TextButton(onClick = ::dismiss, enabled = !busy) { Text("Закрыть") } }
     )
     selected?.let { profile -> AdminProfileDialog(profile, model) { selected = null } }
     portsImport?.let { (update, targets) ->
@@ -366,7 +372,7 @@ private fun AdminProfileDialog(profile: AdminProfile, model: MigaViewModel, onCl
                     TextButton(onClick = {
                         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("MIGA", entry))
                     }) { Text("Копировать VPN-приглашение") }
-                    TextButton(onClick = { qr = adminQr(entry) }) { Text("Показать QR VPN") }
+                    TextButton(onClick = { qr = invitationQrBitmap(entry) }) { Text("Показать QR VPN") }
                     TextButton(enabled = !busy, onClick = {
                         model.importInvitation(null, profile.endpoint.host, entry,
                             onSuccess = { message = "VPN-профиль добавлен" }, onFailure = { message = it })
@@ -431,7 +437,7 @@ private fun AdminProfileDialog(profile: AdminProfile, model: MigaViewModel, onCl
                         context.getSystemService(ClipboardManager::class.java)
                             .setPrimaryClip(ClipData.newPlainText("MIGA", invitation.encode()))
                     }) { Text("Копировать текст") }
-                    TextButton(onClick = { qr = adminQr(invitation.encode()) }) { Text("Показать QR-код") }
+                    TextButton(onClick = { qr = invitationQrBitmap(invitation.encode()) }) { Text("Показать QR-код") }
                     TextButton(enabled = !busy, onClick = {
                         run("invite_pending", JSONObject().put("invitation", invitation.id)) { value ->
                             val items = value as JSONArray
@@ -557,7 +563,7 @@ private fun AdminProfileDialog(profile: AdminProfile, model: MigaViewModel, onCl
     }
 }
 
-private fun adminQr(value: String): Bitmap {
+internal fun invitationQrBitmap(value: String): Bitmap {
     val size = 600
     val matrix = QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, size, size)
     val pixels = IntArray(size * size) { index ->
