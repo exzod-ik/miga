@@ -125,23 +125,28 @@ public sealed class InvitationWindow : Window
                     SetStatus("Приглашение сохранено. Получатель может загрузить файл или отсканировать QR.");
                 }
             });
-            void RenderQr()
-            {
-                using var generator = new QRCodeGenerator();
-                using var data = generator.CreateQrCode(Validated(), QRCodeGenerator.ECCLevel.M);
-                using var qr = new PngByteQRCode(data);
-                var bitmap = new BitmapImage();
-                using var stream = new MemoryStream(qr.GetGraphic(6));
-                bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.StreamSource = stream; bitmap.EndInit(); bitmap.Freeze();
-                image.Source = bitmap;
-            }
-            RenderQr();
+            image.Source = CreateQrBitmap(invitation.Text.Trim());
             RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.NearestNeighbor);
             panel.Children.Add(image);
         }
         invitation.TextChanged += (_, _) => { image.Source = null; SetStatus(""); };
         Closed += (_, _) => { invitation.Clear(); image.Source = null; };
+    }
+
+    internal static BitmapImage CreateQrBitmap(string value)
+    {
+        ProtocolV2Invitation.Parse(value);
+        using var generator = new QRCodeGenerator();
+        using var data = generator.CreateQrCode(value, QRCodeGenerator.ECCLevel.M);
+        using var qr = new PngByteQRCode(data);
+        using var stream = new MemoryStream(qr.GetGraphic(8));
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.StreamSource = stream;
+        bitmap.EndInit();
+        bitmap.Freeze();
+        return bitmap;
     }
 
     private string Validated()

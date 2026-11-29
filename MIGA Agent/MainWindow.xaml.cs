@@ -304,8 +304,9 @@ namespace MIGA_Agent.Views
                         profile.ControlPorts.Start == source.ControlPortsStart && profile.ControlPorts.End == source.ControlPortsEnd));
                 if (source != null && anchor == null) throw new InvalidOperationException("Выбранный профиль изменился. Откройте раздел заново.");
                 bool access = sender is FrameworkElement { Tag: "Access" };
-                PackageExchangeWindow.ShowExport(this, model, context.Current, anchor, access,
-                    () => _notificationCenter.Show("Экспорт .miga", "Пользовательский пакет сохранён.", NotificationKind.Information));
+                PackageExchangeWindow.CreateExport(this, model, context.Current, anchor, access,
+                    () => _notificationCenter.Show("Экспорт .miga", "Пользовательский пакет сохранён.", NotificationKind.Information))
+                    .ShowDialog();
             }
             catch (Exception error)
             {

@@ -1,5 +1,12 @@
 using System.IO;
 using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using MIGA_Agent.Views;
 using MIGA_Agent.ViewModels;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -121,6 +128,7 @@ internal static class UserPackageTests
         list.Add(other);
         await Reject(() => { UserPackageCodec.Decode(Encoding.UTF8.GetBytes(root.ToJsonString())); return Task.CompletedTask; },
             "incoming ranges cannot overlap across profiles");
+        await CheckCurrentAccessQrAsync(package);
         await CheckFirstInvitationAsync();
         await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: false, existingProfile: false);
         await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: true, existingProfile: false);
@@ -128,6 +136,141 @@ internal static class UserPackageTests
         await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: true);
         await CheckApplyAsync(package);
         Console.WriteLine("User package: Android fixture, selective access, scoped replacement, dedup, deferred routing, strict schema passed");
+    }
+
+    private static async Task CheckCurrentAccessQrAsync(UserPackage package)
+    {
+        using var temp = new TemporaryConfig();
+        var config = temp.Config;
+        var service = new OfflineService();
+        var profiles = new TestAccess();
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(service, config, dialogs, profiles);
+        await model.Initialization;
+        string host = string.Join(".", Enumerable.Repeat(new string('a', 62), 4)) + ".b";
+        string invitation = Invitation(host);
+        var first = new ServerEntry { ProfileId = new string('a', 32), ConnectionName = "QR fixture", ServerIp = host,
+            ControlPorts = new() { Start = 12000, End = 12005 }, RedirectDomains = ["local.test"] };
+        var second = new ServerEntry { ProfileId = new string('b', 32), ServerIp = "second.example.test" };
+        var disabled = new ServerEntry { ProfileId = new string('d', 32), ServerIp = "disabled.example.test", Enabled = false };
+        var settings = new ServerEntry { ServerIp = "settings.example.test", RequiresInvitation = true, Enabled = false };
+        var export = new ClientConfig { Servers = [first, second, disabled, settings] };
+        var reads = new List<string>();
+        profiles.ReadAccess = id =>
+        {
+            reads.Add(id);
+            if (id != first.ProfileId) throw new IOException("test credential unavailable");
+            return invitation;
+        };
+
+        var context = await model.ReadExchangeAsync();
+        var owner = new Window { Width = 1000, Height = 570 };
+        owner.Show();
+        string? scanned = null;
+        try
+        {
+            var dialog = PackageExchangeWindow.CreateExport(owner, model, export, null, true, () => { });
+            dialog.Show();
+            try
+            {
+                var qr = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Показать QR-код"));
+                var checks = Elements(dialog).OfType<CheckBox>().Where(check => Equals(check.Content, "Включить VPN-доступ")).ToArray();
+                Assert(checks.Length == 4 && !qr.IsEnabled && !checks[3].IsEnabled, "multiple accesses or settings-only row allow QR");
+                foreach (var check in checks.Take(3)) check.IsChecked = false;
+                Assert(!qr.IsEnabled && reads.Count == 0, "no access selected but QR available");
+                checks[2].IsChecked = true;
+                Assert(!qr.IsEnabled && reads.Count == 0, "disabled profile allows QR");
+                checks[2].IsChecked = false;
+                checks[1].IsChecked = true;
+                Fire(qr);
+                Assert(qr.IsEnabled && reads.SequenceEqual([second.ProfileId]) &&
+                    Elements(dialog).OfType<TextBlock>().Any(text => text.Text == "Не удалось открыть сохранённый VPN-доступ для QR-кода."),
+                    "unavailable access opened a QR or left selection locked");
+                checks[1].IsChecked = false;
+                checks[0].IsChecked = true;
+                Assert(qr.IsEnabled, "one selected access did not enable QR");
+                dialog.Width = dialog.MinWidth;
+                dialog.Height = dialog.MinHeight;
+                dialog.UpdateLayout();
+                Assert(qr.ActualWidth > 0 && qr.TranslatePoint(new Point(qr.ActualWidth, qr.ActualHeight), dialog).Y < dialog.ActualHeight,
+                    "QR action is clipped at minimum dialog size");
+
+                Exception? failure = null;
+                _ = dialog.Dispatcher.InvokeAsync(() =>
+                {
+                    var qrWindow = dialog.OwnedWindows.Cast<Window>().Single();
+                    try
+                    {
+                        qrWindow.UpdateLayout();
+                        var image = Elements(qrWindow).OfType<Image>().Single();
+                        Assert(image.Source is BitmapSource && image.ActualWidth >= 280 &&
+                            qrWindow.ActualHeight <= SystemParameters.WorkArea.Height, "QR image is missing or too small");
+                        var encoder = new PngBitmapEncoder();
+                        encoder.Frames.Add(BitmapFrame.Create((BitmapSource)image.Source));
+                        string path = Path.Combine(Path.GetDirectoryName(config.ConfigFilePath)!, "current-access-test.png");
+                        using (var stream = File.Create(path)) encoder.Save(stream);
+                        scanned = InvitationQrReader.Read(path);
+                    }
+                    catch (Exception error) { failure = error; }
+                    finally { qrWindow.Close(); }
+                }, DispatcherPriority.Background);
+                Fire(qr);
+                if (failure != null) throw failure;
+                Assert(scanned == invitation && reads.SequenceEqual([second.ProfileId, first.ProfileId]),
+                    "QR did not decode to the selected existing miga2 access");
+            }
+            finally { dialog.Close(); }
+
+            Exception? previewFailure = null;
+            _ = owner.Dispatcher.InvokeAsync(() =>
+            {
+                var dialog = owner.OwnedWindows.Cast<Window>().Single();
+                try
+                {
+                    var mode = Elements(dialog).OfType<ComboBox>().Single();
+                    Assert(mode.Items.Cast<string>().SequenceEqual(["Дополнить мои настройки", "Заменить настройки профилей из файла"]),
+                        "package mode labels");
+                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("В файле: основной профиль")),
+                        "package routing summary missing");
+                    mode.SelectedIndex = 1;
+                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("Остальные профили сохранятся")),
+                        "replace scope not explicit");
+                    var buttons = Elements(dialog).OfType<Button>().ToArray();
+                    var confirm = buttons.Single(button => Equals(button.Content, "Применить"));
+                    Assert(!confirm.IsEnabled, "file can apply without preview");
+                    Fire(buttons.Single(button => Equals(button.Content, "Предпросмотр")));
+                    Assert(confirm.IsEnabled && Elements(dialog).OfType<ListBox>().Single().Items.Cast<string>()
+                        .Any(item => item.Contains("После применения: основной профиль") && item.Contains("режим")),
+                        "package preview omitted the resulting routing selection");
+                    Fire(confirm);
+                }
+                catch (Exception error) { previewFailure = error; dialog.Close(); }
+            }, DispatcherPriority.Background);
+            var filePreview = PackageExchangeWindow.PreviewImport(owner, model, context, package);
+            if (previewFailure != null) throw previewFailure;
+            Assert(filePreview != null && filePreview.Config.Servers.Count == 1 &&
+                (await config.LoadAsync()).Servers.Count == 0, "confirmed preview did not preserve the separate apply step");
+        }
+        finally { owner.Close(); }
+
+        var imported = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(scanned!));
+        var plan = await UserPackageExchange.PlanAsync(context.Current, imported, false, false, profiles.ExportAccessAsync);
+        Assert(imported.Legacy && plan.Access.Single().Invitation == invitation &&
+            plan.Config.Servers.Single().RedirectDomains.Count == 0 &&
+            await model.ApplyExchangeAsync(context, plan) && profiles.ImportCount == 1 &&
+            (await config.LoadAsync()).Servers.Single().ServerIp == host,
+            "QR imports the current VPN access without local settings");
+        Console.WriteLine("Package WPF: QR selection, disabled and unavailable access, long-host QR decode/import, file preview scope and confirmation passed");
+    }
+
+    private static void Fire(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static IEnumerable<DependencyObject> Elements(DependencyObject root)
+    {
+        yield return root;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            foreach (var child in Elements(VisualTreeHelper.GetChild(root, i)))
+                yield return child;
     }
 
     private static async Task CheckFirstInvitationAsync()
@@ -299,6 +442,7 @@ internal static class UserPackageTests
     private sealed class TestAccess : IClientProfileAccess
     {
         public Func<Task>? AfterImport { get; set; }
+        public Func<string, string>? ReadAccess { get; set; }
         public int ImportCount { get; private set; }
         public List<string> Removed { get; } = [];
         public Task<string> GetStatusAsync(string profileId) => throw new InvalidOperationException();
@@ -308,7 +452,8 @@ internal static class UserPackageTests
             if (AfterImport != null) await AfterImport();
             return new string('c', 32);
         }
-        public Task<string> ExportAccessAsync(string profileId) => throw new InvalidOperationException("unexpected access export");
+        public Task<string> ExportAccessAsync(string profileId) => Task.FromResult(
+            ReadAccess?.Invoke(profileId) ?? throw new InvalidOperationException("unexpected access export"));
         public Task RemoveUnreferencedAccessAsync(string profileId)
         {
             Removed.Add(profileId);

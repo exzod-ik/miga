@@ -462,7 +462,7 @@
                                 <Button Content="Добавить сервер" Click="OpenProfileFile_Click" Style="{StaticResource ShellActionStyle}" HorizontalAlignment="Left"/>
                             </StackPanel>
                         </Border>
-                        <Button Content="Открыть файл .miga…" Style="{StaticResource ShellActionStyle}" Click="OpenProfileFile_Click"
+                        <Button Content="Загрузить профили и настройки из файла…" Style="{StaticResource ShellActionStyle}" Click="OpenProfileFile_Click"
                                 HorizontalAlignment="Left" Margin="0,12,0,0"/>
                     </StackPanel>
 
