@@ -10,8 +10,6 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Job
@@ -28,10 +26,6 @@ internal data class AppCatalogState(
 class MainActivity : ComponentActivity() {
     private val model by viewModels<MigaViewModel>()
     private val appsState = mutableStateOf(AppCatalogState(loading = true))
-    private val scannedServer = mutableStateOf<String?>(null)
-    private val qrScanner = registerForActivityResult(ScanContract()) { result ->
-        scannedServer.value = result.contents
-    }
     private var catalogJob: Job? = null
     private val applyError = mutableStateOf("")
     private val applying = mutableStateOf(false)
@@ -71,12 +65,7 @@ class MainActivity : ComponentActivity() {
                 onStart = { prepareStart() }, onStop = ::stopRequested,
                 onDeleteConnection = ::deleteConnection, onReconfigure = ::reconfigure, applying = applying.value, applyError = applyError.value,
                 onRoutesVisible = ::routesVisible,
-                onScanServer = {
-                    qrScanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        .setPrompt(getString(R.string.scan_server_prompt)).setBeepEnabled(false)
-                        .setOrientationLocked(false))
-                }, scannedServer = scannedServer.value,
-                onScanConsumed = { scannedServer.value = null }, externalFile = externalFile.value,
+                externalFile = externalFile.value,
                 onFileConsumed = { externalFile.value = null; setIntent(Intent(Intent.ACTION_MAIN)) })
         }
     }

@@ -25,8 +25,8 @@ android {
         applicationId = "org.miga.android"
         minSdk = 29
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.3.0"
+        versionCode = 7
+        versionName = "1.3.1"
         testInstrumentationRunner = if (providers.gradleProperty("routingScaleTest").orNull == "true")
             "org.miga.android.RoutingScaleInstrumentation" else "org.miga.android.NativeLoadInstrumentation"
     }
@@ -48,6 +48,7 @@ android {
         }
     } else null
     buildTypes {
+        getByName("debug") { versionNameSuffix = "-qa" }
         getByName("release") {
             signingConfig = releaseSigningConfig
             isMinifyEnabled = true

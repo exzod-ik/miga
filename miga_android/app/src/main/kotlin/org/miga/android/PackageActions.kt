@@ -37,7 +37,8 @@ private class SharedAccess(val invitation: String, val qr: Bitmap)
 @Composable
 internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaViewModel,
     adding: Boolean = false, externalFile: android.net.Uri? = null,
-    onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {}) {
+    onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {},
+    onAdminInvitation: (AdminInvitation) -> Unit, adminOnly: Boolean = false, startWithQr: Boolean = false) {
     val context = LocalContext.current
     val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
@@ -45,8 +46,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     var exporting by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var pack by remember { mutableStateOf<UserPackage?>(null) }
-    var admin by remember { mutableStateOf<AdminInvitation?>(null) }
-    var qrSource by remember { mutableStateOf(false) }
+    var qrSource by remember { mutableStateOf(startWithQr) }
     var qrError by remember { mutableStateOf("") }
     var pastedInput by remember { mutableStateOf<String?>(null) }
     var pasteError by remember { mutableStateOf("") }
@@ -101,13 +101,15 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     suspend fun recognize(text: String, qr: Boolean = false) {
         val isAdmin = text.startsWith("miga-admin1:")
         require(!qr || isAdmin || text.startsWith("miga2:"))
-        if (isAdmin) admin = withContext(Dispatchers.IO) { AdminInvitation.parse(text) }
-        else pack = withContext(Dispatchers.IO) { UserPackageCodec.parse(text) }
+        if (isAdmin) onAdminInvitation(withContext(Dispatchers.IO) { AdminInvitation.parse(text) })
+        else {
+            require(!adminOnly)
+            pack = withContext(Dispatchers.IO) { UserPackageCodec.parse(text) }
+        }
         message = ""
     }
     suspend fun read(uri: android.net.Uri) {
         pack = null
-        admin = null
         busy = true
         try {
             val (text, image) = withContext(Dispatchers.IO) {
@@ -121,7 +123,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             recognize(text, qr = image)
         } catch (ex: CancellationException) { throw ex }
         catch (_: com.google.zxing.ReaderException) { message = "На изображении не найден QR-код MIGA." }
-        catch (_: Exception) { message = "Не удалось распознать данные MIGA. Проверьте содержимое файла." }
+        catch (_: Exception) { message = if (adminOnly) "Нужно административное приглашение MIGA." else "Не удалось распознать данные MIGA. Проверьте содержимое файла." }
         finally { busy = false }
     }
     fun showCameraProblem(text: String) {
@@ -180,19 +182,20 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     }
     if (adding) {
         val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy && !locked, modifier = action) {
+        if (adminOnly) Text("Откройте приглашение для телефона. На ПК его можно показать через «Поделиться админкой».")
+        Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
             Text("Открыть файл")
         }
-        OutlinedButton(onClick = { pastedInput = ""; pasteError = "" }, enabled = !busy && !locked,
+        OutlinedButton(onClick = { pastedInput = ""; pasteError = "" }, enabled = !busy,
             modifier = action) { Text("Вставить текст") }
-        OutlinedButton(onClick = ::scanFromCamera, enabled = !busy && !locked,
-            modifier = action) { Text("Считать QR-код камерой") }
+        OutlinedButton(onClick = { qrError = ""; qrSource = true }, enabled = !busy,
+            modifier = action) { Text("Считать QR-код") }
     } else {
         val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        OutlinedButton(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy && !locked, modifier = action) {
+        OutlinedButton(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
             Text("Загрузить данные MIGA")
         }
-        OutlinedButton(enabled = !busy && !locked, modifier = action, onClick = {
+        OutlinedButton(enabled = !busy, modifier = action, onClick = {
             qrError = ""
             qrSource = true
         }) { Text("Считать QR-код") }
@@ -250,7 +253,6 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             }) { Text("Предпросмотр") } },
             dismissButton = { TextButton(enabled = !busy, onClick = { pastedInput = null }) { Text("Отмена") } })
     }
-    admin?.let { invitation -> AdminManagementPanel(model, invitation) { admin = null } }
     if (showShareProfiles) {
         AlertDialog(onDismissRequest = { showShareProfiles = false },
             title = { Text("Выберите один VPN-профиль") },

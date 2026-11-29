@@ -24,6 +24,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal val startCoordinator = StartCoordinator()
     internal var queuedRequestId: Long? = null
     internal var preparedSettings: SessionSettings? = null
+    internal var incomingAdminInvitation: AdminInvitation? = null
 
     init { viewModelScope.launch {
         try { mutableSettings.value = repository.load(); mutableMessage.value = "" }

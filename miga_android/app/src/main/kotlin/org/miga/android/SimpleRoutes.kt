@@ -24,8 +24,9 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
     val profile = saved.profiles.find { it.id == chosen } ?: saved.primaryVpnProfile ?: saved.profiles.firstOrNull()
     if (profile == null) { Text("Сначала добавьте сервер"); return }
     var menu by remember { mutableStateOf(false) }
+    Text("Направлять через сервер", style = MaterialTheme.typography.labelLarge)
     Box {
-        OutlinedButton({ menu = true }) { Text("Сервер · " + profile.name) }
+        OutlinedButton({ menu = true }) { Text(profile.name + " ▾") }
         DropdownMenu(menu, { menu = false }) {
             saved.profiles.forEach { DropdownMenuItem(text = { Text(it.name) },
                 onClick = { choose(it.id); menu = false }) }
@@ -63,6 +64,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
             prefs.edit().putString(inputKey, value).apply()
         }
         var adding by rememberSaveable { mutableStateOf(false) }
+        var manualApps by rememberSaveable { mutableStateOf(false) }
         var remove by remember { mutableStateOf<Set<String>?>(null) }
         var busy by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf("") }
@@ -82,16 +84,20 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                     RouteTab.DOMAINS -> "Домены или *.example.org"
                     RouteTab.IP -> "IPv4, CIDR или диапазоны"
                 }
-                OutlinedTextField(input, { if (it.length <= 65536) setInput(it) }, Modifier.fillMaxWidth(),
-                    label = { Text(hint) }, supportingText = { Text("По одному в строке или через запятую") }, maxLines = 4)
-                Row {
+                if (type == RouteTab.APPS) {
+                    Button({ error = ""; adding = true }, enabled = !locked && !busy,
+                        modifier = Modifier.fillMaxWidth()) { Text("Выбрать приложения") }
+                    TextButton({ manualApps = !manualApps }) {
+                        Text(if (manualApps) "Скрыть ручной ввод" else "Ввести имя пакета вручную")
+                    }
+                }
+                if (type != RouteTab.APPS || manualApps) {
+                    OutlinedTextField(input, { if (it.length <= 65536) setInput(it) }, Modifier.fillMaxWidth(),
+                        label = { Text(hint) }, supportingText = { Text("По одному в строке или через запятую") }, maxLines = 4)
                     Button(onClick = {
                         val rows = input.split('\n', ',', ';').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
                         submit(rows, true, clearInput = true)
                     }, enabled = !locked && !busy && input.isNotBlank()) { Text("Добавить") }
-                    if (type == RouteTab.APPS) TextButton({ error = ""; adding = true }, enabled = !locked && !busy) {
-                        Text("Выбрать приложения")
-                    }
                 }
                 OutlinedTextField(query, { query = it; selected = emptySet() }, Modifier.fillMaxWidth(),
                     singleLine = true, label = { Text("Поиск правил") })
@@ -104,7 +110,13 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                 }
                 if (error.isNotEmpty() && !adding && remove == null) Text(error)
             }
-            if (visible.isEmpty()) item { Text(if (query.isBlank()) "Правил пока нет" else "Правила не найдены") }
+            if (visible.isEmpty()) item {
+                Text(when {
+                    query.isNotBlank() -> "Правила не найдены"
+                    type == RouteTab.APPS -> "Выберите приложения, которые должны работать через " + profile.name + "."
+                    else -> "Правил пока нет. Добавьте адреса для " + profile.name + "."
+                })
+            }
             items(visible, key = { it }) { value -> RuleChoice(label(value), value in checked) {
                 selected = if (value in checked) checked - value else checked + value
             } }

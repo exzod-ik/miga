@@ -66,6 +66,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
 }
 
 @Composable internal fun VpsDirectory(saved: SavedSettings, model: MigaViewModel,
+                                     selectedId: String?, onSelect: (String?) -> Unit,
                                      onOpen: (String) -> Unit, canDelete: Boolean,
                                      onDelete: (String, Boolean) -> Unit) {
     val context = LocalContext.current
@@ -137,11 +138,13 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         catch (ex: CancellationException) { throw ex }
         catch (ex: Exception) { model.report(ex) }
     }
-    AdminManagementPanel(model)
     if (rows.isEmpty()) Text("Список VPS пуст")
-    rows.forEach { row -> key(row.id) {
+    LaunchedEffect(selectedId, rows) {
+        if (selectedId != null && rows.none { it.id == selectedId }) onSelect(null)
+    }
+    rows.filter { selectedId == null || it.id == selectedId }.forEach { row -> key(row.id) {
         var menu by remember { mutableStateOf(false) }
-        var expanded by rememberSaveable { mutableStateOf(false) }
+        val expanded = selectedId == row.id
         var choose by remember { mutableStateOf(false) }
         var install by remember { mutableStateOf(false) }
         var deleting by remember { mutableStateOf<ServerProfile?>(null) }
@@ -180,16 +183,16 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable { expanded = !expanded }.padding(vertical = 12.dp)) {
+            Column(Modifier.weight(1f).then(if (expanded) Modifier else Modifier.clickable { onSelect(row.id) }).padding(vertical = 12.dp)) {
                 Text(row.name, style = MaterialTheme.typography.titleMedium)
-                if (expanded) Text(row.uri().rawAuthority)
+                Text(row.uri().rawAuthority)
                 Text(outcomes[row.id] ?: if (row.identity != null && row.verified) "Не проверен" else "Нет подключения", style = MaterialTheme.typography.bodySmall)
             }
             Box {
                 IconButton({ menu = true }, Modifier.semantics { contentDescription = "Действия VPS ${row.name}" }) { Text("⋮") }
                 if (menu) QuickDialog("Действия с VPS", row.name + " · " + row.host + ":" + row.port + " · " + row.user,
                     { menu = false }) {
-                    QuickAction("Открыть управление") { menu = false; expanded = true }
+                    if (!expanded) QuickAction("Открыть управление") { menu = false; onSelect(row.id) }
                     if (offer) QuickAction(action, !working) { issue() }
                     if (matches.isNotEmpty()) {
                         QuickAction("Открыть в Туннеле") {
@@ -208,6 +211,8 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             }
         }
         if (expanded) {
+            if (connection?.connected != true && opening == null && verifying == null)
+                OutlinedButton(onClick = { verifying = row }, modifier = Modifier.fillMaxWidth()) { Text("Подключиться по SSH") }
             if (identity != null && row.verified) {
                 TextButton(enabled = opening == null && verifying == null, onClick = {
                     runWithSsh(row, "Проверить состояние службы") { session ->
@@ -288,7 +293,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         }
         HorizontalDivider()
     } }
-    Button(onClick = { edit = "" }) { Text("Добавить VPS") }
+    if (selectedId == null) Button(onClick = { edit = "" }) { Text("Добавить VPS по SSH") }
     if (message.isNotEmpty()) Text(message)
     preview?.let { (row, qr) ->
         QuickDialog("Сохранить VPN-профиль?", row.name + " · " + row.host + ":" + row.port + " · " + row.user,
