@@ -12,6 +12,7 @@ constexpr int SOCKET_ERROR = -1;
 #endif
 #include "../../Shared/ProtocolV2.h"
 #include <future>
+#include <functional>
 #include <atomic>
 #include <memory>
 #include <chrono>
@@ -22,6 +23,9 @@ constexpr int SOCKET_ERROR = -1;
 #include <unordered_map>
 
 namespace miga::v2 {
+#ifdef _WIN32
+enum class LoginConfirmation { None, Challenge, LegacyUtc, Blocked };
+#endif
 struct AndroidSendActivity {
     explicit AndroidSendActivity(int64_t connected) : connected(connected) {}
     bool Stale(int64_t now) const;
@@ -43,7 +47,9 @@ struct SessionSnapshot {
 class ProtocolV2Session {
     friend struct ProtocolV2SessionTestAccess;
 public:
-    ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation);
+    enum class LoginMode { Challenge, LegacyUtc };
+    ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation,
+                      LoginMode loginMode = LoginMode::Challenge);
     ~ProtocolV2Session();
     bool Start(uint32_t localAddress, SOCKET control = INVALID_SOCKET);
     void Stop();
@@ -57,6 +63,13 @@ public:
     void MarkAndroidDataSent(uint16_t port);
 #endif
     void RequestResume();
+#ifdef _WIN32
+    using LoginConfirmation = miga::v2::LoginConfirmation;
+    using RememberLogin = std::function<bool(LoginConfirmation)>;
+    void ConfigureLoginConfirmation(LoginConfirmation confirmation, RememberLogin remember);
+    std::string CompatibilityAction() const;
+    bool RequestCompatibility(bool legacy);
+#endif
     void SetMaximumPayload(size_t payload);
     bool IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound = false) const;
 private:
@@ -70,7 +83,12 @@ private:
     bool Receive(Message& message, const SessionSnapshot* session, Clock::time_point until);
     bool Resume(const SessionSnapshot& session);
     void CloseSession(const SessionSnapshot& session);
+    bool Bootstrap(const Id& id, Bytes& challenge, Clock::time_point deadline);
+    uint64_t ScheduleSeconds() const;
     void UpdatePorts();
+    uint64_t scheduleBase_ = 0;
+    Clock::time_point scheduleReceived_{};
+
 #ifdef _WIN32
     static int64_t SuspendedMillis();
     int64_t (*suspendedMillis_)() = SuspendedMillis;
@@ -78,6 +96,18 @@ private:
     enum class State { Connecting, Unavailable, Ready, Recovering };
     std::atomic<State> state_{State::Connecting};
     Invitation invitation_;
+    std::atomic<LoginMode> loginMode_;
+#ifdef _WIN32
+    bool ConfirmLogin();
+    void ApplyCompatibilityRequest();
+    void CompleteFailedCompatibilityAttempt();
+    std::atomic<LoginConfirmation> loginConfirmation_{LoginConfirmation::None};
+    RememberLogin rememberLogin_;
+    std::mutex loginPolicyMutex_;
+    std::atomic<bool> unansweredChallenge_{false};
+    std::atomic<int> compatibilityRequest_{0};
+    bool oneTimeLegacy_ = false;
+#endif
     Key envelope_{};
     Key hash_{};
     Key pendingHash_{};

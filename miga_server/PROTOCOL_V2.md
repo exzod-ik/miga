@@ -35,6 +35,8 @@ Datapath failures increment bounded atomic counters. The control owner emits at 
 The running daemon exposes an owner-only Unix `SOCK_SEQPACKET` administrative socket. The CLI checks this first; offline client changes use the same protected SQLite database. Administrative JSON output includes an invitation only for an explicit add operation.
 
 ```sh
+miga-server client capabilities --json
+miga-server client add --name Example --limit 1 --request-id 0123456789abcdef0123456789abcdef --json
 miga-server client list --json
 miga-server client list --page --json
 miga-server client list --page --after CLIENT_ID --json
@@ -73,3 +75,5 @@ Session sockets bind the wildcard IPv4 address, and ordinary UDP replies use the
 DiagnosticOpen=13 has an empty body and requires an active session. DiagnosticReply=14 returns port (2 bytes big-endian), SHA-256 certificate fingerprint (32 bytes), and a single-use random ticket (32 bytes); an empty body means unavailable. Session control protects all parameters. The separate TLS channel pins that certificate and requires authorize with the ticket before accepting commands. Tickets expire after 30 seconds; diagnostic connections after 5 minutes. Session close/revoke cancels access. See DIAGNOSTICS.md for local-only behavior and deployment requirements.
 
 При успешной установке install-v2.sh удаляет оставшиеся от старого ServerCore правила OUTPUT, полностью подавляющие ICMP destination-unreachable (type 3), включая дубликаты. Удаляется только точная прежняя форма без дополнительных условий. Такие же записи удаляются из filter в /etc/iptables/rules.v4 и /etc/sysconfig/iptables с атомарной заменой файла и сохранением владельца/прав; другие правила не меняются. V2 не добавляет это подавление. Действующие политики firewall могут независимо ограничивать ICMP.
+
+For recoverable device enrollment require add_request_id=true from the administrative capabilities operation. Persist a random 32-lowercase-hex request ID and the original name and limit before calling client add. Replay on this installation returns the original client ID and invitation, including the original endpoint. Changed input returns request_conflict; a revoked issuance returns client_revoked. Never retry without the ID. The receipt stores no duplicate invitation or access secret. A distinct internal operation prevents an old daemon from executing a non-idempotent add. Calls without an ID retain their original behavior.

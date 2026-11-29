@@ -37,6 +37,7 @@ inputs = native_sources + [
     root / "miga_client/include/ProtocolV2Session.h",
     root / "Shared/ProtocolV2.h",
     root / "Shared/ProtocolV2Packets.h",
+    root / "Shared/ControlPortSignature.h",
     root / "Shared/InternetChecksum.h",
 ] + sorted((root / "Shared/nlohmann").rglob("*.hpp"))
 def digest_file(path):

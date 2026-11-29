@@ -252,12 +252,22 @@ class SettingsRepository(
     }
 
     suspend fun saveProfile(id: String?, name: String, address: String, first: String, last: String,
-                            replacement: InvitationSecret?, firstInvitation: Boolean = false): SavedSettings = mutex.withLock {
-        requireDisconnected()
+                            replacement: InvitationSecret?, firstInvitation: Boolean = false,
+                            deviceRequest: String? = null, expectedSecretRef: String? = null): SavedSettings = mutex.withLock {
+        if (deviceRequest == null) requireDisconnected()
+        else require(id == null && replacement != null && UUID.fromString(deviceRequest).toString() == deviceRequest)
         val stored = settingsStore.read()
         val old = stored.decode()
+        if (deviceRequest != null) {
+            val incoming = parseServerQr(checkNotNull(replacement).invitation)
+            val installed = old.profiles.filter { !it.requiresInvitation && it.address == incoming.address }
+                .any { parseServerQr(secretStore.get(it.secretRef).invitation).publicKey == incoming.publicKey }
+            if (installed) return@withLock old
+            require(old.profiles.none { it.id == deviceRequest })
+        }
         val existing = old.profiles.firstOrNull { it.id == id }
         require(id == null || existing != null) { "Profile no longer exists" }
+        require(expectedSecretRef == null || existing?.secretRef == expectedSecretRef) { "VPN-профиль изменился" }
         require(name.isNotBlank() && name.length <= 80) { "Enter a profile name (up to 80 characters)" }
         val endpoint = SessionValidator.endpoint(address, first, last)
         require(existing != null || replacement != null) { "Import a v2 invitation" }
@@ -267,7 +277,7 @@ class SettingsRepository(
             require(invitation.address == endpoint.first && invitation.firstPort == endpoint.second && invitation.lastPort == endpoint.third) { "Invitation endpoint mismatch" }
         }
         val newRef = if (replacement != null) UUID.randomUUID().toString() else existing!!.secretRef
-        val profile = ServerProfile(existing?.id ?: UUID.randomUUID().toString(), name.trim(), endpoint.first,
+        val profile = ServerProfile(existing?.id ?: deviceRequest ?: UUID.randomUUID().toString(), name.trim(), endpoint.first,
             endpoint.second, endpoint.third, newRef, existing?.requiresInvitation == true && replacement == null)
         val profiles = if (existing == null) old.profiles + profile else old.profiles.map { if (it.id == id) profile else it }
         val updated = old.copy(profiles = profiles, activeProfileId = old.activeProfileId ?: profile.id,
@@ -292,6 +302,23 @@ class SettingsRepository(
         }
     }
 
+    internal suspend fun portTargets(update: PortUpdate): List<ServerProfile> = mutex.withLock {
+        settingsStore.read().decode().vpnProfiles.filter { profile ->
+            profile.address == update.host && profile.firstPort == update.oldFirst && profile.lastPort == update.oldLast &&
+                update.matches(parseServerQr(secretStore.get(profile.secretRef).invitation))
+        }
+    }
+
+    internal suspend fun applyPorts(profileId: String, update: PortUpdate): SavedSettings {
+        val (profile, replacement) = mutex.withLock {
+            requireDisconnected()
+            val profile = settingsStore.read().decode().vpnProfiles.single { it.id == profileId }
+            profile to update.apply(parseServerQr(secretStore.get(profile.secretRef).invitation))
+        }
+        return saveProfile(profile.id, profile.name, profile.address, update.first.toString(), update.last.toString(),
+            replacement, expectedSecretRef = profile.secretRef)
+    }
+
     suspend fun renameProfile(id: String, name: String, address: String): SavedSettings = mutex.withLock {
         requireDisconnected()
         val old = settingsStore.read().decode()
@@ -308,6 +335,11 @@ class SettingsRepository(
     }
 
     suspend fun deleteProfile(id: String): SavedSettings = deleteProfile(id, cascade = false) { false }
+
+    internal suspend fun loginPolicyKey(id: String): String = mutex.withLock {
+        val profile = settingsStore.read().decode().profiles.single { it.id == id }
+        SessionValidator.loginKey(profile.id, parseServerQr(secretStore.get(profile.secretRef).invitation))
+    }
 
     internal suspend fun invitationIdentity(id: String): VpnIdentity? = mutex.withLock {
         val profile = settingsStore.read().decode().profiles.singleOrNull { it.id == id }
@@ -571,9 +603,11 @@ class SettingsRepository(
         else require(saved.assignments.isNotEmpty() || saved.ipv4Rules.isNotEmpty() || saved.domainRules.isNotEmpty()) {
             "Choose an application or add an IPv4 or domain rule before public capture"
         }
-        val missing = saved.assignments.keys - availablePackages
-        require(missing.isEmpty()) { "Selected applications are unavailable: ${missing.sorted().joinToString()}" }
-        val needed = saved.assignments.values.toSet() +
+        val activeAssignments = saved.assignments.filterKeys { it in availablePackages }
+        if (mode == CaptureMode.ASSIGNED_APPS) require(activeAssignments.isNotEmpty()) {
+            "Ни одно из выбранных приложений не установлено. Правила сохранены."
+        }
+        val needed = activeAssignments.values.toSet() +
             if (mode == CaptureMode.PUBLIC_IPV4_RULES)
                 saved.ipv4Rules.map { it.profileId } + saved.domainRules.map { it.profileId }
             else emptySet()
@@ -591,7 +625,7 @@ class SettingsRepository(
         val domains = if (mode == CaptureMode.PUBLIC_IPV4_RULES)
             saved.domainRules.map { DomainRule(it.id, it.profileId, it.pattern) }
         else emptyList()
-        SessionSettings(profiles, saved.assignments.toMap(), captureMode = mode,
+        SessionSettings(profiles, activeAssignments, captureMode = mode,
             ipv4Rules = rules, domainRules = domains, source = saved)
     }
 }

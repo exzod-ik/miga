@@ -108,3 +108,15 @@ Release builds enable R8 code shrinking, optimization, obfuscation, and resource
 Archive `../Build/android/app/outputs/mapping/release/mapping.txt` with each released APK/AAB to decode obfuscated stack traces. The AAB also embeds this mapping in its obfuscation metadata. Do not reuse a mapping from another build.
 
 The 1.3.0 release optimization check built signed APK and AAB artifacts, ran app unit tests and release lint, verified all nine native method names and descriptors in both artifacts, checked native library hashes for all four ABIs, and verified APK signing. Mapping inspection confirmed application class renaming. These artifact checks do not replace running the optimized release on a physical device; no installation or publication was performed.
+
+## Linux administration bundle
+
+The VPS installer in the Android app takes its Linux payload from the assets directory passed with `-PmigaAdminAssets`. Generate that directory from the repository root with Python 3.9 or newer and the approved x86-64 Linux ELF.
+
+```powershell
+py -3 miga_server/build-admin-bundle.py --server $env:MIGA_SERVER_ELF --server-sha256 e623c903bab2608a6c499dd43a0a32d9bcbfc0e193546f7734c02a9e924cd4de --assets-dir Build/android/admin-assets
+cd miga_android
+.\gradlew.bat "-PmigaAdminAssets=$((Resolve-Path ../Build/android/admin-assets).Path)" :app:assembleDebug
+```
+
+Set `MIGA_SERVER_ELF` to the reviewed `miga_server` 1.3.0.1 ELF for this QA build. The portable ELF recipe is `miga_server/build-portable.py` with the approved static OpenSSL 3.5.9. With the reviewed ELF and this source revision, `server-bundle.dat` reproduces SHA-256 `7764cb191526c0898e597d62fff9882ac3deb826f4248cd6e1a34c11b2bb61cb`. The generator also reproduces the outer checksum file. Run `build-v2.py` and `build-hev.ps1` for a checkout that does not already have the four Android JNI builds.

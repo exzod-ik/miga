@@ -41,9 +41,6 @@ int64_t BootMillis() {
     return int64_t(elapsed.tv_sec) * 1000 + elapsed.tv_nsec / 1000000;
 }
 #endif
-uint64_t UnixTime() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-}
 bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
     if (socket == INVALID_SOCKET || bytes.empty()) return false;
 #ifndef _WIN32
@@ -73,8 +70,8 @@ uint32_t Uniform(uint32_t bound) {
     return random % bound;
 }
 }
-ProtocolV2Session::ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation)
-    : invitation_(std::move(invitation)), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation) {}
+ProtocolV2Session::ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation, LoginMode loginMode)
+    : invitation_(std::move(invitation)), loginMode_(loginMode), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation) {}
 ProtocolV2Session::~ProtocolV2Session() { Stop(); }
 bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     if (thread_.joinable() || reservation_ == INVALID_SOCKET || !Initialize()) {
@@ -99,6 +96,10 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     controlLocal_.store(LocalPort(control_));
     stopping_.store(false);
     resumeRequested_.store(false);
+#ifdef _WIN32
+    unansweredChallenge_.store(false);
+    compatibilityRequest_.store(0);
+#endif
     state_.store(State::Connecting);
     UpdatePorts();
     thread_ = std::thread(&ProtocolV2Session::Run, this, localAddress);
@@ -203,13 +204,20 @@ void ProtocolV2Session::SetMaximumPayload(size_t payload) { maximumPayload_.stor
 bool ProtocolV2Session::IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound) const {
     if (remoteIp != ntohl(serverIp_)) return false;
     if (localPort == controlLocal_.load() && localPort != 0)
-        return remotePort == dailyPrevious_.load() || remotePort == dailyCurrent_.load() || remotePort == dailyNext_.load();
+        return (loginMode_ == LoginMode::Challenge && remotePort == invitation_.portStart) || remotePort == dailyPrevious_.load() || remotePort == dailyCurrent_.load() || remotePort == dailyNext_.load();
     const auto current = Snapshot();
     return (outbound || binding_.load()) && localPort == dataLocal_.load() &&
         (remotePort == pendingPort_.load() || (outbound && current && remotePort == current->port));
 }
+uint64_t ProtocolV2Session::ScheduleSeconds() const {
+    if (loginMode_ == LoginMode::LegacyUtc)
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    if (scheduleReceived_ == Clock::time_point{}) return 0;
+    return scheduleBase_ + std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - scheduleReceived_).count();
+}
 void ProtocolV2Session::UpdatePorts() {
-    const uint64_t day = UnixTime() / 86400;
+    const uint64_t day = ScheduleSeconds() / 86400;
     const auto key = ScheduleKey(invitation_.serverSecret);
     dailyPrevious_.store(DailyPort(key, day ? day - 1 : 0, invitation_.portStart, invitation_.portEnd));
     dailyCurrent_.store(DailyPort(key, day, invitation_.portStart, invitation_.portEnd));
@@ -248,7 +256,7 @@ bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session
         }
 #endif
         if (peerIp != serverIp_) continue;
-        if (port != dailyPrevious_.load() && port != dailyCurrent_.load() && port != dailyNext_.load()) continue;
+        if ((loginMode_ != LoginMode::Challenge || port != invitation_.portStart) && port != dailyPrevious_.load() && port != dailyCurrent_.load() && port != dailyNext_.load()) continue;
         if (session) {
             Id id{};
             uint64_t counter = 0;
@@ -267,8 +275,8 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
     for (int delay : retries) {
         if (stopping_.load() || Clock::now() >= deadline) return false;
         uint16_t destination = port;
-        const auto daySecond = UnixTime() % 86400;
-        if (socket == control_ && port == dailyCurrent_.load() && attempt % 2 == 1) {
+        const auto daySecond = ScheduleSeconds() % 86400;
+        if ((session || loginMode_ == LoginMode::LegacyUtc) && socket == control_ && port == dailyCurrent_.load() && attempt % 2 == 1) {
             if (daySecond < 300) destination = dailyPrevious_.load();
             else if (daySecond >= 86100) destination = dailyNext_.load();
         }
@@ -292,6 +300,94 @@ bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operat
     const bool result = Exchange(packet, socket == INVALID_SOCKET ? control_ : socket, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)));
     return result;
 }
+#ifdef _WIN32
+void ProtocolV2Session::ConfigureLoginConfirmation(LoginConfirmation confirmation, RememberLogin remember) {
+    rememberLogin_ = std::move(remember);
+    loginConfirmation_.store(confirmation);
+}
+std::string ProtocolV2Session::CompatibilityAction() const {
+    if (!rememberLogin_ || stopping_.load() || compatibilityRequest_.load()) return {};
+    const auto confirmed = loginConfirmation_.load();
+    if (confirmed == LoginConfirmation::LegacyUtc && loginMode_.load() == LoginMode::LegacyUtc) return "reset_challenge";
+    if (confirmed == LoginConfirmation::None && loginMode_.load() == LoginMode::Challenge &&
+        unansweredChallenge_.load() && !Snapshot()) return "try_legacy";
+    return {};
+}
+bool ProtocolV2Session::RequestCompatibility(bool legacy) {
+    std::lock_guard guard(loginPolicyMutex_);
+    if (CompatibilityAction() != (legacy ? "try_legacy" : "reset_challenge")) return false;
+    int expected = 0;
+    if (!compatibilityRequest_.compare_exchange_strong(expected, legacy ? 1 : 2)) return false;
+    if (!legacy && !rememberLogin_(LoginConfirmation::None)) {
+        compatibilityRequest_.store(0);
+        return false;
+    }
+    state_.store(State::Connecting);
+    wake_.notify_one();
+    return true;
+}
+void ProtocolV2Session::ApplyCompatibilityRequest() {
+    std::lock_guard guard(loginPolicyMutex_);
+    const int request = compatibilityRequest_.exchange(0);
+    const auto confirmed = loginConfirmation_.load();
+    if (request == 1 && confirmed == LoginConfirmation::None && unansweredChallenge_.load() && !pending_ && !Snapshot()) {
+        loginMode_.store(LoginMode::LegacyUtc);
+        oneTimeLegacy_ = true;
+    } else if (request == 2 && confirmed == LoginConfirmation::LegacyUtc) {
+        loginConfirmation_.store(LoginConfirmation::None);
+        if (pending_) CloseSession(*pending_);
+        else if (const auto active = Snapshot()) CloseSession(*active);
+        pending_.reset();
+        Publish({});
+        loginMode_.store(LoginMode::Challenge);
+        oneTimeLegacy_ = false;
+    } else return;
+    unansweredChallenge_.store(false);
+    pendingPort_.store(0);
+    resumeRequested_.store(false);
+    state_.store(State::Connecting);
+}
+bool ProtocolV2Session::ConfirmLogin() {
+    if (!rememberLogin_) return true;
+    std::lock_guard guard(loginPolicyMutex_);
+    if (compatibilityRequest_.load() == 2) return false;
+    const auto mode = loginMode_.load() == LoginMode::LegacyUtc ? LoginConfirmation::LegacyUtc : LoginConfirmation::Challenge;
+    if (loginConfirmation_.load() != mode && !rememberLogin_(mode)) {
+        loginConfirmation_.store(LoginConfirmation::Blocked);
+        return false;
+    }
+    loginConfirmation_.store(mode);
+    unansweredChallenge_.store(false);
+    oneTimeLegacy_ = false;
+    return true;
+}
+void ProtocolV2Session::CompleteFailedCompatibilityAttempt() {
+    if (!oneTimeLegacy_) return;
+    oneTimeLegacy_ = false;
+    loginMode_.store(LoginMode::Challenge);
+    unansweredChallenge_.store(false);
+}
+#endif
+bool ProtocolV2Session::Bootstrap(const Id& id, Bytes& challenge, Clock::time_point deadline) {
+    Message request{Operation::Bootstrap, id, {}}, response{};
+    request.body.assign(invitation_.clientId.begin(), invitation_.clientId.end());
+    const auto proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, invitation_.clientId, request.request, {});
+    request.body.insert(request.body.end(), proof.begin(), proof.end());
+    const bool received = Exchange(Seal(envelope_, EncodeMessage(request)), control_, invitation_.portStart, request.request,
+                  Operation::BootstrapReply, nullptr, response, deadline);
+#ifdef _WIN32
+    if (rememberLogin_) unansweredChallenge_.store(!received && response.request != request.request && !stopping_.load());
+#endif
+    if (!received || response.body.size() != 72) return false;
+    Bytes hint(response.body.begin(), response.body.begin() + 40);
+    const auto replyProof = BootstrapProof(invitation_.clientSecret, response.operation, invitation_.serverKey, invitation_.clientId, request.request, hint);
+    if (!VerifyBootstrapProof(replyProof, response.body.data() + 40)) return false;
+    scheduleBase_ = Get64(hint.data() + 32);
+    scheduleReceived_ = Clock::now();
+    UpdatePorts();
+    challenge.assign(hint.begin(), hint.begin() + 32);
+    return true;
+}
 bool ProtocolV2Session::Connect(uint32_t localAddress) {
     NoiseHandshake noise;
     if (!noise.Start(true, invitation_.serverKey)) return false;
@@ -299,16 +395,26 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     Put32(payload, localAddress);
     Hello hello;
     hello.client = invitation_.clientId;
-    hello.time = UnixTime();
     if (!noise.Write(payload, hello.noise)) return false;
-    Message request{Operation::Hello, NewRequest(), {}};
-    hello.proof = HelloProof(invitation_.clientSecret, hello.client, hello.time, request.request, invitation_.serverKey, hello.noise);
-    request.body = EncodeHello(hello);
-    const auto packet = Seal(envelope_, EncodeMessage(request));
-    Message response;
-    UpdatePorts();
     const auto deadline = Clock::now() + std::chrono::seconds(30);
-    if (!Exchange(packet, control_, dailyCurrent_.load(), request.request, Operation::HelloReply, nullptr, response, deadline)) return false;
+    Message request{Operation::Hello, NewRequest(), {}}, response;
+    uint16_t port = invitation_.portStart;
+    if (loginMode_ == LoginMode::LegacyUtc) {
+        UpdatePorts();
+        port = dailyCurrent_.load();
+        hello.time = ScheduleSeconds();
+        hello.proof = HelloProof(invitation_.clientSecret, hello.client, hello.time, request.request, invitation_.serverKey, hello.noise);
+    } else {
+        if (!Bootstrap(request.request, request.body, deadline)) return false;
+        request.operation = Operation::FreshHello;
+        Bytes transcript = request.body;
+        transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
+        hello.proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, hello.client, request.request, transcript);
+    }
+    const auto encoded = EncodeHello(hello);
+    request.body.insert(request.body.end(), encoded.begin(), encoded.end());
+    const auto packet = Seal(envelope_, EncodeMessage(request));
+    if (!Exchange(packet, control_, port, request.request, Operation::HelloReply, nullptr, response, deadline)) return false;
     Bytes replyPayload;
     Key hash{};
     OpenReply reply;
@@ -358,6 +464,13 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
 #ifdef __ANDROID__
     pending->sendActivity = std::make_shared<AndroidSendActivity>(BootMillis());
 #endif
+#ifdef _WIN32
+    if (!ConfirmLogin()) {
+        CloseSession(*pending);
+        CompleteFailedCompatibilityAttempt();
+        return false;
+    }
+#endif
     Publish(pending);
     state_.store(State::Ready);
     lastActivity_.store(NowMillis(), std::memory_order_relaxed);
@@ -366,6 +479,10 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
 bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
     state_.store(State::Recovering);
     const auto deadline = Clock::now() + std::chrono::seconds(30);
+    if (loginMode_ == LoginMode::Challenge) {
+        Bytes challenge;
+        if (!Bootstrap(NewRequest(), challenge, deadline)) return false;
+    }
     Bytes body(session.keys.resume.begin(), session.keys.resume.end());
     body.push_back(static_cast<uint8_t>(session.addresses.size()));
     for (const auto& address : session.addresses) Put32(body, address.first);
@@ -450,6 +567,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
     while (!stopping_.load()) {
 #ifdef _WIN32
         observeSleep();
+        ApplyCompatibilityRequest();
 #endif
         if (pending_) {
             Message response;
@@ -465,6 +583,16 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 lastActivity_.store(NowMillis(), std::memory_order_relaxed);
 #ifdef __ANDROID__
                 pending_->sendActivity = std::make_shared<AndroidSendActivity>(BootMillis());
+#endif
+#ifdef _WIN32
+                if (!ConfirmLogin()) {
+                    CloseSession(*pending_);
+                    pending_.reset();
+                    Publish({});
+                    CompleteFailedCompatibilityAttempt();
+                    state_.store(State::Unavailable);
+                    continue;
+                }
 #endif
                 Publish(pending_);
                 state_.store(State::Ready);
@@ -494,6 +622,9 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 CloseSession(*pending_);
                 pending_.reset();
                 Publish({});
+#ifdef _WIN32
+                CompleteFailedCompatibilityAttempt();
+#endif
                 state_.store(State::Unavailable);
             }
         }
@@ -514,8 +645,16 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             }
             if (!Connect(localAddress)) {
                 state_.store(State::Unavailable);
+#ifdef _WIN32
+                if (!pending_) CompleteFailedCompatibilityAttempt();
+#endif
                 std::unique_lock lock(mutex_);
-                wake_.wait_for(lock, std::chrono::seconds(5), [this] { return stopping_.load(); });
+                wake_.wait_for(lock, std::chrono::seconds(5), [this] {
+#ifdef _WIN32
+                    if (compatibilityRequest_.load()) return true;
+#endif
+                    return stopping_.load();
+                });
                 continue;
             }
             current = Snapshot();

@@ -68,6 +68,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         ThemeChoice.LIGHT -> false
     }
     val colors = if (dark) darkColors else lightColors
+    var openedProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var pageName by rememberSaveable { mutableStateOf(Page.TUNNEL.name) }
     var settingsReturnPage by rememberSaveable { mutableStateOf(Page.SERVERS.name) }
     var editorName by rememberSaveable { mutableStateOf(Editor.NONE.name) }
@@ -182,8 +183,22 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 else -> onStart()
                             }
                         }, onStop = onStop, modifier = Modifier.fillMaxWidth().height(195.dp))
-                    Text(if (status.phase == Phase.RUNNING) stringResource(R.string.await_server_reply) else phaseLabel(status.phase),
+                    Text(when (status.phase) {
+                        Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
+                            else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
+                        Phase.RUNNING -> stringResource(R.string.await_server_reply)
+                        else -> phaseLabel(status.phase)
+                    },
                         Modifier.align(Alignment.CenterHorizontally))
+                    val legacyChoices by MigaVpnService.legacyChoices.collectAsStateWithLifecycle()
+                    (applied ?: saved)?.profiles?.filter { it.id in legacyChoices }?.forEach { profile ->
+                        Text("Сервер «" + profile.name + "» пока не подтвердил подключение.")
+                        OutlinedButton(onClick = { MigaVpnService.current?.tryLegacy(profile.id) },
+                            enabled = !applying) { Text("Подключиться к серверу прежней версии") }
+                    }
+                    saved?.profiles?.find { it.id == openedProfile && it.id != saved?.primaryVpnProfile?.id }?.let {
+                        Text("Открыто подключение: " + it.name, Modifier.align(Alignment.CenterHorizontally))
+                    }
                     if (saved?.profiles?.any { it.requiresInvitation } == true) Text(stringResource(R.string.migration_rules_kept))
                     saved?.let { settings ->
                         HomeRouting(applied ?: settings, status.phase, applying, onReconfigure,
@@ -210,9 +225,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     var vps by rememberSaveable { mutableStateOf(false) }
                     PrimaryTabRow(if (vps) 1 else 0) {
                         Tab(!vps, { vps = false }, text = { Text("Профили VPN") })
-                        Tab(vps, { vps = true }, text = { Text("VPS по SSH") })
+                        Tab(vps, { vps = true }, text = { Text("Управление VPS") })
                     }
-                    if (vps) VpsDirectory()
+                    if (vps && saved != null) VpsDirectory(saved!!, model, onOpen = { id ->
+                        openedProfile = id; pageName = Page.TUNNEL.name
+                    }, canDelete = !applying && (!locked || tunnelOn(status.phase) && applied != null),
+                        onDelete = onDeleteConnection)
                     else if (saved == null) Text(stringResource(R.string.settings_unavailable))
                     else ServersScreen(saved!!, status, locked,
                         onEdit = { id -> editingId = id; editorName = if (id == null) Editor.ADD.name else Editor.SERVER.name }, model = model,
@@ -361,6 +379,19 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     }
 }
 
+@Composable internal fun LocalDeleteDialog(profile: ServerProfile, disconnect: Boolean, close: () -> Unit,
+                                          onDeleteConnection: (String, Boolean) -> Unit) {
+    AlertDialog(onDismissRequest = close,
+        title = { Text("Удалить подключение «${profile.name}»?") },
+        text = { Text("С устройства удалятся это подключение и его правила маршрутизации, включая черновые. " +
+            "MIGA на VPS и административный доступ сохранятся." + if (disconnect) " VPN отключится." else "") },
+        confirmButton = { TextButton(onClick = {
+            close()
+            onDeleteConnection(profile.id, disconnect)
+        }) { Text("Удалить") } },
+        dismissButton = { TextButton(onClick = close) { Text("Отмена") } })
+}
+
 @Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, locked: Boolean,
     onEdit: (String?) -> Unit, model: MigaViewModel, onRoutes: (String) -> Unit, onDeleteConnection: (String, Boolean) -> Unit, changing: Boolean,
     onScan: () -> Unit, scannedServer: String?, onScanConsumed: () -> Unit) {
@@ -387,6 +418,7 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     saved.profiles.forEach { profile -> key(profile.id) {
         val assignmentCount = saved.assignments.values.count { it == profile.id }
         val ruleCount = saved.ipv4Rules.count { it.profileId == profile.id } + saved.domainRules.count { it.profileId == profile.id }
+        val policyStore = androidx.compose.ui.platform.LocalContext.current.getSharedPreferences("login_policy", 0)
         var deleteWarning by remember { mutableStateOf<Boolean?>(null) }
         var checking by remember { mutableStateOf(false) }
         var menu by remember { mutableStateOf(false) }
@@ -409,6 +441,15 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text(stringResource(if (profile.requiresInvitation) R.string.enter_invitation else R.string.edit)) },
                         enabled = !locked, onClick = { menu = false; onEdit(profile.id) })
+                    DropdownMenuItem(text = { Text("Использовать вход без сверки часов") },
+                        enabled = !locked && !profile.requiresInvitation, onClick = {
+                            menu = false
+                            scope.launch {
+                                try { policyStore.edit().remove("verified-legacy/" + model.loginPolicyKey(profile.id)).apply() }
+                                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                catch (e: Exception) { model.report(e) }
+                            }
+                        })
                     DropdownMenuItem(text = { Text("Посмотреть правила маршрутизации") },
                         onClick = { menu = false; onRoutes(profile.id) })
                     DropdownMenuItem(text = { Text("Удалить подключение с этого устройства") },
@@ -431,15 +472,7 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
         }
         HorizontalDivider()
         deleteWarning?.let { disconnect ->
-            AlertDialog(onDismissRequest = { deleteWarning = null },
-                title = { Text("Удалить подключение «${profile.name}»?") },
-                text = { Text("С устройства удалятся это подключение и его правила маршрутизации, включая черновые. " +
-                    "MIGA на VPS и административный доступ сохранятся." + if (disconnect) " VPN отключится." else "") },
-                confirmButton = { TextButton(onClick = {
-                    deleteWarning = null
-                    onDeleteConnection(profile.id, disconnect)
-                }) { Text("Удалить") } },
-                dismissButton = { TextButton(onClick = { deleteWarning = null }) { Text("Отмена") } })
+            LocalDeleteDialog(profile, disconnect, { deleteWarning = null }, onDeleteConnection)
         }
     } }
     if (qrError.isNotEmpty()) Text(qrError, color = MaterialTheme.colorScheme.error)
@@ -479,11 +512,11 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     val packageManager = LocalContext.current.packageManager
     val sharedUidConflict by produceState(emptySet<String>(), saved.assignments) {
         value = withContext(Dispatchers.IO) {
-            saved.assignments.keys.mapNotNull { name ->
-                runCatching { packageManager.getPackageUid(name, 0) }.getOrNull()?.let { name to it }
-            }.groupBy { it.second }.values.filter { group ->
-                group.mapNotNull { saved.assignments[it.first] }.distinct().size > 1
-            }.flatMap { group -> group.map { it.first } }.toSet()
+            val installed = packageManager.getInstalledApplications(0).associate { it.packageName to it.uid }
+            val byUid = assignedUidProfiles(saved.assignments, installed)
+            saved.assignments.keys.filterTo(mutableSetOf()) { name ->
+                installed[name]?.let { uid -> uid in byUid && byUid[uid] == null } == true
+            }
         }
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {

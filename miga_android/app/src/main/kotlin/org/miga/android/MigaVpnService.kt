@@ -43,6 +43,15 @@ class MigaVpnService : VpnService() {
     private var directController: ConnectionController<Network>? = null
     private var captureMode = CaptureMode.ASSIGNED_APPS
     private var replyCheck: Runnable? = null
+    private val legacyAttempts = mutableSetOf<String>()
+    internal fun tryLegacy(id: String) {
+        val controller = controllers[id] ?: return
+        if (transports[id]?.mayTryLegacy(SystemClock.elapsedRealtime()) != true) return
+        legacyAttempts.add(id)
+        legacyChoices.value = legacyChoices.value - id
+        controller.failed(controller.token)
+    }
+
     private var generation = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -114,26 +123,21 @@ class MigaVpnService : VpnService() {
         if (!strict) builder.allowFamily(OsConstants.AF_INET6)
         val routes = if (full) PublicRoutes.fullCaptureCidrs(strict) else PublicRoutes.publicCidrs()
         for (route in routes) builder.addRoute(route.address.toAddress(), route.prefix)
-        for (name in if (settings.captureMode == CaptureMode.ASSIGNED_APPS) settings.packages else emptySet()) {
-            try { builder.addAllowedApplication(name) }
-            catch (_: PackageManager.NameNotFoundException) {
-                throw IllegalArgumentException("A selected application is unavailable; review the selection")
+        val assignments = settings.assignments
+        val installedPackages = if (assignments.isEmpty()) emptyMap()
+            else packageManager.getInstalledApplications(0).associate { it.packageName to it.uid }
+        val captured = assignments.toMutableMap()
+        if (settings.captureMode == CaptureMode.ASSIGNED_APPS) {
+            captured.keys.retainAll(installedPackages.keys)
+            val names = captured.keys.iterator()
+            while (names.hasNext()) {
+                try { builder.addAllowedApplication(names.next()) }
+                catch (_: PackageManager.NameNotFoundException) { names.remove() }
             }
+            // An empty platform allowlist captures every UID.
+            check(captured.isNotEmpty()) { "Ни одно из выбранных приложений не установлено. Правила сохранены." }
         }
-        // A shared UID with different profile assignments is explicitly ambiguous.
-        val uidProfiles = mutableMapOf<Int, String?>()
-        settings.assignments.forEach { (name, id) ->
-            val uid = packageManager.getPackageUid(name, 0)
-            if (uid in uidProfiles && uidProfiles[uid] != id) uidProfiles[uid] = null
-            else if (uid !in uidProfiles) uidProfiles[uid] = id
-        }
-        if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
-            uidProfiles.keys.toList().forEach { uid ->
-                val packages = packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
-                if (packages.isEmpty() || packages.any { settings.assignments[it] != uidProfiles[uid] })
-                    uidProfiles[uid] = null
-            }
-        }
+        val uidProfiles = assignedUidProfiles(captured, installedPackages)
         val replacement = builder.establish() ?: error("VPN TUN was not established")
         // Android switches routing at establish(). Keep the previous TUN and readers
         // alive up to that point; any subsequent setup error is handled by replace().
@@ -154,8 +158,9 @@ class MigaVpnService : VpnService() {
         }, { id, token, stats ->
             if (generation == session && controllers[id]?.token == token) {
                 val noResponse = VpnState.status.value.servers[id]?.noResponse == true
+                val priorReplies = VpnState.status.value.servers[id]?.stats?.received ?: 0
                 VpnState.updateServerStats(id, stats)
-                if (captureMode == CaptureMode.FULL_PUBLIC_IPV4 ||
+                if ((priorReplies == 0L && stats.received > 0) ||
                     noResponse && VpnState.status.value.servers[id]?.noResponse == false) updateOverall()
             }
         }, { id, token ->
@@ -238,6 +243,7 @@ class MigaVpnService : VpnService() {
             override fun run() {
                 if (generation != session) return
                 val now = SystemClock.elapsedRealtime()
+                legacyChoices.value = transports.filterValues { it.mayTryLegacy(now) }.keys.toSet()
                 VpnState.checkNoResponse(now)
                 safeConnectionEvent {
                     controllers.forEach { (id, controller) ->
@@ -260,7 +266,7 @@ class MigaVpnService : VpnService() {
 
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
-        val transport = ProtocolV2Transport(this, network, profile)
+        val transport = ProtocolV2Transport(this, network, profile, legacyAttempts.remove(id))
         try {
             check(setUnderlyingNetworks(arrayOf(network))) { "Could not set underlying network" }
             val server = ServerTransport(id, token, transport, transport, profile.serverIp)
@@ -295,9 +301,12 @@ class MigaVpnService : VpnService() {
     }
 
     private fun updateOverall() {
-        val servers = VpnState.status.value.servers.values
-        val states = servers.map { it.state }
-        val noReply = servers.count { it.noResponse }
+        val servers = VpnState.status.value.servers
+        val states = servers.values.map { it.state }
+        val noReply = servers.values.count { it.noResponse }
+        val authenticated = servers.count { (id, server) ->
+            server.state == ConnectionState.RUNNING && transports[id]?.sessionReady() == true
+        }
         val directState = VpnState.status.value.directState
         val directReady = captureMode != CaptureMode.PUBLIC_IPV4_RULES || directState == ConnectionState.RUNNING
         val phase = when {
@@ -308,16 +317,15 @@ class MigaVpnService : VpnService() {
             states.all { it == ConnectionState.WAITING_NETWORK } -> Phase.WAITING
             states.all { it == ConnectionState.RUNNING } && noReply == states.size -> Phase.NO_RESPONSE
             states.all { it == ConnectionState.RUNNING } && noReply > 0 -> Phase.PARTIAL
-            captureMode == CaptureMode.FULL_PUBLIC_IPV4 && servers.singleOrNull()?.let {
-                it.state == ConnectionState.RUNNING && it.stats.received > 0
-            } == true -> Phase.REPLIED
+            authenticated == servers.size -> Phase.REPLIED
+            authenticated > 0 -> Phase.PARTIAL
             states.all { it == ConnectionState.RUNNING } -> Phase.RUNNING
             states.any { it == ConnectionState.RUNNING } -> Phase.PARTIAL
             states.any { it == ConnectionState.RETRYING } -> Phase.RETRYING
             else -> Phase.STARTING
         }
         val running = states.count { it == ConnectionState.RUNNING }
-        val message = "$running/${states.size} local transports running; $noReply without valid replies" +
+        val message = "$running/${states.size} local transports running; $authenticated authenticated; $noReply without valid replies" +
             if (captureMode == CaptureMode.PUBLIC_IPV4_RULES) "; DIRECT ${directState ?: "waiting"}" else ""
         if (VpnState.status.value.phase != phase || VpnState.status.value.message != message) show(phase, message)
     }
@@ -371,6 +379,8 @@ class MigaVpnService : VpnService() {
     }
 
     private fun release(keepForeground: Boolean = false): String? {
+        legacyChoices.value = emptySet()
+        legacyAttempts.clear()
         installed = null
         VpnState.applied(null)
         generation++
@@ -432,6 +442,7 @@ class MigaVpnService : VpnService() {
         (this ushr 24).toByte(), (this ushr 16).toByte(), (this ushr 8).toByte(), toByte()))
 
     companion object {
+        internal val legacyChoices = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
         internal var current: MigaVpnService? = null
             private set
         const val ACTION_STOP = "org.miga.android.STOP"

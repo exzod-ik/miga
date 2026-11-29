@@ -5,6 +5,19 @@ import org.miga.core.StaticIpv4Rule
 import org.miga.core.DomainRule
 import java.util.Base64
 
+internal fun assignedUidProfiles(assignments: Map<String, String>, installed: Map<String, Int>): Map<Int, String?> {
+    val profiles = mutableMapOf<Int, String?>()
+    for ((name, profile) in assignments) {
+        val uid = installed[name] ?: continue
+        if (uid !in profiles) profiles[uid] = profile
+        else if (profiles[uid] != profile) profiles[uid] = null
+    }
+    for ((name, uid) in installed) {
+        if (uid in profiles && assignments[name] != profiles[uid]) profiles[uid] = null
+    }
+    return profiles
+}
+
 class SessionSettings(
     profiles: Map<String, ServerSession>,
     assignments: Map<String, String>,
@@ -43,6 +56,7 @@ class ServerSession(
     val firstPort: Int,
     val lastPort: Int,
     val invitation: String,
+    val loginKey: String = "",
 )
 
 object PendingSession {
@@ -59,6 +73,8 @@ object PendingSession {
 }
 
 object SessionValidator {
+    internal fun loginKey(profileId: String, qr: ServerQr) = "$profileId/${qr.publicKey}/${qr.clientId}"
+
     fun endpoint(address: String, first: String, last: String): Triple<String, Int, Int> {
         val octets = address.trim().split('.')
         require(octets.size == 4 && octets.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) && it.toIntOrNull() in 0..255 }) { "Enter a numeric IPv4 server address" }
@@ -76,6 +92,6 @@ object SessionValidator {
         val invitation = parseServerQr(secret.invitation)
         require(invitation.address == address && invitation.firstPort == first && invitation.lastPort == last) { "Invitation endpoint mismatch" }
         val ip = address.split('.').fold(0) { result, part -> (result shl 8) or part.toInt() }
-        return ServerSession(address, ip, first, last, secret.invitation)
+        return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation))
     }
 }

@@ -1,6 +1,8 @@
 #include <jni.h>
+#include <sodium.h>
 #include "../../../../../miga_client/include/ProtocolV2Session.h"
 #include "ProtocolV2Packets.h"
+#include "ControlPortSignature.h"
 #include <memory>
 #include <algorithm>
 
@@ -30,7 +32,7 @@ jbyteArray Write(JNIEnv* env, const Bytes& bytes) {
     return result;
 }
 }
-extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(JNIEnv* env, jobject, jstring text, jint ip, jint data, jint control) {
+extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(JNIEnv* env, jobject, jstring text, jint ip, jint data, jint control, jboolean legacy) {
     try {
         if (!text || !miga::v2::Initialize()) return 0;
         const char* characters = env->GetStringUTFChars(text, nullptr);
@@ -42,10 +44,14 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         auto context = std::make_unique<Context>();
         context->data = dup(data);
         if (context->data < 0) return 0;
-        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), context->data);
+        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), context->data,
+            legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge);
         context->session->SetMaximumPayload(1408);
         const auto controlCopy = dup(control);
-        if (controlCopy < 0 || !context->session->Start(0, controlCopy)) return 0;
+        // The VpnService interface always owns 10.254.83.2/32. Start admission
+        // as soon as the protected transport exists, even before the first app packet.
+        constexpr uint32_t tunnelAddress = 0x0afe5302;
+        if (controlCopy < 0 || !context->session->Start(tunnelAddress, controlCopy)) return 0;
         return reinterpret_cast<jlong>(context.release());
     } catch (...) { return 0; }
 }
@@ -53,6 +59,10 @@ extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_port(JN
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;
     return state ? state->port : 0;
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_ready(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    return context && context->session->Status() == "ready";
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendStale(JNIEnv*, jobject, jlong handle) {
     auto* context = Get(handle);
@@ -132,3 +142,40 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
     } catch (...) { return nullptr; }
 }
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_close(JNIEnv*, jobject, jlong handle) { delete Get(handle); }
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_signAdmin(
+        JNIEnv* env, jobject, jbyteArray inputSeed, jbyteArray transcript) {
+    auto seed = Read(env, inputSeed);
+    if (seed.size() != crypto_sign_SEEDBYTES || sodium_init() < 0) {
+        if (!seed.empty()) sodium_memzero(seed.data(), seed.size());
+        return nullptr;
+    }
+    unsigned char publicKey[crypto_sign_PUBLICKEYBYTES];
+    unsigned char secretKey[crypto_sign_SECRETKEYBYTES];
+    crypto_sign_seed_keypair(publicKey, secretKey, seed.data());
+    sodium_memzero(seed.data(), seed.size());
+    auto message = Read(env, transcript);
+    Bytes result;
+    if (!transcript) result.assign(publicKey, publicKey + sizeof(publicKey));
+    else if (!message.empty()) {
+        result.resize(crypto_sign_BYTES);
+        if (crypto_sign_detached(result.data(), nullptr, message.data(), message.size(), secretKey) != 0)
+            result.clear();
+    }
+    sodium_memzero(secretKey, sizeof(secretKey));
+    return Write(env, result);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_verifyControlPorts(
+        JNIEnv* env, jobject, jbyteArray keyBytes, jbyteArray signedMessage, jbyteArray proofBytes) {
+    const auto rawKey = Read(env, keyBytes);
+    const auto message = Read(env, signedMessage);
+    const auto rawProof = Read(env, proofBytes);
+    miga::v2::Key key{};
+    miga::v2::ControlPortSignature proof{};
+    if (rawKey.size() != key.size() || rawProof.size() != proof.size() || message.empty() || sodium_init() < 0)
+        return JNI_FALSE;
+    std::copy(rawKey.begin(), rawKey.end(), key.begin());
+    std::copy(rawProof.begin(), rawProof.end(), proof.begin());
+    return miga::v2::VerifyControlPorts(key, std::string(message.begin(), message.end()), proof);
+}

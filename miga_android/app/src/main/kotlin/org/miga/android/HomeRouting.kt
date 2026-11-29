@@ -5,7 +5,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -17,12 +16,11 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
     var menu by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<Pair<String?, Boolean>?>(null) }
     val editable = !applying && (!editsLocked(phase) || tunnelOn(phase))
-    val description = stringResource(if (settings.full.strict) R.string.full_scope_strict else R.string.full_scope)
     fun apply(profile: String?, enabled: Boolean) {
         onReconfigure(settings.full.copy(profileId = profile, enabled = enabled))
     }
     fun request(profile: String?, enabled: Boolean) {
-        if (tunnelOn(phase) || enabled && !full) pending = profile to enabled
+        if (tunnelOn(phase) && enabled == full) pending = profile to enabled
         else apply(profile, enabled)
     }
     Box(Modifier.fillMaxWidth()) {
@@ -56,9 +54,8 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
     }
     if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
     pending?.let { (id, enabled) ->
-        AlertDialog(onDismissRequest = { pending = null }, title = { Text(if (tunnelOn(phase)) "Переподключить VPN?" else "Включить полный режим?") },
-            text = { Text(listOfNotNull(if (enabled) description else null,
-                if (tunnelOn(phase)) "Android заменит локальный маршрут VPN и заново установит связь с сервером." else null).joinToString(" ")) },
+        AlertDialog(onDismissRequest = { pending = null }, title = { Text("Сменить основной сервер?") },
+            text = { Text("Android применит выбранный сервер к действующему подключению.") },
             confirmButton = { TextButton(onClick = { pending = null; apply(id, enabled) }) { Text("Применить") } },
             dismissButton = { TextButton(onClick = { pending = null }) { Text("Отмена") } })
     }

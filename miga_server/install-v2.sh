@@ -297,6 +297,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/miga_server --config /etc/miga/config.json
+KillMode=mixed
 Restart=on-failure
 RestartSec=10
 User=root

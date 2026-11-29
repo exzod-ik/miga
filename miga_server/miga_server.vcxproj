@@ -308,7 +308,7 @@
   <ItemDefinitionGroup>
     <RemotePreBuildEvent><Command>python3 ../dependencies/build-linux.py</Command></RemotePreBuildEvent>
     <ClCompile><AdditionalIncludeDirectories>../Build/protocol-v2/linux/include;$(MigaOpenSslIncludeDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
-    <Link><AdditionalDependencies>../Build/protocol-v2/linux/lib/libnoiseprotocol.a;../Build/protocol-v2/linux/lib/libsodium.a;../Build/protocol-v2/linux/lib/libsqlite3.a;$(MigaOpenSslLibraryDirectory)/libssl.a;$(MigaOpenSslLibraryDirectory)/libcrypto.a;-ldl;-lm;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Link><AdditionalOptions>-static-libstdc++ -static-libgcc %(AdditionalOptions)</AdditionalOptions><AdditionalDependencies>../Build/protocol-v2/linux/lib/libnoiseprotocol.a;../Build/protocol-v2/linux/lib/libsodium.a;../Build/protocol-v2/linux/lib/libsqlite3.a;$(MigaOpenSslLibraryDirectory)/libssl.a;$(MigaOpenSslLibraryDirectory)/libcrypto.a;-ldl;-lm;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <PropertyGroup>
     <RemoteOutDir Condition="'$(RemoteOutDir)' == '' and '$(RemoteRootDir)' != ''">$(RemoteRootDir)/Build/miga_server/bin/$(Platform)/$(Configuration)/</RemoteOutDir>

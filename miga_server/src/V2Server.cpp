@@ -495,6 +495,7 @@ class V2Server::Impl
         std::map<Id, Cached> replies;
         sockaddr_in controlPeer{};
         int controlFd = -1;
+        bool initialBootstrapBind = false;
         uint64_t generation = 0;
         uint32_t diagnosticIdentity = 0;
     };
@@ -529,7 +530,13 @@ class V2Server::Impl
     InterfaceIpCache interfaceIp;
     std::map<uint16_t, int> controls;
     bool pingPortCarriesControl = false;
-    Bucket pingBucket;
+    Bucket pingBucket, bootstrapBucket;
+    struct Challenge {
+        Key token;
+        sockaddr_in peer;
+        Clock::time_point until;
+    };
+    std::map<std::pair<Id, Id>, Challenge> challenges;
     std::map<Id, std::unique_ptr<Session>> sessions;
     std::unordered_map<uint32_t, Session *> destinations;
     std::set<uint32_t> allocated;
@@ -787,6 +794,7 @@ class V2Server::Impl
     bool Initialize(const std::string &path);
     void Maintain();
     void Control(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length);
+    void Bootstrap(int fd, const sockaddr_in &peer, const Message &message);
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
     void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
@@ -1122,6 +1130,11 @@ void V2Server::Impl::Maintain()
         else
             ++it;
     }
+    for (auto it = challenges.begin(); it != challenges.end();)
+    {
+        if (now >= it->second.until) it = challenges.erase(it);
+        else ++it;
+    }
     for (auto it = firstReplies.begin(); it != firstReplies.end();)
     {
         if (now >= it->second.until)
@@ -1179,22 +1192,62 @@ void V2Server::Impl::Publish()
     dataSnapshotDirty = false;
 }
 
+void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &message)
+{
+    const auto now = Clock::now();
+    if (message.body.size() != 48 || !bootstrapBucket.Take(100, 100, now))
+        return;
+    Id id{};
+    std::copy_n(message.body.begin(), id.size(), id.begin());
+    ClientRecord client;
+    if (!store.Get(id, client) || client.revoked) return;
+    const auto proof = BootstrapProof(client.secret, message.operation, publicKey, id, message.request, {});
+    if (!VerifyBootstrapProof(proof, message.body.data() + id.size())) return;
+    auto found = challenges.find({id, message.request});
+    if (found == challenges.end())
+    {
+        if (challenges.size() >= 4 * maxSessions || (clientBuckets.count(id) == 0 && clientBuckets.size() >= 65536) ||
+            !clientBuckets[id].Take(1, 4, now)) return;
+        Challenge challenge{{}, peer, now + std::chrono::seconds(45)};
+        Random(challenge.token.data(), challenge.token.size());
+        found = challenges.emplace(std::make_pair(id, message.request), challenge).first;
+    }
+    if (!SamePeer(found->second.peer, peer) || found->second.until <= now) return;
+    const auto &token = found->second.token;
+    Message response{Operation::BootstrapReply, message.request, Bytes(token.begin(), token.end())};
+    Put64(response.body, static_cast<uint64_t>(std::time(nullptr)));
+    const auto mac = BootstrapProof(client.secret, response.operation, publicKey, id, message.request, response.body);
+    response.body.insert(response.body.end(), mac.begin(), mac.end());
+    // Fixed minimum envelope size bounds the answer by the smallest bootstrap datagram we accept.
+    Send(fd, peer, Seal(envelope, EncodeMessage(response), 384, 384));
+}
+
 void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message &message)
 {
     Hello hello;
-    if (!DecodeHello(message.body, hello))
+    const bool fresh = message.operation == Operation::FreshHello;
+    if (fresh && message.body.size() < 32) return;
+    if (!DecodeHello(fresh ? Bytes(message.body.begin() + 32, message.body.end()) : message.body, hello))
         return;
     const auto now = Clock::now();
     ClientRecord client;
     if (!store.Get(hello.client, client) || client.revoked)
         return;
-    const auto proof = HelloProof(client.secret, hello.client, hello.time, message.request, publicKey, hello.noise);
-    if (!Equal(proof, hello.proof))
-        return;
     const auto utc = static_cast<int64_t>(std::time(nullptr));
-    if (hello.time > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-        static_cast<int64_t>(hello.time) < utc - 120 || static_cast<int64_t>(hello.time) > utc + 120)
-        return;
+    if (fresh)
+    {
+        Bytes transcript(message.body.begin(), message.body.begin() + 32);
+        transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
+        auto proof = BootstrapProof(client.secret, message.operation, publicKey, hello.client, message.request, transcript);
+        if (hello.time != 0 || !Equal(proof, hello.proof)) return;
+    }
+    else
+    {
+        const auto proof = HelloProof(client.secret, hello.client, hello.time, message.request, publicKey, hello.noise);
+        if (!Equal(proof, hello.proof) || hello.time > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+            static_cast<int64_t>(hello.time) < utc - 120 || static_cast<int64_t>(hello.time) > utc + 120)
+            return;
+    }
     const auto digest = Hmac(envelope, message.body.data(), message.body.size());
     Bytes fingerprint(digest.begin(), digest.end());
     const auto known = firstReplies.find({hello.client, message.request});
@@ -1204,12 +1257,22 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
             Send(fd, peer, known->second.response);
         return;
     }
+    auto challenge = challenges.end();
+    if (fresh)
+    {
+        challenge = challenges.find({hello.client, message.request});
+        if (challenge == challenges.end() || challenge->second.until <= now ||
+            !SamePeer(challenge->second.peer, peer) || !VerifyBootstrapProof(challenge->second.token, message.body.data()))
+            return;
+    }
     if (clientBuckets.count(hello.client) == 0 && clientBuckets.size() >= 65536)
         return;
     if (!globalBucket.Take(std::min(maxSessions, 100u), std::min(maxSessions, 100u), now) ||
         !clientBuckets[hello.client].Take(1, 4, now))
         return;
-    if (store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
+    if (fresh)
+        challenges.erase(challenge);
+    else if (store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
                     static_cast<int64_t>(hello.time), utc, maxSessions) != Admission::Accepted)
         return;
     size_t count = 0;
@@ -1228,6 +1291,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     if (sessions.count(session->id))
         return;
     session->client = hello.client;
+    session->initialBootstrapBind = fresh;
     session->controlPeer = peer;
     session->controlFd = fd;
     session->pending = Reserve();
@@ -1279,7 +1343,21 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
     if (!Unseal(envelope, data, length, outer))
         return;
     Message message;
-    if (DecodeMessage(outer, message) && message.operation == Operation::Hello)
+    const auto first = controls.find(portStart);
+    const bool firstPort = first != controls.end() && first->second == fd;
+    const bool decoded = DecodeMessage(outer, message);
+    if (decoded && firstPort && message.operation == Operation::Bootstrap && length >= 384)
+    {
+        Bootstrap(fd, peer, message);
+        return;
+    }
+    if (decoded && firstPort && message.operation == Operation::FreshHello)
+    {
+        HelloRequest(fd, peer, message);
+        return;
+    }
+    if (firstPort && !pingPortCarriesControl) return;
+    if (decoded && message.operation == Operation::Hello)
     {
         HelloRequest(fd, peer, message);
         return;
@@ -1332,7 +1410,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             if (message.operation == Operation::Bind)
             {
                 const auto daily = controls.find(
-                    DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
+                    session.initialBootstrapBind ? portStart : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
                 if (daily != controls.end())
                     Send(daily->second, session.controlPeer, cached->second.output);
             }
@@ -1356,7 +1434,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             !std::equal(message.body.begin(), message.body.end(), socket->challenge.begin()))
             return;
         const auto daily = controls.find(
-            DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
+            session.initialBootstrapBind ? portStart : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
         if (daily == controls.end())
             return;
         socket->peer = peer;
@@ -1424,6 +1502,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             parameters.addresses.push_back(address);
         session.pending->keys = DeriveSession(parameters.secret, session.handshake, session.client, session.id);
         session.controlPeer = peer;
+        session.initialBootstrapBind = false;
         session.controlFd = fd;
         response.operation = Operation::OpenReply;
         response.body = EncodeOpenReply(parameters);
@@ -1736,19 +1815,25 @@ Json V2Server::Impl::AdminCommand(const Json &command)
         }
         return Json{{"clients", std::move(rows)}, {"next", std::move(next)}};
     }
-    if (operation == "add")
+    if (operation == "capabilities") return Json{{"add_request_id", true}};
+    if (operation == "add" || operation == "add_once")
     {
         ClientRecord record;
         record.name = command.at("name").get<std::string>();
         record.maxConnections = command.at("limit").get<uint32_t>();
         Random(record.id.data(), record.id.size());
         Random(record.secret.data(), record.secret.size());
-        if (!store.Add(record))
-            return Json{{"error", "client_add_failed"}};
         Invitation invitation;
         invitation.host = host;
         invitation.portStart = portStart;
         invitation.portEnd = portEnd;
+        if (operation == "add_once")
+        {
+            const auto error = store.AddOnce(command.at("request_id").get<std::string>(), Base64(publicKey.data(), publicKey.size()),
+                                             record, invitation.host, invitation.portStart, invitation.portEnd);
+            if (!error.empty()) return Json{{"error", error}};
+        }
+        else if (!store.Add(record)) return Json{{"error", "client_add_failed"}};
         invitation.serverKey = publicKey;
         invitation.serverSecret = shared;
         invitation.clientId = record.id;
@@ -1882,7 +1967,7 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                                        reinterpret_cast<const sockaddr *>(&peer), sizeof(peer));
                             }
                         }
-                        else if (fd != pingFd || pingPortCarriesControl)
+                        else
                             Control(fd, peer, buffer.data(), static_cast<size_t>(length));
                     }
                     else
@@ -1971,6 +2056,12 @@ int V2Server::Admin(int argc, char **argv, const std::string &path)
             {
                 command["after"] = value;
                 singlePage = true;
+            }
+            else if (option == "--request-id" && command.at("scope") == "client" && command.at("operation") == "add")
+            {
+                if (value.size() != 32 || value.find_first_not_of("0123456789abcdef") != std::string::npos) return 1;
+                command["operation"] = "add_once";
+                command["request_id"] = value;
             }
             else if (option == "--id")
                 command["id"] = value;

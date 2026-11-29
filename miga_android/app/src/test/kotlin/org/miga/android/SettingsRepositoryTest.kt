@@ -13,6 +13,27 @@ import java.io.DataOutputStream
 import java.util.concurrent.Executors
 
 class SettingsRepositoryTest {
+    @Test fun repeatedDeviceImportPreservesPrimaryDraftAndRunningSnapshot() = runBlocking {
+        var connected = false
+        val repo = SettingsRepository(MemorySettings(), MemorySecrets()) { connected }
+        val b = repo.saveProfile(null, "B", "9.9.9.9", "12000", "12000", InvitationSecret(testInvitation("9.9.9.9"))).profiles.single().id
+        repo.configureRouting(b, false)
+        repo.editRules(b, RouteTab.DOMAINS, setOf("active.example"), true)
+        val installed = repo.snapshot(emptySet(), true)
+        connected = true
+        repo.editRules(b, RouteTab.DOMAINS, setOf("draft.example"), true)
+        val request = java.util.UUID.randomUUID().toString()
+        suspend fun apply(id: String) = repo.saveProfile(null, "A", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation("8.8.8.8")), firstInvitation = true, deviceRequest = id)
+        apply(request)
+        val twice = apply(request)
+        assertEquals(twice, apply(java.util.UUID.randomUUID().toString()))
+        assertEquals(setOf(request, b), twice.profiles.map { it.id }.toSet())
+        assertEquals(b, twice.primaryVpnProfile?.id)
+        assertEquals(setOf(b), installed.profiles.keys)
+        assertFalse(twice.sameRoutes(checkNotNull(installed.source)))
+    }
+
     @Test fun homeSelectionAndBulkRulesPersistAtomically() = runBlocking {
         val store = MemorySettings()
         var connected = false
@@ -46,6 +67,29 @@ class SettingsRepositoryTest {
         val filtered = modified.copy(profiles = listOf(placeholder, modified.profiles.first()))
         assertEquals(listOf(first), filtered.vpnProfiles.map { it.id })
         assertEquals(first, filtered.primaryVpnProfile?.id)
+    }
+
+    @Test fun sharedUidRequiresEveryInstalledMemberOnOneProfile() {
+        val installed = mapOf("one" to 1, "two" to 1, "three" to 2)
+        assertEquals(mapOf(1 to "A"), assignedUidProfiles(mapOf("one" to "A", "two" to "A"), installed))
+        assertEquals(mapOf(1 to null), assignedUidProfiles(mapOf("one" to "A"), installed))
+        assertEquals(mapOf(1 to null, 2 to "B"), assignedUidProfiles(mapOf("one" to "A", "two" to "B", "three" to "B"), installed))
+    }
+
+    @Test fun missingPackagesRemainInDraftAndCannotExpandAnEmptyAllowlist() = runBlocking {
+        val repo = SettingsRepository(MemorySettings(), MemorySecrets()) { false }
+        val profile = repo.saveProfile(null, "A", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation("8.8.8.8", 12000, 12000))).profiles.single()
+        repo.assignPackage("org.example.present", profile.id)
+        repo.assignPackage("org.example.missing", profile.id)
+        val available = setOf("org.example.present")
+        assertEquals(available, repo.snapshot(available, true).packages)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { repo.snapshot(emptySet(), true) } }
+        repo.saveDomainRule(null, profile.id, "example.org")
+        val combined = repo.snapshot(available, true)
+        assertEquals(available, combined.packages)
+        assertEquals(1, combined.domainRules.size)
+        assertEquals(2, repo.load().assignments.size)
     }
 
     @Test fun nativeAvailabilitySelectsCombinedCaptureRegardlessOfSavedMode() = runBlocking {

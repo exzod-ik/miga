@@ -13,7 +13,7 @@ import org.miga.core.DatagramTransport
 import org.miga.core.ReceivedDatagram
 import org.miga.core.SessionCodec
 
-internal class ProtocolV2Transport(service: VpnService, network: Network, profile: ServerSession) : DatagramTransport, SessionCodec {
+internal class ProtocolV2Transport(service: VpnService, network: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {
     private val data = DatagramSocket(null)
     private val control = DatagramSocket(null)
     private val receiveBuffer = ByteArray(65508)
@@ -24,6 +24,35 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
     private val health = DataPathHealth()
     private var handle = 0L
     @Volatile private var closed = false
+    private val policy = service.getSharedPreferences("login_policy", 0)
+    private val identity = profile.loginKey
+    private val pin = challengePin(identity)
+    private val legacy = identity.isNotEmpty() && !policy.getBoolean(pin, false) &&
+        (tryLegacy || policy.getBoolean("verified-legacy/" + identity, false))
+    private val started = SystemClock.elapsedRealtime()
+    private var confirmed = false
+
+    private fun confirmedPort(): Int {
+        val activePort = if (handle == 0L) 0 else ProtocolV2Native.port(handle)
+        if (activePort != 0 && !confirmed && identity.isNotEmpty()) {
+            val edit = policy.edit()
+            if (legacy) edit.putBoolean("verified-legacy/" + identity, true)
+            else edit.putBoolean(pin, true).remove("verified-legacy/" + identity)
+            if (!edit.commit()) return 0
+            confirmed = true
+        }
+        return activePort
+    }
+
+    fun sessionReady(): Boolean = synchronized(lock) {
+        confirmedPort() != 0 && ProtocolV2Native.ready(handle)
+    }
+
+    fun mayTryLegacy(now: Long): Boolean = synchronized(lock) {
+        confirmedPort() == 0 && !closed && !confirmed && !legacy && identity.isNotEmpty() &&
+            now - started >= 30_000 && !policy.getBoolean(pin, false)
+    }
+
     init {
         try {
             for (socket in listOf(data, control)) {
@@ -33,13 +62,13 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
             }
             ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
-                    handle = ProtocolV2Native.open(profile.invitation, profile.serverIp, dataFd.fd, controlFd.fd)
+                    handle = ProtocolV2Native.open(profile.invitation, profile.serverIp, dataFd.fd, controlFd.fd, legacy)
                 }
             }
             check(handle != 0L) { "Cannot initialize protocol v2" }
         } catch (error: Throwable) { close(); throw error }
     }
-    override val port: Int get() = synchronized(lock) { if (handle == 0L) 0 else ProtocolV2Native.port(handle) }
+    override val port: Int get() = synchronized(lock) { confirmedPort() }
     override fun encode(packet: ByteArray, port: Int): ByteArray? = synchronized(lock) {
         if (handle == 0L) return@synchronized null
         if (ProtocolV2Native.sendStale(handle)) throw SocketException("Tunnel send activity expired")
@@ -47,6 +76,7 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
     }
     override fun decode(datagram: ByteArray, port: Int): ByteArray? = synchronized(lock) {
         if (handle == 0L) return@synchronized null
+        if (confirmedPort() == 0) return@synchronized null
         val packet = ProtocolV2Native.decode(handle, datagram, port) ?: return@synchronized null
         health.replied()
         packet.takeUnless { it.isEmpty() }
@@ -78,9 +108,12 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
         synchronized(lock) {
             if (closed) return
             closed = true
-            if (handle != 0L) { ProtocolV2Native.close(handle); handle = 0L }
+            if (handle != 0L) { confirmedPort(); ProtocolV2Native.close(handle); handle = 0L }
             data.close()
             control.close()
         }
     }
 }
+
+// SessionValidator builds the key from profile ID, pinned public key and client ID.
+internal fun challengePin(loginKey: String) = "challenge/" + loginKey

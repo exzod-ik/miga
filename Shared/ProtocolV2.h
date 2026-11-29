@@ -13,7 +13,7 @@ using Prefix = std::array<uint8_t, 4>;
 constexpr size_t MaxControl = 1200;
 constexpr size_t MaxInner = 65499;
 constexpr uint64_t DataProbeCapability = uint64_t{1} << 63;
-enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply };
+enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello };
 struct Invitation {
     ~Invitation();
     std::string host;
@@ -51,6 +51,8 @@ Bytes Seal(const Key& key, const Bytes& plaintext, size_t minimum = 384, size_t 
 bool Unseal(const Key& key, const uint8_t* data, size_t length, Bytes& plaintext);
 Bytes EncodeHello(const Hello& hello);
 bool DecodeHello(const Bytes& body, Hello& hello);
+Key BootstrapProof(const Key& secret, Operation operation, const Key& serverKey, const Id& client, const Id& request, const Bytes& payload);
+bool VerifyBootstrapProof(const Key& expected, const uint8_t* received);
 Key HelloProof(const Key& secret, const Id& client, uint64_t time, const Id& request, const Key& serverKey, const Bytes& noise);
 Bytes EncodeOpenReply(const OpenReply& reply);
 bool DecodeOpenReply(const Bytes& body, OpenReply& reply);

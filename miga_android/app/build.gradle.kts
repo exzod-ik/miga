@@ -27,9 +27,13 @@ android {
         targetSdk = 37
         versionCode = 6
         versionName = "1.3.0"
-        testInstrumentationRunner = "org.miga.android.NativeLoadInstrumentation"
+        testInstrumentationRunner = if (providers.gradleProperty("routingScaleTest").orNull == "true")
+            "org.miga.android.RoutingScaleInstrumentation" else "org.miga.android.NativeLoadInstrumentation"
     }
     sourceSets.getByName("androidTest").kotlin.directories.add(layout.buildDirectory.dir("generated/directTests").get().asFile.absolutePath)
+    providers.gradleProperty("migaAdminAssets").orNull?.let {
+        sourceSets.getByName("main").assets.srcDir(it)
+    }
     sourceSets.getByName("main").jniLibs.directories.apply {
         clear()
         add(protocolJniDir.asFile.absolutePath)
@@ -81,7 +85,7 @@ dependencies {
 val protocolNativeInputs = rootProject.fileTree("..") {
     include("miga_android/build-v2.py", "miga_android/app/src/main/cpp/ProtocolV2Jni.cpp")
     include("miga_client/src/ProtocolV2Session.cpp", "miga_client/include/ProtocolV2Session.h")
-    include("Shared/ProtocolV2.*", "Shared/ProtocolV2Packets.*", "Shared/InternetChecksum.*", "Shared/nlohmann/**/*.hpp")
+    include("Shared/ProtocolV2.*", "Shared/ProtocolV2Packets.*", "Shared/ControlPortSignature.h", "Shared/InternetChecksum.*", "Shared/nlohmann/**/*.hpp")
     include("dependencies/manifest.json", "dependencies/libsodium-*.tar.gz", "dependencies/noise-c-*.tar.gz")
 }
 val protocolAbis = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")

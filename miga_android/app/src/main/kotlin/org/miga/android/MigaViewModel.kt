@@ -49,6 +49,51 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     fun renameProfile(id: String, name: String, address: String, onSuccess: () -> Unit, onFailure: (String) -> Unit) =
         change(onSuccess, onFailure) { repository.renameProfile(id, name, address) }
 
+    internal suspend fun vpnIdentities(profiles: List<ServerProfile>): Map<String, VpnIdentity> =
+        profiles.filterNot { it.requiresInvitation }.associate { it.id to checkNotNull(repository.invitationIdentity(it.id)) }
+
+    private val pendingDevices = application.getSharedPreferences("pending_device_issuance", 0)
+    private val pendingSecrets = KeystoreSecretStore(application)
+    private fun key(identity: VpnIdentity) = identity.host + "/" + identity.publicKey
+    internal fun pendingDevice(identity: VpnIdentity) = pendingDevices.getString(key(identity), null)
+
+    internal suspend fun portTargets(update: PortUpdate) = repository.portTargets(update)
+
+    internal suspend fun applyPorts(profileId: String, update: PortUpdate) {
+        mutableSettings.value = repository.applyPorts(profileId, update)
+    }
+
+    internal suspend fun loginPolicyKey(id: String) = repository.loginPolicyKey(id)
+
+    internal suspend fun deviceInvitation(identity: VpnIdentity, connection: VpsAccess.Connection?): ServerQr {
+        val previous = pendingDevice(identity)
+        val request = previous ?: java.util.UUID.randomUUID().toString().also {
+            check(connection?.connected == true && connection.ready)
+            check(pendingDevices.edit().putString(key(identity), it).commit()) { "Не удалось сохранить запрос выдачи" }
+        }
+        val cached = try { pendingSecrets.get(request) } catch (_: SecretUnavailable) { null }
+        val qr = if (cached == null) {
+            check(connection?.connected == true && connection.identity == identity && connection.ready) { "Для продолжения подключитесь к этому VPS" }
+            connection.issue(request.replace("-", "")).also { pendingSecrets.put(request, InvitationSecret(it.invitation)) }
+        } else parseServerQr(cached.invitation)
+        check(VpnIdentity(qr.address, qr.publicKey) == identity) { "Приглашение относится к другому VPS" }
+        return qr
+    }
+
+    internal suspend fun importDevice(name: String, qr: ServerQr) {
+        val identity = VpnIdentity(qr.address, qr.publicKey)
+        val request = checkNotNull(pendingDevice(identity))
+        mutableSettings.value = repository.saveProfile(null, name, qr.address, qr.firstPort.toString(),
+            qr.lastPort.toString(), InvitationSecret(qr.invitation), firstInvitation = true, deviceRequest = request)
+        finishDevice(identity)
+    }
+
+    internal suspend fun finishDevice(identity: VpnIdentity) {
+        val request = pendingDevice(identity) ?: return
+        pendingSecrets.delete(request)
+        check(pendingDevices.edit().remove(key(identity)).commit()) { "Не удалось завершить выдачу" }
+    }
+
     internal suspend fun administers(id: String): Boolean {
         val known = VpsAccess.confirmed(getApplication())
         if (known.isEmpty()) return false
@@ -56,6 +101,12 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal suspend fun deleteConnection(id: String) {
+        // A crash can leave a committed device profile with an outstanding receipt.
+        // Ordinary local deletion must still work when the invitation secret is unavailable.
+        pendingDevices.all.entries.firstOrNull { it.value == id }?.let { entry ->
+            pendingSecrets.delete(id)
+            check(pendingDevices.edit().remove(entry.key).commit()) { "Не удалось завершить выдачу" }
+        }
         val updated = repository.deleteConnection(id) {
             val service = MigaVpnService.current
             VpnState.applied.value != null && service != null && !service.usesProfile(id)

@@ -118,9 +118,8 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun prepareSnapshot(source: SavedSettings): SessionSettings {
         val installed = withContext(Dispatchers.IO) {
-            source.assignments.keys.filterTo(mutableSetOf()) { name ->
-                runCatching { packageManager.getPackageUid(name, 0) }.isSuccess
-            }
+            if (source.full.enabled || source.assignments.isEmpty()) emptySet()
+            else packageManager.getInstalledApplications(0).mapTo(HashSet()) { it.packageName }
         }
         return model.snapshot(installed, source)
     }

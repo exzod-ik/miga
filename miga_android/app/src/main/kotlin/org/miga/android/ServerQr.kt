@@ -4,7 +4,7 @@ import org.json.JSONObject
 import java.io.InputStream
 import java.util.Base64
 
-internal data class ServerQr(val address: String, val firstPort: Int, val lastPort: Int, val invitation: String, val publicKey: String)
+internal data class ServerQr(val address: String, val firstPort: Int, val lastPort: Int, val invitation: String, val publicKey: String, val clientId: String)
 
 internal fun readInvitationFile(input: InputStream): ServerQr {
     val bytes = ByteArray(16384 + 1)
@@ -34,5 +34,5 @@ internal fun parseServerQr(text: String): ServerQr {
     val ports = root.getJSONArray("ports")
     require(ports.length() == 2 && ports.get(0) is Int && ports.get(1) is Int && ports.getInt(0) >= 1024) { "Неверный диапазон управления" }
     val endpoint = SessionValidator.endpoint(root.getString("host"), ports.getInt(0).toString(), ports.getInt(1).toString())
-    return ServerQr(endpoint.first, endpoint.second, endpoint.third, text, root.getString("server_key"))
+    return ServerQr(endpoint.first, endpoint.second, endpoint.third, text, root.getString("server_key"), root.getString("client_id"))
 }

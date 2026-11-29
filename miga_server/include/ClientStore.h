@@ -39,6 +39,8 @@ class ClientStore
     ClientStore &operator=(const ClientStore &) = delete;
     bool Open(const std::string &path);
     bool Add(const ClientRecord &record);
+    std::string AddOnce(const std::string &request, const std::string &serverKey, ClientRecord &record,
+                        std::string &host, uint16_t &firstPort, uint16_t &lastPort);
     bool Get(const ClientId &id, ClientRecord &record);
     bool IsRevoked(const ClientId &id, bool &revoked);
     bool List(std::vector<ClientRecord> &records);

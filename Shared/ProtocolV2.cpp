@@ -236,7 +236,7 @@ Bytes EncodeMessage(const Message &message) {
 }
 bool DecodeMessage(const Bytes &bytes, Message &message) {
     if (bytes.size() < 22 || bytes.size() > MaxControl || Get16(bytes.data()) != 2 || Get16(bytes.data() + 2) < 1 ||
-        Get16(bytes.data() + 2) > 14)
+        Get16(bytes.data() + 2) > uint16_t(Operation::FreshHello))
         return false;
     const auto length = Get16(bytes.data() + 20);
     if (length > bytes.size() - 22)
@@ -301,6 +301,19 @@ bool DecodeHello(const Bytes &b, Hello &h) {
     h.noise.assign(b.begin() + 26, b.begin() + 26 + n);
     std::copy_n(b.data() + 26 + n, 32, h.proof.begin());
     return true;
+}
+Key BootstrapProof(const Key& secret, Operation operation, const Key& serverKey, const Id& client, const Id& request, const Bytes& payload) {
+    constexpr char domain[] = "MIGA-BOOT-1";
+    Bytes bytes(domain, domain + sizeof(domain) - 1);
+    Put16(bytes, uint16_t(operation));
+    Append(bytes, serverKey);
+    Append(bytes, client);
+    Append(bytes, request);
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    return Hmac(secret, bytes.data(), bytes.size());
+}
+bool VerifyBootstrapProof(const Key& expected, const uint8_t* received) {
+    return sodium_memcmp(expected.data(), received, expected.size()) == 0;
 }
 Key HelloProof(const Key &key, const Id &client, uint64_t time, const Id &request, const Key &server, const Bytes &noise) {
     Bytes b;

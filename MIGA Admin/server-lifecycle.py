@@ -40,6 +40,7 @@ LimitNOFILE=40960
 
 [Install]
 WantedBy=multi-user.target"""
+CORE_UNIT_MIXED = CORE_UNIT.replace("\nRestart=on-failure", "\nKillMode=mixed\nRestart=on-failure", 1)
 RX_UNIT = """[Unit]
 Description=MIGA VMXNET3 receive ring configuration
 Wants=network-online.target
@@ -97,11 +98,11 @@ def unit_details(name):
     return fields
 
 
-def require_unit(name, expected):
+def require_unit(name, *expected):
     details = unit_details(name)
     if (details.get("LoadState") != "loaded" or details.get("FragmentPath") != f"{SYSTEMD}/{name}"
             or details.get("DropInPaths") or details.get("NeedDaemonReload") != "no"
-            or regular(f"{SYSTEMD}/{name}").read_text().strip() != expected):
+            or regular(f"{SYSTEMD}/{name}").read_text().strip() not in expected):
         raise Rejected("foreign_unit")
     if details["ActiveState"] not in ("active", "inactive", "failed"):
         raise Rejected("service_transition")
@@ -130,7 +131,7 @@ def installation(restore=False):
             or not isinstance(ports, list) or len(ports) != 2 or any(type(p) is not int for p in ports)
             or not 1024 <= ports[0] <= ports[1] <= 65535 or type(maximum) is not int or not 1 <= maximum <= 512):
         raise Rejected("invalid_config")
-    details = require_unit(UNIT, CORE_UNIT)
+    details = require_unit(UNIT, CORE_UNIT, CORE_UNIT_MIXED)
     regular(BINARY)
     if details["ActiveState"] == "active":
         pid = details.get("MainPID", "0")
