@@ -87,6 +87,7 @@ internal sealed class PackageExchangeWindow : Window
                 if (messages.Count == 0) messages.Add("Настройки уже совпадают с пакетом.");
                 dialog._details.ItemsSource = messages;
                 dialog._status.Text = context.HasDraft ? "Черновик локальных настроек будет сохранён вместе с изменениями." :
+                    preview.ApplyToEmptyService ? "Если служба уже работает без профилей, она применит это приглашение после импорта." :
                     "Если служба работает, примените сохранённые настройки отдельной кнопкой.";
             }
             catch (Exception error)

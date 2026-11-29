@@ -328,7 +328,7 @@ namespace MIGA_Agent.ViewModels
         {
             if (FullRoutingValidationError() != null)
                 return false;
-            await SaveClientConfigAsync();
+            await SaveClientConfigAsync(SelectedServer);
             return true;
         }
 
@@ -342,14 +342,25 @@ namespace MIGA_Agent.ViewModels
             throw new InvalidOperationException($"Для сохранения вкладки «{draft.DisplayName}» добавьте приглашение.");
         }
 
-        private async Task SaveClientConfigAsync()
+        private async Task SaveClientConfigAsync(ServerTabViewModel? importedProfile = null)
         {
             EnsureProfilesCanBeSaved();
             var previous = await _configService.ReadSnapshotAsync();
             var intended = CaptureClientConfig(validateMss: false);
             KeepEffectiveRulesAndOptions(intended, previous.Config);
+            if (intended.Servers.Count == 0)
+                intended.KeepSplitAfterLastProfile = previous.Config.KeepSplitAfterLastProfile;
+            bool useFirstProfile = importedProfile != null && intended.Servers.Count == 1 &&
+                intended.Servers[0].ProfileId == importedProfile.ProfileId &&
+                UserPackageExchange.SelectFirstVpnProfile(previous.Config, intended, intended.Servers[0]);
             if (!await _configService.TrySaveAsync(intended, previous))
                 throw new IOException("Конфигурация изменилась. Повторите сохранение.");
+            if (useFirstProfile)
+            {
+                RoutingMode = intended.RoutingMode;
+                FullRoutingServer = importedProfile;
+                SplitPrimaryServer = importedProfile;
+            }
             AcceptActiveConfig(intended);
             foreach (var tab in Servers) tab.MarkClean();
             PersistPreparedDraft();
@@ -363,6 +374,7 @@ namespace MIGA_Agent.ViewModels
                 TunnelMaxMss = validateMss ? int.Parse(TunnelMaxMss) : _effectiveConfig?.TunnelMaxMss ?? 1400,
                 DnsResolverEnabled = DnsResolverEnabled,
                 RoutingMode = RoutingMode,
+                KeepSplitAfterLastProfile = _effectiveConfig?.KeepSplitAfterLastProfile == true,
                 FullRoutingProfileId = FullRoutingProfileId,
                 PrimaryProfileId = PrimaryProfileId,
                 Servers = Servers.Where(t => t.RequiresInvitation || !string.IsNullOrWhiteSpace(t.ProfileId)).Select(t => t.ToServerEntry()).ToList()
@@ -442,7 +454,7 @@ namespace MIGA_Agent.ViewModels
             }
         }
 
-        private async Task<bool> SaveValidatedConfigAsync()
+        private async Task<bool> SaveValidatedConfigAsync(ServerTabViewModel importedProfile)
         {
             if (!ValidateClientSettings())
                 return false;
@@ -461,7 +473,7 @@ namespace MIGA_Agent.ViewModels
 
             try
             {
-                await SaveClientConfigAsync();
+                await SaveClientConfigAsync(importedProfile);
             }
             catch (Exception error)
             {

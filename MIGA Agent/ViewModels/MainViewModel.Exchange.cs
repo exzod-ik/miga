@@ -1,4 +1,5 @@
 using System.IO;
+using System.ServiceProcess;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 
@@ -84,10 +85,20 @@ public partial class MainViewModel
             SelectedServer = selectedDraft ?? SelectedServer ?? Servers.FirstOrDefault();
             NotifyClientSettingsChanged();
             await UpdateServiceStatusAsync(reportError: false);
-            if (ServiceStatus == "Работает")
+            if (_localState == ServiceControllerStatus.Running)
             {
                 _exchangeNeedsReload = true;
                 NotifyHomeStatus();
+                if (preview.ApplyToEmptyService && !context.HasDraft && context.Disk.Config.Servers.Count == 0 &&
+                    context.Disk.Revision is { } oldRevision &&
+                    await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, oldRevision))
+                {
+                    var written = await _configService.ReadSnapshotAsync();
+                    if (written.Revision is { } revision && SameConfig(written.Config, installed))
+                        _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: revision, reportOutcome: false);
+                    if (!_exchangeNeedsReload) await RefreshHomeSessionAsync();
+                    NotifyHomeStatus();
+                }
             }
             return true;
         }

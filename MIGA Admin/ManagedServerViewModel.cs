@@ -34,6 +34,7 @@ namespace MIGA_Agent.ViewModels
             Unknown,
             Disconnected,
             NotInstalled,
+            InsufficientRights,
             Recoverable,
             InstallationCheckFailed,
             DifferentBuild,
@@ -44,29 +45,43 @@ namespace MIGA_Agent.ViewModels
         }
 
         [RelayCommand]
-        private void ManageClients()
+        private Task ManageClients() => RunCardActionAsync("clients", "Приглашения MIGA", () =>
         {
-            if (CanManageInstalled && CheckConnectedIdentity()) new ProtocolV2ClientsWindow(_sshManager, ImportClientInvitationAsync) { Owner = Application.Current.MainWindow }.ShowDialog();
+            new ProtocolV2ClientsWindow(_sshManager, ImportClientInvitationAsync, server: DisplayName,
+                connectThisDevice: ShowConnectThisDevice ? () => ConnectThisDeviceCommand.ExecuteAsync(null) : null)
+                { Owner = Application.Current.MainWindow }.ShowDialog();
+            return Task.CompletedTask;
+        });
+
+        [RelayCommand]
+        private Task CheckCardStatus() => AcceptedManagement == null
+            ? UpdateServerDemoStatusAsync()
+            : RunCardActionAsync("status", "Проверить состояние", () => Task.CompletedTask);
+
+        [RelayCommand]
+        private Task OpenDiagnostics()
+        {
+            if (AcceptedManagement != null)
+                return RunCardActionAsync("diagnostics", "Диагностика VPS", ShowAsync);
+            return IsSshConnected && CheckConnectedIdentity() ? ShowAsync() : Task.CompletedTask;
+
+            Task ShowAsync()
+            {
+                new ServerDiagnosticsWindow(_sshManager, ConnectedHost()) { Owner = Application.Current.MainWindow }.ShowDialog();
+                return Task.CompletedTask;
+            }
         }
 
         [RelayCommand]
-        private void OpenDiagnostics()
+        private Task OpenControlPorts() => RunCardActionAsync("ports", "Порты MIGA", async () =>
         {
-            if (!IsSshConnected || !CheckConnectedIdentity()) return;
-            new ServerDiagnosticsWindow(_sshManager, ConnectedHost()) { Owner = Application.Current.MainWindow }.ShowDialog();
-        }
-
-        [RelayCommand]
-        private async Task OpenControlPorts()
-        {
-            if (!CanManageInstalled || !_sshManager.IsConnected || !CheckConnectedIdentity()) return;
             var window = new ServerControlPortsWindow(_sshManager, $"{DisplayName} · {ConnectedHost()}")
             {
                 Owner = Application.Current.MainWindow
             };
             window.ShowDialog();
             if (window.ApplyAttempted && _sshManager.IsConnected) await UpdateServerDemoStatusAsync();
-        }
+        });
 
         private async Task ImportClientInvitationAsync(string invitation)
         {
@@ -114,10 +129,24 @@ namespace MIGA_Agent.ViewModels
         private VerifiedVpsManagement? _verifiedManagement;
 
         [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(ShowVpsActions), nameof(ShowCardSshButton))]
+        private VerifiedVpsManagement? _acceptedManagement;
+
+        partial void OnAcceptedManagementChanged(VerifiedVpsManagement? value)
+        {
+            if (value != null && !IsSshConnected) ServerDemoStatus = "Не проверен";
+        }
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(CanEditSavedSshPassword), nameof(ShowCardSshButton))]
         private bool _isSshConnected = false;
 
         [ObservableProperty]
-        private string _sshButtonText = "Подключиться";
+        private string _sshButtonText = "Подключиться по SSH";
+        [ObservableProperty]
+        private string _sshRowStatus = "SSH отключён";
+        [ObservableProperty]
+        private string _managementCheckStatus = "Права MIGA не проверены";
         [ObservableProperty]
         private string _serverDemoStatus = "Неизвестно";
 
@@ -133,6 +162,8 @@ namespace MIGA_Agent.ViewModels
         private bool _isBusy = false;
 
         public bool IsNotBusy => !IsBusy && serverStatusCheck is null;
+        public bool ShowServerLifecycleAction => IsSshConnected && serverState != ServerState.InsufficientRights;
+        public bool CanInstallFromSsh => IsSshConnected && serverState == ServerState.NotInstalled;
 
         partial void OnIsBusyChanged(bool value) => OnPropertyChanged(nameof(IsNotBusy));
         [ObservableProperty]
@@ -141,15 +172,29 @@ namespace MIGA_Agent.ViewModels
 
         partial void OnServerIpChanged(string value)
         {
-            ServerSshPassword = string.Empty;
+            CancelSshPasswordEdit();
             VerifiedManagement = null;
+            AcceptedManagement = null;
+            AdminGrant = null;
+            ResetRowStatus();
             OnPropertyChanged(nameof(DisplayName));
+            OnPropertyChanged(nameof(SshEndpointLabel));
         }
 
         partial void OnServerSshUserChanged(string value)
         {
-            ServerSshPassword = string.Empty;
+            CancelSshPasswordEdit();
             VerifiedManagement = null;
+            AcceptedManagement = null;
+            AdminGrant = null;
+            ResetRowStatus();
+        }
+
+        private void ResetRowStatus()
+        {
+            if (IsSshConnected) return;
+            SshRowStatus = "SSH отключён";
+            ManagementCheckStatus = "Права MIGA не проверены";
         }
 
         private void OnSelfPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -165,6 +210,11 @@ namespace MIGA_Agent.ViewModels
         public void MarkClean() => IsDirty = false;
         public string DisplayName =>
             string.IsNullOrWhiteSpace(ConnectionName) ? (string.IsNullOrWhiteSpace(ServerIp) ? "Новый сервер" : ServerIp) : ConnectionName;
+
+        private const int DefaultSshPort = 22;
+
+        public string SshEndpointLabel => string.IsNullOrWhiteSpace(ServerIp) ? string.Empty :
+            ServerIp.Contains(':') ? $"[{ServerIp.Trim('[', ']')}]:{DefaultSshPort}" : $"{ServerIp}:{DefaultSshPort}";
 
         public List<string> LogLevels { get; }
 
@@ -184,44 +234,55 @@ namespace MIGA_Agent.ViewModels
             {
                 if (string.IsNullOrWhiteSpace(ServerIp))
                 {
-                    _dialogService.ShowWarning("Укажите Server IP");
+                    SshRowStatus = "Укажите адрес VPS";
                     return;
                 }
                 if (string.IsNullOrWhiteSpace(ServerSshUser))
                 {
-                    _dialogService.ShowWarning("Введите пользователя");
+                    SshRowStatus = "Введите пользователя SSH";
                     return;
                 }
-                if (string.IsNullOrWhiteSpace(ServerSshPassword))
+                var stored = IsEditingSshPassword ? null : ReadSavedSshPassword();
+                if (!IsEditingSshPassword) HasSavedSshPassword = stored != null;
+                var password = stored?.Password ?? ServerSshPassword;
+                var shouldSave = stored == null && (SaveSshPassword || IsEditingSshPassword);
+                if (string.IsNullOrEmpty(password))
                 {
-                    _dialogService.ShowWarning("Введите пароль");
+                    SshRowStatus = "Введите пароль SSH";
                     return;
                 }
                 IsBusy = true;
+                SshRowStatus = "Подключаемся по SSH…";
+                ManagementCheckStatus = "Права MIGA не проверены";
                 try
                 {
                     string host = ServerIp;
                     string user = ServerSshUser;
-                    await _sshManager.ConnectAsync(host, 22, user, ServerSshPassword);
+                    await _sshManager.ConnectAsync(host, DefaultSshPort, user, password, stored?.Fingerprint);
                     if (host != ServerIp || user != ServerSshUser)
                     {
                         DisconnectSsh();
                         return;
                     }
-                    ServerSshPassword = string.Empty;
+                    if (shouldSave) SaveAuthenticatedSshPassword(host, user, password);
+                    CancelSshPasswordEdit();
                     connectedHost = host;
                     connectedUser = user;
                     ResetLifecycle();
                     IsSshConnected = true;
-                    SshButtonText = "Отключить";
-                    await UpdateServerDemoStatusAsync();
+                    SshButtonText = "Отключить SSH";
+                    SshRowStatus = "SSH подключён";
                 }
                 catch (Exception error)
                 {
                     if (error is Renci.SshNet.Common.SshAuthenticationException or SshHostIdentityChangedException ||
                         error.InnerException is SshHostIdentityChangedException) VerifiedManagement = null;
                     DisconnectSsh();
-                    _dialogService.ShowError("Не удалось подключиться по SSH. Проверьте адрес, учётные данные и ключ сервера.");
+                    SshRowStatus = "Не удалось подключиться по SSH";
+                }
+                try
+                {
+                    if (IsSshConnected) await UpdateServerDemoStatusAsync();
                 }
                 finally { IsBusy = false; }
             }
@@ -232,9 +293,9 @@ namespace MIGA_Agent.ViewModels
                     DisconnectSsh();
                     SetServerState(ServerState.Unknown);
                 }
-                catch (Exception ex)
+                catch
                 {
-                    _dialogService.ShowError($"Ошибка отключения SSH: {ex.Message}");
+                    SshRowStatus = "Не удалось завершить SSH-сессию";
                 }
             }
         }
@@ -249,28 +310,52 @@ namespace MIGA_Agent.ViewModels
 
             if (!CheckConnectedIdentity()) return;
 
+            ManagementCheckStatus = "Проверяем права MIGA…";
             var check = ReadServerStateAsync();
             serverStatusCheck = check;
             OnPropertyChanged(nameof(IsNotBusy));
-            ServerState state = await check;
-            if (serverStatusCheck != check) return;
-
-            SetServerState(state);
-            serverStatusCheck = null;
-            OnPropertyChanged(nameof(IsNotBusy));
+            try
+            {
+                ServerState state = await check;
+                if (serverStatusCheck == check && IsSshConnected) SetServerState(state);
+            }
+            finally
+            {
+                if (serverStatusCheck == check)
+                {
+                    serverStatusCheck = null;
+                    OnPropertyChanged(nameof(IsNotBusy));
+                }
+            }
         }
 
         private async Task<ServerState> ReadServerStateAsync()
         {
-            try { installation = await ServerLifecycle.ExecuteAsync(_sshManager, "inspect"); }
+            ServerLifecycle.Result inspected;
+            try { inspected = await ServerLifecycle.ExecuteAsync(_sshManager, "inspect"); }
             catch { ResetLifecycle(); return ServerState.ServiceCheckFailed; }
+            if (!IsSshConnected || !_sshManager.IsConnected) return ServerState.Disconnected;
+            installation = inspected;
 
             if (installation.Reason == "root_required" || installation.Status == "clean") VerifiedManagement = null;
-            if (installation.Status == "installed") RememberManagementIdentity(installation);
+            if (installation.Reason == "root_required")
+            {
+                managementRestored = false;
+                return ServerState.InsufficientRights;
+            }
+            if (installation.Status == "installed")
+            {
+                if (!managementRestored && AcceptedManagement is { } accepted &&
+                    accepted.SshHost == connectedHost && accepted.SshUser == connectedUser && accepted.SshPort == DefaultSshPort &&
+                    string.Equals(accepted.SshFingerprint, _sshManager.ConnectedHostFingerprint, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(accepted.VpnFingerprint, installation.ServerFingerprint, StringComparison.OrdinalIgnoreCase))
+                    AdoptInstallation(installation);
+                else
+                    RememberManagementIdentity(installation);
+            }
             if (installation.Status != "installed")
             {
                 managementRestored = false;
-                pendingDeviceInvitation = null;
                 return installation.Status == "clean" ? ServerState.NotInstalled : ServerState.InstallationCheckFailed;
             }
             if (!managementRestored) return ServerState.Recoverable;
@@ -308,10 +393,23 @@ namespace MIGA_Agent.ViewModels
         private void SetServerState(ServerState state)
         {
             serverState = state;
+            ManagementCheckStatus = state switch
+            {
+                ServerState.Disconnected or ServerState.Unknown => "Права MIGA не проверены",
+                ServerState.InsufficientRights => "Недостаточно прав",
+                ServerState.NotInstalled => "MIGA не установлена · Есть права на установку",
+                ServerState.Recoverable or ServerState.DifferentBuild or ServerState.BuildCheckFailed or
+                    ServerState.Running or ServerState.Stopped => "Управление доступно",
+                _ => "Не удалось проверить права MIGA"
+            };
+            OnPropertyChanged(nameof(ShowServerLifecycleAction));
+            OnPropertyChanged(nameof(CanReinstallFound));
+            OnPropertyChanged(nameof(CanInstallFromSsh));
             (ServerDemoStatus, DynamicDemoButtonText) = state switch
             {
-                ServerState.Disconnected => ("Нет подключения", "Загрузить и установить"),
+                ServerState.Disconnected => (AcceptedManagement != null ? "Не проверен" : "Нет подключения", "Загрузить и установить"),
                 ServerState.NotInstalled => ("MIGA не установлена", "Установить MIGA"),
+                ServerState.InsufficientRights => (ServerLifecycle.Failure(installation?.Reason), ""),
                 ServerState.Recoverable => ($"Обнаружена MIGA {installation?.Version} · {(installation?.Active == true ? "работает" : "остановлена")}", "Восстановить управление"),
                 ServerState.InstallationCheckFailed => (ServerLifecycle.Failure(installation?.Reason), "Повторить проверку"),
                 ServerState.DifferentBuild => ($"Управление доступно · MIGA {installation?.Version}. Есть другая сборка в комплекте.", "Обновить MIGA"),
@@ -337,6 +435,8 @@ namespace MIGA_Agent.ViewModels
 
             switch (serverState)
             {
+                case ServerState.InsufficientRights:
+                    break;
                 case ServerState.NotInstalled:
                     await UploadAndInstallProtocolV2InternalAsync();
                     break;
@@ -385,7 +485,7 @@ namespace MIGA_Agent.ViewModels
                 $"{{ {target} --version >/dev/null || {{ echo server_binary_execution_failed >&2; exit 1; }}; }}");
         }
 
-        private async Task UpdateServerInternalAsync()
+        private async Task UpdateServerInternalAsync(bool adoptAfterUpdate = false)
         {
             IsBusy = true;
 
@@ -430,6 +530,13 @@ namespace MIGA_Agent.ViewModels
                     _dialogService.ShowInfo("Резервная копия обновления сохранена.\n" + result.Trim());
                 await UpdateServerDemoStatusAsync();
 
+                if (adoptAfterUpdate)
+                {
+                    var updated = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
+                    if (updated.Status != "installed") throw new InvalidDataException("Установку не удалось повторно проверить.");
+                    AdoptInstallation(updated);
+                    await UpdateServerDemoStatusAsync();
+                }
                 _dialogService.ClosePersistent(notification, "Обновление сервера", "Сервер успешно обновлён");
             }
             catch (Exception ex)
@@ -607,7 +714,7 @@ namespace MIGA_Agent.ViewModels
         }
         public void DisconnectSsh()
         {
-            ServerSshPassword = string.Empty;
+            CancelSshPasswordEdit();
             try
             {
                 _sshManager.Disconnect();
@@ -616,8 +723,10 @@ namespace MIGA_Agent.ViewModels
             {
             }
             IsSshConnected = false;
-            SshButtonText = "Подключиться";
+            SshButtonText = "Подключиться по SSH";
+            ResetRowStatus();
             ResetLifecycle();
+            SetServerState(ServerState.Disconnected);
         }
     }
 }

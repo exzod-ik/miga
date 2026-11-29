@@ -5,7 +5,7 @@ using MIGA_Agent.Models;
 namespace MIGA_Agent.Services;
 
 internal sealed record ExchangePreview(ClientConfig Config, IReadOnlyList<string> Changes,
-    IReadOnlyList<ExchangeAccess> Access, int ForeignApps);
+    IReadOnlyList<ExchangeAccess> Access, int ForeignApps, bool ApplyToEmptyService = false);
 internal sealed record ExchangeAccess(ServerEntry Target, string Invitation);
 
 internal static class UserPackageExchange
@@ -117,8 +117,25 @@ internal static class UserPackageExchange
             changes.Add("Применить ранее подтверждённый выбор основного профиля");
         }
 
+        else if (access.Count > 0 && SelectFirstVpnProfile(before, after, access[0].Target))
+        {
+            changes.Add($"Основной профиль «{DisplayName(access[0].Target)}», режим полный");
+        }
+
         ClientConfigCodec.Validate(after);
-        return new(after, changes, access, foreignApps);
+        return new(after, changes, access, foreignApps,
+            ApplyToEmptyService: package.Legacy && before.Servers.Count == 0 && access.Count == 1);
+    }
+
+    internal static bool SelectFirstVpnProfile(ClientConfig before, ClientConfig after, ServerEntry first)
+    {
+        if (before.KeepSplitAfterLastProfile || before.Servers.Count != 0 ||
+            first.ProfileId is not { Length: > 0 } id || !first.Enabled || first.RequiresInvitation ||
+            after.Servers.Any(server => server.Enabled && server.RequiresInvitation)) return false;
+        after.PrimaryProfileId = id;
+        after.FullRoutingProfileId = id;
+        after.RoutingMode = "full";
+        return true;
     }
 
     internal static bool ApplyPending(ClientConfig config)

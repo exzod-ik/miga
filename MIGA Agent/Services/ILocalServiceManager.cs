@@ -11,6 +11,7 @@ namespace MIGA_Agent.Services
         void Start();
         void Stop();
         void ReloadConfig();
+        Task<bool> HasAppliedConfigurationAsync(string configPath, string revision) => Task.FromResult(false);
         Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token);
     }
 }

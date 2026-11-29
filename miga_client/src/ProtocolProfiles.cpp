@@ -1,3 +1,4 @@
+#include "ProtocolV2Session.h"
 #include <windows.h>
 #include <sddl.h>
 #include <aclapi.h>
@@ -58,7 +59,8 @@ bool Secure(const std::filesystem::path &path, bool directory) {
     return result;
 }
 
-bool WriteProfile(const std::filesystem::path& root, const std::string& text, const std::string& id, bool replace)
+bool WriteProfile(const std::filesystem::path& root, const std::string& text, const std::string& id, bool replace,
+                  const char* suffix = ".dpapi")
 {
     DATA_BLOB input{static_cast<DWORD>(text.size()), reinterpret_cast<BYTE *>(const_cast<char *>(text.data()))}, output{};
     if (!CryptProtectData(&input, L"MIGA protocol profile v2", nullptr, nullptr, nullptr,
@@ -67,7 +69,7 @@ bool WriteProfile(const std::filesystem::path& root, const std::string& text, co
     miga::v2::Id random{};
     miga::v2::Random(random.data(), random.size());
     const auto temporary = root / (miga::v2::Base64(random.data(), random.size()) + ".tmp");
-    const auto path = root / (id + ".dpapi");
+    const auto path = root / (id + suffix);
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     bool success = false;
     if (file != INVALID_HANDLE_VALUE) {
@@ -90,10 +92,11 @@ bool WriteProfile(const std::filesystem::path& root, const std::string& text, co
 ProtocolProfiles::~ProtocolProfiles() {
     Stop();
 }
-void ProtocolProfiles::Start(Status status, Diagnostic diagnostic) {
+void ProtocolProfiles::Start(Status status, Diagnostic diagnostic, Compatibility compatibility) {
     Stop();
     status_ = std::move(status);
     diagnostic_ = std::move(diagnostic);
+    compatibility_ = std::move(compatibility);
     stopping_.store(false);
     thread_ = std::thread([this] { Serve(); });
 }
@@ -159,17 +162,21 @@ bool ProtocolProfiles::RemoveUnreferenced(const std::string& id) {
         !RegularPath(root) || !TrustedOwner(root)) return false;
     const auto path = root / (id + ".dpapi");
     if (!RegularPath(path) || !TrustedOwner(path)) return false;
-    return DeleteFileW(path.c_str()) != FALSE;
+    if (!DeleteFileW(path.c_str())) return false;
+    const auto policy = root / (id + ".login");
+    if (RegularPath(policy) && TrustedOwner(policy)) DeleteFileW(policy.c_str());
+    return true;
 }
 
 
-bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitation) {
+namespace {
+bool ReadProfile(const std::string& id, const char* suffix, std::string& plaintext) {
     if (!ValidId(id))
         return false;
     const auto root = Root();
     if (root.empty())
         return false;
-    const auto path = root / (id + ".dpapi");
+    const auto path = root / (id + suffix);
     if (!RegularPath(root.parent_path()) || !TrustedOwner(root.parent_path()) || !RegularPath(root) || !TrustedOwner(root) ||
         !RegularPath(path) || !TrustedOwner(path))
         return false;
@@ -185,9 +192,51 @@ bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitat
     DATA_BLOB input{static_cast<DWORD>(encrypted.size()), reinterpret_cast<BYTE *>(encrypted.data())}, output{};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
         return false;
-    std::string plaintext(reinterpret_cast<char *>(output.pbData), output.cbData);
+    plaintext.assign(reinterpret_cast<char *>(output.pbData), output.cbData);
     SecureZeroMemory(output.pbData, output.cbData);
     LocalFree(output.pbData);
+    return true;
+}
+using Confirmation = ProtocolProfiles::LoginConfirmation;
+std::mutex loginStorageMutex;
+
+std::string LoginIdentity(const miga::v2::Invitation& invitation) {
+    return miga::v2::Base64(invitation.serverKey.data(), invitation.serverKey.size()) + ":" +
+        miga::v2::Base64(invitation.clientId.data(), invitation.clientId.size()) + ":";
+}
+Confirmation ReadConfirmation(const std::string& id, const miga::v2::Invitation& invitation) {
+    const auto root = Root();
+    if (!ValidId(id) || root.empty() || !RegularPath(root.parent_path()) || !TrustedOwner(root.parent_path()) ||
+        !RegularPath(root) || !TrustedOwner(root)) return Confirmation::Blocked;
+    if (GetFileAttributesW((root / (id + ".login")).c_str()) == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? Confirmation::None : Confirmation::Blocked;
+    std::string text;
+    if (!ReadProfile(id, ".login", text)) return Confirmation::Blocked;
+    const auto prefix = LoginIdentity(invitation);
+    if (text == prefix + "challenge") return Confirmation::Challenge;
+    if (text == prefix + "legacy") return Confirmation::LegacyUtc;
+    if (text == prefix + "none") return Confirmation::None;
+    return Confirmation::Blocked;
+}
+}
+ProtocolProfiles::LoginConfirmation ProtocolProfiles::LoadLoginConfirmation(const std::string& id, const miga::v2::Invitation& invitation) {
+    std::lock_guard guard(loginStorageMutex);
+    return ReadConfirmation(id, invitation);
+}
+bool ProtocolProfiles::SaveLoginConfirmation(const std::string& id, const miga::v2::Invitation& invitation, LoginConfirmation mode) {
+    std::lock_guard guard(loginStorageMutex);
+    miga::v2::Invitation stored;
+    if (mode == Confirmation::Blocked || !Load(id, stored) || LoginIdentity(stored) != LoginIdentity(invitation)) return false;
+    const auto current = ReadConfirmation(id, invitation);
+    if (current == mode) return true;
+    if (mode == Confirmation::LegacyUtc && current != Confirmation::None) return false;
+    if (mode == Confirmation::None && current != Confirmation::LegacyUtc) return false;
+    const auto value = mode == Confirmation::Challenge ? "challenge" : mode == Confirmation::LegacyUtc ? "legacy" : "none";
+    return WriteProfile(Root(), LoginIdentity(stored) + value, id, true, ".login");
+}
+bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitation) {
+    std::string plaintext;
+    if (!ReadProfile(id, ".dpapi", plaintext)) return false;
     const auto success = miga::v2::ParseInvitation(plaintext, invitation);
     SecureZeroMemory(plaintext.data(), plaintext.size());
     return success;
@@ -246,9 +295,13 @@ void ProtocolProfiles::Serve() {
                     const auto profile = request.value("profile_id", "");
                     const auto state = ValidId(profile) && status_ ? status_(profile) : std::string();
                     if (!state.empty())
-                        response = {{"ok", true}, {"state", state}};
+                        response = {{"ok", true}, {"state", state},
+                            {"login_action", compatibility_ ? compatibility_(profile, "") : std::string()}};
                     else
                         response = {{"ok", false}, {"error", "profile_not_configured"}};
+                } else if (operation == "try_legacy" || operation == "reset_challenge") {
+                    const auto profile = request.value("profile_id", "");
+                    response = {{"ok", ValidId(profile) && compatibility_ && compatibility_(profile, operation) == "accepted"}};
                 }
             } catch (...) {
             }

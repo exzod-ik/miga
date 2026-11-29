@@ -23,6 +23,12 @@ public partial class MainViewModel
     private bool _importingNewProfile;
     private long _homeSequence;
     private string? _homeSessionState;
+    private string? _homeCompatibilityAction;
+
+    public string HomeCompatibilityText => _homeCompatibilityAction == "reset_challenge"
+        ? "Попробовать защищённый вход" : "Попробовать совместимый вход";
+    public bool HomeShowCompatibility => _homeCompatibilityAction != null && _localState == ServiceControllerStatus.Running &&
+        !_exchangeNeedsReload && !HomeSelectionPending;
     private int _unpublishedSessionPolls;
 
     public IEnumerable<ServerTabViewModel> HomeProfiles => Servers.Where(server => server.CanUseForFullRouting).ToArray();
@@ -62,6 +68,21 @@ public partial class MainViewModel
         }
     }
 
+    public string HomeDisplaySessionText
+    {
+        get
+        {
+            if (HomeSessionConfirmed)
+                return HomeSplitEnabled ? "Подключено · Трафик по правилам" : "Подключено · " + HomePrimary?.DisplayName;
+            if (_localState == ServiceControllerStatus.Stopped && !_serviceTransitionInProgress) return "Не подключено";
+            return HomeSessionText switch
+            {
+                "Запускается…" or "Ожидаем ответа сервера" or "Проверяем состояние сессии…" => "Подключение…",
+                var status => status
+            };
+        }
+    }
+
     public string HomeSessionText =>
         _homeApplyingRouting ? "Применяем режим туннелирования…" :
         _applyingConfiguration ? "Применяем изменения…" :
@@ -78,6 +99,7 @@ public partial class MainViewModel
             "connecting" => "Ожидаем ответа сервера",
             "recovering" => "Восстанавливаем сессию",
             "unavailable" => "Сервер не подтвердил сессию",
+            "partial" => "Часть маршрутов недоступна",
             "error" => "Не удалось проверить сессию",
             _ => "Проверяем состояние сессии…"
         };
@@ -99,6 +121,7 @@ public partial class MainViewModel
     {
         ++_homeSequence;
         _homeSessionState = null;
+        _homeCompatibilityAction = null;
         _unpublishedSessionPolls = 0;
         OnPropertyChanged(nameof(HomePrimary));
         OnPropertyChanged(nameof(HomeSelectionPending));
@@ -117,7 +140,11 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(HomeShowTunnelAction));
         OnPropertyChanged(nameof(HomeActionText));
         OnPropertyChanged(nameof(HomeSessionText));
+        OnPropertyChanged(nameof(HomeDisplaySessionText));
         OnPropertyChanged(nameof(HomeSessionConfirmed));
+        OnPropertyChanged(nameof(HomeShowCompatibility));
+        OnPropertyChanged(nameof(HomeCompatibilityText));
+        HomeCompatibilityCommand.NotifyCanExecuteChanged();
         HomeToggleCommand.NotifyCanExecuteChanged();
     }
 
@@ -139,20 +166,69 @@ public partial class MainViewModel
             HomePrimary?.ProfileId is not { } id) return;
 
         long sequence = ++_homeSequence;
-        string state;
-        try { state = await _profileAccess.GetStatusAsync(id); }
-        catch (ProfileNotPublishedException) { state = "unpublished"; }
-        catch (OperationCanceledException) when (_homeSessionState == null) { state = "unpublished"; }
-        catch { state = "error"; }
-        if (sequence != _homeSequence || _localState != ServiceControllerStatus.Running ||
-            _serviceTransitionInProgress || HomePrimary?.ProfileId != id || HomeSelectionPending) return;
-        if (state == "unpublished")
-            state = ++_unpublishedSessionPolls < 3 ? "connecting" : "error";
-        else
-            _unpublishedSessionPolls = 0;
-        _homeSessionState = state;
-        OnPropertyChanged(nameof(HomeSessionText));
-        OnPropertyChanged(nameof(HomeSessionConfirmed));
+        var active = _effectiveConfig;
+        string[] ids = active is { RoutingMode: "split" }
+            ? active.Servers.Where(server => UsesProfile(active, server)).Select(server => server.ProfileId!)
+                .Distinct(StringComparer.Ordinal).ToArray()
+            : [id];
+        if (ids.Length == 0) return;
+        bool firstPoll = _homeSessionState == null;
+        var statuses = await Task.WhenAll(ids.Select(ReadStateAsync));
+        if (sequence != _homeSequence || !ReferenceEquals(active, _effectiveConfig) ||
+            _localState != ServiceControllerStatus.Running || _serviceTransitionInProgress ||
+            HomePrimary?.ProfileId != id || HomeSelectionPending) return;
+        var primaryIndex = Array.IndexOf(ids, id);
+        _homeCompatibilityAction = primaryIndex >= 0 ? statuses[primaryIndex].CompatibilityAction : null;
+        var states = statuses.Select(status => status.State).ToArray();
+        if (states.Contains("unpublished"))
+        {
+            string unpublished = ++_unpublishedSessionPolls < 3 ? "connecting" : "error";
+            for (int index = 0; index < states.Length; index++)
+                if (states[index] == "unpublished") states[index] = unpublished;
+        }
+        else _unpublishedSessionPolls = 0;
+        _homeSessionState = states.All(state => state == "ready") ? "ready" :
+            states.Contains("ready") && states.Any(state => state is "unavailable" or "error") ? "partial" :
+            states.Contains("connecting") ? "connecting" :
+            states.Contains("recovering") ? "recovering" :
+            states.Contains("unavailable") ? "unavailable" : "error";
+
+        async Task<ProfileSessionStatus> ReadStateAsync(string profileId)
+        {
+            try { return await _profileAccess.GetSessionStatusAsync(profileId); }
+            catch (ProfileNotPublishedException) { return new("unpublished"); }
+            catch (OperationCanceledException) when (firstPoll) { return new("unpublished"); }
+            catch { return new("error"); }
+        }
+        NotifyHomeStatus();
+    }
+
+    private bool CanRequestHomeCompatibility() => HomeShowCompatibility && CanInteractWithConfiguration &&
+        !_serviceTransitionInProgress && HomePrimary?.ProfileId != null;
+
+    [RelayCommand(CanExecute = nameof(CanRequestHomeCompatibility))]
+    private async Task HomeCompatibility()
+    {
+        if (!CanRequestHomeCompatibility() || HomePrimary?.ProfileId is not { } id || _homeCompatibilityAction is not { } action) return;
+        ++_homeSequence;
+        _homeBusy = true;
+        _homeCompatibilityAction = null;
+        NotifyHomeStatus();
+        try
+        {
+            if (!await _profileAccess.RequestCompatibilityAsync(id, action))
+                _dialogService.ShowWarning("Состояние входа изменилось. Проверьте подключение и повторите действие.");
+            else _homeSessionState = "connecting";
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or InvalidDataException)
+        {
+            _dialogService.ShowError("Не удалось передать действие службе MIGA.");
+        }
+        finally
+        {
+            _homeBusy = false;
+            NotifyHomeStatus();
+        }
     }
 
     private bool CanToggleHome() => CanInteractWithConfiguration && !_serviceTransitionInProgress &&
@@ -342,7 +418,7 @@ public partial class MainViewModel
             bool saved = false;
             try
             {
-                saved = await SaveValidatedConfigAsync();
+                saved = await SaveValidatedConfigAsync(tab);
                 if (!saved) return;
             }
             finally

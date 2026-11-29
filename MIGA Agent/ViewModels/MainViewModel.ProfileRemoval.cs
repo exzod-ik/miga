@@ -14,6 +14,29 @@ public partial class MainViewModel
         catch (Exception error) when (error is IOException or InvalidDataException or NotSupportedException) { return null; }
     }
 
+    internal async Task<IReadOnlyList<(ServerTabViewModel Profile, string? ClientId)>?> FindVpsProfilesAsync(
+        ManagedServerEntry entry, Func<string, int, string, bool> verifyPin)
+    {
+        if (entry.VerifiedManagement is not { } evidence || !entry.HasManagementContext(evidence.VpnHost, verifyPin))
+            return null;
+        var profiles = SavedClientProfiles.Where(tab => !tab.RequiresInvitation && tab.ProfileId is { Length: 32 }).ToArray();
+        var results = await Task.WhenAll(profiles.Select(async profile =>
+        {
+            try
+            {
+                string access = await _profileAccess.ExportAccessAsync(profile.ProfileId!);
+                return (Profile: profile, Invitation: ProtocolV2Invitation.Parse(access));
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or NotSupportedException)
+            {
+                return (Profile: profile, Invitation: (ProtocolV2Invitation?)null);
+            }
+        }));
+        var matched = results.Where(row => string.Equals(row.Invitation?.ServerKeyFingerprint, evidence.VpnFingerprint, StringComparison.OrdinalIgnoreCase))
+            .Select(row => (row.Profile, row.Invitation!.ClientId)).ToArray();
+        return matched.Length == 0 && results.Any(row => row.Invitation == null) ? null : matched;
+    }
+
     internal async Task<bool> RemoveLocalProfileAsync(ServerTabViewModel tab, bool hasManagement)
     {
         if (!CanInteractWithConfiguration || _serviceTransitionInProgress || Servers.Any(server => server.IsBusy) || !Servers.Contains(tab)) return false;
@@ -46,6 +69,8 @@ public partial class MainViewModel
             if (await Task.Run(_localService.GetStatus) != serviceState)
                 throw new InvalidOperationException("Состояние VPN изменилось. Повторите удаление, чтобы увидеть актуальное предупреждение.");
             next.Servers.Remove(removing);
+            if (next.Servers.Count == 0 && removing.ProfileId is { Length: > 0 })
+                next.KeepSplitAfterLastProfile = next.RoutingMode == "split";
             if (removing.SharedId != null && next.PendingPackageRouting?.Primary == removing.SharedId) next.PendingPackageRouting = null;
             if (removing.ProfileId is { } id && !next.Servers.Any(server => server.ProfileId == id))
             {

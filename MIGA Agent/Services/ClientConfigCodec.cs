@@ -20,6 +20,7 @@ public static class ClientConfigCodec
             LogLevel = ReadString(root, "log_level", "none"),
             DnsResolverEnabled = ReadBoolean(root, "dns_resolver_enabled", true),
             RoutingMode = ReadString(root, "routing_mode", "split"),
+            KeepSplitAfterLastProfile = ReadBoolean(root, "keep_split_after_last_profile", false),
             FullRoutingProfileId = ReadString(root, "full_routing_profile_id", ""),
             PrimaryProfileId = ReadString(root, "primary_profile_id", ""),
             TunnelMaxMss = root.TryGetProperty("tunnel_max_mss", out var mss) && mss.ValueKind == JsonValueKind.Number && mss.TryGetInt32(out var value)

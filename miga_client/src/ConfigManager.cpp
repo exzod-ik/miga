@@ -37,7 +37,8 @@ bool ConfigManager::ParseProcessRules(const json& config, ServerConfig& server) 
     if (config.contains("redirect_processes") && config["redirect_processes"].is_array()) {
         for (const auto& procJson : config["redirect_processes"]) {
             string procName = procJson.get<string>();
-            transform(procName.begin(), procName.end(), procName.begin(), ::tolower);
+            for (auto& character : procName)
+                if (character >= 'A' && character <= 'Z') character += 'a' - 'A';
             server.processRules.push_back(procName);
             m_Logger->log(LOGGER_LEVEL_INFO, "process_rule_loaded process=" + LogValue(procName));
         }
@@ -282,7 +283,8 @@ void IPRule::Normalize() {
 }
 
 bool ServerConfig::SameTransport(const ServerConfig& other) const {
-    return profileId == other.profileId && serverIP == other.serverIP && portStart == other.portStart && portEnd == other.portEnd;
+    return profileId == other.profileId && serverIP == other.serverIP && portStart == other.portStart &&
+        portEnd == other.portEnd;
 }
 
 const std::vector<ServerConfig>& ConfigManager::GetServers() const { return m_Servers; }

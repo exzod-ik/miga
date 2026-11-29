@@ -46,7 +46,7 @@ internal sealed class ServerControlPortsWindow : Window
         var pane = new StackPanel { Margin = new Thickness(18) };
         pane.Children.Add(new TextBlock { Text = "Управляющий UDP", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 9) });
         pane.Children.Add(current);
-        pane.Children.Add(Labeled("Настройка управляющих портов", mode));
+        pane.Children.Add(Labeled("Предлагаемые управляющие UDP-порты", mode));
         startBox = Labeled("Порт / начало диапазона", start);
         endBox = Labeled("Конец диапазона", end);
         var range = new WrapPanel();
@@ -54,6 +54,7 @@ internal sealed class ServerControlPortsWindow : Window
         range.Children.Add(endBox);
         pane.Children.Add(range);
         pane.Children.Add(Paragraph("Допустимый диапазон UDP-портов 1024–65535. Порты сессий выделяются из свободных портов вне управляющего диапазона. Порты SSH и диагностики настраиваются отдельно."));
+        pane.Children.Add(Paragraph("Для записи или восстановления сначала остановите службу MIGA. Активные клиенты потеряют соединение. Просмотр и проверка не меняют состояние службы."));
         pane.Children.Add(status);
         var actions = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
         foreach (Button button in new[] { read, check, apply, recover, local, external, export, close }) actions.Children.Add(button);
@@ -118,7 +119,7 @@ internal sealed class ServerControlPortsWindow : Window
         catch (Exception error)
         {
             checkedRange = null;
-            if (transportFailure is not null) loaded = null;
+            if (transportFailure is not null) { loaded = null; update = null; current.Text = "Текущее состояние VPS не подтверждено."; }
             status.Text = (transportFailure ?? "Операция по SSH не завершилась.") + "\n" + error.Message;
         }
         finally
@@ -130,6 +131,7 @@ internal sealed class ServerControlPortsWindow : Window
 
     private async Task LoadAsync()
     {
+        current.Text = "Фактические управляющие UDP-порты ещё не подтверждены.";
         loaded = null;
         checkedRange = null;
         pendingRecovery = false;
@@ -140,7 +142,7 @@ internal sealed class ServerControlPortsWindow : Window
             if (reply.Status == "pending")
             {
                 pendingRecovery = true;
-                current.Text = "Незавершённое изменение портов";
+                current.Text = "Незавершённое изменение портов. Служба " + (reply.Active ? "работает." : "остановлена.");
                 status.Text = "Восстановление выполняется при остановленной службе. Журнал сохранён в " + reply.Backup;
                 return;
             }
@@ -200,6 +202,7 @@ internal sealed class ServerControlPortsWindow : Window
 
         checkedRange = null;
         ApplyAttempted = true;
+        update = null;
         await WithStatusAsync("Повторно проверяем порты. Применяем конфигурацию…", async () =>
         {
             Result reply = await ExecuteAsync(ssh, "apply", selected.Digest, ports);

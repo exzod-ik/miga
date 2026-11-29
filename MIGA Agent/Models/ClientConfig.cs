@@ -22,6 +22,10 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("dns_resolver_enabled")]
         public bool DnsResolverEnabled { get; set; } = true;
 
+        [JsonPropertyName("keep_split_after_last_profile")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool KeepSplitAfterLastProfile { get; set; }
+
         [JsonPropertyName("routing_mode")]
         public string RoutingMode { get; set; } = "split";
 

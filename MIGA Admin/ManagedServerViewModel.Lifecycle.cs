@@ -11,7 +11,6 @@ public partial class ManagedServerViewModel
 {
     private ServerLifecycle.Result? installation;
     private bool managementRestored;
-    private string? pendingDeviceInvitation;
 
     public bool CanManageInstalled => IsSshConnected && managementRestored && installation?.Status == "installed";
     public bool CanIssueDevice => CanManageInstalled && installation?.PendingPorts == false;
@@ -19,14 +18,16 @@ public partial class ManagedServerViewModel
     private void NotifyLifecycle()
     {
         OnPropertyChanged(nameof(CanManageInstalled));
+        OnPropertyChanged(nameof(ShowVpsActions));
         OnPropertyChanged(nameof(CanIssueDevice));
+        OnPropertyChanged(nameof(ShowConnectThisDevice));
+        OnPropertyChanged(nameof(QuickDeviceActionText));
     }
 
     private void ResetLifecycle()
     {
         installation = null;
         managementRestored = false;
-        pendingDeviceInvitation = null;
         NotifyLifecycle();
     }
 
@@ -41,6 +42,7 @@ public partial class ManagedServerViewModel
     {
         installation = reply;
         RememberManagementIdentity(reply);
+        AcceptedManagement = VerifiedManagement;
         managementRestored = true;
         ServerLogLevel = LogLevels.Contains(reply.Log ?? "") ? reply.Log! : "none";
         DnsServer = reply.Dns ?? "";
@@ -75,51 +77,9 @@ public partial class ManagedServerViewModel
     }
 
     [RelayCommand]
-    private async Task ConnectThisDevice()
-    {
-        if (!IsNotBusy || !CanIssueDevice || !CheckConnectedIdentity()) return;
-        if (pendingDeviceInvitation is null && !_dialogService.ShowYesNo(
-            $"Создать отдельное приглашение на одно подключение для этого устройства на «{DisplayName}» и добавить профиль MIGA?", "Подключить это устройство"))
-            return;
-        bool creating = pendingDeviceInvitation is null;
-        IsBusy = true;
-        try
-        {
-            if (creating)
-            {
-                string label = "Windows " + Environment.MachineName;
-                string escaped = "'" + label.Replace("'", "'\"'\"'") + "'";
-                string result = await _sshManager.ExecuteCheckedAsync(
-                    "set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
-                    "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
-                    "/usr/local/miga_server client add --name " + escaped + " --limit 1 --json", TimeSpan.FromSeconds(45));
-                if (result.Length > 8192) throw new InvalidDataException();
-                using var reply = JsonDocument.Parse(result);
-                string value = reply.RootElement.GetProperty("invitation").GetString() ?? "";
-                var parsed = ProtocolV2Invitation.Parse(value);
-                if (!string.Equals(parsed.Host, installation?.Host, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException();
-                pendingDeviceInvitation = value;
-            }
-            if (!await _importInvitation(pendingDeviceInvitation!))
-            {
-                _dialogService.ShowInfo("Приглашение готово. Повторно нажмите «Подключить это устройство», чтобы открыть его снова.");
-                return;
-            }
-            pendingDeviceInvitation = null;
-            _dialogService.ShowInfo("Импорт подтверждён. Профиль можно открыть в списке VPN.");
-        }
-        catch
-        {
-            _dialogService.ShowWarning(pendingDeviceInvitation is not null
-                ? "Приглашение создано. Импорт пока не подтверждён. Снова нажмите «Подключить это устройство», чтобы открыть то же приглашение."
-                : "Выдача приглашения не подтверждена. Проверьте список приглашений на VPS перед повтором.");
-        }
-        finally { IsBusy = false; }
-    }
+    private Task RemoveFromVps() => RunCardActionAsync("remove", "Удалить MIGA с VPS", RemoveFromVpsCoreAsync);
 
-    [RelayCommand]
-    private async Task RemoveFromVps()
+    private async Task RemoveFromVpsCoreAsync()
     {
         if (!IsNotBusy || !CanManageInstalled || !CheckConnectedIdentity()) return;
         bool sent = false;

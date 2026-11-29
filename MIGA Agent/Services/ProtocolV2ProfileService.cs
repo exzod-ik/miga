@@ -48,7 +48,10 @@ public sealed partial class ProtocolV2ProfileService
             throw new IOException("Серверная диагностика недоступна. Дождитесь подключения и убедитесь, что сервер обновлён.");
         return System.Text.Json.Nodes.JsonNode.Parse(reply.RootElement.GetRawText())!.AsObject();
     }
-    public async Task<string> GetStatusAsync(string profileId, CancellationToken cancellationToken = default)
+    public async Task<string> GetStatusAsync(string profileId, CancellationToken cancellationToken = default) =>
+        (await GetSessionStatusAsync(profileId, cancellationToken)).State;
+
+    public async Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(profileId) || profileId.Length > 128 || profileId.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             throw new InvalidDataException("Неверная ссылка на профиль.");
@@ -58,7 +61,17 @@ public sealed partial class ProtocolV2ProfileService
         string state = reply.RootElement.GetProperty("state").GetString() ?? "";
         if (state is not ("ready" or "connecting" or "unavailable" or "recovering"))
             throw new IOException("Неизвестное состояние подключения.");
-        return state;
+        string? action = reply.RootElement.TryGetProperty("login_action", out var value) ? value.GetString() : null;
+        return new(state, action is "try_legacy" or "reset_challenge" ? action : null);
+    }
+
+    public async Task<bool> RequestCompatibilityAsync(string profileId, string action, CancellationToken cancellationToken = default)
+    {
+        if (action is not ("try_legacy" or "reset_challenge") || profileId.Length != 32 ||
+            !profileId.All(char.IsAsciiHexDigitLower)) return false;
+        using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = action, profile_id = profileId }),
+            TimeSpan.FromSeconds(5), cancellationToken);
+        return reply.RootElement.GetProperty("ok").GetBoolean();
     }
 
     private static async Task<JsonDocument> RequestAsync(string request, TimeSpan duration, CancellationToken cancellationToken)

@@ -139,6 +139,15 @@ Configuration ConfigurationFixture() {
     }
     config.Index(); return config;
 }
+void UnicodeProcessRules() {
+    auto config = ConfigurationFixture();
+    config.servers[0].rules.processRules.push_back("probe-\xD0\xB6\xE8\xB7\xAF.exe");
+    config.servers[1].rules.processRules.push_back("probe-\xD0\xB6-other.exe");
+    config.Index();
+    assert(config.Process("PROBE-\xD0\x96\xE8\xB7\xAF.EXE") == config.ById(1));
+    assert(config.Process("probe-\xD0\x96-OTHER.exe") == config.ById(2));
+    assert(config.Process("probe-\xD0\x96.exe") == nullptr);
+}
 void DnsTests() {
     DnsClassifier dns; PacketBufferPool pool; auto config = ConfigurationFixture();
     const auto now = Clock::now();
@@ -481,6 +490,7 @@ struct NetworkRuntimeTests {
         Pump(*runtime);
         assert(runtime->dns.Select(*runtime->config, "unrelated.exe", 0xcb007160, Clock::now())->transport->id == 1);
         DelayedConnect(*runtime);
+        UnicodeProcessRules();
         DnsTests();
         ReloadTests(logger, source);
         NoActiveServersTests(logger, source);

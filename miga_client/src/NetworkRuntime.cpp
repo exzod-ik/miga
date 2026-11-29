@@ -323,7 +323,17 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
         if (!transport->session) {
             miga::v2::Invitation invitation;
             if (!ProtocolProfiles::Load(rules.profileId, invitation)) return {};
-            transport->session = std::make_shared<miga::v2::ProtocolV2Session>(invitation, transport->destination, transport->reservation);
+            using Session = miga::v2::ProtocolV2Session;
+            const auto confirmation = ProtocolProfiles::LoadLoginConfirmation(rules.profileId, invitation);
+            const auto loginMode = confirmation == Session::LoginConfirmation::LegacyUtc ? Session::LoginMode::LegacyUtc : Session::LoginMode::Challenge;
+            transport->session = std::make_shared<Session>(invitation, transport->destination, transport->reservation, loginMode);
+            transport->session->ConfigureLoginConfirmation(confirmation,
+                [profile = rules.profileId, serverKey = invitation.serverKey, clientId = invitation.clientId](auto mode) {
+                    miga::v2::Invitation identity;
+                    identity.serverKey = serverKey;
+                    identity.clientId = clientId;
+                    return ProtocolProfiles::SaveLoginConfirmation(profile, identity, mode);
+                });
             transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
             newTransports.push_back(transport);
             newSessions->push_back(transport->session);
@@ -1351,6 +1361,15 @@ bool NetworkRuntime::Impl::Start() {
                 {"port", miga::v2::Get16(bytes.data())},
                 {"fingerprint", miga::v2::Base64(bytes.data() + 2, 32)},
                 {"ticket", miga::v2::Base64(bytes.data() + 34, 32)}}.dump();
+        }
+        return std::string();
+    }, [this](const std::string& profile, const std::string& action) {
+        const auto active = published.load();
+        if (active) for (const auto& server : active->servers) {
+            const auto& session = server.transport->session;
+            if (server.rules.profileId != profile || !session) continue;
+            if (action.empty()) return session->CompatibilityAction();
+            if (session->RequestCompatibility(action == "try_legacy")) return std::string("accepted");
         }
         return std::string();
     });

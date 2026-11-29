@@ -4,6 +4,8 @@ param(
     [string]$ProductVersion = '1.3.5',
     [string]$ServerBinary,
     [string]$ServerOpenSslLicense,
+    [string]$ServerAdminPackage,
+    [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ServerAdminManifestSha256,
     [string]$VisualStudioPath,
     [string]$CrtDirectory,
     [string]$DotNetRoot = (Split-Path (Get-Command dotnet -ErrorAction Stop).Source -Parent),
@@ -68,6 +70,14 @@ try {
     # Fresh staging prevents obsolete files from entering the package. No local configs are copied.
     $payload = Join-Path $work 'payload'
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
+    if ([bool]$ServerAdminPackage -ne [bool]$ServerAdminManifestSha256) {
+        throw 'Specify the Linux administration package and its verified manifest SHA-256 together.'
+    }
+    if ($ServerAdminPackage) {
+        . (Join-Path $PSScriptRoot 'stage-admin-package.ps1')
+        Copy-MigaAdminPackage -Directory $ServerAdminPackage -ExpectedManifestSha256 $ServerAdminManifestSha256 `
+            -ServerBinary $ServerBinary -Destination (Join-Path $payload 'ServerAdmin')
+    }
     & (Join-Path $PSScriptRoot 'prepare-runtime.ps1') -Destination (Join-Path $payload 'Runtime') -RuntimeVersion $DotNetRuntimeVersion -DotNetRoot $DotNetRoot
     $env:MigaWinDivertDirectory = Join-Path $work 'windivert'
     & (Join-Path $repoRoot 'dependencies\prepare-windivert.ps1') -Archive $WinDivertArchive -Destination $env:MigaWinDivertDirectory
@@ -89,17 +99,16 @@ try {
     }
     Get-ChildItem -LiteralPath $CrtDirectory -File -Filter '*.dll' | Copy-Item -Destination $payload
     Copy-Item -LiteralPath $ServerBinary -Destination (Join-Path $payload 'miga_server')
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\install.sh') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\install-v2.sh') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\update-v2.py') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\ServerVersion.inc') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\prepare-dependencies.sh') -Destination $payload
+    $serverScripts = if ($ServerAdminPackage) { Join-Path $payload 'ServerAdmin' } else { Join-Path $repoRoot 'miga_server' }
+    foreach ($name in @('install.sh', 'install-v2.sh', 'update-v2.py', 'ServerVersion.inc', 'prepare-dependencies.sh')) {
+        Copy-Item -LiteralPath (Join-Path $serverScripts $name) -Destination $payload
+    }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'dependencies\libsodium-1.0.22\LICENSE') -Destination (Join-Path $payload 'libsodium-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'dependencies\noise-c-cfe25410979a87391bb9ac8d4d4bef64e9f268c6\COPYING') -Destination (Join-Path $payload 'Noise-C-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE.txt') -Destination $payload
     Copy-Item -LiteralPath $ServerOpenSslLicense -Destination (Join-Path $payload 'OpenSSL-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ZXing-LICENSE.txt') -Destination $payload
-    & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion"
+    & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion" "/p:HasServerAdminPackage=$([bool]$ServerAdminPackage)"
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed.' }
     $relativePackage = "MigaInstaller.Wix\bin\Release\ru-RU\MIGA-$ProductVersion-x64.msi"
     $package = Join-Path $env:MigaOutputRoot $relativePackage

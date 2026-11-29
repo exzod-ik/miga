@@ -23,6 +23,18 @@ $stage = (Resolve-Path -LiteralPath $PayloadDir).ProviderPath
 if (!$BuildOutputRoot) { $BuildOutputRoot = Join-Path $repo 'Build' }
 $features = @{}
 $componentFeatures = @{}
+function Get-ExtractedSha256([string]$Path) {
+    for ($attempt = 0; ; $attempt++) {
+        try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
+        catch {
+            $cause = $_.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            $code = $cause.HResult -band 0xffff
+            if ($attempt -ge 19 -or $cause -isnot [IO.IOException] -or $code -notin @(32, 33)) { throw }
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
 foreach ($feature in $xml.SelectNodes('//*[local-name()="Feature"]')) {
     $features[$feature.Id] = [int]$feature.Level
     foreach ($reference in $feature.SelectNodes('./*[local-name()="ComponentRef"]')) {
@@ -53,19 +65,20 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     $targetPaths[$relative] = [string]$component.Id
     $runtime = $relative.StartsWith('Runtime\', [StringComparison]::OrdinalIgnoreCase)
     if ($name -match '(?i)\.(log|pdb|p12|pem|key|dpapi)$' -or $name -in @('MIGA Agent.exe','MIGA Client.exe','MIGA Admin.exe') -or ($name -match '(?i)\.json$' -and (!$runtime -or $name -notin @('Microsoft.NETCore.App.deps.json', 'Microsoft.NETCore.App.runtimeconfig.json', 'Microsoft.WindowsDesktop.App.deps.json', 'Microsoft.WindowsDesktop.App.runtimeconfig.json')))) { throw "Forbidden payload: $relative" }
-    $expectedFeature = switch -Regex ($name) {
+    $serverAdmin = $relative.StartsWith('ServerAdmin\', [StringComparison]::OrdinalIgnoreCase)
+    $expectedFeature = if ($serverAdmin) { 'Client' } else { switch -Regex ($name) {
         '^(MIGA\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
         '^(miga_server|install\.sh|install-v2\.sh|update-v2\.py|ServerVersion\.inc|prepare-dependencies\.sh)$' { 'Client'; break }
         default { 'Common' }
-    }
+    } }
     if ($componentFeatures[[string]$file.ParentNode.Id] -ne $expectedFeature) { throw "Wrong feature: $name" }
-    $input = if ($runtime) { Join-Path $stage $relative } else { switch ($name) {
+    $input = if ($runtime -or $serverAdmin) { Join-Path $stage $relative } else { switch ($name) {
         'MIGA.exe' { Join-Path $stage "Client\$name" }
         'miga_diagnostics.exe' { Join-Path $stage "Diagnostics\$name" }
         default { Join-Path $stage $name }
     } }
     $output = Join-Path $extracted ("File\" + $file.Id)
-    $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
+    $hash = Get-ExtractedSha256 $output
     if ($hash -ne (Get-FileHash -LiteralPath $input -Algorithm SHA256).Hash) { throw "Payload hash mismatch: $name" }
     $version = $null
     if ($name -in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe')) {
@@ -73,6 +86,21 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
         if ($version -ne ($(if ($name -eq 'MIGA.exe') { '1.3.5.0' } else { '1.3.0.0' }))) { throw "Unexpected version: $name $version" }
     }
     $files += [pscustomobject]@{ name=$name; path=$relative; feature=$expectedFeature; sha256=$hash; version=$version }
+}
+$adminDirectory = Join-Path $stage 'ServerAdmin'
+if (Test-Path -LiteralPath $adminDirectory) {
+    $expectedAdminFiles = @(Get-ChildItem -LiteralPath $adminDirectory -File | ForEach-Object { "ServerAdmin\$($_.Name)" })
+    $installedAdminFiles = @($files | Where-Object path -Like 'ServerAdmin\*' | ForEach-Object path)
+    if ($expectedAdminFiles.Count -ne $installedAdminFiles.Count -or (Compare-Object $expectedAdminFiles $installedAdminFiles)) {
+        throw 'Linux administration package content differs from staging.'
+    }
+    foreach ($name in @('miga_server', 'install.sh', 'install-v2.sh', 'update-v2.py', 'ServerVersion.inc', 'prepare-dependencies.sh')) {
+        $vpn = @($files | Where-Object path -EQ $name)
+        $admin = @($files | Where-Object path -EQ ("ServerAdmin\" + $name))
+        if ($vpn.Count -ne 1 -or $admin.Count -ne 1 -or $vpn[0].sha256 -ne $admin[0].sha256) {
+            throw "Linux administration and VPN payload differ: $name"
+        }
+    }
 }
 $runtimeFiles = @($files | Where-Object path -Like 'Runtime\*')
 if ($runtimeFiles.Count -ne @(Get-ChildItem -LiteralPath (Join-Path $stage Runtime) -Recurse -File -Force).Count -or 'ZXing-LICENSE.txt' -notin $files.name -or 'WinDivert-LICENSE.txt' -notin $files.name -or 'ServerVersion.inc' -notin $files.name) { throw 'Missing runtime files or package license.' }

@@ -7,9 +7,13 @@ namespace MIGA_Agent.Services;
 
 public sealed class ProfileNotPublishedException() : IOException("Профиль ещё не появился в работающей конфигурации службы.");
 
+public sealed record ProfileSessionStatus(string State, string? CompatibilityAction = null);
+
 public interface IClientProfileAccess
 {
     Task<string> GetStatusAsync(string profileId);
+    async Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new(await GetStatusAsync(profileId));
+    Task<bool> RequestCompatibilityAsync(string profileId, string action) => Task.FromResult(false);
     Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles);
     Task<string> ExportAccessAsync(string profileId) => throw new NotSupportedException();
     Task RemoveUnreferencedAccessAsync(string profileId) => throw new NotSupportedException();
@@ -18,6 +22,8 @@ public interface IClientProfileAccess
 internal sealed class ClientProfileAccess(IClientConfigService config) : IClientProfileAccess
 {
     public Task<string> GetStatusAsync(string profileId) => new ProtocolV2ProfileService().GetStatusAsync(profileId);
+    public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new ProtocolV2ProfileService().GetSessionStatusAsync(profileId);
+    public Task<bool> RequestCompatibilityAsync(string profileId, string action) => new ProtocolV2ProfileService().RequestCompatibilityAsync(profileId, action);
 
     public async Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
     {

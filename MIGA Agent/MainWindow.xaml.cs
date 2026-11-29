@@ -20,6 +20,7 @@ namespace MIGA_Agent.Views
     public partial class MainWindow : Window
     {
         private bool _forceClose;
+        private string? _openedTunnelProfile;
         private AdminPanel? _adminPanel;
         private bool _savingAdminOnClose;
         private readonly System.Windows.Threading.DispatcherTimer _homeRefreshTimer = new() { Interval = TimeSpan.FromSeconds(3) };
@@ -40,7 +41,13 @@ namespace MIGA_Agent.Views
             DataContext = viewModel;
             viewModel.PropertyChanged += (_, e) =>
             {
-                if (e.PropertyName == nameof(MainViewModel.SavedClientProfiles) && SharePanel.IsVisible) RefreshShareChoices();
+                if (e.PropertyName == nameof(MainViewModel.SavedClientProfiles))
+                {
+                    if (SharePanel.IsVisible) RefreshShareChoices();
+                    if (_adminPanel != null) _ = _adminPanel.RefreshQuickProfilesAsync();
+                }
+                if (e.PropertyName is nameof(MainViewModel.SavedClientProfiles) or nameof(MainViewModel.HomePrimary))
+                    RefreshOpenedTunnelProfile(viewModel);
                 if (e.PropertyName == nameof(MainViewModel.ApplyPreparedError) && HomePanel.IsVisible && viewModel.ApplyPreparedError.Length > 0)
                     _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(ApplyPreparedErrorText.BringIntoView));
             };
@@ -76,6 +83,11 @@ namespace MIGA_Agent.Views
                 NavServers.IsChecked = nav == "Servers";
                 NavShare.IsChecked = nav == "Share";
                 NavRoutes.IsChecked = nav == "Routes";
+            }
+            if (section != "Tunnel" && DataContext is MainViewModel viewModel)
+            {
+                _openedTunnelProfile = null;
+                RefreshOpenedTunnelProfile(viewModel);
             }
             if (section == "Share") RefreshShareChoices();
             if (section == "Tunnel" && DataContext is MainViewModel model && model.Initialization.IsCompletedSuccessfully)
@@ -115,26 +127,58 @@ namespace MIGA_Agent.Views
                 SetSection("Routes");
             };
             var remove = new MenuItem { Header = "Удалить подключение с этого устройства" };
-            remove.Click += async (_, _) =>
-            {
-                try
-                {
-                    Task<string?> ReadFingerprint() => model.ReadProfileServerFingerprintAsync(server);
-                    bool admin = _adminPanel is { RecordsLoaded: true } adminPanel
-                        ? await adminPanel.HasVerifiedManagementAsync(server.ServerIp, ReadFingerprint)
-                        : await (_adminConfig ?? new AdminConfigService()).HasVerifiedManagementAsync(server.ServerIp, ReadFingerprint, SshManager.MatchesPinnedIdentity);
-                    await model.RemoveLocalProfileAsync(server, admin);
-                }
-                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
-                {
-                    _dialogService.ShowError("Не удалось прочитать список управления VPS. Подключение и правила маршрутизации сохранены.");
-                }
-            };
+            remove.Click += async (_, _) => await RemoveVpnProfileAsync(model, server);
             menu.Items.Add(details);
             menu.Items.Add(routing);
             menu.Items.Add(remove);
             button.ContextMenu = menu;
             menu.IsOpen = true;
+        }
+
+        private async Task RemoveVpnProfileAsync(MainViewModel model, ServerTabViewModel server, string? verifiedEndpoint = null)
+        {
+            try
+            {
+                Task<string?> ReadFingerprint() => model.ReadProfileServerFingerprintAsync(server);
+                string endpoint = verifiedEndpoint ?? server.ServerIp;
+                bool admin = _adminPanel is { RecordsLoaded: true } adminPanel
+                    ? await adminPanel.HasVerifiedManagementAsync(endpoint, ReadFingerprint)
+                    : await (_adminConfig ?? new AdminConfigService()).HasVerifiedManagementAsync(endpoint, ReadFingerprint, SshManager.MatchesPinnedIdentity);
+                await model.RemoveLocalProfileAsync(server, admin);
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                _dialogService.ShowError("Не удалось прочитать список управления VPS. Подключение и правила маршрутизации сохранены.");
+            }
+        }
+
+        private async Task<IReadOnlyList<VpsQuickProfile>?> FindVpsProfilesAsync(ManagedServerEntry entry)
+        {
+            if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return null;
+            var profiles = await model.FindVpsProfilesAsync(entry, SshManager.MatchesPinnedIdentity);
+            return profiles?.GroupBy(match => match.Profile.SelectionLabel, StringComparer.CurrentCultureIgnoreCase)
+                .SelectMany(group => group.Select(match => new VpsQuickProfile(
+                    group.Count() == 1 ? match.Profile.SelectionLabel : $"{match.Profile.SelectionLabel} · {match.Profile.ProfileId![^6..]}",
+                    match.ClientId,
+                    () => OpenInTunnel(model, MainViewModel.RuleProfileKey(match.Profile.ToServerEntry())),
+                    () => RemoveVpnProfileAsync(model, match.Profile, entry.VerifiedManagement?.VpnHost)))).ToArray();
+        }
+
+        internal void OpenInTunnel(MainViewModel model, string profileKey)
+        {
+            _openedTunnelProfile = profileKey;
+            SetSection("Tunnel");
+            RefreshOpenedTunnelProfile(model);
+        }
+
+        private void RefreshOpenedTunnelProfile(MainViewModel model)
+        {
+            var profile = _openedTunnelProfile is { } key
+                ? model.SavedClientProfiles.FirstOrDefault(tab => MainViewModel.RuleProfileKey(tab.ToServerEntry()) == key)
+                : null;
+            OpenedTunnelProfile.Visibility = profile is not null && !ReferenceEquals(profile, model.HomePrimary)
+                ? Visibility.Visible : Visibility.Collapsed;
+            OpenedTunnelProfile.Text = profile is null ? "" : "Открыто подключение: " + profile.DisplayName;
         }
 
         private void OpenClientLog_Click(object sender, RoutedEventArgs e)
@@ -174,7 +218,7 @@ namespace MIGA_Agent.Views
             if (_adminPanel is null)
             {
                 var notifications = new NotificationCenter();
-                _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig);
+                _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync);
                 ManagedServersPane.Content = _adminPanel;
             }
             await _adminPanel.ActivateAsync();

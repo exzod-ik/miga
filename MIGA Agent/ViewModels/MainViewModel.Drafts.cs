@@ -226,7 +226,8 @@ public partial class MainViewModel
         Servers = source.Servers.Select(entry => new ServerEntry
         {
             ProfileId = entry.ProfileId, SharedId = entry.SharedId, RequiresInvitation = entry.RequiresInvitation,
-            Enabled = entry.Enabled, ConnectionName = entry.ConnectionName, ServerIp = entry.ServerIp, ControlPorts = entry.ControlPorts
+            Enabled = entry.Enabled, ConnectionName = entry.ConnectionName, ServerIp = entry.ServerIp,
+            ControlPorts = entry.ControlPorts
         }).ToList()
     };
 
@@ -284,6 +285,7 @@ public partial class MainViewModel
         static ClientConfig WithoutOptions(ClientConfig config) => new()
         {
             Protocol = config.Protocol,
+            KeepSplitAfterLastProfile = config.KeepSplitAfterLastProfile,
             RoutingMode = config.RoutingMode,
             FullRoutingProfileId = config.FullRoutingProfileId,
             PrimaryProfileId = config.PrimaryProfileId,

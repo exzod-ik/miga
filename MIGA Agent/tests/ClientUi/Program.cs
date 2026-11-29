@@ -21,6 +21,25 @@ internal static class Program
             DirectoryInfo? directory = null;
             try
             {
+                if (args is ["--admin-grant-key", var keyPath])
+                {
+                    AdminGrantClientTests.PrintPublicKey(keyPath);
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--admin-grant-wire", var endpoint, var pin, var owner, var ownerKeyPath])
+                {
+                    await AdminGrantClientTests.RunWireAsync(endpoint, pin, owner, ownerKeyPath);
+                    app.Shutdown();
+                    return;
+                }
+                AdminGrantClientTests.CheckInvitationEnvelope();
+                await BoundVpsSshTests.RunAsync();
+                if (args is ["--bound-vps-ssh"])
+                {
+                    app.Shutdown();
+                    return;
+                }
                 await CheckPortUpdateAsync();
                 Console.WriteLine("Port update: the selected profile was written without saving the unrelated draft");
                 if (args is ["--port-update"])
@@ -31,11 +50,13 @@ internal static class Program
                 directory = Directory.CreateTempSubdirectory("miga-client-ui-test-");
                 await CheckClientAsync(directory.FullName);
                 await CheckHomeAsync(directory.FullName);
+                await CheckLegacyLoginChoiceAsync(directory.FullName);
                 await UserPackageTests.RunAsync();
                 await DraftRoutingTests.RunAsync(directory.FullName);
                 await OptionDraftTests.RunAsync(directory.FullName);
                 await ProfileRemovalTests.RunAsync(directory.FullName);
                 await UnifiedServersTests.RunAsync(directory.FullName);
+                await QuickVpsTests.RunAsync(directory.FullName);
                 await HomeRoutingTests.RunAsync(directory.FullName);
                 await CheckShellVisualAsync(directory.FullName);
                 Console.WriteLine("Home: .miga, duplicate handling, multiserver split, and automatic session transition passed");
@@ -399,6 +420,65 @@ internal static class Program
     }
 
 
+    private static async Task CheckLegacyLoginChoiceAsync(string directory)
+    {
+        const string before = """
+            {"protocol":2,"servers":[
+                {"protocol":2,"profile_id":"first","server_ip":"8.8.8.8","redirect_processes":["demo.exe"]},
+                {"protocol":2,"profile_id":"second","server_ip":"8.8.4.4"}
+            ]}
+            """;
+        var store = new ClientConfigService(Path.Combine(directory, "clockless-profile-choice.json"));
+        await store.SaveAsync(ClientConfigCodec.Decode(before, out _));
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var service = new DelayedService();
+        service.AllowStart.SetResult();
+        service.Start();
+        var access = new CompatibilityTestAccess();
+        var model = new MainViewModel(service, store, dialogs, access);
+        await model.Initialization;
+        await model.RefreshHomeAsync();
+        if (model.HomeShowCompatibility) throw new Exception("compatibility shown without a service offer");
+        access.Status = new("unavailable", "try_legacy");
+        await model.RefreshHomeAsync();
+        if (!model.HomeShowCompatibility || !model.HomeCompatibilityCommand.CanExecute(null))
+            throw new Exception("explicit compatibility action is missing on the tunnel screen");
+        var previous = await File.ReadAllTextAsync(store.ConfigFilePath);
+        await model.HomeCompatibilityCommand.ExecuteAsync(null);
+        if (access.Requested != ("first", "try_legacy") || model.HomeShowCompatibility ||
+            await File.ReadAllTextAsync(store.ConfigFilePath) != previous)
+            throw new Exception("explicit compatibility changed configuration or targeted the wrong profile");
+        access.Status = new("ready", "reset_challenge");
+        await model.RefreshHomeAsync();
+        if (!model.HomeShowCompatibility || !model.HomeCompatibilityText.Contains("защищённый"))
+            throw new Exception("remembered legacy could not be reset from the tunnel");
+        await model.HomeCompatibilityCommand.ExecuteAsync(null);
+        if (access.Requested != ("first", "reset_challenge")) throw new Exception("wrong reset action");
+        access.Status = new("unavailable");
+        await model.RefreshHomeAsync();
+        if (model.HomeShowCompatibility) throw new Exception("unanswered confirmed profile bypassed the service decision");
+        var saved = await store.LoadAsync();
+        var package = await UserPackageExchange.ExportAsync(saved, saved.Servers, [], false,
+            _ => throw new Exception("settings-only export read access"));
+        if (System.Text.Encoding.UTF8.GetString(package).Contains("legacy_utc_login", StringComparison.Ordinal))
+            throw new Exception("local login compatibility escaped into a portable package");
+        Console.WriteLine("Clockless VPN: tunnel actions target the active profile, preserve config and follow service decisions");
+    }
+
+    private sealed class CompatibilityTestAccess : IClientProfileAccess
+    {
+        public ProfileSessionStatus Status { get; set; } = new("connecting");
+        public (string Profile, string Action) Requested { get; private set; }
+        public Task<string> GetStatusAsync(string profileId) => Task.FromResult(Status.State);
+        public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => Task.FromResult(Status);
+        public Task<bool> RequestCompatibilityAsync(string profileId, string action)
+        {
+            Requested = (profileId, action);
+            return Task.FromResult(true);
+        }
+        public Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles) => throw new InvalidOperationException();
+    }
+
     private static async Task CheckHomeAsync(string directory)
     {
         var config = new ClientConfigService(Path.Combine(directory, "home.json"));
@@ -422,6 +502,10 @@ internal static class Program
             .GetMethod("ReadFileAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
         var value = await (Task<string>)read.Invoke(null, [file])!;
         await model.AddInvitationAsync(value);
+        var firstImport = await config.LoadAsync();
+        if (firstImport.RoutingMode != "full" || firstImport.FullRoutingProfileId != firstImport.Servers.Single().ProfileId ||
+            firstImport.PrimaryProfileId != firstImport.FullRoutingProfileId || model.HomeSplitEnabled || model.HomeSelectionPending)
+            throw new Exception("direct first invitation did not select the first profile in full mode");
         await model.AddInvitationAsync(value);
         await model.AddInvitationAsync(BuildInvitation("two.example"));
         await model.AddInvitationAsync(BuildInvitation("two.example"));
@@ -430,6 +514,8 @@ internal static class Program
             throw new Exception("import did not add two profiles without starting the stopped service");
         var first = model.HomeProfiles.First();
         var second = model.HomeProfiles.Last();
+        if (model.HomePrimary != first || model.HomeSplitEnabled || !await model.SetHomeSplitAsync(true))
+            throw new Exception("subsequent direct import changed the primary profile or full mode");
         first.RedirectProcesses.Add(new("one.exe"));
         second.RedirectProcesses.Add(new("two.exe"));
         model.HomePrimary = second;
@@ -503,6 +589,8 @@ internal static class Program
 
         public Task<string> GetStatusAsync(string profileId)
         {
+            if (profileId == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                return ReturnError ? Task.FromException<string>(new IOException("synthetic permanent status error")) : Task.FromResult("ready");
             if (profileId != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") throw new Exception("wrong profile queried");
             if (ReturnError)
             {

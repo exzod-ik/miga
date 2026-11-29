@@ -8,7 +8,10 @@ public sealed record VerifiedVpsManagement(string VpnHost, string VpnFingerprint
     string SshHost, int SshPort, string SshUser, string SshFingerprint);
 
 public sealed record ManagedServerEntry(string Name, string Host, string User,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VerifiedVpsManagement? VerifiedManagement = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VerifiedVpsManagement? VerifiedManagement = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? SshCredentialId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VerifiedVpsManagement? AcceptedManagement = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AdminGrantAccess? AdminGrant = null)
 {
     internal bool HasManagementContext(string endpoint, Func<string, int, string, bool> verifyPin) =>
         VerifiedManagement is { } proof && proof.SshHost == Host && proof.SshUser == User &&
@@ -71,6 +74,9 @@ public sealed class AdminConfigService
         if (entries == null || entries.Any(entry => entry == null || entry.Name == null || entry.Host == null || entry.User == null ||
             entry.Host.Contains('\0') || entry.User.Contains('\0')))
             throw new InvalidDataException("Повреждён список серверов.");
+        var credentialIds = new HashSet<Guid>();
+        if (entries.Any(entry => entry.SshCredentialId is { } id && (id == Guid.Empty || !credentialIds.Add(id))))
+            throw new InvalidDataException("Повреждены ссылки на сохранённые пароли SSH.");
         return entries;
     }
 

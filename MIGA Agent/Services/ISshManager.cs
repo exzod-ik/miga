@@ -10,7 +10,7 @@ namespace MIGA_Agent.Services
         bool IsConnected { get; }
         string? ConnectedHostFingerprint => null;
 
-        Task ConnectAsync(string host, int port, string username, string password);
+        Task ConnectAsync(string host, int port, string username, string password, string? expectedHostFingerprint = null);
         void Disconnect();
 
         Task<string> ExecuteCommandAsync(string command);

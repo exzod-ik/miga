@@ -362,9 +362,16 @@
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,16">
                                     <Ellipse Width="7" Height="7" Fill="#7886A3" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                                    <TextBlock Text="{Binding HomeSessionText}" FontSize="13" FontWeight="SemiBold"
+                                    <TextBlock Text="{Binding HomeDisplaySessionText}" FontSize="13" FontWeight="SemiBold"
                                                Foreground="#384665" TextWrapping="Wrap" MaxWidth="380" AutomationProperties.LiveSetting="Polite"/>
                                 </StackPanel>
+                                <Button x:Name="HomeCompatibilityButton" Content="{Binding HomeCompatibilityText}"
+                                        Command="{Binding HomeCompatibilityCommand}" Style="{StaticResource ShellActionStyle}"
+                                        HorizontalAlignment="Center" Margin="0,0,0,12"
+                                        Visibility="{Binding HomeShowCompatibility, Converter={StaticResource BooleanVisibility}}"/>
+                                <TextBlock x:Name="OpenedTunnelProfile" Visibility="Collapsed" FontSize="12" Foreground="{StaticResource ShellMuted}"
+                                           TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="0,-10,0,12"
+                                           AutomationProperties.LiveSetting="Polite"/>
                                 <ComboBox x:Name="HomeProfileBox" Style="{StaticResource HomeProfileStyle}" Width="275" Height="56"
                                           ItemsSource="{Binding HomeProfiles}" DisplayMemberPath="SelectionLabel"
                                           SelectedItem="{Binding HomePrimary, Mode=OneWay}" IsSynchronizedWithCurrentItem="False"

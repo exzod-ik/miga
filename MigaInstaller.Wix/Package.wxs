@@ -26,6 +26,9 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="M.I.G.A.">
         <Directory Id="RUNTIMEFOLDER" Name="Runtime" />
+        <?ifdef HasServerAdminPackage ?>
+          <Directory Id="SERVERADMINFOLDER" Name="ServerAdmin" />
+        <?endif?>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -76,6 +79,9 @@
       </Component>
     </ComponentGroup>
     <ComponentGroup Id="ServerPayload" Directory="INSTALLFOLDER">
+      <?ifdef HasServerAdminPackage ?>
+        <Files Directory="SERVERADMINFOLDER" Include="$(var.PayloadDir)\ServerAdmin\*" />
+      <?endif?>
       <Files Include="$(var.PayloadDir)\miga_server;$(var.PayloadDir)\install.sh;$(var.PayloadDir)\install-v2.sh;$(var.PayloadDir)\update-v2.py;$(var.PayloadDir)\ServerVersion.inc;$(var.PayloadDir)\prepare-dependencies.sh" />
     </ComponentGroup>
   </Fragment>

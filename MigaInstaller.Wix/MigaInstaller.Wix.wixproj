@@ -10,10 +10,12 @@
     <ClientPublishDir Condition="'$(ClientPublishDir)' == ''">$(MSBuildThisFileDirectory)..\Build\MIGA Agent\publish</ClientPublishDir>
     <DotNetRuntimeVersion Condition="'$(DotNetRuntimeVersion)' == ''">10.0.14</DotNetRuntimeVersion>
     <DefineConstants>$(DefineConstants);ProductVersion=$(ProductVersion);PayloadDir=$(PayloadDir);ClientPublishDir=$(ClientPublishDir)</DefineConstants>
+    <DefineConstants Condition="'$(HasServerAdminPackage)' == 'True'">$(DefineConstants);HasServerAdminPackage=1</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <None Include="build.ps1" />
     <None Include="prepare-runtime.ps1" />
+    <None Include="stage-admin-package.ps1" />
     <None Include="License.rtf" />
     <None Include="logo.png" />
     <None Include="TopBanner.png" />

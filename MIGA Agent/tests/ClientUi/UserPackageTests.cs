@@ -121,8 +121,110 @@ internal static class UserPackageTests
         list.Add(other);
         await Reject(() => { UserPackageCodec.Decode(Encoding.UTF8.GetBytes(root.ToJsonString())); return Task.CompletedTask; },
             "incoming ranges cannot overlap across profiles");
+        await CheckFirstInvitationAsync();
+        await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: false, existingProfile: false);
+        await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: true, existingProfile: false);
+        await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: false);
+        await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: true);
         await CheckApplyAsync(package);
         Console.WriteLine("User package: Android fixture, selective access, scoped replacement, dedup, deferred routing, strict schema passed");
+    }
+
+    private static async Task CheckFirstInvitationAsync()
+    {
+        using var temp = new TemporaryConfig();
+        var config = temp.Config;
+        var service = new OfflineService();
+        var profiles = new TestAccess();
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(service, config, dialogs, profiles);
+        await model.Initialization;
+        var legacy = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation()));
+        var context = await model.ReadExchangeAsync();
+        var plan = await UserPackageExchange.PlanAsync(context.Current, legacy, false, false, profiles.ExportAccessAsync);
+        Assert(plan.Config.RoutingMode == "full" && plan.Config.FullRoutingProfileId == plan.Access.Single().Target.ProfileId &&
+            plan.Changes.Any(change => change.Contains("режим полный")), "first invitation did not preview the default full route");
+        Assert(await model.ApplyExchangeAsync(context, plan), "first invitation apply failed");
+        var first = await config.LoadAsync();
+        var id = first.Servers.Single().ProfileId;
+        Assert(first.RoutingMode == "full" && first.FullRoutingProfileId == id &&
+            first.PrimaryProfileId == id && model.HomePrimary?.ProfileId == id && !model.HomeSplitEnabled,
+            "first invitation did not save the real profile as the first full route");
+        Assert(await model.SetHomeSplitAsync(true), "explicit switch to split failed");
+        var split = await config.LoadAsync();
+        split.Servers.Single().RedirectProcesses = ["old.exe"];
+        var next = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation("8.8.4.4")));
+        var nextPlan = await UserPackageExchange.PlanAsync(split, next, false, false, profiles.ExportAccessAsync);
+        Assert(nextPlan.Config.RoutingMode == "split" && nextPlan.Config.FullRoutingProfileId == "" &&
+            nextPlan.Config.PrimaryProfileId == id && nextPlan.Config.Servers[0].RedirectProcesses.SequenceEqual(["old.exe"]),
+            "later invitation overwrote the user-selected mode, primary profile, or routes");
+
+        Assert(await model.RemoveLocalProfileAsync(model.HomePrimary!, false), "could not remove the original profile");
+        var empty = await config.LoadAsync();
+        var reopened = await UserPackageExchange.PlanAsync(empty, next, false, false, profiles.ExportAccessAsync);
+        Assert(empty.Servers.Count == 0 && empty.KeepSplitAfterLastProfile && reopened.Config.RoutingMode == "split",
+            "removing the last profile and reopening reset the first-import default");
+        var explicitSplit = legacy with { Routing = new(legacy.Servers.Single().Id, true) };
+        var explicitPlan = await UserPackageExchange.PlanAsync(new ClientConfig(), explicitSplit, false, true, profiles.ExportAccessAsync);
+        Assert(explicitPlan.Config.RoutingMode == "split", "an explicitly chosen split import mode was replaced");
+        Console.WriteLine("First invitation: full route, real ID remap, explicit split, later imports and removal history passed");
+    }
+
+    private static async Task CheckRunningServiceImportAsync(bool confirmedEmpty, bool reloadFails, bool existingProfile)
+    {
+        using var temp = new TemporaryConfig();
+        var config = temp.Config;
+        if (existingProfile)
+        {
+            await config.SaveAsync(new ClientConfig
+            {
+                PrimaryProfileId = new string('a', 32),
+                Servers = [new ServerEntry
+                {
+                    ProfileId = new string('a', 32), ServerIp = "8.8.4.4", RedirectProcesses = ["preserved.exe"]
+                }]
+            });
+        }
+        else
+        {
+            await File.WriteAllTextAsync(config.ConfigFilePath,
+                """{"protocol":2,"routing_mode":"split","has_configured_vpn":true,"servers":[]}""");
+        }
+
+        var service = new OfflineService
+        {
+            Running = true,
+            FailReload = reloadFails,
+            AppliedRevision = confirmedEmpty ? (await config.ReadSnapshotAsync()).Revision : "unrelated"
+        };
+        var profiles = new TestAccess();
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(service, config, dialogs, profiles);
+        await model.Initialization;
+        var legacy = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation()));
+        var context = await model.ReadExchangeAsync();
+        var plan = await UserPackageExchange.PlanAsync(context.Current, legacy, false, false, profiles.ExportAccessAsync);
+        Assert(plan.ApplyToEmptyService == !existingProfile &&
+            plan.Config.RoutingMode == (existingProfile ? "split" : "full"), "running-service import preview chose the wrong mode");
+        Assert(await model.ApplyExchangeAsync(context, plan), "running-service import was not saved");
+        var saved = await config.ReadSnapshotAsync();
+        Assert(service.ReloadCount == (confirmedEmpty ? 1 : 0), "unexpected reload for running-service import");
+        Assert(model.ExchangeNeedsReload == (!confirmedEmpty || reloadFails), "reload state does not reflect acknowledgement");
+        if (existingProfile)
+        {
+            Assert(saved.Config.RoutingMode == "split" && saved.Config.Servers.Count == 2 &&
+                saved.Config.PrimaryProfileId == new string('a', 32) &&
+                saved.Config.Servers[0].RedirectProcesses.SequenceEqual(["preserved.exe"]), "running existing VPN was changed by import");
+        }
+        else
+        {
+            Assert(saved.Config.RoutingMode == "full" && saved.Config.FullRoutingProfileId == saved.Config.Servers.Single().ProfileId,
+                "full route did not survive import on an empty running service");
+            if (confirmedEmpty && !reloadFails)
+                Assert(service.AppliedRevision == saved.Revision && !model.HomeShowApply,
+                    "acknowledged empty-service import still asks for a manual apply");
+        }
+        Console.WriteLine($"Running import passed (empty receipt={confirmedEmpty}, reload rejected={reloadFails}, existing profile={existingProfile})");
     }
 
     private static async Task CheckApplyAsync(UserPackage package)
@@ -173,10 +275,23 @@ internal static class UserPackageTests
     private sealed class OfflineService : ILocalServiceManager
     {
         public int ReloadCount { get; private set; }
-        public System.ServiceProcess.ServiceControllerStatus? GetStatus() => System.ServiceProcess.ServiceControllerStatus.Stopped;
+        public bool Running { get; init; }
+        public bool FailReload { get; init; }
+        public string? AppliedRevision { get; set; }
+        public System.ServiceProcess.ServiceControllerStatus? GetStatus() => Running
+            ? System.ServiceProcess.ServiceControllerStatus.Running : System.ServiceProcess.ServiceControllerStatus.Stopped;
         public void Start() => throw new InvalidOperationException("profile exchange attempted to start a service");
         public void Stop() => throw new InvalidOperationException("profile exchange attempted to stop a service");
-        public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token) { ReloadConfig(); return Task.CompletedTask; }
+        public Task<bool> HasAppliedConfigurationAsync(string configPath, string revision) =>
+            Task.FromResult(AppliedRevision == revision);
+        public async Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token)
+        {
+            ReloadConfig();
+            Assert((await new ClientConfigService(configPath).ReadSnapshotAsync()).Revision == revision,
+                "reload did not target the written revision");
+            if (FailReload) throw new IOException("test service refused reload");
+            AppliedRevision = revision;
+        }
 
         public void ReloadConfig() { ReloadCount++; }
     }
@@ -214,11 +329,11 @@ internal static class UserPackageTests
         if (!condition) throw new Exception(message);
     }
 
-    private static string Invitation()
+    private static string Invitation(string host = "8.8.8.8")
     {
         const string secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         const string client = "AAAAAAAAAAAAAAAAAAAAAA";
-        var json = $$"""{"v":2,"host":"8.8.8.8","ports":[12000,12005],"server_key":"{{secret}}","server_secret":"{{secret}}","client_id":"{{client}}","client_secret":"{{secret}}"}""";
+        var json = $$"""{"v":2,"host":"{{host}}","ports":[12000,12005],"server_key":"{{secret}}","server_secret":"{{secret}}","client_id":"{{client}}","client_secret":"{{secret}}"}""";
         return "miga2:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json)).TrimEnd('=').Replace('+','-').Replace('/','_');
     }
 }

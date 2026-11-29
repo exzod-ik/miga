@@ -30,7 +30,7 @@ namespace MIGA_Agent.Services
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
         }
 
-        public async Task ConnectAsync(string host, int port, string username, string password)
+        public async Task ConnectAsync(string host, int port, string username, string password, string? expectedHostFingerprint = null)
         {
             await Task.Run(() =>
             {
@@ -39,6 +39,13 @@ namespace MIGA_Agent.Services
                 _client.HostKeyReceived += (_, e) =>
                 {
                     string path = PinPath(host, port);
+                    if (expectedHostFingerprint != null &&
+                        (!string.Equals(Fingerprint(e.HostKey), expectedHostFingerprint, StringComparison.OrdinalIgnoreCase) ||
+                            !MatchesPinnedIdentity(host, port, expectedHostFingerprint)))
+                    {
+                        e.CanTrust = false;
+                        throw new SshHostIdentityChangedException();
+                    }
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                     if (!File.Exists(path))
                     {
