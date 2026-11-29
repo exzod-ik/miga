@@ -2,6 +2,11 @@ package org.miga.android
 
 import android.widget.ImageView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -153,22 +158,35 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
             snackbarHost = { SnackbarHost(snack) },
             bottomBar = {
                 if (editor == Editor.NONE && page in listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES))
-                    NavigationBar(containerColor = colors.surface) {
-                        listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES).forEach { item ->
-                            NavigationBarItem(selected = page == item, onClick = { pageName = item.name },
-                                icon = {
-                                    Icon(painterResource(when (item) {
-                                        Page.TUNNEL -> R.drawable.ic_nav_tunnel
-                                        Page.SERVERS -> R.drawable.ic_nav_servers
-                                        Page.TRANSFER -> R.drawable.ic_nav_share
-                                        else -> R.drawable.ic_nav_routes
-                                    }), contentDescription = null, modifier = Modifier.size(20.dp))
-                                },
-                                label = { Text(pageTitle(item)) }, alwaysShowLabel = true,
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = colors.onSurface, selectedTextColor = colors.onSurface,
-                                    unselectedIconColor = colors.onSurfaceVariant, unselectedTextColor = colors.onSurfaceVariant,
-                                    indicatorColor = colors.surfaceVariant))
+                    BoxWithConstraints {
+                        val items = listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES)
+                        val perRow = if (maxWidth / LocalDensity.current.fontScale < 200.dp) 2 else 4
+                        Column(Modifier.background(colors.surface).windowInsetsPadding(NavigationBarDefaults.windowInsets)) {
+                            items.chunked(perRow).forEach { row ->
+                                NavigationBar(containerColor = colors.surface, windowInsets = WindowInsets(0)) {
+                                    row.forEach { item ->
+                                    NavigationBarItem(selected = page == item, onClick = { pageName = item.name },
+                                        icon = {
+                                            Icon(painterResource(when (item) {
+                                                Page.TUNNEL -> R.drawable.ic_nav_tunnel
+                                                Page.SERVERS -> R.drawable.ic_nav_servers
+                                                Page.TRANSFER -> R.drawable.ic_nav_share
+                                                else -> R.drawable.ic_nav_routes
+                                            }), contentDescription = null, modifier = Modifier.size(20.dp))
+                                        },
+                                        label = {
+                                            BasicText(if (item == Page.ROUTES) "Маршруты" else pageTitle(item),
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    color = LocalContentColor.current, textAlign = TextAlign.Center),
+                                                maxLines = 1, autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
+                                        }, alwaysShowLabel = true,
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = colors.onSurface, selectedTextColor = colors.onSurface,
+                                            unselectedIconColor = colors.onSurfaceVariant, unselectedTextColor = colors.onSurfaceVariant,
+                                            indicatorColor = colors.surfaceVariant))
+                                    }
+                                }
+                            }
                         }
                     }
             }
@@ -241,7 +259,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 }
                                 else -> onStart()
                             }
-                        }, onStop = onStop, modifier = Modifier.fillMaxWidth().height(195.dp))
+                        }, onStop = onStop, modifier = Modifier.fillMaxWidth().height(195.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.5f)))
                     Text(when (status.phase) {
                         Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
                             else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
@@ -293,8 +311,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     } else {
                         Header(pageTitle(page), onSettings = { settingsReturnPage = Page.SERVERS.name; pageName = Page.SETTINGS.name })
                         PrimaryTabRow(if (vps) 1 else 0) {
-                            Tab(!vps, { vps = false }, text = { Text("Профили VPN") })
-                            Tab(vps, { vps = true }, text = { Text("Управление VPS") })
+                            ServerTab(!vps, { vps = false }, "Профили VPN")
+                            ServerTab(vps, { vps = true }, "Управление VPS")
                         }
                     }
                     if (vps && saved != null) {
@@ -421,6 +439,17 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     Page.DIAGNOSTICS -> stringResource(R.string.diagnostics)
 }
 
+@Composable private fun ServerTab(selected: Boolean, onClick: () -> Unit, label: String) {
+    Tab(selected, onClick) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp),
+            contentAlignment = Alignment.Center) {
+            BasicText(label, style = MaterialTheme.typography.titleSmall.copy(
+                color = LocalContentColor.current, textAlign = TextAlign.Center),
+                maxLines = 1, autoSize = TextAutoSize.StepBased(9.sp, 14.sp))
+        }
+    }
+}
+
 @Composable private fun PageColumn(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
     Column(modifier.imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
@@ -429,7 +458,10 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
 @Composable internal fun Header(title: String, onBack: (() -> Unit)? = null, onSettings: (() -> Unit)? = null) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (onBack != null) BackArrow(onClick = onBack)
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+        if (title == stringResource(R.string.routes)) {
+            BasicText(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall.copy(
+                color = LocalContentColor.current), maxLines = 1, autoSize = TextAutoSize.StepBased(14.sp, 24.sp))
+        } else Text(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
         if (onSettings != null) IconButton(onClick = onSettings, modifier = Modifier.size(48.dp)) {
             Icon(painterResource(R.drawable.ic_settings), contentDescription = stringResource(R.string.settings))
         }
@@ -461,8 +493,10 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
             shape = CircleShape, border = BorderStroke(3.dp, mint),
             color = if (on) mint else MaterialTheme.colorScheme.background,
             contentColor = if (on) activeText else MaterialTheme.colorScheme.onBackground) {
-            Box(contentAlignment = Alignment.Center) {
-                Text(label, style = MaterialTheme.typography.headlineMedium)
+            Box(Modifier.fillMaxSize().padding(horizontal = diameter * 0.09f), contentAlignment = Alignment.Center) {
+                BasicText(label, style = MaterialTheme.typography.headlineMedium.copy(
+                    color = LocalContentColor.current, textAlign = TextAlign.Center),
+                    maxLines = 3, autoSize = TextAutoSize.StepBased(16.sp, 28.sp))
             }
         }
     }
