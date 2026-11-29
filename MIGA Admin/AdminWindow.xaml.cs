@@ -37,7 +37,7 @@ public partial class AdminPanel : UserControl, IDisposable
         return await AdminConfigService.MatchesManagementAsync(servers.Select(Entry), endpoint, readVpnFingerprint, SshManager.MatchesPinnedIdentity);
     }
     private static ManagedServerEntry Entry(ManagedServerViewModel server) =>
-        new(server.ConnectionName, server.ServerIp, server.ServerSshUser, server.VerifiedManagement, server.SshCredentialId, server.AcceptedManagement, server.AdminGrant);
+        new(server.ConnectionName, server.ServerIp, server.ServerSshUser, server.VerifiedManagement, server.SshCredentialId, server.AcceptedManagement, server.AdminGrant, server.ManagementInspectionOnly);
 
     public AdminPanel(IDialogService dialogs, NotificationCenter notifications, Func<string, Task<bool>> importInvitation,
         AdminConfigService? config = null,
@@ -90,8 +90,7 @@ public partial class AdminPanel : UserControl, IDisposable
             server.ConnectionName = entry.Name;
             server.ServerIp = entry.Host;
             server.ServerSshUser = entry.User;
-            server.VerifiedManagement = entry.VerifiedManagement;
-            server.AcceptedManagement = entry.AcceptedManagement;
+            server.LoadManagementBinding(entry);
             server.AdminGrant = entry.AdminGrant;
             server.MarkClean();
         }
@@ -112,7 +111,7 @@ public partial class AdminPanel : UserControl, IDisposable
 
     private void ServerChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(ManagedServerViewModel.ConnectionName) or nameof(ManagedServerViewModel.ServerIp) or nameof(ManagedServerViewModel.ServerSshUser) or nameof(ManagedServerViewModel.VerifiedManagement) or nameof(ManagedServerViewModel.SshCredentialId) or nameof(ManagedServerViewModel.AcceptedManagement) or nameof(ManagedServerViewModel.AdminGrant)) ScheduleSave();
+        if (e.PropertyName is nameof(ManagedServerViewModel.ConnectionName) or nameof(ManagedServerViewModel.ServerIp) or nameof(ManagedServerViewModel.ServerSshUser) or nameof(ManagedServerViewModel.VerifiedManagement) or nameof(ManagedServerViewModel.SshCredentialId) or nameof(ManagedServerViewModel.AcceptedManagement) or nameof(ManagedServerViewModel.AdminGrant) or nameof(ManagedServerViewModel.ManagementInspectionOnly)) ScheduleSave();
         if (ready && sender is ManagedServerViewModel server && e.PropertyName == nameof(ManagedServerViewModel.VerifiedManagement))
             _ = server.RefreshQuickProfilesAsync();
     }

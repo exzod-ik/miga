@@ -173,8 +173,7 @@ namespace MIGA_Agent.ViewModels
         partial void OnServerIpChanged(string value)
         {
             CancelSshPasswordEdit();
-            VerifiedManagement = null;
-            AcceptedManagement = null;
+            InvalidateManagementBinding();
             AdminGrant = null;
             ResetRowStatus();
             OnPropertyChanged(nameof(DisplayName));
@@ -184,8 +183,7 @@ namespace MIGA_Agent.ViewModels
         partial void OnServerSshUserChanged(string value)
         {
             CancelSshPasswordEdit();
-            VerifiedManagement = null;
-            AcceptedManagement = null;
+            InvalidateManagementBinding();
             AdminGrant = null;
             ResetRowStatus();
         }
@@ -275,8 +273,14 @@ namespace MIGA_Agent.ViewModels
                 }
                 catch (Exception error)
                 {
-                    if (error is Renci.SshNet.Common.SshAuthenticationException or SshHostIdentityChangedException ||
-                        error.InnerException is SshHostIdentityChangedException) VerifiedManagement = null;
+                    for (Exception? cause = error; cause != null; cause = cause.InnerException)
+                        if (cause is SshHostIdentityChangedException)
+                        {
+                            InvalidateManagementBinding();
+                            break;
+                        }
+                        else if (cause is Renci.SshNet.Common.SshAuthenticationException && legacyManagement == null)
+                            VerifiedManagement = null;
                     DisconnectSsh();
                     SshRowStatus = "Не удалось подключиться по SSH";
                 }
@@ -300,7 +304,7 @@ namespace MIGA_Agent.ViewModels
             }
         }
 
-        private async Task UpdateServerDemoStatusAsync()
+        private async Task UpdateServerDemoStatusAsync(VerifiedVpsManagement? confirmedLegacy = null)
         {
             if (!_sshManager.IsConnected)
             {
@@ -311,7 +315,7 @@ namespace MIGA_Agent.ViewModels
             if (!CheckConnectedIdentity()) return;
 
             ManagementCheckStatus = "Проверяем права MIGA…";
-            var check = ReadServerStateAsync();
+            var check = ReadServerStateAsync(confirmedLegacy);
             serverStatusCheck = check;
             OnPropertyChanged(nameof(IsNotBusy));
             try
@@ -329,7 +333,7 @@ namespace MIGA_Agent.ViewModels
             }
         }
 
-        private async Task<ServerState> ReadServerStateAsync()
+        private async Task<ServerState> ReadServerStateAsync(VerifiedVpsManagement? confirmedLegacy)
         {
             ServerLifecycle.Result inspected;
             try { inspected = await ServerLifecycle.ExecuteAsync(_sshManager, "inspect"); }
@@ -337,23 +341,31 @@ namespace MIGA_Agent.ViewModels
             if (!IsSshConnected || !_sshManager.IsConnected) return ServerState.Disconnected;
             installation = inspected;
 
-            if (installation.Reason == "root_required" || installation.Status == "clean") VerifiedManagement = null;
-            if (installation.Reason == "root_required")
+            if (inspected.Reason == "root_required" || inspected.Status == "clean")
+                InvalidateManagementBinding();
+            if (inspected.Reason == "root_required") return ServerState.InsufficientRights;
+            if (inspected.Status == "installed")
             {
-                managementRestored = false;
-                return ServerState.InsufficientRights;
-            }
-            if (installation.Status == "installed")
-            {
-                if (!managementRestored && AcceptedManagement is { } accepted &&
-                    accepted.SshHost == connectedHost && accepted.SshUser == connectedUser && accepted.SshPort == DefaultSshPort &&
-                    string.Equals(accepted.SshFingerprint, _sshManager.ConnectedHostFingerprint, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(accepted.VpnFingerprint, installation.ServerFingerprint, StringComparison.OrdinalIgnoreCase))
-                    AdoptInstallation(installation);
+                var observed = ObserveManagementIdentity(inspected);
+                var previous = AcceptedManagement ?? legacyManagement;
+                if (observed != null && previous != null && !SameManagementIdentity(previous, observed))
+                    InvalidateManagementBinding();
+
+                if (SameManagementIdentity(AcceptedManagement, observed) ||
+                    confirmedLegacy != null && confirmedLegacy == legacyManagement && SameManagementIdentity(confirmedLegacy, observed))
+                {
+                    if (!managementRestored) AdoptInstallation(inspected);
+                }
                 else
-                    RememberManagementIdentity(installation);
+                {
+                    managementRestored = false;
+                    // Keeping the evidence of a loaded legacy row cannot grant management. Every other
+                    // observation is recorded with its origin so a restart cannot make it legacy evidence.
+                    if (legacyManagement == null) ManagementInspectionOnly = true;
+                    VerifiedManagement = observed ?? legacyManagement;
+                }
             }
-            if (installation.Status != "installed")
+            if (inspected.Status != "installed")
             {
                 managementRestored = false;
                 return installation.Status == "clean" ? ServerState.NotInstalled : ServerState.InstallationCheckFailed;
@@ -410,7 +422,7 @@ namespace MIGA_Agent.ViewModels
                 ServerState.Disconnected => (AcceptedManagement != null ? "Не проверен" : "Нет подключения", "Загрузить и установить"),
                 ServerState.NotInstalled => ("MIGA не установлена", "Установить MIGA"),
                 ServerState.InsufficientRights => (ServerLifecycle.Failure(installation?.Reason), ""),
-                ServerState.Recoverable => ($"Обнаружена MIGA {installation?.Version} · {(installation?.Active == true ? "работает" : "остановлена")}", "Восстановить управление"),
+                ServerState.Recoverable => ($"Обнаружена MIGA {installation?.Version} · {(installation?.Active == true ? "работает" : "остановлена")}", CanConfirmLegacyManagement ? "Подтвердить привязку" : "Восстановить управление"),
                 ServerState.InstallationCheckFailed => (ServerLifecycle.Failure(installation?.Reason), "Повторить проверку"),
                 ServerState.DifferentBuild => ($"Управление доступно · MIGA {installation?.Version}. Есть другая сборка в комплекте.", "Обновить MIGA"),
                 ServerState.BuildCheckFailed => ("Не удалось проверить сборку", "Повторить проверку"),
@@ -441,7 +453,8 @@ namespace MIGA_Agent.ViewModels
                     await UploadAndInstallProtocolV2InternalAsync();
                     break;
                 case ServerState.Recoverable:
-                    await RestoreManagementAsync();
+                    if (CanConfirmLegacyManagement) await ConfirmLegacyManagementAsync();
+                    else await RestoreManagementAsync();
                     break;
                 case ServerState.DifferentBuild:
                     if (_dialogService.ShowYesNo("Обновить установленную MIGA? Во время обновления подключения будут прерваны.", "Обновить MIGA"))

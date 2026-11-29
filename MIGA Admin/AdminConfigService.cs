@@ -11,7 +11,8 @@ public sealed record ManagedServerEntry(string Name, string Host, string User,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VerifiedVpsManagement? VerifiedManagement = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? SshCredentialId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VerifiedVpsManagement? AcceptedManagement = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AdminGrantAccess? AdminGrant = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AdminGrantAccess? AdminGrant = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ManagementInspectionOnly = false)
 {
     internal bool HasManagementContext(string endpoint, Func<string, int, string, bool> verifyPin) =>
         VerifiedManagement is { } proof && proof.SshHost == Host && proof.SshUser == User &&

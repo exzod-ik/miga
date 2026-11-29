@@ -437,7 +437,7 @@ internal static class UnifiedServersTests
     {
         public bool Denied { get; set; }
         public string Outcome { get; set; } = "installed";
-        public string? Fingerprint { get; set; }
+        public string? Fingerprint { get; set; } = new string('B', 64);
         public string? LastPassword { get; private set; }
         public string? ExpectedFingerprint { get; private set; }
         public int ConnectCalls { get; private set; }
@@ -467,7 +467,11 @@ internal static class UnifiedServersTests
                     if (Outcome == "technical") return Task.FromException<string>(new IOException("synthetic probe failure"));
                     if (Outcome == "clean") return Task.FromResult("{\"status\":\"clean\"}");
                     if (Denied || Outcome == "denied") return Task.FromResult("{\"status\":\"error\",\"reason\":\"root_required\"}");
-                    return Task.FromResult("{\"status\":\"installed\",\"host\":\"owned.example.org\",\"version\":\"1.3.0.1\",\"active\":true,\"ports\":[41000,41010],\"invitations\":2}");
+                    return Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        status = "installed", host = "owned.example.org", server_fingerprint = new string('A', 64),
+                        version = "1.3.0.1", active = true, ports = new[] { 41000, 41010 }, invitations = 2
+                    }));
                 default: throw new InvalidOperationException($"Unexpected SSH operation: {method?.Name}");
             }
         }

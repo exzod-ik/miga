@@ -57,6 +57,7 @@ internal static class Program
                 await OptionDraftTests.RunAsync(directory.FullName);
                 await ProfileRemovalTests.RunAsync(directory.FullName);
                 await UnifiedServersTests.RunAsync(directory.FullName);
+                await LegacyVpsBindingTests.RunAsync(directory.FullName);
                 await QuickVpsTests.RunAsync(directory.FullName);
                 await HomeRoutingTests.RunAsync(directory.FullName);
                 await CheckShellVisualAsync(directory.FullName);
