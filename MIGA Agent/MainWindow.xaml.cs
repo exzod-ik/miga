@@ -215,19 +215,22 @@ namespace MIGA_Agent.Views
         {
             VpnServersPane.Visibility = Visibility.Collapsed;
             ManagedServersPane.Visibility = Visibility.Visible;
-            if (_adminPanel is null)
-            {
-                var notifications = new NotificationCenter();
-                _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync);
-                ManagedServersPane.Content = _adminPanel;
-            }
-            await _adminPanel.ActivateAsync();
+            await EnsureAdminPanel().ActivateAsync();
+        }
+
+        private AdminPanel EnsureAdminPanel()
+        {
+            if (_adminPanel is not null) return _adminPanel;
+            var notifications = new NotificationCenter();
+            _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync);
+            ManagedServersPane.Content = _adminPanel;
+            return _adminPanel;
         }
 
         private async void OpenProfileFile_Click(object sender, RoutedEventArgs e)
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
-            var dialog = new OpenFileDialog { Title = "Открыть приглашение MIGA", Filter = "Приглашение MIGA (*.miga)|*.miga" };
+            var dialog = new OpenFileDialog { Title = "Загрузить данные MIGA", Filter = "Данные MIGA (*.miga)|*.miga" };
             if (dialog.ShowDialog(this) != true) return;
             try { await OpenUserPackageAsync(await ClientFileActivation.ReadFileAsync(dialog.FileName)); }
             catch (Exception error)
@@ -237,15 +240,35 @@ namespace MIGA_Agent.Views
         }
 
 
+        private async void AddVpnServer_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
+            string? payload = new MigaAddServerWindow(this).Read();
+            if (payload != null) await OpenUserPackageAsync(payload);
+        }
+
+        private async void ReadInvitationQr_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
+            string? payload = new MigaQrScanWindow(this).Read();
+            if (payload != null) await OpenUserPackageAsync(payload);
+        }
+
         internal async Task<bool> OpenUserPackageAsync(string payload)
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return false;
             try
             {
-                var package = UserPackageCodec.Decode(UserPackageCodec.Utf8.GetBytes(payload));
-                var context = await model.ReadExchangeAsync();
+                var incoming = MigaIncomingData.Decode(payload);
                 var owner = Application.Current.Windows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this;
-                var preview = PackageExchangeWindow.PreviewImport(owner, model, context, package);
+                if (incoming.AdminInvitation is { } admin)
+                {
+                    bool saved = new ReceiveAdminGrantWindow(owner, admin, grant => EnsureAdminPanel().SaveReceivedGrantAsync(grant)).ShowInvitation();
+                    if (saved) _notificationCenter.Show("Административный доступ", "Профиль добавлен в Серверы → Управление VPS по SSH.", NotificationKind.Information);
+                    return saved;
+                }
+                var context = await model.ReadExchangeAsync();
+                var preview = PackageExchangeWindow.PreviewImport(owner, model, context, incoming.Package!);
                 if (preview == null) return false;
                 bool applied = await model.ApplyExchangeAsync(context, preview);
                 _notificationCenter.Show("Импорт .miga", applied
@@ -266,9 +289,8 @@ namespace MIGA_Agent.Views
         {
             if (DataContext is not MainViewModel model) return;
             var profiles = model.SavedClientProfiles.ToArray();
-            ShareContextCard.Visibility = profiles.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            ShareEmptyCard.Visibility = profiles.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-            ShareAccessButton.Visibility = profiles.Any(profile => profile.CanUseForFullRouting) ? Visibility.Visible : Visibility.Collapsed;
+            ShareSettingsButton.IsEnabled = profiles.Length > 0;
+            ShareAccessButton.IsEnabled = profiles.Any(profile => profile.CanUseForFullRouting);
         }
 
         private async void ShareUserPackage_Click(object sender, RoutedEventArgs e)

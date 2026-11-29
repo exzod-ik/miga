@@ -20,7 +20,12 @@ void PrintHelp() {
         << "  --help              Show this help\n";
 }
 
+int ReadQrCamera() noexcept;
+
 int main(int argc, char* argv[]) {
+    if (argc == 2 && std::string_view(argv[1]) == "--qr-camera")
+        return ReadQrCamera();
+
     if (argc == 3 && std::string_view(argv[1]) == "--export-profile") {
         miga::v2::Invitation invitation;
         if (!ProtocolProfiles::Load(argv[2], invitation)) return 1;

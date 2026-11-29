@@ -117,7 +117,7 @@ namespace MIGA_Agent.ViewModels
                 var endpoint = grant.Endpoint;
                 var key = AdminDeviceKey.LoadExisting(GrantKeyPath(endpoint));
                 using var client = new AdminGrantClient(endpoint.Address, endpoint.Pin, endpoint.Installation, key);
-                new AdminGrantWindow(DisplayName, grant, client, Path.Combine(GrantRoot, "operations"), issue,
+                new AdminGrantWindow(DisplayName, grant, client, GrantJournalPath, issue,
                     () => ReturnToVpsList?.Invoke()) { Owner = Application.Current.MainWindow }.ShowDialog();
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException or ArgumentException)
@@ -126,7 +126,9 @@ namespace MIGA_Agent.ViewModels
             }
         }
 
-        private static string GrantKeyPath(AdminGrantEndpoint endpoint)
+        internal static string GrantJournalPath => Path.Combine(GrantRoot, "operations");
+
+        internal static string GrantKeyPath(AdminGrantEndpoint endpoint)
         {
             _ = endpoint.Address;
             return Path.Combine(GrantRoot, endpoint.Installation + ".bin");

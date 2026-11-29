@@ -114,6 +114,26 @@ public partial class AdminPanel : UserControl, IDisposable
             _ = server.RefreshQuickProfilesAsync();
     }
 
+    internal async Task SaveReceivedGrantAsync(AdminGrantAccess grant)
+    {
+        await ActivateAsync();
+        if (!ready || IsBusy) throw new IOException("Список VPS недоступен для записи.");
+        var existing = servers.Where(server => server.AdminGrant?.Installation == grant.Installation).ToArray();
+        if (existing.Length > 1 || existing.Length == 1 && existing[0].AdminGrant!.Pin != grant.Pin)
+            throw new InvalidDataException("Локальная привязка этого VPS отличается от ключа приглашения.");
+        var target = existing.SingleOrDefault();
+        if (target == null)
+        {
+            target = CreateServer();
+            target.ConnectionName = grant.Host;
+            target.ServerIp = grant.Host;
+            target.ServerSshUser = "";
+        }
+        target.AdminGrant = grant;
+        ScheduleSave();
+        await autosave.FlushAsync();
+    }
+
     internal Task RefreshQuickProfilesAsync() => Task.WhenAll(servers.Select(server => server.RefreshQuickProfilesAsync()));
 
     private void ScheduleSave()

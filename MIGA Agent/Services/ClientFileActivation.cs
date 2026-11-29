@@ -25,14 +25,48 @@ internal static class ClientFileActivation
         if (file.Length is <= 0 or > UserPackageCodec.MaxBytes) throw new InvalidDataException("Размер файла должен быть от 1 байта до 1 МиБ.");
         var buffer = new byte[(int)file.Length];
         await file.ReadExactlyAsync(buffer);
-        UserPackageCodec.Decode(buffer);
-        return UserPackageCodec.Utf8.GetString(buffer).TrimStart('\uFEFF').Trim();
+        return DecodePayload(buffer);
+    }
+
+    internal static async Task<string> ReadSelectedFileAsync(string path)
+    {
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous);
+        if (file.Length is <= 0 or > InvitationQrReader.MaxImageBytes)
+            throw new InvalidDataException("Выберите непустой файл данных MIGA или изображение размером до 16 МиБ.");
+        byte[] bytes = new byte[(int)file.Length];
+        await file.ReadExactlyAsync(bytes);
+        if (IsQrImage(bytes))
+        {
+            using var image = new MemoryStream(bytes, writable: false);
+            return MigaIncomingData.ValidateQr(InvitationQrReader.ReadText(image));
+        }
+        return DecodePayload(bytes);
+    }
+
+    private static bool IsQrImage(ReadOnlySpan<byte> bytes) =>
+        bytes.StartsWith(new byte[] { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a }) ||
+        bytes.StartsWith(new byte[] { 0xff, 0xd8, 0xff }) || bytes.StartsWith("BM"u8);
+
+    private static string DecodePayload(byte[] bytes)
+    {
+        if (bytes.Length is <= 0 or > UserPackageCodec.MaxBytes)
+            throw new InvalidDataException("Размер данных должен быть от 1 байта до 1 МиБ.");
+        try
+        {
+            string payload = MigaIncomingData.Normalize(UserPackageCodec.Utf8.GetString(bytes));
+            MigaIncomingData.Decode(payload);
+            return payload;
+        }
+        catch (System.Text.DecoderFallbackException)
+        {
+            throw new InvalidDataException("Данные MIGA должны быть в кодировке UTF-8.");
+        }
     }
 
     internal static async Task ForwardAsync(string payload)
     {
         byte[] bytes = UserPackageCodec.Utf8.GetBytes(payload);
-        UserPackageCodec.Decode(bytes);
+        DecodePayload(bytes);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Anonymous);
@@ -66,9 +100,9 @@ internal static class ClientFileActivation
                 if (length is <= 0 or > UserPackageCodec.MaxBytes) throw new InvalidDataException();
                 byte[] bytes = new byte[length];
                 await pipe.ReadExactlyAsync(bytes, timeout.Token);
-                UserPackageCodec.Decode(bytes);
+                string decoded = DecodePayload(bytes);
                 await pipe.WriteAsync(new byte[] { 1 }, timeout.Token);
-                payload = UserPackageCodec.Utf8.GetString(bytes);
+                payload = decoded;
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested) { break; }
             catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException)

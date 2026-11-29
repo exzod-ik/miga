@@ -109,7 +109,8 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;mf.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;delayimp.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <DelayLoadDLLs>mf.dll;mfplat.dll;mfreadwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <Version>
       </Version>
@@ -134,7 +135,8 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;mf.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;delayimp.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <DelayLoadDLLs>mf.dll;mfplat.dll;mfreadwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
       <Version>
       </Version>
@@ -159,7 +161,8 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;mf.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;delayimp.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <DelayLoadDLLs>mf.dll;mfplat.dll;mfreadwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <OptimizeReferences>false</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
@@ -186,7 +189,8 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(MigaWinDivertDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;iphlpapi.lib;WinDivert.lib;crypt32.lib;advapi32.lib;shell32.lib;mf.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;delayimp.lib;$(ProjectDir)..\Build\protocol-v2\lib\libsodium.lib;$(ProjectDir)..\Build\protocol-v2\lib\noiseprotocol.lib</AdditionalDependencies>
+      <DelayLoadDLLs>mf.dll;mfplat.dll;mfreadwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
       <Version>
       </Version>
@@ -204,6 +208,7 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
   <ItemGroup>
     <ClCompile Include="src\ConfigManager.cpp" />
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\QrCamera.cpp" />
     <ClCompile Include="src\NetworkRuntime.cpp" />
     <ClCompile Include="src\DiagnosticSession.cpp" />
     <ClCompile Include="src\ProtocolProfiles.cpp" />

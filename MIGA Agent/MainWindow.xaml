@@ -337,7 +337,7 @@
                         <RadioButton x:Name="NavShare" Tag="Share" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="↗" Width="24" FontSize="16" VerticalAlignment="Center"/>
-                                <TextBlock Text="Поделиться" VerticalAlignment="Center"/>
+                                <TextBlock Text="Обмен" VerticalAlignment="Center"/>
                             </StackPanel>
                         </RadioButton>
                         <RadioButton x:Name="NavRoutes" Tag="Routes" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
@@ -408,7 +408,7 @@
                                 <RowDefinition Height="*"/>
                             </Grid.RowDefinitions>
                             <WrapPanel>
-                                <Button Content="Добавить сервер" Style="{StaticResource ShellActionStyle}" Click="OpenProfileFile_Click"/>
+                                <Button x:Name="AddVpnServerButton" Content="Добавить сервер" Style="{StaticResource ShellActionStyle}" Click="AddVpnServer_Click"/>
                                 <Button Content="Настроить вручную" Style="{StaticResource ShellActionStyle}" Click="AddServerManually_Click"/>
                             <Button Content="Параметры подключения" Click="OpenConnectionOptions_Click" Style="{StaticResource ShellActionStyle}"/>
                             </WrapPanel>
@@ -434,14 +434,19 @@
                                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
                     </Grid>
                     <StackPanel x:Name="SharePanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
-                        <TextBlock Text="Поделиться" FontSize="22" FontWeight="Bold" Margin="0,0,0,7"/>
-                        <TextBlock Text="Выберите, что получит другой человек." Foreground="{StaticResource ShellMuted}" Margin="0,0,0,16"/>
-                        <Border x:Name="ShareContextCard" Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460">
+                        <TextBlock x:Name="ExchangeTitle" Text="Обмен" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
+                        <Border Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460" Margin="0,0,0,12">
+                            <StackPanel>
+                                <Button x:Name="LoadMigaDataButton" Content="Загрузить данные MIGA" Style="{StaticResource ShellChoiceStyle}" Click="OpenProfileFile_Click"/>
+                                <Button x:Name="ReadMigaQrButton" Content="Считать QR-код" Style="{StaticResource ShellChoiceStyle}" Click="ReadInvitationQr_Click"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460">
                             <StackPanel>
                                 <Button x:Name="ShareAccessButton" Tag="Access" Click="ShareUserPackage_Click"
-                                        Style="{StaticResource ShellChoiceStyle}" Visibility="Collapsed">
+                                        Style="{StaticResource ShellChoiceStyle}">
                                     <StackPanel>
-                                        <TextBlock Text="Поделиться текущим доступом" FontWeight="Bold"/>
+                                        <TextBlock Text="Поделиться VPN-доступом" FontWeight="Bold"/>
                                         <TextBlock Text="Копия VPN-приглашения · общий лимит и отзыв" Foreground="{StaticResource ShellMuted}" FontSize="12"/>
                                     </StackPanel>
                                 </Button>
@@ -453,14 +458,7 @@
                                 </Button>
                             </StackPanel>
                         </Border>
-                        <Border x:Name="ShareEmptyCard" Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="420" Visibility="Collapsed">
-                            <StackPanel>
-                                <TextBlock Text="Добавьте сервер, чтобы поделиться профилем." Margin="0,0,0,10"/>
-                                <Button Content="Добавить сервер" Click="OpenProfileFile_Click" Style="{StaticResource ShellActionStyle}" HorizontalAlignment="Left"/>
-                            </StackPanel>
-                        </Border>
-                        <Button Content="Загрузить профили и настройки из файла…" Style="{StaticResource ShellActionStyle}" Click="OpenProfileFile_Click"
-                                HorizontalAlignment="Left" Margin="0,12,0,0"/>
+
                     </StackPanel>
 
                     <views:RoutingEditor x:Name="RoutesPanel" Visibility="Collapsed" IsEnabled="{Binding CanInteractWithConfiguration}"/>

@@ -64,9 +64,11 @@ internal sealed class AdminGrantInvitation
         id = Id, token = Token, expires = Expires
     }));
 
+    internal static bool HasPrefix(string input) => input.StartsWith(Prefix, StringComparison.Ordinal);
+
     internal static AdminGrantInvitation Parse(string input)
     {
-        if (input.Length <= Prefix.Length || input.Length > 4096 || !input.StartsWith(Prefix, StringComparison.Ordinal))
+        if (input.Length <= Prefix.Length || input.Length > 4096 || !HasPrefix(input))
             throw new InvalidDataException("Ожидается административное приглашение MIGA.");
         string encoded = input[Prefix.Length..];
         if (!encoded.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))

@@ -52,6 +52,7 @@ internal static class Program
                 await CheckHomeAsync(directory.FullName);
                 await CheckLegacyLoginChoiceAsync(directory.FullName);
                 await UserPackageTests.RunAsync();
+                await MigaIncomingDataTests.RunAsync(directory.FullName);
                 await DraftRoutingTests.RunAsync(directory.FullName);
                 await OptionDraftTests.RunAsync(directory.FullName);
                 await ProfileRemovalTests.RunAsync(directory.FullName);
@@ -654,6 +655,12 @@ internal static class Program
             Capture(At("wpf-share.png"));
             if (window.FindName("ShareProfileBox") != null || !((Button)window.FindName("ShareSettingsButton")).IsVisible)
                 throw new Exception("sharing settings requires a preliminary profile selection");
+            var exchange = (StackPanel)window.FindName("SharePanel");
+            string[] actions = ["LoadMigaDataButton", "ReadMigaQrButton", "ShareAccessButton", "ShareSettingsButton"];
+            var tops = actions.Select(name => ((Button)window.FindName(name)).TranslatePoint(new Point(), exchange).Y).ToArray();
+            if (((TextBlock)window.FindName("ExchangeTitle")).Text != "Обмен" ||
+                !tops.SequenceEqual(tops.Order()) || tops.Distinct().Count() != actions.Length)
+                throw new Exception("Exchange controls do not follow the approved order");
 
             Click("NavServers");
             Capture(At("wpf-server-profiles.png"));
