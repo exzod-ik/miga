@@ -657,9 +657,10 @@ internal static class Program
                 throw new Exception("sharing settings requires a preliminary profile selection");
             var exchange = (StackPanel)window.FindName("SharePanel");
             string[] actions = ["LoadMigaDataButton", "ReadMigaQrButton", "ShareAccessButton", "ShareSettingsButton"];
-            var tops = actions.Select(name => ((Button)window.FindName(name)).TranslatePoint(new Point(), exchange).Y).ToArray();
+            var positions = actions.Select(name => ((Button)window.FindName(name)).TranslatePoint(new Point(), exchange)).ToArray();
             if (((TextBlock)window.FindName("ExchangeTitle")).Text != "Обмен" ||
-                !tops.SequenceEqual(tops.Order()) || tops.Distinct().Count() != actions.Length)
+                positions[0].Y != positions[1].Y || positions[0].X >= positions[1].X ||
+                positions[1].Y >= positions[2].Y || positions[2].Y >= positions[3].Y)
                 throw new Exception("Exchange controls do not follow the approved order");
 
             Click("NavServers");

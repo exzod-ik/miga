@@ -127,6 +127,31 @@
             </Setter>
         </Style>
 
+        <Style x:Key="ExchangeShareStyle" TargetType="Button">
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="MinHeight" Value="34"/>
+            <Setter Property="Padding" Value="10,6"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="Foreground" Value="{StaticResource ShellInk}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource ShellLine}"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ActionBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1" CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ActionBorder" Property="BorderBrush" Value="#9B8CEB"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ActionBorder" Property="BorderBrush" Value="#7669FA"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="ActionBorder" Property="Opacity" Value=".50"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="HomeActionStyle" TargetType="Button">
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Width" Value="208"/>
@@ -434,31 +459,22 @@
                                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
                     </Grid>
                     <StackPanel x:Name="SharePanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
-                        <TextBlock x:Name="ExchangeTitle" Text="Обмен" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
-                        <Border Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460" Margin="0,0,0,12">
+                        <TextBlock x:Name="ExchangeTitle" Text="Обмен" FontSize="22" FontWeight="Bold" Margin="0,0,0,10"/>
+                        <WrapPanel>
+                            <Button x:Name="LoadMigaDataButton" Content="Загрузить данные MIGA" Style="{StaticResource ShellActionStyle}"
+                                    Click="OpenProfileFile_Click" MinHeight="34" Margin="0,0,7,0"/>
+                            <Button x:Name="ReadMigaQrButton" Content="Считать QR-код" Style="{StaticResource ShellActionStyle}"
+                                    Click="ReadInvitationQr_Click" MinHeight="34" Margin="0"/>
+                        </WrapPanel>
+                        <Border Style="{StaticResource ShellCardStyle}" Width="620" HorizontalAlignment="Left">
                             <StackPanel>
-                                <Button x:Name="LoadMigaDataButton" Content="Загрузить данные MIGA" Style="{StaticResource ShellChoiceStyle}" Click="OpenProfileFile_Click"/>
-                                <Button x:Name="ReadMigaQrButton" Content="Считать QR-код" Style="{StaticResource ShellChoiceStyle}" Click="ReadInvitationQr_Click"/>
+                                <Button x:Name="ShareAccessButton" Content="Поделиться VPN-доступом" Tag="Access" Click="ShareUserPackage_Click"
+                                        Style="{StaticResource ExchangeShareStyle}" Background="{StaticResource ShellPurple}"
+                                        BorderBrush="{StaticResource ShellPurple}" Foreground="White" Margin="0,0,0,6"/>
+                                <Button x:Name="ShareSettingsButton" Content="Поделиться настройками" Tag="Settings"
+                                        Click="ShareUserPackage_Click" Style="{StaticResource ExchangeShareStyle}"/>
                             </StackPanel>
                         </Border>
-                        <Border Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460">
-                            <StackPanel>
-                                <Button x:Name="ShareAccessButton" Tag="Access" Click="ShareUserPackage_Click"
-                                        Style="{StaticResource ShellChoiceStyle}">
-                                    <StackPanel>
-                                        <TextBlock Text="Поделиться VPN-доступом" FontWeight="Bold"/>
-                                        <TextBlock Text="Копия VPN-приглашения · общий лимит и отзыв" Foreground="{StaticResource ShellMuted}" FontSize="12"/>
-                                    </StackPanel>
-                                </Button>
-                                <Button x:Name="ShareSettingsButton" Tag="Settings" Click="ShareUserPackage_Click" Style="{StaticResource ShellChoiceStyle}">
-                                    <StackPanel>
-                                        <TextBlock Text="Поделиться настройками" FontWeight="Bold"/>
-                                        <TextBlock Text="Правила и параметры VPN" Foreground="{StaticResource ShellMuted}" FontSize="12"/>
-                                    </StackPanel>
-                                </Button>
-                            </StackPanel>
-                        </Border>
-
                     </StackPanel>
 
                     <views:RoutingEditor x:Name="RoutesPanel" Visibility="Collapsed" IsEnabled="{Binding CanInteractWithConfiguration}"/>
