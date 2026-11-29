@@ -317,7 +317,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     }
                     if (vps && saved != null) {
                         if (sshVpsId == null) {
-                            AdminVpsList(model, onAdd = { startWithQr = false; editorName = Editor.ADMIN_ADD.name },
+                            AdminVpsList(onAdd = { startWithQr = false; editorName = Editor.ADMIN_ADD.name },
                                 onOpen = ::openAdmin, onResume = ::resumeAdmin)
                             HorizontalDivider()
                             Text("Серверы по SSH", style = MaterialTheme.typography.titleMedium)
@@ -326,6 +326,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                             onOpen = { id -> openedProfile = id; pageName = Page.TUNNEL.name },
                             canDelete = !applying && (!locked || tunnelOn(status.phase) && applied != null),
                             onDelete = onDeleteConnection)
+                        if (sshVpsId == null) AdminPortsImport(model)
                     } else if (saved == null) Text(stringResource(R.string.settings_unavailable))
                     else ServersScreen(saved!!, status, locked,
                         onEdit = { id ->

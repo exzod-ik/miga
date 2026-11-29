@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -45,14 +46,16 @@ internal class AdminProfiles(context: Context) {
 }
 
 @Composable
-internal fun AdminVpsList(model: MigaViewModel, onAdd: () -> Unit,
+internal fun AdminVpsList(onAdd: () -> Unit,
     onOpen: (AdminProfile) -> Unit, onResume: (PendingAdminRequest) -> Unit) {
     val context = LocalContext.current
     val profiles = remember { AdminProfiles(context).list() }
     val pending = remember { PendingAdminRequests(context).list() }
-    Text("Администрирование MIGA", style = MaterialTheme.typography.titleLarge)
-    if (profiles.isEmpty() && pending.isEmpty())
-        Text("Есть приглашение от администратора VPS? Добавьте управление на этот телефон.")
+    Text("Админка MIGA", style = MaterialTheme.typography.titleLarge)
+    Button(onClick = onAdd, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        Text("Добавить админку", textAlign = TextAlign.Center)
+    }
+    Text("По приглашению MIGA.", style = MaterialTheme.typography.bodyMedium)
     pending.forEach { request ->
         ElevatedCard(onClick = { onResume(request) }, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -69,14 +72,10 @@ internal fun AdminVpsList(model: MigaViewModel, onAdd: () -> Unit,
             }
         }
     }
-    Button(onClick = onAdd, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-        Text("Добавить админку на телефон")
-    }
-    AdminPortsImport(model)
 }
 
 @Composable
-private fun AdminPortsImport(model: MigaViewModel) {
+internal fun AdminPortsImport(model: MigaViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }

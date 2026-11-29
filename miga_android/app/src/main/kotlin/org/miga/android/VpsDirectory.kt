@@ -138,7 +138,10 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         catch (ex: CancellationException) { throw ex }
         catch (ex: Exception) { model.report(ex) }
     }
-    if (rows.isEmpty()) Text("Список VPS пуст")
+    if (selectedId == null) {
+        OutlinedButton(onClick = { edit = "" }, modifier = Modifier.fillMaxWidth()) { Text("Добавить VPS по SSH") }
+        Text("Нужны адрес VPS и данные SSH.", style = MaterialTheme.typography.bodyMedium)
+    }
     LaunchedEffect(selectedId, rows) {
         if (selectedId != null && rows.none { it.id == selectedId }) onSelect(null)
     }
@@ -293,7 +296,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         }
         HorizontalDivider()
     } }
-    if (selectedId == null) Button(onClick = { edit = "" }) { Text("Добавить VPS по SSH") }
     if (message.isNotEmpty()) Text(message)
     preview?.let { (row, qr) ->
         QuickDialog("Сохранить VPN-профиль?", row.name + " · " + row.host + ":" + row.port + " · " + row.user,

@@ -192,8 +192,11 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             modifier = action) { Text("Считать QR-код") }
     } else {
         val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        OutlinedButton(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
-            Text("Загрузить данные MIGA")
+        Column {
+            OutlinedButton(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
+                Text("Открыть файл MIGA")
+            }
+            Text("Приглашение или настройки.", style = MaterialTheme.typography.bodyMedium)
         }
         OutlinedButton(enabled = !busy, modifier = action, onClick = {
             qrError = ""
