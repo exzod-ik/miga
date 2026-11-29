@@ -12,6 +12,7 @@ public partial class MainViewModel
     private PackageRoutingPreference? _pendingPackageRouting;
     private bool _exchangeBusy;
     private bool _exchangeNeedsReload;
+    private ClientConfigSnapshot? _exchangeAppliedBase;
     public bool ExchangeNeedsReload => _exchangeNeedsReload;
     public bool HomeShowApply => _localState == System.ServiceProcess.ServiceControllerStatus.Running && HasPreparedChanges;
 
@@ -87,6 +88,12 @@ public partial class MainViewModel
             await UpdateServiceStatusAsync(reportError: false);
             if (_localState == ServiceControllerStatus.Running)
             {
+                if (!_exchangeNeedsReload)
+                {
+                    _exchangeAppliedBase = context.Disk.Revision is { } priorRevision &&
+                        await ConfirmAppliedRevisionAsync(priorRevision)
+                        ? context.Disk : null;
+                }
                 _exchangeNeedsReload = true;
                 NotifyHomeStatus();
                 if (preview.ApplyToEmptyService && !context.HasDraft && context.Disk.Config.Servers.Count == 0 &&
@@ -96,7 +103,11 @@ public partial class MainViewModel
                     var written = await _configService.ReadSnapshotAsync();
                     if (written.Revision is { } revision && SameConfig(written.Config, installed))
                         _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: revision, reportOutcome: false);
-                    if (!_exchangeNeedsReload) await RefreshHomeSessionAsync();
+                    if (!_exchangeNeedsReload)
+                    {
+                        _exchangeAppliedBase = null;
+                        await RefreshHomeSessionAsync();
+                    }
                     NotifyHomeStatus();
                 }
             }
@@ -122,6 +133,15 @@ public partial class MainViewModel
                 _exchangeBusy = false;
                 NotifyHomeStatus();
             }
+        }
+    }
+
+    private async Task<bool> ConfirmAppliedRevisionAsync(string revision)
+    {
+        try { return await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            return false;
         }
     }
 

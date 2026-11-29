@@ -217,6 +217,7 @@ namespace MIGA_Agent.ViewModels
             NotifyClientSettingsChanged();
 
             _effectiveConfig = config;
+            BindSavedProfileRows(config);
 
             // Подсветка пересечений, сохранённых в конфиге ранее
             RecalculateConflicts();
@@ -361,6 +362,7 @@ namespace MIGA_Agent.ViewModels
                 FullRoutingServer = importedProfile;
                 SplitPrimaryServer = importedProfile;
             }
+            BindSavedProfileRows(intended);
             AcceptActiveConfig(intended);
             foreach (var tab in Servers) tab.MarkClean();
             PersistPreparedDraft();

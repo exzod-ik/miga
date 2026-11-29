@@ -1,5 +1,6 @@
 using System.IO;
 using System.ServiceProcess;
+using System.Text.Json;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 
@@ -7,6 +8,17 @@ namespace MIGA_Agent.ViewModels;
 
 public partial class MainViewModel
 {
+    private readonly Dictionary<ServerTabViewModel, int> _savedProfileRows = new();
+    private IReadOnlyList<ServerEntry> _boundProfileRows = [];
+
+    private void BindSavedProfileRows(ClientConfig config)
+    {
+        _savedProfileRows.Clear();
+        int index = 0;
+        foreach (var tab in SavedClientProfiles) _savedProfileRows.Add(tab, index++);
+        _boundProfileRows = config.Servers;
+    }
+
     internal async Task<string?> ReadProfileServerFingerprintAsync(ServerTabViewModel tab)
     {
         if (tab.ProfileId is not { Length: 32 } access || tab.RequiresInvitation) return null;
@@ -45,41 +57,66 @@ public partial class MainViewModel
         try
         {
             var before = await _configService.ReadSnapshotAsync();
-            if (_exchangeNeedsReload || _effectiveConfig is { } known && !SameConfig(known, before.Config))
-                throw new IOException("Действующая конфигурация изменилась. Примените изменения или откройте MIGA заново.");
-            var next = System.Text.Json.JsonSerializer.Deserialize<ClientConfig>(
-                System.Text.Json.JsonSerializer.Serialize(before.Config))!;
-            string key = RuleProfileKey(tab.ToServerEntry());
-            var matches = next.Servers.Where(row => RuleProfileKey(row) == key).ToArray();
-            if (matches.Length != 1) throw new InvalidOperationException("Подключение изменилось или имеет неоднозначный идентификатор.");
-            var removing = matches[0];
+            if (!_savedProfileRows.TryGetValue(tab, out int selectedRow))
+            {
+                if (!ConfirmRemoval(tab, hasManagement, disconnect: false)) return false;
+                DiscardProfileTab(tab);
+                if (ReferenceEquals(FullRoutingServer, tab)) FullRoutingServer = ResolveSavedTab(before.Config.FullRoutingProfileId);
+                if (ReferenceEquals(SplitPrimaryServer, tab)) SplitPrimaryServer = ResolveSavedTab(before.Config.PrimaryProfileId);
+                PersistPreparedDraft();
+                await RemoveUnusedAccessAsync(before.Config, tab.ProfileId);
+                return true;
+            }
+
+            // A rule key may change in the editor or belong to multiple rows sharing a VPN credential.
+            // Use the original row and reject an externally changed or reordered list.
+            if (_effectiveConfig is not { } known || !SameConfig(known, before.Config) ||
+                JsonSerializer.Serialize(_boundProfileRows) != JsonSerializer.Serialize(before.Config.Servers) ||
+                selectedRow >= before.Config.Servers.Count)
+                throw new IOException("Действующая конфигурация изменилась. Откройте MIGA заново.");
+            var next = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(before.Config))!;
+            var removing = next.Servers[selectedRow];
 
             await UpdateServiceStatusAsync(reportError: false);
             var serviceState = _localState;
             if (serviceState is not (ServiceControllerStatus.Running or ServiceControllerStatus.Stopped))
                 throw new InvalidOperationException("Состояние VPN неизвестно. Обновите статус и повторите удаление.");
             bool running = serviceState == ServiceControllerStatus.Running;
-            bool disconnect = running && UsesProfile(next, removing);
-            var label = tab.DisplayName;
-            string warning = $"Удалить подключение «{label}» с этого устройства?\n\n" +
-                "С устройства удалятся подключение и его правила маршрутизации, включая связанные черновые правила. MIGA на VPS и административный доступ сохранятся.";
-            if (disconnect) warning += "\n\nVPN отключится.";
-            if (hasManagement && !_dialogService.ShowYesNo(warning, "Удалить подключение с этого устройства")) return false;
+            ClientConfig? activeBeforeImport = null;
+            if (running && _exchangeNeedsReload)
+            {
+                var applied = _exchangeAppliedBase;
+                if (applied?.Revision is not { } appliedRevision ||
+                    applied.Config.Servers.Any(row => RuleProfileKey(row) == RuleProfileKey(removing) ||
+                        removing.ProfileId is { Length: > 0 } && row.ProfileId == removing.ProfileId) ||
+                    !await ConfirmAppliedRevisionAsync(appliedRevision))
+                    throw new IOException("Служба ещё не подтвердила импорт. Примените конфигурацию или остановите VPN перед удалением этого профиля.");
+                activeBeforeImport = applied.Config;
+            }
+            bool disconnect = running && activeBeforeImport == null && UsesProfile(next, removing);
+            if (!ConfirmRemoval(tab, hasManagement, disconnect)) return false;
 
             if (await Task.Run(_localService.GetStatus) != serviceState)
                 throw new InvalidOperationException("Состояние VPN изменилось. Повторите удаление, чтобы увидеть актуальное предупреждение.");
-            next.Servers.Remove(removing);
+            if (activeBeforeImport != null && !await ConfirmAppliedRevisionAsync(_exchangeAppliedBase!.Revision!))
+                throw new IOException("Служба применила другой профиль. Проверьте текущее подключение и повторите удаление.");
+            next.Servers.RemoveAt(selectedRow);
             if (next.Servers.Count == 0 && removing.ProfileId is { Length: > 0 })
                 next.KeepSplitAfterLastProfile = next.RoutingMode == "split";
             if (removing.SharedId != null && next.PendingPackageRouting?.Primary == removing.SharedId) next.PendingPackageRouting = null;
-            if (removing.ProfileId is { } id && !next.Servers.Any(server => server.ProfileId == id))
+            if (removing.ProfileId is { Length: > 0 } id && !next.Servers.Any(server => HasVpnAccess(server) && server.ProfileId == id))
             {
                 if (next.PrimaryProfileId == id)
-                    next.PrimaryProfileId = next.Servers.FirstOrDefault(HasVpnAccess)?.ProfileId ?? "";
+                    next.PrimaryProfileId = next.Servers.FirstOrDefault(server => HasVpnAccess(server) &&
+                        server.ProfileId == activeBeforeImport?.PrimaryProfileId)?.ProfileId ??
+                        next.Servers.FirstOrDefault(HasVpnAccess)?.ProfileId ?? "";
                 if (next.FullRoutingProfileId == id)
                 {
-                    next.RoutingMode = "split";
-                    next.FullRoutingProfileId = "";
+                    string? activeFull = activeBeforeImport?.FullRoutingProfileId;
+                    bool keepFull = activeFull is { Length: > 0 } && next.Servers.Count(server =>
+                        HasVpnAccess(server) && server.ProfileId == activeFull) == 1;
+                    next.RoutingMode = keepFull ? "full" : "split";
+                    next.FullRoutingProfileId = keepFull ? activeFull! : "";
                 }
             }
             ClientConfigCodec.Validate(next);
@@ -91,7 +128,7 @@ public partial class MainViewModel
 
             if (!await _configService.TrySaveAsync(next, before))
                 throw new IOException("Конфигурация изменилась. Подключение сохранено.");
-            if (running && !disconnect)
+            if (running && !disconnect && activeBeforeImport == null)
             {
                 var written = await _configService.ReadSnapshotAsync();
                 if (!SameConfig(next, written.Config) || written.Revision is not { } revision)
@@ -108,9 +145,12 @@ public partial class MainViewModel
             }
 
             _pendingPackageRouting = next.PendingPackageRouting;
-            UnhookTabHandlers(tab);
-            Servers.Remove(tab);
-            if (ReferenceEquals(SelectedServer, tab)) SelectedServer = Servers.FirstOrDefault();
+            _savedProfileRows.Remove(tab);
+            foreach (var other in _savedProfileRows.Where(pair => pair.Value > selectedRow).ToArray())
+                _savedProfileRows[other.Key] = other.Value - 1;
+            _boundProfileRows = next.Servers;
+            DiscardProfileTab(tab);
+            if (activeBeforeImport != null && SameConfig(activeBeforeImport, next)) _exchangeNeedsReload = false;
             FullRoutingServer = Servers.FirstOrDefault(server => server.ProfileId == next.FullRoutingProfileId && server.CanUseForFullRouting);
             SplitPrimaryServer = Servers.FirstOrDefault(server => server.ProfileId == next.PrimaryProfileId && server.CanUseForFullRouting);
             RoutingMode = next.RoutingMode;
@@ -118,11 +158,7 @@ public partial class MainViewModel
             RecalculateConflicts();
             PersistPreparedDraft();
 
-            if (removing.ProfileId is { Length: 32 } access && !next.Servers.Any(server => server.ProfileId == access))
-            {
-                try { await _profileAccess.RemoveUnreferencedAccessAsync(access); }
-                catch (Exception) { _dialogService.ShowWarning("Подключение удалено. Очистка его сохранённых данных доступа не подтверждена."); }
-            }
+            await RemoveUnusedAccessAsync(next, removing.ProfileId, tab.ProfileId);
             return true;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
@@ -135,6 +171,37 @@ public partial class MainViewModel
             _homeBusy = false;
             NotifyHomeStatus();
             await RefreshHomeAsync();
+        }
+    }
+
+    private void DiscardProfileTab(ServerTabViewModel tab)
+    {
+        UnhookTabHandlers(tab);
+        Servers.Remove(tab);
+        if (ReferenceEquals(SelectedServer, tab)) SelectedServer = Servers.FirstOrDefault();
+        RecalculateConflicts();
+    }
+
+    private ServerTabViewModel? ResolveSavedTab(string id) => Servers.FirstOrDefault(server =>
+        _savedProfileRows.ContainsKey(server) && server.ProfileId == id && server.CanUseForFullRouting);
+
+    private bool ConfirmRemoval(ServerTabViewModel tab, bool hasManagement, bool disconnect)
+    {
+        if (!hasManagement) return true;
+        string warning = $"Удалить подключение «{tab.DisplayName}» с этого устройства?\n\n" +
+            "С устройства удалятся подключение и его правила маршрутизации, включая связанные черновые правила. MIGA на VPS и административный доступ сохранятся.";
+        if (disconnect) warning += "\n\nVPN отключится.";
+        return _dialogService.ShowYesNo(warning, "Удалить подключение с этого устройства");
+    }
+
+    private async Task RemoveUnusedAccessAsync(ClientConfig config, params string?[] ids)
+    {
+        foreach (var id in ids.Distinct())
+        {
+            if (id is not { Length: 32 } || config.Servers.Any(row => row.ProfileId == id) ||
+                Servers.Any(tab => tab.ProfileId == id)) continue;
+            try { await _profileAccess.RemoveUnreferencedAccessAsync(id); }
+            catch (Exception) { _dialogService.ShowWarning("Подключение удалено. Очистка его сохранённых данных доступа не подтверждена."); }
         }
     }
 

@@ -6,6 +6,9 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Threading;
 using MIGA_Agent;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
@@ -33,6 +36,7 @@ internal static class QuickVpsTests
             await CheckIssueAsync(root, loseReply: false, realResponse: remoteResponse);
             Console.WriteLine("VPS r8 CLI: actual offline ELF response passed both Windows resume paths");
         }
+        await CheckResumedImportRemovalAsync(root);
         await CheckNavigationAsync(root, split: false);
         await CheckNavigationAsync(root, split: true);
         Console.WriteLine("VPS r8: both persisted issue resumes, legacy refusal, identity, and WPF navigation preserving the live profile passed");
@@ -90,6 +94,129 @@ internal static class QuickVpsTests
             await server.RefreshQuickProfilesAsync();
             Check(server.CanIssueDevice, "SSH fixture did not restore management");
             return server;
+        }
+    }
+
+    private static async Task CheckResumedImportRemovalAsync(string root)
+    {
+        string directory = Path.Combine(root, "quick-import-removal");
+        string existingId = new('a', 32), importedId = new('b', 32);
+        var config = new ClientConfigService(Path.Combine(directory, "client.json"));
+        var admin = new AdminConfigService(Path.Combine(directory, "admin.json"));
+        await admin.SaveAsync([]);
+        await config.SaveAsync(new ClientConfig
+        {
+            PrimaryProfileId = existingId,
+            Servers = [new() { ProfileId = existingId, ConnectionName = "Adjacent", ServerIp = OtherHost,
+                RedirectDomains = ["preserve.example"] }]
+        });
+        var runtime = new RunningService { AppliedRevision = (await config.ReadSnapshotAsync()).Revision };
+        var access = new Profiles { ImportedId = importedId };
+        access.Values[existingId] = MakeInvitation(OtherHost, 2, 8);
+        var dialogs = DispatchProxy.Create<IDialogService, ProfileRemovalTests.Decisions>();
+        var model = new MainViewModel(runtime, config, dialogs, access);
+        await model.Initialization;
+        Check(model.AssignRoutingRules(RedirectKind.Process, model.Servers.Single(), ["keep-draft.exe"], "", (_, _) => false, out _),
+            "could not prepare neighboring draft");
+        var remote = new Remote { Supports = true, LoseNextReply = true };
+        var window = new MainWindow(model, new NotificationCenter(), dialogs, admin) { Width = 1000, Height = 570 };
+        try
+        {
+            window.Show();
+            var original = await OpenVpsAsync("NewYork");
+            await original.ConnectThisDeviceCommand.ExecuteAsync(null);
+            Check(remote.Requests.Count == 1 && access.Imports == 0 && model.Servers.Count == 1,
+                "losing the first simulated reply created a local profile");
+            original.DisconnectSsh();
+
+            var reopened = await OpenVpsAsync("Renamed VPS");
+            Exception? previewError = null;
+            _ = window.Dispatcher.InvokeAsync(async () =>
+            {
+                Window? preview = null;
+                try
+                {
+                    var deadline = DateTime.UtcNow.AddSeconds(5);
+                    while (preview == null && DateTime.UtcNow < deadline)
+                    {
+                        preview = window.OwnedWindows.OfType<Window>().SingleOrDefault(item => item.IsVisible);
+                        if (preview == null) await Task.Delay(10);
+                    }
+                    Check(preview != null, "resumed issue did not open the normal import preview");
+                    var list = Visuals(preview!).OfType<ListBox>().Single();
+                    Check(list.Items.Cast<string>().Any(line => line.Contains("NewYork")), "preview lost the original VPS name");
+                    var buttons = Visuals(preview!).OfType<Button>().ToArray();
+                    buttons.Single(button => Equals(button.Content, "Предпросмотр")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    var apply = buttons.Single(button => Equals(button.Content, "Применить"));
+                    while (!apply.IsEnabled && DateTime.UtcNow < deadline) await Task.Delay(10);
+                    Check(apply.IsEnabled, "resumed import preview could not be applied");
+                    apply.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+                catch (Exception error) { previewError = error; preview?.Close(); }
+            }, DispatcherPriority.Background);
+            await reopened.ConnectThisDeviceCommand.ExecuteAsync(null);
+            if (previewError != null) throw previewError;
+            Check(remote.Requests.Count == 2 && remote.Requests.Distinct().Count() == 1 && remote.Created.Count == 1 &&
+                access.Imports == 1 && model.Servers.Count == 2 && model.ExchangeNeedsReload && runtime.Changes == 0 &&
+                !reopened.ShowConnectThisDevice, "retry duplicated the issue/profile or changed the active VPN");
+            reopened.DisconnectSsh();
+
+            var saved = await config.LoadAsync();
+            Check(saved.Servers.Single(row => row.ProfileId == importedId).ConnectionName == "NewYork",
+                "configured VPS name did not survive saving");
+            ((RadioButton)window.FindName("NavShare")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            ((RadioButton)window.FindName("VpnServersTab")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await window.Dispatcher.InvokeAsync(window.UpdateLayout);
+            var selected = model.Servers.Single(tab => tab.ProfileId == importedId);
+            Check(selected.DisplayName == "NewYork", "reopening VPN profiles lost the label");
+            var rowMenu = Visuals(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "⋯") &&
+                ReferenceEquals(button.DataContext, selected));
+            rowMenu.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            rowMenu.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Удалить подключение с этого устройства"))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            rowMenu.ContextMenu.IsOpen = false;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (model.Servers.Contains(selected) || !model.CanInteractWithConfiguration) await Task.Delay(10, timeout.Token);
+            var final = await config.LoadAsync();
+            var rebuilt = new MainViewModel(runtime, config, dialogs, access);
+            await rebuilt.Initialization;
+            Check(final.Servers.Single().ProfileId == existingId && final.Servers[0].ConnectionName == "Adjacent" &&
+                final.PrimaryProfileId == existingId && final.Servers[0].RedirectDomains.SequenceEqual(["preserve.example"]) &&
+                rebuilt.Servers.Single().RedirectProcesses.Any(rule => rule.Value == "keep-draft.exe") &&
+                access.Removed.SequenceEqual([importedId]) && runtime.Changes == 0 && !model.ExchangeNeedsReload,
+                "local removal deleted the wrong row, lost the neighboring draft or changed live VPN");
+        }
+        finally { window.Close(); }
+        Console.WriteLine("Quick VPS removal: one resumed issuance, NewYork label, reopened list and pending-row removal preserved neighbor and live VPN");
+
+        async Task<ManagedServerViewModel> OpenVpsAsync(string name)
+        {
+            var ssh = DispatchProxy.Create<ISshManager, TestSsh>();
+            ((TestSsh)(object)ssh).Remote = remote;
+            var vm = new ManagedServerViewModel(dialogs, ssh, _ => throw new InvalidOperationException("quick import lost the VPS label"))
+            {
+                ConnectionName = name, ServerIp = Host, ServerSshUser = "root", ServerSshPassword = "synthetic"
+            };
+            vm.ConfigureQuickDevice(admin.FilePath, async () =>
+            {
+                var binding = new VerifiedVpsManagement(Host, Key, Host, 22, "root", Pin);
+                var profiles = await model.FindVpsProfilesAsync(new(name, Host, "root", binding), (_, _, _) => true);
+                return profiles?.Select(row => new VpsQuickProfile(row.Profile.DisplayName, row.ClientId, () => { }, () => Task.CompletedTask)).ToArray();
+            }, window.OpenUserPackageAsync);
+            await vm.ToggleSshCommand.ExecuteAsync(null);
+            await vm.DynamicDemoCommand.ExecuteAsync(null);
+            return vm;
+        }
+    }
+
+    private static IEnumerable<DependencyObject> Visuals(DependencyObject root)
+    {
+        for (int index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index);
+            yield return child;
+            foreach (var item in Visuals(child)) yield return item;
         }
     }
 
@@ -243,12 +370,28 @@ internal static class QuickVpsTests
         public Dictionary<string, string> States { get; } = [];
         public Task<string> GetStatusAsync(string id) => Task.FromResult(States.GetValueOrDefault(id, "ready"));
         public Task<string> ExportAccessAsync(string id) => Task.FromResult(Values[id]);
-        public Task<string> ImportNewAsync(string value, IReadOnlyList<string> known) => throw new InvalidOperationException();
+        public string? ImportedId { get; init; }
+        public int Imports { get; private set; }
+        public List<string> Removed { get; } = [];
+        public Task<string> ImportNewAsync(string value, IReadOnlyList<string> known)
+        {
+            if (ImportedId is null || !Values.TryAdd(ImportedId, value)) throw new InvalidOperationException("duplicate or unexpected import");
+            Imports++;
+            return Task.FromResult(ImportedId);
+        }
+        public Task RemoveUnreferencedAccessAsync(string id)
+        {
+            if (!Values.Remove(id)) throw new InvalidOperationException("unexpected access removal");
+            Removed.Add(id);
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class RunningService : ILocalServiceManager
     {
         public int Changes { get; private set; }
+        public string? AppliedRevision { get; init; }
+        public Task<bool> HasAppliedConfigurationAsync(string path, string revision) => Task.FromResult(AppliedRevision == revision);
         public ServiceControllerStatus? GetStatus() => ServiceControllerStatus.Running;
         public void Start() => Changes++;
         public void Stop() => Changes++;

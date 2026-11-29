@@ -222,7 +222,8 @@ namespace MIGA_Agent.Views
         {
             if (_adminPanel is not null) return _adminPanel;
             var notifications = new NotificationCenter();
-            _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync);
+            _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync,
+                OpenUserPackageAsync);
             ManagedServersPane.Content = _adminPanel;
             return _adminPanel;
         }
@@ -254,7 +255,9 @@ namespace MIGA_Agent.Views
             if (payload != null) await OpenUserPackageAsync(payload);
         }
 
-        internal async Task<bool> OpenUserPackageAsync(string payload)
+        internal Task<bool> OpenUserPackageAsync(string payload) => OpenUserPackageAsync(payload, null);
+
+        internal async Task<bool> OpenUserPackageAsync(string payload, string? profileName)
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return false;
             try
@@ -268,7 +271,10 @@ namespace MIGA_Agent.Views
                     return saved;
                 }
                 var context = await model.ReadExchangeAsync();
-                var preview = PackageExchangeWindow.PreviewImport(owner, model, context, incoming.Package!);
+                var package = incoming.Package!;
+                if (package.Legacy && !string.IsNullOrWhiteSpace(profileName))
+                    package = package with { Servers = [package.Servers[0] with { Name = profileName }] };
+                var preview = PackageExchangeWindow.PreviewImport(owner, model, context, package);
                 if (preview == null) return false;
                 bool applied = await model.ApplyExchangeAsync(context, preview);
                 _notificationCenter.Show("Импорт .miga", applied

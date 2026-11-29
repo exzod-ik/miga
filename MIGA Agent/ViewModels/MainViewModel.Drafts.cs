@@ -254,6 +254,7 @@ public partial class MainViewModel
 
     private void AcceptActiveConfig(ClientConfig config)
     {
+        if (!_exchangeNeedsReload) _exchangeAppliedBase = null;
         _effectiveConfig = config;
         _savedLogLevel = config.LogLevel;
         _savedTunnelMaxMss = config.TunnelMaxMss.ToString();
@@ -353,6 +354,7 @@ public partial class MainViewModel
         _draftBases.Clear();
         _optionDraft = null;
         ApplyPreparedError = "";
+        BindSavedProfileRows(desired);
         AcceptActiveConfig(desired);
         foreach (var tab in Servers) tab.MarkClean();
         PersistPreparedDraft();

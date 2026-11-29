@@ -18,6 +18,7 @@ internal static class ProfileRemovalTests
     {
         await CheckAtomicConfigWriteAsync(directory);
         await CheckManagementIdentityAsync(directory);
+        await CheckSavedRowBindingAsync(directory);
         await CheckLocalRemovalAsync(directory, full: false);
         await CheckLocalRemovalAsync(directory, full: true);
         Console.WriteLine("Profile removal: stable row routing, exact VPS identity, mixed roles, cancellation and split/full scope passed");
@@ -85,6 +86,56 @@ internal static class ProfileRemovalTests
         var admin = new AdminConfigService(Path.Combine(directory, "admin-proof.json"));
         await admin.SaveAsync([row]);
         Check(await admin.HasVerifiedManagementAsync("vpn.example", () => Task.FromResult<string?>(vpn), Trust), "management evidence wasn't retained across reopening");
+    }
+
+    private static async Task CheckSavedRowBindingAsync(string directory)
+    {
+        var config = new ClientConfigService(Path.Combine(directory, "remove-row-binding.json"));
+        string sharedAccess = new('e', 32);
+        string draftAccess = new('f', 32);
+        await config.SaveAsync(new ClientConfig
+        {
+            PrimaryProfileId = sharedAccess,
+            Servers =
+            [
+                new() { RequiresInvitation = true, Enabled = false, ServerIp = "old.example", ConnectionName = "Old" },
+                new() { ProfileId = sharedAccess, ServerIp = "peer.example", ConnectionName = "Keep", RedirectDomains = ["keep.example"] },
+                new() { ProfileId = sharedAccess, ServerIp = "peer.example", ConnectionName = "Disabled", Enabled = false }
+            ]
+        });
+        var dialogs = DispatchProxy.Create<IDialogService, Decisions>();
+        var runtime = new Runtime(config);
+        var access = new Profiles();
+        var model = new MainViewModel(runtime, config, dialogs, access);
+        await model.Initialization;
+        var old = model.Servers[0];
+        var keep = model.Servers[1];
+        var disabled = model.Servers[2];
+        old.ConnectionName = "Renamed in editor";
+        Check(await model.RemoveLocalProfileAsync(old, false), "renamed legacy row could not be removed");
+        Check(await model.RemoveLocalProfileAsync(disabled, false), "disabled row with shared access could not be removed");
+        model.AddServerCommand.Execute(null);
+        var draft = model.SelectedServer!;
+        draft.ProfileId = draftAccess;
+        draft.ServerIp = "draft.example";
+        draft.ConnectionName = "Imported draft";
+        var before = await config.ReadSnapshotAsync();
+        int reloads = runtime.Reloads;
+        Check(await model.RemoveLocalProfileAsync(draft, false), "uncommitted imported row could not be discarded");
+        var after = await config.ReadSnapshotAsync();
+        Check(after.Revision == before.Revision && runtime.Reloads == reloads && runtime.Stops == 0 &&
+            after.Config.Servers.Single().ConnectionName == "Keep" && after.Config.Servers[0].RedirectDomains.SequenceEqual(["keep.example"]) &&
+            ReferenceEquals(model.Servers.Single(), keep) && access.Removed.SequenceEqual([draftAccess]),
+            "removal changed unrelated data, active session or the shared credential");
+        model.AddServerCommand.Execute(null);
+        var duplicateDraft = model.SelectedServer!;
+        duplicateDraft.ProfileId = sharedAccess;
+        duplicateDraft.ServerIp = keep.ServerIp;
+        duplicateDraft.ConnectionName = keep.ConnectionName;
+        Check(await model.RemoveLocalProfileAsync(duplicateDraft, false) && ReferenceEquals(model.Servers.Single(), keep) &&
+            (await config.ReadSnapshotAsync()).Revision == before.Revision && access.Removed.SequenceEqual([draftAccess]),
+            "unsaved row with another profile's credential removed the saved row or its key");
+        Console.WriteLine("Profile removal: renamed legacy row, disabled shared credential and unsaved import passed");
     }
 
     private static async Task CheckLocalRemovalAsync(string directory, bool full)
@@ -244,6 +295,7 @@ internal static class ProfileRemovalTests
     private sealed class Runtime(ClientConfigService config) : ILocalServiceManager
     {
         public int Stops { get; private set; }
+        public int Reloads { get; private set; }
         public ClientConfig? LastApplied { get; private set; }
         public ServiceControllerStatus? GetStatus() => Stops == 0 ? ServiceControllerStatus.Running : ServiceControllerStatus.Stopped;
         public void Start() => throw new InvalidOperationException();
@@ -253,6 +305,7 @@ internal static class ProfileRemovalTests
         {
             var snapshot = await config.ReadSnapshotAsync();
             Check(snapshot.Revision == revision, "delete sent wrong revision");
+            Reloads++;
             LastApplied = snapshot.Config;
         }
     }

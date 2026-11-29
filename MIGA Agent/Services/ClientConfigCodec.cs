@@ -65,7 +65,7 @@ public static class ClientConfigCodec
             Enabled = ReadBoolean(element, "enabled", true),
             ServerIp = ReadString(element, "server_ip", ""),
             ConnectionName = ReadString(element, "connection_name", ""),
-            ProfileId = legacy ? null : ReadString(element, "profile_id", ""),
+            ProfileId = legacy || !element.TryGetProperty("profile_id", out _) ? null : ReadString(element, "profile_id", ""),
             RequiresInvitation = pending,
             SharedId = !legacy && element.TryGetProperty("shared_id", out _) ? ReadString(element, "shared_id", "") : null,
             PackageImportSources = !legacy && element.TryGetProperty("package_import_sources", out _)

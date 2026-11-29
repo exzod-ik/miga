@@ -21,6 +21,7 @@ public partial class AdminPanel : UserControl, IDisposable
     private readonly AdminServerAutosave autosave;
     private readonly SshPasswordStore sshPasswords;
     private readonly Func<string, Task<bool>> importInvitation;
+    private readonly Func<string, string, Task<bool>>? importNamedQuickProfile;
     private readonly Func<ManagedServerEntry, Task<IReadOnlyList<VpsQuickProfile>?>>? findProfiles;
     private FileStream? editorLock;
     private bool ready;
@@ -40,12 +41,14 @@ public partial class AdminPanel : UserControl, IDisposable
 
     public AdminPanel(IDialogService dialogs, NotificationCenter notifications, Func<string, Task<bool>> importInvitation,
         AdminConfigService? config = null,
-        Func<ManagedServerEntry, Task<IReadOnlyList<VpsQuickProfile>?>>? findProfiles = null)
+        Func<ManagedServerEntry, Task<IReadOnlyList<VpsQuickProfile>?>>? findProfiles = null,
+        Func<string, string, Task<bool>>? importNamedQuickProfile = null)
     {
         InitializeComponent();
         this.dialogs = dialogs;
         this.importInvitation = importInvitation;
         this.findProfiles = findProfiles;
+        this.importNamedQuickProfile = importNamedQuickProfile;
         this.config = config ?? new AdminConfigService();
         sshPasswords = new SshPasswordStore(Path.GetFullPath(this.config.FilePath) + ".ssh-passwords", SshManager.MatchesPinnedIdentity);
         autosave = new AdminServerAutosave(entries => this.config.SaveAsync(entries), () => { foreach (var server in servers) server.MarkClean(); }, _ => dialogs.ShowError("Не удалось сохранить список серверов. Изменения остаются в окне; повторите сохранение."));
@@ -101,7 +104,7 @@ public partial class AdminPanel : UserControl, IDisposable
         server.IsCardCurrent = () => ReferenceEquals(VpsDetails.Content, server) && VpsDetails.IsVisible;
         server.ReturnToVpsList = () => { if (ReferenceEquals(VpsDetails.Content, server)) ShowVpsList(); };
         server.ConfigureSshPasswords(sshPasswords, credentialId);
-        server.ConfigureQuickDevice(config.FilePath, findProfiles is null ? null : () => findProfiles(Entry(server)));
+        server.ConfigureQuickDevice(config.FilePath, findProfiles is null ? null : () => findProfiles(Entry(server)), importNamedQuickProfile);
         server.PropertyChanged += ServerChanged;
         servers.Add(server);
         return server;

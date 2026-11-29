@@ -8,6 +8,7 @@ namespace MIGA_Agent.ViewModels;
 public partial class ManagedServerViewModel
 {
     private string? quickDeviceDirectory;
+    private Func<string, string, Task<bool>>? importNamedQuickProfile;
     private Func<Task<IReadOnlyList<VpsQuickProfile>?>>? findQuickProfiles;
     private long quickProfileRevision;
     private IReadOnlyList<VpsQuickProfile>? quickProfiles;
@@ -22,10 +23,12 @@ public partial class ManagedServerViewModel
             ? "Продолжить добавление"
             : "Подключить это устройство";
 
-    internal void ConfigureQuickDevice(string adminConfigPath, Func<Task<IReadOnlyList<VpsQuickProfile>?>>? findProfiles)
+    internal void ConfigureQuickDevice(string adminConfigPath, Func<Task<IReadOnlyList<VpsQuickProfile>?>>? findProfiles,
+        Func<string, string, Task<bool>>? importNamedProfile = null)
     {
         quickDeviceDirectory = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(adminConfigPath))!, "device-issues");
         findQuickProfiles = findProfiles;
+        importNamedQuickProfile = importNamedProfile;
     }
 
     internal async Task RefreshQuickProfilesAsync()
@@ -94,7 +97,7 @@ public partial class ManagedServerViewModel
             }
             if (!CheckConnectedIdentity() || !CanIssueDevice ||
                 !string.Equals(installation?.ServerFingerprint, identity, StringComparison.OrdinalIgnoreCase)) return;
-            issue ??= BeginDeviceIssue(path);
+            issue ??= BeginDeviceIssue(path, DisplayName);
             string escaped = "'" + issue.Name.Replace("'", "'\"'\"'") + "'";
             string result = await _sshManager.ExecuteCheckedAsync(
                 "set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
@@ -112,7 +115,10 @@ public partial class ManagedServerViewModel
                 throw new InvalidDataException();
             WriteDeviceIssue(path, issue with { ClientId = id }, overwrite: true);
             received = true;
-            if (!await _importInvitation(value))
+            var import = importNamedQuickProfile is { } named
+                ? named(value, issue.ProfileName ?? DisplayName)
+                : _importInvitation(value);
+            if (!await import)
             {
                 _dialogService.ShowInfo("Приглашение готово. Нажмите «Подключить это устройство» снова, чтобы продолжить тот же импорт.");
                 return;
@@ -140,7 +146,7 @@ public partial class ManagedServerViewModel
         }
     }
 
-    private sealed record PendingDeviceIssue(string RequestId, string Name, string? ClientId = null);
+    private sealed record PendingDeviceIssue(string RequestId, string Name, string? ClientId = null, string? ProfileName = null);
 
     private string DeviceIssuePath(string identity)
     {
@@ -162,9 +168,9 @@ public partial class ManagedServerViewModel
         return issue;
     }
 
-    private static PendingDeviceIssue BeginDeviceIssue(string path)
+    private static PendingDeviceIssue BeginDeviceIssue(string path, string profileName)
     {
-        var issue = new PendingDeviceIssue(Guid.NewGuid().ToString("N"), "Windows " + Environment.MachineName);
+        var issue = new PendingDeviceIssue(Guid.NewGuid().ToString("N"), "Windows " + Environment.MachineName, ProfileName: profileName);
         try { WriteDeviceIssue(path, issue, overwrite: false); }
         catch (IOException) when (File.Exists(path)) { return ReadDeviceIssue(path) ?? throw new InvalidDataException(); }
         return issue;
