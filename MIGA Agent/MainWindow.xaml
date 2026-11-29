@@ -438,9 +438,6 @@
                         <TextBlock Text="Выберите, что получит другой человек." Foreground="{StaticResource ShellMuted}" Margin="0,0,0,16"/>
                         <Border x:Name="ShareContextCard" Style="{StaticResource ShellCardStyle}" MaxWidth="600" HorizontalAlignment="Left" MinWidth="460">
                             <StackPanel>
-                                <TextBlock Text="Профиль" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,9"/>
-                                <Label Content="Выбранный профиль" Target="{Binding ElementName=ShareProfileBox}" Padding="0,0,0,5"/>
-                                <ComboBox x:Name="ShareProfileBox" DisplayMemberPath="Label" SelectionChanged="ShareProfile_Changed" Margin="0,0,0,12"/>
                                 <Button x:Name="ShareAccessButton" Tag="Access" Click="ShareUserPackage_Click"
                                         Style="{StaticResource ShellChoiceStyle}" Visibility="Collapsed">
                                     <StackPanel>

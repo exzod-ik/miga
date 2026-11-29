@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -17,6 +18,10 @@ internal sealed class PackageExchangeWindow : Window
 {
     private readonly StackPanel _options = new() { Margin = new Thickness(0, 10, 0, 10) };
     private readonly ListBox _details = new() { MaxHeight = double.PositiveInfinity };
+    private readonly ScrollViewer _mapping = new()
+    {
+        Visibility = Visibility.Collapsed, MaxHeight = 115, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+    };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) };
     private readonly Button _review = new() { Content = "Предпросмотр", Padding = new Thickness(12, 6, 12, 6) };
     private readonly Button _confirm = new() { IsEnabled = false, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(8, 0, 8, 0) };
@@ -50,10 +55,16 @@ internal sealed class PackageExchangeWindow : Window
         item.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
         _details.ItemTemplate = new DataTemplate { VisualTree = item };
         ScrollViewer.SetHorizontalScrollBarVisibility(_details, ScrollBarVisibility.Disabled);
-        grid.Children.Add(_details);
+        var body = new DockPanel();
+        DockPanel.SetDock(_mapping, Dock.Top);
+        body.Children.Add(_mapping);
+        body.Children.Add(_details);
+        grid.Children.Add(body);
         Content = grid;
         Closing += (_, e) => { if (_working) e.Cancel = true; };
     }
+
+    private sealed record TargetChoice(int Index, string Label);
 
     internal static ExchangePreview? PreviewImport(Window owner, MainViewModel model, ExchangeContext context, UserPackage package)
     {
@@ -61,8 +72,14 @@ internal sealed class PackageExchangeWindow : Window
         var mode = new ComboBox
         {
             ItemsSource = new[] { "Дополнить мои настройки", "Заменить настройки профилей из файла" },
-            SelectedIndex = 0, MinWidth = 320, HorizontalAlignment = HorizontalAlignment.Left
+            SelectedIndex = 0, MinWidth = 275, HorizontalAlignment = HorizontalAlignment.Left
         };
+        var matchingMode = new ComboBox
+        {
+            ItemsSource = new[] { "Автоматически", "Вручную" }, SelectedIndex = 0, MinWidth = 155,
+            HorizontalAlignment = HorizontalAlignment.Left, Name = "PackageMatchingMode"
+        };
+        mode.Name = "PackageApplyMode";
         var scope = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 6) };
         var routing = new CheckBox
         {
@@ -72,8 +89,15 @@ internal sealed class PackageExchangeWindow : Window
         };
         dialog._options.Children.Add(new TextBlock { Text = $"Профилей: {package.Servers.Count} · " +
             (package.Legacy ? "персональный VPN-доступ" : $"пакет {package.Platform}") });
-        dialog._options.Children.Add(new Label { Content = "Что сделать с настройками", Target = mode, Padding = new Thickness(0, 6, 0, 4) });
-        dialog._options.Children.Add(mode);
+        var methods = new WrapPanel();
+        foreach (var (label, picker) in new[] { ("Сопоставление профилей", matchingMode), ("Что сделать с настройками", mode) })
+        {
+            var field = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            field.Children.Add(new Label { Content = label, Target = picker, Padding = new Thickness(0, 6, 0, 4) });
+            field.Children.Add(picker);
+            methods.Children.Add(field);
+        }
+        dialog._options.Children.Add(methods);
         dialog._options.Children.Add(scope);
         if (package.Routing is { } sourceRouting)
         {
@@ -85,33 +109,83 @@ internal sealed class PackageExchangeWindow : Window
             });
         }
         dialog._options.Children.Add(routing);
+        var choices = context.Current.Servers.Select((server, index) => new TargetChoice(index,
+            $"Местный · {UserPackageExchange.DisplayName(server)} · {server.ServerIp}:{server.ControlPorts.Start}–{server.ControlPorts.End} · №{index + 1}"))
+            .Concat(package.Servers.Select((row, index) => new TargetChoice(UserPackageExchange.NewTarget(index),
+                $"Новый · {row.Name} · {row.Host}:{row.First}–{row.Last} · строка {index + 1}"))).ToArray();
+        var selectors = new List<(DockPanel Line, ComboBox Picker)>();
+        var mappingRows = new StackPanel();
+        dialog._mapping.Content = mappingRows;
+        var sourceLabels = package.Servers.Select((row, index) =>
+            $"{index + 1}. {row.Name} · {row.Host}:{row.First}–{row.Last} · {(row.Invitation == null ? "Настройки" : "VPN-доступ")}").ToArray();
+        foreach (string source in sourceLabels)
+        {
+            var line = new DockPanel { Margin = new Thickness(0, 1, 6, 3) };
+            var picker = new ComboBox { ItemsSource = choices, DisplayMemberPath = nameof(TargetChoice.Label), Width = 250 };
+            var label = new Label { Target = picker, Content = new TextBlock { Text = source, TextWrapping = TextWrapping.Wrap } };
+            System.Windows.Automation.AutomationProperties.SetName(picker, $"Цель для {source}");
+            DockPanel.SetDock(picker, Dock.Right);
+            line.Children.Add(picker);
+            line.Children.Add(label);
+            mappingRows.Children.Add(line);
+            selectors.Add((line, picker));
+        }
+        ExchangeMatching? matching = null;
         ExchangePreview? preview = null;
+        bool manual = false;
+        void UpdateMappingControls()
+        {
+            manual = matchingMode.SelectedIndex == 1;
+            bool show = false;
+            for (int i = 0; i < selectors.Count; i++)
+            {
+                var (line, picker) = selectors[i];
+                bool needsChoice = manual || matching?.Rows[i] is { Target: null };
+                line.Visibility = needsChoice ? Visibility.Visible : Visibility.Collapsed;
+                show |= needsChoice;
+                if (manual && picker.SelectedItem == null && matching?.Rows[i].Target is { } target)
+                    picker.SelectedItem = choices.Single(choice => choice.Index == target);
+            }
+            dialog._mapping.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        }
+
         void Invalidate()
         {
             preview = null;
             scope.Text = (package.Legacy, mode.SelectedIndex) switch
             {
-                (true, 1) => "Входящий VPN-доступ заменит доступ совпавшего профиля. Сохранённые правила останутся.",
-                (true, _) => "Приглашение добавит VPN-доступ. Если профиль уже имеет доступ, он сохранится.",
-                (false, 1) => "У профилей из файла будут заменены правила и VPN-доступ, если файл его содержит. Остальные профили сохранятся.",
-                _ => "Будут добавлены профили и недостающие правила из файла. Сохранённые правила и доступы останутся."
+                (true, _) => "Приглашение добавит VPN-доступ новому профилю или подходящему профилю без доступа. Сохранённые реквизиты и правила останутся.",
+                (false, 1) => "Правила выбранных целей заменятся правилами из файла. Реквизиты целей и остальные профили сохранятся.",
+                _ => "К выбранным целям добавятся недостающие правила. Сохранённые правила, реквизиты и профили останутся."
             };
             dialog._confirm.IsEnabled = false;
-            dialog._details.ItemsSource = package.Servers.Select(server =>
-                $"{server.Name} · {server.Host}:{server.First}–{server.Last} · {(server.Invitation == null ? "Только настройки" : "VPN-доступ")}").ToArray();
+            dialog._details.ItemsSource = sourceLabels;
             dialog._status.Text = string.Empty;
         }
 
+        matchingMode.SelectionChanged += (_, _) => { UpdateMappingControls(); Invalidate(); };
         mode.SelectionChanged += (_, _) => Invalidate();
         routing.Checked += (_, _) => Invalidate();
         routing.Unchecked += (_, _) => Invalidate();
+        foreach (var (_, picker) in selectors) picker.SelectionChanged += (_, _) => Invalidate();
         dialog._review.Click += async (_, _) =>
         {
             dialog.SetWorking(true);
             try
             {
+                matching ??= await UserPackageExchange.MatchAsync(context.Current, package, model.ReadExchangeAccessAsync);
+                UpdateMappingControls();
+                var targets = selectors.Select((selection, index) =>
+                    (!manual ? matching.Rows[index].Target : null) ?? (selection.Picker.SelectedItem as TargetChoice)?.Index).ToArray();
+                if (targets.Any(target => target == null))
+                {
+                    dialog._details.ItemsSource = sourceLabels.Select((label, index) =>
+                        $"{label} · {(targets[index] == null ? "выберите цель: " + matching.Rows[index].Reason : "цель определена")}").ToArray();
+                    dialog._status.Text = "Выберите цели для оставшихся строк и снова откройте предпросмотр.";
+                    return;
+                }
                 preview = await UserPackageExchange.PlanAsync(context.Current, package,
-                    mode.SelectedIndex == 1, routing.IsChecked == true, model.ReadExchangeAccessAsync);
+                    mode.SelectedIndex == 1, routing.IsChecked == true, model.ReadExchangeAccessAsync, targets, matching);
                 var messages = preview.Changes.ToList();
                 if (preview.ForeignApps > 0)
                     messages.Add($"Пропустить назначения приложений Android: {preview.ForeignApps}. Правила приложений Windows сохраняются.");
@@ -142,131 +216,129 @@ internal sealed class PackageExchangeWindow : Window
         return dialog.ShowDialog() == true ? preview : null;
     }
 
-    internal static PackageExchangeWindow CreateExport(Window owner, MainViewModel model, ClientConfig config, ServerEntry? anchor, bool withAccess, Action saved)
+    internal static PackageExchangeWindow CreateExport(Window owner, MainViewModel model, ClientConfig config, bool withAccess, Action saved)
     {
-        var dialog = new PackageExchangeWindow(owner, "Поделиться профилями .miga", "Сохранить файл…");
-        var rows = new List<(ServerEntry Server, CheckBox Include, CheckBox Access)>();
+        var dialog = new PackageExchangeWindow(owner,
+            withAccess ? "Поделиться текущим доступом" : "Поделиться настройками", "Сохранить файл…");
+        var rows = new List<(ServerEntry Server, ToggleButton Select)>();
         var choices = new StackPanel();
         foreach (var server in config.Servers)
         {
-            var line = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
-            var include = new CheckBox
+            bool canShare = server.Enabled && !server.RequiresInvitation && !string.IsNullOrWhiteSpace(server.ProfileId);
+            ToggleButton selector = withAccess
+                ? new RadioButton { GroupName = "ShareSingleVpnAccess", IsEnabled = canShare }
+                : new CheckBox();
+            selector.Content = new TextBlock
             {
-                Content = new TextBlock
-                {
-                    Text = $"{UserPackageExchange.DisplayName(server)} · {server.ServerIp}:{server.ControlPorts.Start}–{server.ControlPorts.End}",
-                    TextWrapping = TextWrapping.Wrap
-                },
-                IsChecked = anchor == null || server == anchor
+                Text = $"{UserPackageExchange.DisplayName(server)} · {server.ServerIp}:{server.ControlPorts.Start}–{server.ControlPorts.End}" +
+                    (withAccess && !canShare ? " · доступ недоступен" : ""),
+                TextWrapping = TextWrapping.Wrap
             };
-            var access = new CheckBox { Content = "Включить VPN-доступ", Visibility = withAccess ? Visibility.Visible : Visibility.Collapsed,
-                IsChecked = withAccess && include.IsChecked == true && !server.RequiresInvitation && !string.IsNullOrWhiteSpace(server.ProfileId),
-                IsEnabled = withAccess && include.IsChecked == true &&
-                !server.RequiresInvitation && !string.IsNullOrWhiteSpace(server.ProfileId), Margin = new Thickness(14, 0, 0, 0) };
-            DockPanel.SetDock(access, Dock.Right);
-            line.Children.Add(access);
-            line.Children.Add(include);
-            choices.Children.Add(line);
-            rows.Add((server, include, access));
+            selector.Margin = new Thickness(0, 2, 0, 2);
+            choices.Children.Add(selector);
+            rows.Add((server, selector));
         }
-        dialog._options.Children.Add(new ScrollViewer { Content = choices, MaxHeight = 160, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        if (!withAccess)
+        {
+            var all = new Button { Content = "Выбрать все", HorizontalAlignment = HorizontalAlignment.Left };
+            all.Click += (_, _) => { foreach (var row in rows) row.Select.IsChecked = true; };
+            dialog._options.Children.Add(all);
+        }
+        dialog._options.Children.Add(new ScrollViewer { Content = choices, MaxHeight = 145, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         var routing = new CheckBox { Content = "Включить основной профиль и режим, если основной профиль выбран", IsChecked = true };
-        dialog._options.Children.Add(routing);
+        if (!withAccess) dialog._options.Children.Add(routing);
+        else
+        {
+            dialog._review.Visibility = Visibility.Collapsed;
+            var available = rows.Where(row => row.Select.IsEnabled).Take(2).ToArray();
+            if (available.Length == 1) available[0].Select.IsChecked = true;
+        }
         var qrButton = new Button
         {
             Content = "Показать QR-код",
             Padding = new Thickness(12, 6, 12, 6),
             Margin = new Thickness(8, 0, 0, 0)
         };
+        var copyButton = new Button
+        {
+            Content = "Скопировать приглашение", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(8, 0, 0, 0)
+        };
         if (withAccess)
         {
             dialog._buttons.Children.Insert(1, qrButton);
+            dialog._buttons.Children.Insert(2, copyButton);
             dialog._options.Children.Add(new TextBlock
             {
-                Text = "Для QR отметьте VPN-доступ ровно одного включённого профиля. QR передаёт только VPN-доступ. Правила и настройки можно передать файлом .miga.",
+                Text = "Выберите один профиль. QR, текст и файл .miga передают только его VPN-доступ. Лимит подключений и отзыв общие с исходным приглашением.",
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 6, 0, 0)
             });
         }
 
-        bool AccessSelected((ServerEntry Server, CheckBox Include, CheckBox Access) row) =>
-            row.Include.IsChecked == true && row.Access.IsChecked == true;
-
-        ServerEntry? QrProfile()
-        {
-            var selectedAccess = rows.Where(AccessSelected).Take(2).ToArray();
-            return selectedAccess.Length == 1 && selectedAccess[0].Server.Enabled ? selectedAccess[0].Server : null;
-        }
+        ServerEntry[] Selected() => rows.Where(row => row.Select.IsChecked == true && row.Select.IsEnabled)
+            .Select(row => row.Server).ToArray();
 
         void Invalidate()
         {
-            foreach (var row in rows)
-            {
-                row.Access.IsEnabled = withAccess && row.Include.IsChecked == true && !row.Server.RequiresInvitation &&
-                    !string.IsNullOrWhiteSpace(row.Server.ProfileId);
-                if (!row.Access.IsEnabled && row.Access.IsChecked == true) row.Access.IsChecked = false;
-            }
             dialog._details.ItemsSource = null;
-            dialog._confirm.IsEnabled = false;
-            dialog._review.IsEnabled = rows.Any(row => row.Include.IsChecked == true && (!withAccess || row.Access.IsChecked == true));
-            qrButton.IsEnabled = QrProfile() != null;
+            var selectedCount = Selected().Length;
+            dialog._confirm.IsEnabled = withAccess && selectedCount == 1;
+            dialog._review.IsEnabled = selectedCount > 0;
+            qrButton.IsEnabled = copyButton.IsEnabled = withAccess && selectedCount == 1;
             dialog._status.Text = string.Empty;
         }
         foreach (var row in rows)
         {
-            row.Include.Checked += (_, _) => Invalidate();
-            row.Include.Unchecked += (_, _) => Invalidate();
-            row.Access.Checked += (_, _) => Invalidate();
-            row.Access.Unchecked += (_, _) => Invalidate();
+            row.Select.Checked += (_, _) => Invalidate();
+            row.Select.Unchecked += (_, _) => Invalidate();
         }
         routing.Checked += (_, _) => Invalidate();
         routing.Unchecked += (_, _) => Invalidate();
-        qrButton.Click += async (_, _) =>
+
+        async Task ShareAccessAsync(bool qr)
         {
-            var profile = QrProfile();
-            if (profile?.ProfileId is not { Length: > 0 } profileId) return;
+            if (Selected() is not [{ ProfileId: { Length: > 0 } id } profile]) return;
             bool canSave = dialog._confirm.IsEnabled;
             dialog.SetWorking(true);
             try
             {
-                string invitation = await model.ReadExchangeAccessAsync(profileId);
-                ShowAccessQr(dialog, profile, InvitationWindow.CreateQrBitmap(invitation));
+                string invitation = await model.ReadExchangeAccessAsync(id);
+                if (qr) ShowAccessQr(dialog, profile, InvitationWindow.CreateQrBitmap(invitation));
+                else
+                {
+                    ProtocolV2Invitation.Parse(invitation);
+                    Clipboard.SetText(invitation);
+                    dialog._status.Text = "VPN-приглашение скопировано.";
+                }
             }
-            catch (DataTooLongException)
-            {
-                dialog._status.Text = "Приглашение слишком велико для QR-кода. Сохраните файл .miga.";
-            }
-            catch (Exception)
-            {
-                dialog._status.Text = "Не удалось открыть сохранённый VPN-доступ для QR-кода.";
-            }
+            catch (DataTooLongException) { dialog._status.Text = "Приглашение слишком велико для QR-кода. Используйте текст или файл .miga."; }
+            catch (Exception) { dialog._status.Text = "Не удалось открыть или передать сохранённый VPN-доступ."; }
             finally
             {
                 dialog.SetWorking(false);
                 dialog._confirm.IsEnabled = canSave;
             }
-        };
+        }
+        qrButton.Click += async (_, _) => await ShareAccessAsync(qr: true);
+        copyButton.Click += async (_, _) => await ShareAccessAsync(qr: false);
         ServerEntry[] selected = [];
-        HashSet<ServerEntry> accessRequested = [];
         dialog._review.Click += async (_, _) =>
         {
-            selected = rows.Where(row => row.Include.IsChecked == true).Select(row => row.Server).ToArray();
-            accessRequested = rows.Where(AccessSelected).Select(row => row.Server).ToHashSet();
+            selected = Selected();
+            if (selected.Length == 0) return;
             dialog.SetWorking(true);
             try
             {
                 var preview = UserPackageCodec.Decode(await UserPackageExchange.ExportAsync(config, selected, [],
                     routing.IsChecked == true, model.ReadExchangeAccessAsync));
                 var details = selected.Select(server => $"{UserPackageExchange.DisplayName(server)} · " +
-                    $"{(accessRequested.Contains(server) ? "VPN-доступ и настройки" : "Только настройки")} · " +
+                    "Только настройки · " +
                     $"правил: {server.RedirectProcesses.Count + server.RedirectIps.Count + server.RedirectDomains.Count}").ToList();
                 if (preview.Routing is { } mode)
                     details.Add($"Основной профиль: {preview.Servers.Single(server => server.Id == mode.Primary).Name} · " +
                         $"режим {(mode.Split ? "раздельный" : "полный")}");
                 dialog._details.ItemsSource = details;
-                dialog._status.Text = accessRequested.Count > 0
-                    ? "Файл содержит VPN-реквизиты в открытом виде. Копия делит лимит сессий и отзыв с исходным приглашением."
-                    : "Файл содержит настройки. VPN-доступ потребуется отдельно.";
+                dialog._status.Text = "Файл содержит настройки. VPN-доступ потребуется отдельно.";
                 dialog._confirm.IsEnabled = true;
             }
             catch (Exception error) { dialog._status.Text = error.Message; }
@@ -274,18 +346,30 @@ internal sealed class PackageExchangeWindow : Window
         };
         dialog._confirm.Click += async (_, _) =>
         {
+            string? profileId = withAccess && Selected() is [{ } profile] ? profile.ProfileId : null;
+            if (withAccess && string.IsNullOrEmpty(profileId)) return;
             var picker = new SaveFileDialog
             {
-                FileName = "miga-profiles.miga", DefaultExt = ".miga", AddExtension = true,
-                Filter = "Пользовательский пакет MIGA (*.miga)|*.miga"
+                FileName = withAccess ? "miga-invitation.miga" : "miga-profiles.miga", DefaultExt = ".miga", AddExtension = true,
+                Filter = withAccess ? "Приглашение MIGA (*.miga)|*.miga" : "Пользовательский пакет MIGA (*.miga)|*.miga"
             };
             if (picker.ShowDialog(dialog) != true) return;
             dialog.SetWorking(true);
             bool success = false;
             try
             {
-                byte[] bytes = await UserPackageExchange.ExportAsync(config, selected, accessRequested,
-                    routing.IsChecked == true, model.ReadExchangeAccessAsync);
+                byte[] bytes;
+                if (profileId != null)
+                {
+                    string invitation = await model.ReadExchangeAccessAsync(profileId);
+                    ProtocolV2Invitation.Parse(invitation);
+                    bytes = UserPackageCodec.Utf8.GetBytes(invitation);
+                }
+                else
+                {
+                    bytes = await UserPackageExchange.ExportAsync(config, selected, [],
+                        routing.IsChecked == true, model.ReadExchangeAccessAsync);
+                }
                 string temporary = picker.FileName + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
@@ -297,7 +381,11 @@ internal sealed class PackageExchangeWindow : Window
                 saved();
             }
             catch (Exception error) { dialog._status.Text = error.Message; }
-            finally { dialog.SetWorking(false); }
+            finally
+            {
+                dialog.SetWorking(false);
+                dialog._confirm.IsEnabled = true;
+            }
             if (success) dialog.DialogResult = true;
         };
         Invalidate();
@@ -349,6 +437,7 @@ internal sealed class PackageExchangeWindow : Window
     {
         _working = value;
         _options.IsEnabled = !value;
+        _mapping.IsEnabled = !value;
         _buttons.IsEnabled = !value;
         if (value) _confirm.IsEnabled = false;
     }

@@ -262,31 +262,13 @@ namespace MIGA_Agent.Views
             }
         }
 
-        private sealed record ShareChoice(string Label, ServerTabViewModel? Server);
-
         private void RefreshShareChoices()
         {
             if (DataContext is not MainViewModel model) return;
-            var previous = (ShareProfileBox.SelectedItem as ShareChoice)?.Server;
-            var available = model.SavedClientProfiles.Select(server => new ShareChoice(server.DisplayName, server)).ToList();
-            ShareContextCard.Visibility = available.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-            ShareEmptyCard.Visibility = available.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            if (available.Count > 1) available.Add(new("Пакет профилей", null));
-            ShareProfileBox.ItemsSource = available;
-            var preferred = previous ?? model.HomePrimary;
-            ShareProfileBox.SelectedItem = available.FirstOrDefault(choice => choice.Server == preferred && preferred != null) ?? available.FirstOrDefault();
-        }
-
-        private void ShareProfile_Changed(object sender, SelectionChangedEventArgs e)
-        {
-            if (ShareAccessButton == null || ShareSettingsButton == null) return;
-            var choice = ShareProfileBox.SelectedItem as ShareChoice;
-            var model = DataContext as MainViewModel;
-            bool canCopy = choice is { Server: { } server }
-                ? !server.RequiresInvitation && !string.IsNullOrWhiteSpace(server.ProfileId)
-                : choice != null && model?.SavedClientProfiles.Any(tab => !tab.RequiresInvitation && !string.IsNullOrWhiteSpace(tab.ProfileId)) == true;
-            ShareAccessButton.Visibility = canCopy ? Visibility.Visible : Visibility.Collapsed;
-            ShareSettingsButton.Visibility = choice == null ? Visibility.Collapsed : Visibility.Visible;
+            var profiles = model.SavedClientProfiles.ToArray();
+            ShareContextCard.Visibility = profiles.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            ShareEmptyCard.Visibility = profiles.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            ShareAccessButton.Visibility = profiles.Any(profile => profile.CanUseForFullRouting) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private async void ShareUserPackage_Click(object sender, RoutedEventArgs e)
@@ -295,16 +277,8 @@ namespace MIGA_Agent.Views
             try
             {
                 var context = await model.ReadExchangeAsync();
-                if (ShareProfileBox.SelectedItem is not ShareChoice choice) return;
-                var source = choice.Server;
-                var anchor = source == null ? null : context.Current.Servers.FirstOrDefault(profile =>
-                    (!string.IsNullOrWhiteSpace(source.ProfileId) && profile.ProfileId == source.ProfileId) ||
-                    (source.SharedId != null && profile.SharedId == source.SharedId) ||
-                    (profile.RequiresInvitation && profile.ServerIp == source.ServerIp && profile.ConnectionName == source.ConnectionName &&
-                        profile.ControlPorts.Start == source.ControlPortsStart && profile.ControlPorts.End == source.ControlPortsEnd));
-                if (source != null && anchor == null) throw new InvalidOperationException("Выбранный профиль изменился. Откройте раздел заново.");
                 bool access = sender is FrameworkElement { Tag: "Access" };
-                PackageExchangeWindow.CreateExport(this, model, context.Current, anchor, access,
+                PackageExchangeWindow.CreateExport(this, model, context.Current, access,
                     () => _notificationCenter.Show("Экспорт .miga", "Пользовательский пакет сохранён.", NotificationKind.Information))
                     .ShowDialog();
             }

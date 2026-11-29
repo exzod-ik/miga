@@ -226,6 +226,7 @@ public partial class MainViewModel
         Servers = source.Servers.Select(entry => new ServerEntry
         {
             ProfileId = entry.ProfileId, SharedId = entry.SharedId, RequiresInvitation = entry.RequiresInvitation,
+            PackageImportSources = entry.PackageImportSources?.ToList(),
             Enabled = entry.Enabled, ConnectionName = entry.ConnectionName, ServerIp = entry.ServerIp,
             ControlPorts = entry.ControlPorts
         }).ToList()

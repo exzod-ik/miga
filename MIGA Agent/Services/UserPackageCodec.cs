@@ -43,7 +43,7 @@ internal static class UserPackageCodec
             var array = root.GetProperty("servers");
             if (array.GetArrayLength() is < 1 or > 100) throw Invalid();
             var servers = array.EnumerateArray().Select(row => ReadServer(row, platform)).ToArray();
-            ValidateRules(servers, platform);
+            ValidateRules(servers, platform, exporting: false);
             if (servers.Select(server => server.Id).Distinct().Count() != servers.Length) throw Invalid();
             SharedRouting? routing = null;
             if (root.TryGetProperty("routing", out var routingElement))
@@ -98,7 +98,8 @@ internal static class UserPackageCodec
             writer.WriteEndObject();
         }
         byte[] bytes = output.ToArray();
-        Decode(bytes);
+        var exported = Decode(bytes);
+        ValidateRules(exported.Servers, exported.Platform, exporting: true);
         return bytes;
     }
 
@@ -145,13 +146,18 @@ internal static class UserPackageCodec
         return new(id, name, host, first, last, apps, ip, domains, invitation);
     }
 
-    private static void ValidateRules(IReadOnlyList<SharedServer> servers, string platform)
+    private static void ValidateRules(IReadOnlyList<SharedServer> servers, string platform, bool exporting)
     {
         var apps = servers.SelectMany(server => server.Apps).ToArray();
         var ips = servers.SelectMany(server => server.Ipv4.Select(value => (Value: value, server.Id))).ToArray();
         var domains = servers.SelectMany(server => server.Domains.Select(value => (Value: value, server.Id))).ToArray();
+        var appComparer = platform == "windows" ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         if (apps.Length > 1000 || ips.Length > 1000 || domains.Length > 1000 ||
-            apps.Distinct(platform == "windows" ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).Count() != apps.Length ||
+            servers.Any(server => server.Apps.Distinct(appComparer).Count() != server.Apps.Count ||
+                server.Ipv4.Distinct().Count() != server.Ipv4.Count || server.Domains.Distinct().Count() != server.Domains.Count))
+            throw Invalid();
+        if (!exporting) return; // Different source rows can be merged into a common target at import.
+        if (apps.Distinct(appComparer).Count() != apps.Length ||
             ips.Select(ip => ip.Value).Distinct().Count() != ips.Length ||
             domains.Select(domain => domain.Value).Distinct().Count() != domains.Length) throw Invalid();
         var ranges = ips.Select(ip => { Ipv4Range.TryParse(ip.Value, out var range); return (Range: range, ip.Id); }).ToArray();

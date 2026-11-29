@@ -237,6 +237,7 @@ namespace MIGA_Agent.ViewModels
         private string? _profileId;
 
         public string? SharedId { get; private set; }
+        private List<string>? _packageImportSources;
 
         public string InvitationMenuTitle => RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Настроить" : "Изменить приглашение";
         public bool CanShareProfile => RequiresInvitation || !string.IsNullOrWhiteSpace(ProfileId);
@@ -327,6 +328,7 @@ namespace MIGA_Agent.ViewModels
                 Enabled = entry.Enabled;
                 ProfileId = entry.ProfileId;
                 SharedId = entry.SharedId;
+                _packageImportSources = entry.PackageImportSources?.ToList();
                 RequiresInvitation = entry.RequiresInvitation;
                 ConnectionStatus = RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Не настроен: добавьте приглашение" : "Подключение не проверено";
                 ConnectionName = entry.ConnectionName;
@@ -352,6 +354,7 @@ namespace MIGA_Agent.ViewModels
             Enabled = Enabled,
             ProfileId = ProfileId,
             SharedId = SharedId,
+            PackageImportSources = _packageImportSources?.ToList(),
             RequiresInvitation = RequiresInvitation,
             ConnectionName = ConnectionName,
             ServerIp = ServerIp,

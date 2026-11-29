@@ -34,7 +34,11 @@ internal static class UserPackageTests
         };
         var original = new ClientConfig { Servers = [first, outside], PrimaryProfileId = outside.ProfileId };
         int secretReads = 0;
-        Task<string> ReadSecret(string _) { secretReads++; return Task.FromResult(Invitation()); }
+        Task<string> ReadSecret(string id)
+        {
+            Interlocked.Increment(ref secretReads);
+            return Task.FromResult(id == first.ProfileId ? Invitation() : Invitation(outside.ServerIp, client: 1));
+        }
         var merged = await UserPackageExchange.PlanAsync(original, package, false, false, ReadSecret);
         Assert(merged.Config.Servers.Count == 2 && merged.ForeignApps == 1 &&
             merged.Config.Servers[0].ConnectionName == first.ConnectionName &&
@@ -126,8 +130,10 @@ internal static class UserPackageTests
         other["ipv4"] = new JsonArray(JsonValue.Create("9.9.9.128/25"));
         other["domains"] = new JsonArray();
         list.Add(other);
-        await Reject(() => { UserPackageCodec.Decode(Encoding.UTF8.GetBytes(root.ToJsonString())); return Task.CompletedTask; },
-            "incoming ranges cannot overlap across profiles");
+        var overlapping = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(root.ToJsonString()));
+        await Reject(() => UserPackageExchange.PlanAsync(original, overlapping, false, false, ReadSecret, [0, 1]),
+            "incoming ranges cannot overlap across different target profiles");
+        await CheckMappedSourcesAsync(fixture, package, first, outside, original, ReadSecret);
         await CheckCurrentAccessQrAsync(package);
         await CheckFirstInvitationAsync();
         await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: false, existingProfile: false);
@@ -136,6 +142,129 @@ internal static class UserPackageTests
         await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: true);
         await CheckApplyAsync(package);
         Console.WriteLine("User package: Android fixture, selective access, scoped replacement, dedup, deferred routing, strict schema passed");
+    }
+
+    private static async Task CheckMappedSourcesAsync(byte[] fixture, UserPackage originalPackage, ServerEntry first,
+        ServerEntry outside, ClientConfig original, Func<string, Task<string>> read)
+    {
+        var root = JsonNode.Parse(fixture)!;
+        var rows = root["servers"]!.AsArray();
+        var other = rows[0]!.DeepClone();
+        other["id"] = "dc263ffe-f501-477a-b926-c1559af2bc87";
+        other["host"] = "8.8.4.4";
+        other["ports"] = new JsonArray(12010, 12015);
+        other["domains"] = new JsonArray("two.example.org");
+        other["invitation"] = Invitation("8.8.4.4", client: 2, key: 1, first: 12010, last: 12015);
+        rows.Add(other);
+        var package = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(root.ToJsonString()));
+        var matches = await UserPackageExchange.MatchAsync(original, package, read);
+        Assert(matches.Rows[0].Target == 0 && matches.Rows[1].Target == null,
+            "exact endpoint match or conflicting key on unique IP failed");
+        var differentPort = originalPackage with { Servers = [originalPackage.Servers[0] with { First = 13000, Last = 13005 }] };
+        Assert((await UserPackageExchange.MatchAsync(original, differentPort, read)).Rows[0].Target == 0,
+            "unique IP with different ports did not match");
+        var sameId = originalPackage with { Servers = [originalPackage.Servers[0] with { Id = UserPackageExchange.ExchangeId(first) }] };
+        Assert((await UserPackageExchange.MatchAsync(original, sameId, read)).Rows[0].Reason == "ID профиля",
+            "stable ID should win over endpoint fallback");
+        var movedAccess = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation("1.0.0.1")));
+        Assert((await UserPackageExchange.MatchAsync(original, movedAccess, read)).Rows[0].Target == 0,
+            "same pinned server key and client ID did not match after address change");
+        await Reject(() => UserPackageExchange.PlanAsync(original, package, true, false, read, [0, 1]),
+            "duplicate route assigned to different target profiles");
+        await Reject(() => UserPackageExchange.ExportAsync(original, original.Servers, original.Servers, false, read),
+            "multiple credentials exported to a file");
+
+        using var temp = new TemporaryConfig();
+        var profiles = new TestAccess { ReadAccess = id => read(id).GetAwaiter().GetResult() };
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        foreach (bool replace in new[] { false, true })
+        {
+            var config = temp.Config;
+            await config.SaveAsync(original);
+            var model = new MainViewModel(new OfflineService(), config, dialogs, profiles);
+            await model.Initialization;
+            var context = await model.ReadExchangeAsync();
+            var owner = new Window { Width = 1000, Height = 570 };
+            owner.Show();
+            try
+            {
+                Exception? failure = null;
+                async void DrivePreview()
+                {
+                    var dialog = owner.OwnedWindows.Cast<Window>().Single();
+                    try
+                    {
+                        var selectors = Elements(dialog).OfType<ComboBox>().ToArray();
+                        var matchMode = selectors.Single(box => box.Name == "PackageMatchingMode");
+                        var applyMode = selectors.Single(box => box.Name == "PackageApplyMode");
+                        var buttons = Elements(dialog).OfType<Button>().ToArray();
+                        var review = buttons.Single(button => Equals(button.Content, "Предпросмотр"));
+                        var confirm = buttons.Single(button => Equals(button.Content, "Применить"));
+                        Fire(review);
+                        var deadline = DateTime.UtcNow.AddSeconds(3);
+                        while (!review.IsEnabled && DateTime.UtcNow < deadline) await Task.Delay(10);
+                        Assert(review.IsEnabled, "automatic preview timed out");
+                        Assert(!confirm.IsEnabled && Elements(dialog).OfType<ComboBox>().Count(box => box.IsVisible) == 3,
+                            "ambiguous auto match should show one manual choice and require resolution");
+                        matchMode.SelectedIndex = 1;
+                        applyMode.SelectedIndex = replace ? 1 : 0;
+                        dialog.UpdateLayout();
+                        var targets = Elements(dialog).OfType<ComboBox>().Where(box => box.IsVisible && string.IsNullOrEmpty(box.Name)).ToArray();
+                        Assert(targets.Length == 2, "manual mode must allow mapping each source");
+                        foreach (var target in targets) target.SelectedIndex = 0;
+                        Elements(dialog).OfType<CheckBox>().Single(check => check.IsVisible).IsChecked = true;
+                        Fire(review);
+                        Assert(confirm.IsEnabled, "manual 2-to-1 mapping could not be confirmed");
+                        if (replace) Fire(confirm);
+                        else dialog.Close();
+                    }
+                    catch (Exception error) { failure = error; dialog.Close(); }
+                }
+                _ = owner.Dispatcher.InvokeAsync(DrivePreview, DispatcherPriority.Background);
+                var plan = PackageExchangeWindow.PreviewImport(owner, model, context, package);
+                if (failure != null) throw failure;
+                if (!replace)
+                {
+                    Assert(plan == null && (await config.LoadAsync()).Servers[0].RedirectDomains.SequenceEqual(first.RedirectDomains),
+                        "cancel after preview changed local configuration");
+                    plan = await UserPackageExchange.PlanAsync(context.Current, package, false, true, read, [0, 0]);
+                }
+                var target = plan!.Config.Servers[0];
+                Assert(plan.Access.Count == 0 && target.ProfileId == first.ProfileId && target.ConnectionName == first.ConnectionName &&
+                    target.ServerIp == first.ServerIp && target.ControlPorts.Start == first.ControlPorts.Start &&
+                    target.RedirectIps.Count(rule => rule == "9.9.9.0-9.9.9.255") == 1 &&
+                    target.RedirectDomains.Contains("*.example.org") && target.RedirectDomains.Contains("two.example.org") &&
+                    target.RedirectDomains.Contains("local.test") == !replace && target.RedirectProcesses.SequenceEqual(first.RedirectProcesses) &&
+                    plan.Config.Servers[1].RedirectIps.SequenceEqual(outside.RedirectIps) && plan.Config.PrimaryProfileId == first.ProfileId,
+                    "2-to-1 union, local credential preservation, routing or out-of-scope profile");
+                Assert(await model.ApplyExchangeAsync(context, plan) && profiles.ImportCount == 0, "2-to-1 import rewrote a credential");
+                var current = await model.ReadExchangeAsync();
+                var repeated = await UserPackageExchange.PlanAsync(current.Current, package, replace, true, read, [0, 0]);
+                Assert(!await model.ApplyExchangeAsync(current, repeated), "same manual import was not idempotent");
+            }
+            finally { owner.Close(); }
+        }
+        var settingsOnly = package with { Servers = package.Servers.Select(row => row with { Invitation = null }).ToArray() };
+        var rememberedConfig = temp.Config;
+        await rememberedConfig.SaveAsync(original);
+        var rememberedModel = new MainViewModel(new OfflineService(), rememberedConfig, dialogs, profiles);
+        await rememberedModel.Initialization;
+        var initial = await rememberedModel.ReadExchangeAsync();
+        var manual = await UserPackageExchange.PlanAsync(initial.Current, settingsOnly, true, false, read, [0, 0]);
+        Assert(await rememberedModel.ApplyExchangeAsync(initial, manual), "manual mapping save failed");
+        var reopenedModel = new MainViewModel(new OfflineService(), rememberedConfig, dialogs, profiles);
+        await reopenedModel.Initialization;
+        var reopened = await reopenedModel.ReadExchangeAsync();
+        var automatic = await UserPackageExchange.PlanAsync(reopened.Current, settingsOnly, true, false, read);
+        Assert(!await reopenedModel.ApplyExchangeAsync(reopened, automatic) &&
+            reopened.Current.Servers[0].PackageImportSources?.Count == 1 &&
+            reopened.Current.Servers[1].PackageImportSources == null,
+            "automatic repeat after reopening ignored the confirmed manual mapping");
+        var newTarget = await UserPackageExchange.PlanAsync(new ClientConfig(), package, true, true, read,
+            [UserPackageExchange.NewTarget(0), UserPackageExchange.NewTarget(0)]);
+        Assert(newTarget.Config.Servers.Count == 1 && newTarget.Config.Servers[0].RedirectDomains.Count == 2 &&
+            newTarget.Access.Count == 0, "multiple source rows cannot share a new profile or imported a foreign invitation");
+        Console.WriteLine("Package mapping: ID, access, IP and conflicting keys; 2-to-1 merge/replace, distinct-target conflict, cancel and repeat passed");
     }
 
     private static async Task CheckCurrentAccessQrAsync(UserPackage package)
@@ -169,26 +298,25 @@ internal static class UserPackageTests
         string? scanned = null;
         try
         {
-            var dialog = PackageExchangeWindow.CreateExport(owner, model, export, null, true, () => { });
+            var dialog = PackageExchangeWindow.CreateExport(owner, model, export, true, () => { });
             dialog.Show();
             try
             {
                 var qr = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Показать QR-код"));
-                var checks = Elements(dialog).OfType<CheckBox>().Where(check => Equals(check.Content, "Включить VPN-доступ")).ToArray();
-                Assert(checks.Length == 4 && !qr.IsEnabled && !checks[3].IsEnabled, "multiple accesses or settings-only row allow QR");
-                foreach (var check in checks.Take(3)) check.IsChecked = false;
-                Assert(!qr.IsEnabled && reads.Count == 0, "no access selected but QR available");
-                checks[2].IsChecked = true;
-                Assert(!qr.IsEnabled && reads.Count == 0, "disabled profile allows QR");
-                checks[2].IsChecked = false;
-                checks[1].IsChecked = true;
+                var selections = Elements(dialog).OfType<RadioButton>().ToArray();
+                var copy = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Скопировать приглашение"));
+                Assert(selections.Length == 4 && !qr.IsEnabled && !copy.IsEnabled &&
+                    !selections[2].IsEnabled && !selections[3].IsEnabled && reads.Count == 0,
+                    "missing selection, disabled profile or settings-only row allows access sharing");
+                selections[1].IsChecked = true;
                 Fire(qr);
                 Assert(qr.IsEnabled && reads.SequenceEqual([second.ProfileId]) &&
-                    Elements(dialog).OfType<TextBlock>().Any(text => text.Text == "Не удалось открыть сохранённый VPN-доступ для QR-кода."),
+                    Elements(dialog).OfType<TextBlock>().Any(text => text.Text == "Не удалось открыть или передать сохранённый VPN-доступ."),
                     "unavailable access opened a QR or left selection locked");
-                checks[1].IsChecked = false;
-                checks[0].IsChecked = true;
-                Assert(qr.IsEnabled, "one selected access did not enable QR");
+                selections[0].IsChecked = true;
+                var save = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Сохранить файл…"));
+                Assert(qr.IsEnabled && copy.IsEnabled && save.IsEnabled && selections.Count(row => row.IsChecked == true) == 1,
+                    "access sharing did not enforce a single profile");
                 dialog.Width = dialog.MinWidth;
                 dialog.Height = dialog.MinHeight;
                 dialog.UpdateLayout();
@@ -221,19 +349,44 @@ internal static class UserPackageTests
             }
             finally { dialog.Close(); }
 
+            var settingsExport = PackageExchangeWindow.CreateExport(owner, model, new ClientConfig
+            {
+                Servers = [
+                    new() { ServerIp = "8.8.8.8", ProfileId = first.ProfileId, RedirectDomains = ["local.test"] },
+                    new() { ServerIp = "8.8.4.4", ProfileId = second.ProfileId },
+                    new() { ServerIp = "1.1.1.1", ProfileId = disabled.ProfileId, Enabled = false },
+                    new() { ServerIp = "1.0.0.1", RequiresInvitation = true, Enabled = false }
+                ]
+            }, false, () => { });
+            settingsExport.Show();
+            try
+            {
+                var checkboxes = Elements(settingsExport).OfType<CheckBox>()
+                    .Where(check => check.Content is TextBlock).ToArray();
+                var buttons = Elements(settingsExport).OfType<Button>().ToArray();
+                Assert(checkboxes.Length == 4 && checkboxes.All(check => check.IsChecked == false) &&
+                    buttons.All(button => !Equals(button.Content, "Показать QR-код")), "settings export needs a single checklist");
+                Fire(buttons.Single(button => Equals(button.Content, "Выбрать все")));
+                Fire(buttons.Single(button => Equals(button.Content, "Предпросмотр")));
+                Assert(checkboxes.All(check => check.IsChecked == true) &&
+                    buttons.Single(button => Equals(button.Content, "Сохранить файл…")).IsEnabled &&
+                    reads.SequenceEqual([second.ProfileId, first.ProfileId]), "select-all export failed or accessed VPN credentials");
+            }
+            finally { settingsExport.Close(); }
+
             Exception? previewFailure = null;
             _ = owner.Dispatcher.InvokeAsync(() =>
             {
                 var dialog = owner.OwnedWindows.Cast<Window>().Single();
                 try
                 {
-                    var mode = Elements(dialog).OfType<ComboBox>().Single();
+                    var mode = Elements(dialog).OfType<ComboBox>().Single(box => box.Name == "PackageApplyMode");
                     Assert(mode.Items.Cast<string>().SequenceEqual(["Дополнить мои настройки", "Заменить настройки профилей из файла"]),
                         "package mode labels");
                     Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("В файле: основной профиль")),
                         "package routing summary missing");
                     mode.SelectedIndex = 1;
-                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("Остальные профили сохранятся")),
+                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("остальные профили сохранятся")),
                         "replace scope not explicit");
                     var buttons = Elements(dialog).OfType<Button>().ToArray();
                     var confirm = buttons.Single(button => Equals(button.Content, "Применить"));
@@ -474,11 +627,12 @@ internal static class UserPackageTests
         if (!condition) throw new Exception(message);
     }
 
-    private static string Invitation(string host = "8.8.8.8")
+    private static string Invitation(string host = "8.8.8.8", byte client = 0, byte key = 0, int first = 12000, int last = 12005)
     {
         const string secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        const string client = "AAAAAAAAAAAAAAAAAAAAAA";
-        var json = $$"""{"v":2,"host":"{{host}}","ports":[12000,12005],"server_key":"{{secret}}","server_secret":"{{secret}}","client_id":"{{client}}","client_secret":"{{secret}}"}""";
+        string clientId = Convert.ToBase64String(Enumerable.Repeat(client, 16).ToArray()).TrimEnd('=');
+        string serverKey = Convert.ToBase64String(Enumerable.Repeat(key, 32).ToArray()).TrimEnd('=');
+        var json = $$"""{"v":2,"host":"{{host}}","ports":[{{first}},{{last}}],"server_key":"{{serverKey}}","server_secret":"{{secret}}","client_id":"{{clientId}}","client_secret":"{{secret}}"}""";
         return "miga2:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json)).TrimEnd('=').Replace('+','-').Replace('/','_');
     }
 }

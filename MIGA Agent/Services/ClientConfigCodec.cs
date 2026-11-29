@@ -68,6 +68,8 @@ public static class ClientConfigCodec
             ProfileId = legacy ? null : ReadString(element, "profile_id", ""),
             RequiresInvitation = pending,
             SharedId = !legacy && element.TryGetProperty("shared_id", out _) ? ReadString(element, "shared_id", "") : null,
+            PackageImportSources = !legacy && element.TryGetProperty("package_import_sources", out _)
+                ? ReadRules(element, "package_import_sources") : null,
             RedirectProcesses = ReadRules(element, "redirect_processes"),
             RedirectIps = ReadRules(element, "redirect_ips"),
             RedirectDomains = ReadRules(element, "redirect_domains")
@@ -84,6 +86,7 @@ public static class ClientConfigCodec
         if (config.RoutingMode is not ("split" or "full") || config.FullRoutingProfileId == null ||
             (config.RoutingMode == "split" && config.FullRoutingProfileId.Length != 0)) throw Invalid();
         var sharedIds = new HashSet<string>(StringComparer.Ordinal);
+        var importSources = new HashSet<string>(StringComparer.Ordinal);
         foreach (var server in config.Servers)
         {
             if (server == null || server.Protocol != 2 || string.IsNullOrWhiteSpace(server.ServerIp) ||
@@ -92,6 +95,8 @@ public static class ClientConfigCodec
                 server.ControlPorts.End > 65535) throw Invalid();
             if (server.SharedId is { } sharedId && (!Guid.TryParseExact(sharedId, "D", out var uuid) ||
                 uuid.ToString("D") != sharedId || !sharedIds.Add(sharedId))) throw Invalid();
+            if (server.PackageImportSources is { } sources && (sources.Count > MaxRuleCount ||
+                sources.Any(id => !Guid.TryParseExact(id, "D", out var sourceId) || sourceId.ToString("D") != id || !importSources.Add(id)))) throw Invalid();
             if (server.RequiresInvitation)
             {
                 if (!string.IsNullOrEmpty(server.ProfileId)) throw Invalid();

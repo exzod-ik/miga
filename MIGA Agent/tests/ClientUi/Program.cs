@@ -652,10 +652,8 @@ internal static class Program
             if (!((Button)window.FindName("ShareAccessButton")).IsVisible)
                 throw new Exception("copy access action hidden for a configured profile");
             Capture(At("wpf-share.png"));
-            ((ComboBox)window.FindName("ShareProfileBox")).SelectedIndex = 2;
-            if (((Button)window.FindName("ShareAccessButton")).IsVisible)
-                throw new Exception("copy access action visible for a settings-only profile");
-            Capture(At("wpf-share-settings-only.png"));
+            if (window.FindName("ShareProfileBox") != null || !((Button)window.FindName("ShareSettingsButton")).IsVisible)
+                throw new Exception("sharing settings requires a preliminary profile selection");
 
             Click("NavServers");
             Capture(At("wpf-server-profiles.png"));

@@ -28,6 +28,10 @@ namespace MIGA_Agent.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? SharedId { get; set; }
 
+        [JsonPropertyName("package_import_sources")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<string>? PackageImportSources { get; set; }
+
         [JsonPropertyName("connection_name")]
         public string ConnectionName { get; set; } = string.Empty;
 
