@@ -15,6 +15,9 @@
 
 namespace miga::v2 {
 namespace {
+constexpr uint16_t SntpPort = 123;
+constexpr size_t NtpHeader = 48;
+constexpr uint64_t NtpUnixEpoch = 2208988800;
 #ifdef _WIN32
 using SocketLength = int;
 #else
@@ -132,6 +135,7 @@ void ProtocolV2Session::Stop() {
     controlLocal_.store(0);
     dataLocal_.store(0);
     pendingPort_.store(0);
+    entryPort_.store(0);
     binding_.store(false);
     Publish({});
     state_.store(State::Unavailable);
@@ -204,7 +208,9 @@ void ProtocolV2Session::SetMaximumPayload(size_t payload) { maximumPayload_.stor
 bool ProtocolV2Session::IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound) const {
     if (remoteIp != ntohl(serverIp_)) return false;
     if (localPort == controlLocal_.load() && localPort != 0)
-        return (loginMode_ == LoginMode::Challenge && remotePort == invitation_.portStart) || remotePort == dailyPrevious_.load() || remotePort == dailyCurrent_.load() || remotePort == dailyNext_.load();
+        return (loginMode_ == LoginMode::Challenge && (
+            remotePort == entryPort_.load() || (remotePort == SntpPort && readingTime_.load()))) ||
+            remotePort == dailyPrevious_.load() || remotePort == dailyCurrent_.load() || remotePort == dailyNext_.load();
     const auto current = Snapshot();
     return (outbound || binding_.load()) && localPort == dataLocal_.load() &&
         (remotePort == pendingPort_.load() || (outbound && current && remotePort == current->port));
@@ -219,29 +225,28 @@ uint64_t ProtocolV2Session::ScheduleSeconds() const {
 void ProtocolV2Session::UpdatePorts() {
     const uint64_t day = ScheduleSeconds() / 86400;
     const auto key = ScheduleKey(invitation_.serverSecret);
-    dailyPrevious_.store(DailyPort(key, day ? day - 1 : 0, invitation_.portStart, invitation_.portEnd));
-    dailyCurrent_.store(DailyPort(key, day, invitation_.portStart, invitation_.portEnd));
-    dailyNext_.store(DailyPort(key, day + 1, invitation_.portStart, invitation_.portEnd));
+    const auto schedule = loginMode_ == LoginMode::Challenge ? DailyChallengePort : DailyPort;
+    dailyPrevious_.store(schedule(key, day ? day - 1 : 0, invitation_.portStart, invitation_.portEnd));
+    dailyCurrent_.store(schedule(key, day, invitation_.portStart, invitation_.portEnd));
+    dailyNext_.store(schedule(key, day + 1, invitation_.portStart, invitation_.portEnd));
 }
-bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session, Clock::time_point until) {
-    std::array<uint8_t, MaxControl + 1> buffer{};
+int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until) {
     while (!stopping_.load() && Clock::now() < until) {
         #ifdef _WIN32
         fd_set read;
         FD_ZERO(&read);
         FD_SET(control_, &read);
         timeval timeout{0, 100000};
-        if (select(static_cast<int>(control_) + 1, &read, nullptr, nullptr, &timeout) <= 0) continue;
+        if (select(0, &read, nullptr, nullptr, &timeout) <= 0) continue;
         #else
         pollfd ready{control_, POLLIN, 0};
         if (poll(&ready, 1, 100) <= 0 || !(ready.revents & POLLIN)) continue;
         #endif
         sockaddr_storage peer{};
         SocketLength peerLength = sizeof(peer);
-        const int count = recvfrom(control_, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0, reinterpret_cast<sockaddr*>(&peer), &peerLength);
-        if (count <= 0 || count > static_cast<int>(MaxControl)) continue;
+        const int count = recvfrom(control_, reinterpret_cast<char*>(buffer), static_cast<int>(capacity), 0, reinterpret_cast<sockaddr*>(&peer), &peerLength);
+        if (count <= 0) continue;
         uint32_t peerIp = 0;
-        uint16_t port = 0;
         if (peer.ss_family == AF_INET) {
             const auto& ipv4 = reinterpret_cast<const sockaddr_in&>(peer);
             peerIp = ipv4.sin_addr.s_addr;
@@ -255,8 +260,18 @@ bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session
             port = ntohs(ipv6.sin6_port);
         }
 #endif
-        if (peerIp != serverIp_) continue;
-        if ((loginMode_ != LoginMode::Challenge || port != invitation_.portStart) && port != dailyPrevious_.load() && port != dailyCurrent_.load() && port != dailyNext_.load()) continue;
+        if (peerIp == serverIp_) return count;
+    }
+    return 0;
+}
+bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort) {
+    std::array<uint8_t, MaxControl + 1> buffer{};
+    uint16_t port = 0;
+    while (const int count = ReceiveDatagram(buffer.data(), buffer.size(), port, until)) {
+        if (count > static_cast<int>(MaxControl)) continue;
+        if (sourcePort) {
+            if (port != sourcePort) continue;
+        } else if (port != dailyPrevious_.load() && port != dailyCurrent_.load() && port != dailyNext_.load()) continue;
         if (session) {
             Id id{};
             uint64_t counter = 0;
@@ -269,14 +284,14 @@ bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session
     }
     return false;
 }
-bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline) {
+bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
     size_t attempt = 0;
     for (int delay : retries) {
         if (stopping_.load() || Clock::now() >= deadline) return false;
         uint16_t destination = port;
         const auto daySecond = ScheduleSeconds() % 86400;
-        if ((session || loginMode_ == LoginMode::LegacyUtc) && socket == control_ && port == dailyCurrent_.load() && attempt % 2 == 1) {
+        if (!sourcePort && (session || loginMode_ == LoginMode::LegacyUtc) && socket == control_ && port == dailyCurrent_.load() && attempt % 2 == 1) {
             if (daySecond < 300) destination = dailyPrevious_.load();
             else if (daySecond >= 86100) destination = dailyNext_.load();
         }
@@ -285,7 +300,7 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
         uint32_t random = 0;
         Random(reinterpret_cast<uint8_t*>(&random), sizeof(random));
         const auto until = (std::min)(deadline, Clock::now() + std::chrono::milliseconds(delay * (800 + random % 401) / 1000));
-        while (Receive(response, session, until)) {
+        while (Receive(response, session, until, sourcePort)) {
             if (response.request != request) continue;
             if (response.operation == Operation::Error) return false;
             if (response.operation == expected) return true;
@@ -293,11 +308,11 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
     }
     return false;
 }
-bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, SOCKET socket, uint16_t port, Clock::time_point deadline) {
+bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, SOCKET socket, uint16_t port, Clock::time_point deadline, uint16_t sourcePort) {
     UpdatePorts();
     Message request{operation, NewRequest(), body};
     auto packet = SealControl(envelope_, session.keys.controlC2S, session.session, ++counter_, request);
-    const bool result = Exchange(packet, socket == INVALID_SOCKET ? control_ : socket, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)));
+    const bool result = Exchange(packet, socket == INVALID_SOCKET ? control_ : socket, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort);
     return result;
 }
 #ifdef _WIN32
@@ -368,13 +383,47 @@ void ProtocolV2Session::CompleteFailedCompatibilityAttempt() {
     unansweredChallenge_.store(false);
 }
 #endif
-bool ProtocolV2Session::Bootstrap(const Id& id, Bytes& challenge, Clock::time_point deadline) {
+uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
+    Bytes request(NtpHeader);
+    request[0] = (4 << 3) | 3; // NTPv4, unicast client.
+    do { Random(request.data() + 40, 8); } while (Get64(request.data() + 40) == 0);
+    std::array<uint8_t, 512> reply{};
+    uint16_t sourcePort = 0;
+    uint16_t dailyPort = 0;
+    readingTime_.store(true);
+    if (Send(control_, serverIp_, SntpPort, request)) {
+        while (const int size = ReceiveDatagram(reply.data(), reply.size(), sourcePort, deadline)) {
+            if (sourcePort != SntpPort || size < static_cast<int>(NtpHeader) ||
+                (reply[0] & 7) != 4 || (reply[0] >> 3 & 7) != 4 || (reply[0] >> 6) == 3 ||
+                reply[1] == 0 || reply[1] > 15 || Get64(reply.data() + 24) != Get64(request.data() + 40) ||
+                Get64(reply.data() + 32) == 0 || Get64(reply.data() + 40) == 0)
+                continue;
+            uint64_t seconds = Get32(reply.data() + 40);
+            // Unfold the timestamp into the fixed interval 1970–2106 without consulting the client clock.
+            if (seconds < NtpUnixEpoch) seconds += uint64_t{1} << 32;
+            dailyPort = DailyChallengePort(ScheduleKey(invitation_.serverSecret), (seconds - NtpUnixEpoch) / 86400,
+                                  invitation_.portStart, invitation_.portEnd);
+            break;
+        }
+    }
+    readingTime_.store(false);
+    return dailyPort;
+}
+bool ProtocolV2Session::Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline) {
+    if (uint32_t(invitation_.portStart) + 2 > invitation_.portEnd) return false;
+    port = DailyEntryPort((std::min)(deadline, Clock::now() + std::chrono::milliseconds(700)));
+    if (!port) return false;
+    entryPort_.store(port);
+    request = NewRequest();
+    return BootstrapAt(request, challenge, port, (std::min)(deadline, Clock::now() + std::chrono::seconds(5)));
+}
+bool ProtocolV2Session::BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline) {
     Message request{Operation::Bootstrap, id, {}}, response{};
     request.body.assign(invitation_.clientId.begin(), invitation_.clientId.end());
     const auto proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, invitation_.clientId, request.request, {});
     request.body.insert(request.body.end(), proof.begin(), proof.end());
-    const bool received = Exchange(Seal(envelope_, EncodeMessage(request)), control_, invitation_.portStart, request.request,
-                  Operation::BootstrapReply, nullptr, response, deadline);
+    const bool received = Exchange(Seal(envelope_, EncodeMessage(request)), control_, port, request.request,
+                  Operation::BootstrapReply, nullptr, response, deadline, port);
 #ifdef _WIN32
     if (rememberLogin_) unansweredChallenge_.store(!received && response.request != request.request && !stopping_.load());
 #endif
@@ -389,6 +438,7 @@ bool ProtocolV2Session::Bootstrap(const Id& id, Bytes& challenge, Clock::time_po
     return true;
 }
 bool ProtocolV2Session::Connect(uint32_t localAddress) {
+    entryPort_.store(0);
     NoiseHandshake noise;
     if (!noise.Start(true, invitation_.serverKey)) return false;
     Bytes payload{1};
@@ -405,7 +455,7 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
         hello.time = ScheduleSeconds();
         hello.proof = HelloProof(invitation_.clientSecret, hello.client, hello.time, request.request, invitation_.serverKey, hello.noise);
     } else {
-        if (!Bootstrap(request.request, request.body, deadline)) return false;
+        if (!Bootstrap(request.body, request.request, port, deadline)) return false;
         request.operation = Operation::FreshHello;
         Bytes transcript = request.body;
         transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
@@ -414,14 +464,15 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     const auto encoded = EncodeHello(hello);
     request.body.insert(request.body.end(), encoded.begin(), encoded.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
-    if (!Exchange(packet, control_, port, request.request, Operation::HelloReply, nullptr, response, deadline)) return false;
+    const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
+    if (!Exchange(packet, control_, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort)) return false;
     Bytes replyPayload;
     Key hash{};
     OpenReply reply;
     if (!noise.Read(response.body, replyPayload) || !noise.Complete() || !noise.Hash(hash) || !DecodeOpenReply(replyPayload, reply)) return false;
-    return Activate(reply, hash, deadline);
+    return Activate(reply, hash, deadline, sourcePort);
 }
-bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline) {
+bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, uint16_t readyPort) {
     if (reply.port < 1024 || (reply.port >= invitation_.portStart && reply.port <= invitation_.portEnd) || reply.addresses.empty() || reply.addresses.size() > 16) return false;
     auto pending = std::make_shared<SessionSnapshot>();
     pending->session = reply.session;
@@ -439,13 +490,16 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     binding_.store(true);
     Message response;
     const Bytes challenge(reply.challenge.begin(), reply.challenge.end());
-    bool ready = Control(*pending, Operation::Bind, challenge, Operation::Ready, response, reservation_, reply.port, (std::min)(deadline, Clock::now() + std::chrono::seconds(8)));
-    if (!ready && !stopping_.load()) ready = Control(*pending, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, 0, deadline);
+    bool ready = Control(*pending, Operation::Bind, challenge, Operation::Ready, response, reservation_, reply.port,
+                         (std::min)(deadline, Clock::now() + std::chrono::seconds(8)), readyPort);
+    if (!ready && !stopping_.load()) ready = Control(*pending, Operation::Status, {}, Operation::Ready, response,
+                                                     INVALID_SOCKET, readyPort, deadline, readyPort);
     binding_.store(false);
     if (!ready) {
         if (!stopping_.load()) {
             pending_ = pending;
             pendingHash_ = hash;
+            pendingReadyPort_ = readyPort;
             pendingUntil_ = Clock::now() + std::chrono::seconds(30);
         } else {
             counter_ = oldCounter;
@@ -472,6 +526,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     }
 #endif
     Publish(pending);
+    entryPort_.store(0);
     state_.store(State::Ready);
     lastActivity_.store(NowMillis(), std::memory_order_relaxed);
     return true;
@@ -481,7 +536,11 @@ bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
     const auto deadline = Clock::now() + std::chrono::seconds(30);
     if (loginMode_ == LoginMode::Challenge) {
         Bytes challenge;
-        if (!Bootstrap(NewRequest(), challenge, deadline)) return false;
+        Id request{};
+        uint16_t port = 0;
+        const bool bootstrapped = Bootstrap(challenge, request, port, deadline);
+        entryPort_.store(0);
+        if (!bootstrapped) return false;
     }
     Bytes body(session.keys.resume.begin(), session.keys.resume.end());
     body.push_back(static_cast<uint8_t>(session.addresses.size()));
@@ -571,7 +630,8 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
 #endif
         if (pending_) {
             Message response;
-            if (Control(*pending_, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, 0, (std::min)(pendingUntil_, Clock::now() + std::chrono::seconds(10)))) {
+            if (Control(*pending_, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, pendingReadyPort_,
+                        (std::min)(pendingUntil_, Clock::now() + std::chrono::seconds(10)), pendingReadyPort_)) {
                 if (response.body.size() == 16) {
                     boundAccepted_ = Get64(response.body.data());
                     boundGeneration_ = Get64(response.body.data() + 8);
@@ -595,6 +655,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 }
 #endif
                 Publish(pending_);
+                entryPort_.store(0);
                 state_.store(State::Ready);
                 pending_.reset();
                 healthObservedAt = 0;
@@ -622,6 +683,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 CloseSession(*pending_);
                 pending_.reset();
                 Publish({});
+                entryPort_.store(0);
 #ifdef _WIN32
                 CompleteFailedCompatibilityAttempt();
 #endif
@@ -644,6 +706,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 addresses_.pop_front();
             }
             if (!Connect(localAddress)) {
+                if (!pending_) entryPort_.store(0);
                 state_.store(State::Unavailable);
 #ifdef _WIN32
                 if (!pending_) CompleteFailedCompatibilityAttempt();

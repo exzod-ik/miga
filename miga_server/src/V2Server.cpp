@@ -495,7 +495,7 @@ class V2Server::Impl
         std::map<Id, Cached> replies;
         sockaddr_in controlPeer{};
         int controlFd = -1;
-        bool initialBootstrapBind = false;
+        uint16_t bindReplyPort = 0;
         uint64_t generation = 0;
         uint32_t diagnosticIdentity = 0;
     };
@@ -516,6 +516,7 @@ class V2Server::Impl
         Bytes fingerprint, response;
         sockaddr_in peer{};
         Clock::time_point until;
+        uint16_t bootstrapPort;
     };
     Json settings;
     ClientStore store;
@@ -535,6 +536,7 @@ class V2Server::Impl
         Key token;
         sockaddr_in peer;
         Clock::time_point until;
+        uint16_t port;
     };
     std::map<std::pair<Id, Id>, Challenge> challenges;
     std::map<Id, std::unique_ptr<Session>> sessions;
@@ -794,6 +796,7 @@ class V2Server::Impl
     bool Initialize(const std::string &path);
     void Maintain();
     void Control(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length);
+    uint16_t AdmissionPort(int fd) const;
     void Bootstrap(int fd, const sockaddr_in &peer, const Message &message);
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
     void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
@@ -1039,11 +1042,17 @@ void V2Server::Impl::Maintain()
     const auto now = Clock::now();
     const auto utc = static_cast<uint64_t>(std::time(nullptr));
     const uint64_t day = utc / 86400;
-    std::set<uint16_t> required{DailyPort(schedule, day, portStart, portEnd)};
+    std::set<uint16_t> required;
+    const auto addDay = [&](uint64_t utcDay) {
+        required.insert(DailyPort(schedule, utcDay, portStart, portEnd));
+        if (const auto port = DailyChallengePort(schedule, utcDay, portStart, portEnd))
+            required.insert(port);
+    };
+    addDay(day);
     if (utc % 86400 < 300 && day > 0)
-        required.insert(DailyPort(schedule, day - 1, portStart, portEnd));
+        addDay(day - 1);
     if (utc % 86400 >= 86100)
-        required.insert(DailyPort(schedule, day + 1, portStart, portEnd));
+        addDay(day + 1);
     pingPortCarriesControl = required.count(portStart) != 0;
     required.insert(portStart);
     for (const auto port : required)
@@ -1192,10 +1201,17 @@ void V2Server::Impl::Publish()
     dataSnapshotDirty = false;
 }
 
+uint16_t V2Server::Impl::AdmissionPort(int fd) const
+{
+    const auto listener = std::find_if(controls.begin(), controls.end(), [fd](const auto &entry) { return entry.second == fd; });
+    return listener == controls.end() ? 0 : listener->first;
+}
+
 void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &message)
 {
     const auto now = Clock::now();
-    if (message.body.size() != 48 || !bootstrapBucket.Take(100, 100, now))
+    const uint16_t port = AdmissionPort(fd);
+    if (!port || message.body.size() != 48 || !bootstrapBucket.Take(100, 100, now))
         return;
     Id id{};
     std::copy_n(message.body.begin(), id.size(), id.begin());
@@ -1208,11 +1224,11 @@ void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &m
     {
         if (challenges.size() >= 4 * maxSessions || (clientBuckets.count(id) == 0 && clientBuckets.size() >= 65536) ||
             !clientBuckets[id].Take(1, 4, now)) return;
-        Challenge challenge{{}, peer, now + std::chrono::seconds(45)};
+        Challenge challenge{{}, peer, now + std::chrono::seconds(45), port};
         Random(challenge.token.data(), challenge.token.size());
         found = challenges.emplace(std::make_pair(id, message.request), challenge).first;
     }
-    if (!SamePeer(found->second.peer, peer) || found->second.until <= now) return;
+    if (found->second.port != port || !SamePeer(found->second.peer, peer) || found->second.until <= now) return;
     const auto &token = found->second.token;
     Message response{Operation::BootstrapReply, message.request, Bytes(token.begin(), token.end())};
     Put64(response.body, static_cast<uint64_t>(std::time(nullptr)));
@@ -1226,7 +1242,8 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
 {
     Hello hello;
     const bool fresh = message.operation == Operation::FreshHello;
-    if (fresh && message.body.size() < 32) return;
+    const uint16_t bootstrapPort = fresh ? AdmissionPort(fd) : 0;
+    if (fresh && (!bootstrapPort || message.body.size() < 32)) return;
     if (!DecodeHello(fresh ? Bytes(message.body.begin() + 32, message.body.end()) : message.body, hello))
         return;
     const auto now = Clock::now();
@@ -1253,7 +1270,8 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     const auto known = firstReplies.find({hello.client, message.request});
     if (known != firstReplies.end())
     {
-        if (SamePeer(known->second.peer, peer) && known->second.fingerprint == fingerprint)
+        if (known->second.bootstrapPort == bootstrapPort && SamePeer(known->second.peer, peer) &&
+            known->second.fingerprint == fingerprint)
             Send(fd, peer, known->second.response);
         return;
     }
@@ -1261,7 +1279,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     if (fresh)
     {
         challenge = challenges.find({hello.client, message.request});
-        if (challenge == challenges.end() || challenge->second.until <= now ||
+        if (challenge == challenges.end() || challenge->second.port != bootstrapPort || challenge->second.until <= now ||
             !SamePeer(challenge->second.peer, peer) || !VerifyBootstrapProof(challenge->second.token, message.body.data()))
             return;
     }
@@ -1291,7 +1309,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     if (sessions.count(session->id))
         return;
     session->client = hello.client;
-    session->initialBootstrapBind = fresh;
+    session->bindReplyPort = bootstrapPort;
     session->controlPeer = peer;
     session->controlFd = fd;
     session->pending = Reserve();
@@ -1325,7 +1343,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         return;
     }
     firstReplies.emplace(std::make_pair(hello.client, message.request),
-                         FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10)});
+                         FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10), bootstrapPort});
     sessions.emplace(session->id, std::move(session));
     Send(fd, peer, output);
 }
@@ -1346,12 +1364,12 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
     const auto first = controls.find(portStart);
     const bool firstPort = first != controls.end() && first->second == fd;
     const bool decoded = DecodeMessage(outer, message);
-    if (decoded && firstPort && message.operation == Operation::Bootstrap && length >= 384)
+    if (decoded && message.operation == Operation::Bootstrap && length >= 384)
     {
         Bootstrap(fd, peer, message);
         return;
     }
-    if (decoded && firstPort && message.operation == Operation::FreshHello)
+    if (decoded && message.operation == Operation::FreshHello)
     {
         HelloRequest(fd, peer, message);
         return;
@@ -1410,7 +1428,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             if (message.operation == Operation::Bind)
             {
                 const auto daily = controls.find(
-                    session.initialBootstrapBind ? portStart : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
+                    session.bindReplyPort ? session.bindReplyPort : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
                 if (daily != controls.end())
                     Send(daily->second, session.controlPeer, cached->second.output);
             }
@@ -1434,7 +1452,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             !std::equal(message.body.begin(), message.body.end(), socket->challenge.begin()))
             return;
         const auto daily = controls.find(
-            session.initialBootstrapBind ? portStart : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
+            session.bindReplyPort ? session.bindReplyPort : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
         if (daily == controls.end())
             return;
         socket->peer = peer;
@@ -1502,7 +1520,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             parameters.addresses.push_back(address);
         session.pending->keys = DeriveSession(parameters.secret, session.handshake, session.client, session.id);
         session.controlPeer = peer;
-        session.initialBootstrapBind = false;
+        session.bindReplyPort = AdmissionPort(fd);
         session.controlFd = fd;
         response.operation = Operation::OpenReply;
         response.body = EncodeOpenReply(parameters);

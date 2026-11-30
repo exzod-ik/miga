@@ -4,14 +4,54 @@
 #include <filesystem>
 
 static std::atomic<int64_t> offset{0};
+static std::atomic<int64_t> frozenUtc{0};
 extern "C" time_t __real_time(time_t*);
 extern "C" time_t __wrap_time(time_t* output) {
-    const auto value = __real_time(nullptr) + offset.load();
+    const auto frozen = frozenUtc.load();
+    const auto value = frozen ? frozen : __real_time(nullptr) + offset.load();
     if (output) *output = value;
     return value;
 }
 
 namespace miga::v2 {
+class TestTimeResponder {
+public:
+    explicit TestTimeResponder(std::function<int64_t()> utc, bool badOrigin = false) {
+        socket_ = BindPort(123);
+        assert(socket_ >= 0);
+        worker_ = std::thread([this, utc = std::move(utc), badOrigin] {
+            while (running_) {
+                pollfd input{socket_, POLLIN, 0};
+                if (poll(&input, 1, 100) != 1) continue;
+                std::array<uint8_t, 48> request{};
+                sockaddr_in peer{};
+                socklen_t size = sizeof(peer);
+                if (recvfrom(socket_, request.data(), request.size(), 0, reinterpret_cast<sockaddr*>(&peer), &size) != 48)
+                    continue;
+                assert(request[0] == 0x23);
+                Bytes reply(24);
+                reply[0] = 0x24;
+                reply[1] = 2;
+                Put64(reply, Get64(request.data() + 40) ^ uint64_t(badOrigin));
+                const auto seconds = static_cast<uint32_t>(utc() + 2208988800LL);
+                const uint64_t timestamp = uint64_t(seconds) << 32 | 1;
+                Put64(reply, timestamp);
+                Put64(reply, timestamp);
+                assert(Send(socket_, peer, reply));
+            }
+        });
+    }
+    ~TestTimeResponder() {
+        running_ = false;
+        worker_.join();
+        close(socket_);
+    }
+private:
+    int socket_ = -1;
+    std::atomic<bool> running_{true};
+    std::thread worker_;
+};
+
 struct V2ServerTests {
     template<class F> static void Await(F check) {
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(12);
@@ -63,6 +103,11 @@ struct V2ServerTests {
         fresh.body.insert(fresh.body.end(), encoded.begin(), encoded.end());
         server.HelloRequest(fd, other, fresh);
         assert(server.sessions.empty() && server.challenges.count(key));
+        for (const auto& listener : server.controls)
+            if (listener.second != fd) {
+                server.HelloRequest(listener.second, peer, fresh);
+                assert(server.sessions.empty() && server.challenges.count(key));
+            }
         server.challenges.at(key).until = Clock::now() - std::chrono::seconds(1);
         server.HelloRequest(fd, peer, fresh);
         assert(server.sessions.empty());
@@ -72,6 +117,79 @@ struct V2ServerTests {
         assert(server.store.Revoke(record.id));
         server.Bootstrap(fd, peer, query);
         assert(server.challenges.empty());
+    }
+    static void CheckDailyEntry(V2Server::Impl& server, const Invitation& invite) {
+        const auto portFor = [&](int64_t day) { return DailyChallengePort(server.schedule, day, invite.portStart, invite.portEnd); };
+        int64_t day = 22000;
+        while (std::set<uint16_t>{portFor(day), portFor(day + 1), portFor(day + 10)}.size() != 3)
+            ++day;
+        // Beyond the NTP era rollover, find a day whose legacy schedule picks the fixed port.
+        int64_t collision = 24500;
+        while (DailyPort(server.schedule, collision, invite.portStart, invite.portEnd) != invite.portStart)
+            ++collision;
+        assert(portFor(collision) > invite.portStart);
+        assert(DailyChallengePort(server.schedule, day, invite.portStart, invite.portStart + 1) == 0);
+        struct Case {
+            const char* name;
+            int64_t utc, hint;
+            uint16_t expected;
+            bool badOrigin, blockFixed, blockDaily;
+        };
+        const Case cases[]{
+            {"day-before-midnight", (day + 1) * 86400 - 1, (day + 1) * 86400 - 1, portFor(day), false, true, false},
+            {"utc-rollover", (day + 1) * 86400, (day + 1) * 86400, portFor(day + 1), false, true, false},
+            {"midnight-overlap", (day + 1) * 86400, (day + 1) * 86400 - 1, portFor(day), false, true, false},
+            {"reserved-port-excluded", collision * 86400 + 3600, collision * 86400 + 3600, portFor(collision), false, true, false},
+            {"wrong-but-valid-time", (day + 1) * 86400, (day + 10) * 86400, 0, false, false, false},
+            {"invalid-origin", (day + 1) * 86400, (day + 1) * 86400, 0, true, false, false},
+            {"no-time", (day + 1) * 86400, 0, 0, false, false, false},
+            {"daily-port-blocked", (day + 1) * 86400, (day + 1) * 86400, 0, false, false, true},
+        };
+        for (const auto& listener : server.controls) close(listener.second);
+        server.controls.clear();
+        for (const auto& test : cases) {
+            frozenUtc = test.utc;
+            // Leave a listening UDP sink on a disabled port so it cannot be reopened by maintenance.
+            const auto blockedPort = test.blockDaily ? portFor(day + 1) : test.blockFixed ? invite.portStart : 0;
+            const int blocker = blockedPort ? BindPort(blockedPort) : -1;
+            assert(!blockedPort || blocker >= 0);
+            std::atomic<bool> running{true};
+            std::unique_ptr<TestTimeResponder> clock;
+            if (test.hint) clock = std::make_unique<TestTimeResponder>([&] { return test.hint; }, test.badOrigin);
+            server.Maintain();
+            assert(server.controls.count(test.expected ? test.expected : invite.portStart));
+            if (blockedPort) assert(!server.controls.count(blockedPort));
+            std::thread vpn([&] { server.Run(running); });
+            const int data = BindPort(0);
+            assert(data >= 0);
+            ProtocolV2Session client(invite, htonl(INADDR_LOOPBACK), data);
+            assert(client.Start(0xc0a80109));
+            const auto started = Clock::now();
+            Await([&] { return test.expected ? bool(client.Snapshot()) : client.Status() == "unavailable"; });
+            running = false;
+            vpn.join();
+            if (test.expected) {
+                // A STATUS recovery is only attempted after eight seconds waiting for BIND.
+                assert(Clock::now() - started < std::chrono::seconds(8));
+                assert(server.sessions.size() == 1);
+                const auto& admitted = *server.sessions.begin()->second;
+                assert(admitted.bindReplyPort == test.expected && admitted.active && admitted.active->bound);
+                server.Close(*server.sessions.begin()->second);
+                server.sessions.clear();
+            } else {
+                assert(server.sessions.empty() && !client.Snapshot());
+            }
+            client.Stop();
+            close(data);
+            if (blocker >= 0) close(blocker);
+            server.firstReplies.clear();
+            server.clientBuckets.clear();
+            server.ipBuckets.clear();
+            for (const auto& listener : server.controls) close(listener.second);
+            server.controls.clear();
+            printf("sntp_entry_%s_passed\n", test.name);
+        }
+        frozenUtc = 0;
     }
     static void Run(const std::string& deviceDirectory = {}) {
         assert(Initialize());
@@ -126,6 +244,12 @@ struct V2ServerTests {
             impl.allocated.insert(reserved.begin(), reserved.end());
             impl.Maintain();
             if (!boot) CheckChallenges(impl, invite);
+            if (!boot && deviceDirectory.empty()) {
+                CheckDailyEntry(impl, invite);
+                impl.Maintain();
+            }
+            std::unique_ptr<TestTimeResponder> clock;
+            if (deviceDirectory.empty()) clock = std::make_unique<TestTimeResponder>([] { return std::time(nullptr); });
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
             if (!deviceDirectory.empty()) {

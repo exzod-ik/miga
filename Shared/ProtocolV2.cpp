@@ -206,6 +206,11 @@ uint16_t DailyPort(const Key &key, uint64_t day, uint16_t start, uint16_t end) {
     const auto hash = Hmac(key, bytes.data(), bytes.size());
     return uint16_t(start + Get64(hash.data()) % (uint32_t(end) - start + 1));
 }
+uint16_t DailyChallengePort(const Key &key, uint64_t day, uint16_t start, uint16_t end) {
+    if (uint32_t(start) + 2 > end) return 0;
+    const auto port = DailyPort(key, day, start, end);
+    return port == start ? DailyPort(key, day, start + 1, end) : port;
+}
 SessionKeys DeriveSession(const Key &secret, const Key &hash, const Id &client, const Id &session) {
     Bytes context;
     Append(context, hash);

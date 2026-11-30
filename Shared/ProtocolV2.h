@@ -44,6 +44,7 @@ Bytes Hkdf(const Key& secret, const std::string& label, const Bytes& context, si
 Key ScheduleKey(const Key& secret);
 Key EnvelopeKey(const Key& secret);
 uint16_t DailyPort(const Key& schedule, uint64_t day, uint16_t start, uint16_t end);
+uint16_t DailyChallengePort(const Key& schedule, uint64_t day, uint16_t start, uint16_t end);
 SessionKeys DeriveSession(const Key& secret, const Key& handshakeHash, const Id& client, const Id& session);
 Bytes EncodeMessage(const Message& message);
 bool DecodeMessage(const Bytes& bytes, Message& message);
