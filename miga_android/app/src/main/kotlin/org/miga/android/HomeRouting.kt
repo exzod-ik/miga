@@ -5,7 +5,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 @Composable
 internal fun HomeRouting(settings: SavedSettings, phase: Phase,
@@ -43,9 +45,15 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
     VariantPanel {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Раздельное туннелирование", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            val body = MaterialTheme.typography.bodyMedium
+            val label = if (LocalDensity.current.fontScale >= 1.75f) body.copy(fontSize = 13.sp, letterSpacing = 0.sp) else body
+            val colors = MaterialTheme.colorScheme
+            Text("Раздельное туннелирование", Modifier.weight(1f), style = label)
             Switch(!full, onCheckedChange = { request(primary?.id, !it) },
-                enabled = editable && (full || primary != null))
+                enabled = editable && (full || primary != null),
+                colors = SwitchDefaults.colors(checkedTrackColor = colors.primaryContainer, checkedThumbColor = colors.primary,
+                    checkedBorderColor = colors.primary, uncheckedTrackColor = colors.surfaceVariant,
+                    uncheckedThumbColor = colors.onSurfaceVariant, uncheckedBorderColor = colors.outline))
         }
     }
     if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())

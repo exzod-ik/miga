@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.ScrollState
@@ -30,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -166,29 +168,38 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         val items = listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES)
                         val perRow = if (maxWidth / LocalDensity.current.fontScale < 200.dp) 2 else 4
                         Column(Modifier.background(colors.surface).windowInsetsPadding(NavigationBarDefaults.windowInsets)) {
-                            items.chunked(perRow).forEach { row ->
-                                NavigationBar(containerColor = colors.surface, windowInsets = WindowInsets(0)) {
+                            HorizontalDivider(color = colors.outlineVariant)
+                            if (perRow == 2) items.chunked(perRow).forEach { row ->
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 2.dp)) {
                                     row.forEach { item ->
+                                        val selected = page == item
+                                        val text = if (selected) colors.primary else colors.onSurfaceVariant
+                                        Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(10.dp))
+                                            .background(if (selected) colors.secondaryContainer else colors.surface)
+                                            .selectable(selected = selected, role = Role.Tab, onClick = { pageName = item.name })
+                                            .padding(horizontal = 3.dp, vertical = 3.dp),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
+                                            horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Icon(painterResource(pageIcon(item)), null, tint = text, modifier = Modifier.size(18.dp))
+                                            BasicText(pageTitle(item), style = MaterialTheme.typography.labelMedium.copy(
+                                                color = text, textAlign = TextAlign.Center), maxLines = 1,
+                                                autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
+                                        }
+                                    }
+                                }
+                            } else NavigationBar(containerColor = colors.surface, windowInsets = WindowInsets(0)) {
+                                items.forEach { item ->
                                     NavigationBarItem(selected = page == item, onClick = { pageName = item.name },
-                                        icon = {
-                                            Icon(painterResource(when (item) {
-                                                Page.TUNNEL -> R.drawable.ic_nav_tunnel
-                                                Page.SERVERS -> R.drawable.ic_nav_servers
-                                                Page.TRANSFER -> R.drawable.ic_nav_share
-                                                else -> R.drawable.ic_nav_routes
-                                            }), contentDescription = null, modifier = Modifier.size(20.dp))
-                                        },
+                                        icon = { Icon(painterResource(pageIcon(item)), null, modifier = Modifier.size(20.dp)) },
                                         label = {
-                                            BasicText(if (item == Page.ROUTES) "Маршруты" else pageTitle(item),
-                                                style = MaterialTheme.typography.labelMedium.copy(
-                                                    color = LocalContentColor.current, textAlign = TextAlign.Center),
+                                            BasicText(pageTitle(item), style = MaterialTheme.typography.labelMedium.copy(
+                                                color = LocalContentColor.current, textAlign = TextAlign.Center),
                                                 maxLines = 1, autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
                                         }, alwaysShowLabel = true,
                                         colors = NavigationBarItemDefaults.colors(
                                             selectedIconColor = colors.primary, selectedTextColor = colors.primary,
                                             unselectedIconColor = colors.onSurfaceVariant, unselectedTextColor = colors.onSurfaceVariant,
                                             indicatorColor = colors.secondaryContainer))
-                                    }
                                 }
                             }
                         }
@@ -431,11 +442,18 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     }
 }
 
+private fun pageIcon(page: Page) = when (page) {
+    Page.TUNNEL -> R.drawable.ic_nav_tunnel
+    Page.SERVERS -> R.drawable.ic_nav_servers
+    Page.TRANSFER -> R.drawable.ic_nav_share
+    else -> R.drawable.ic_nav_routes
+}
+
 @Composable private fun pageTitle(page: Page) = when (page) {
     Page.TRANSFER -> "Обмен"
     Page.TUNNEL -> stringResource(R.string.tunnel)
     Page.SERVERS -> stringResource(R.string.servers)
-    Page.ROUTES -> stringResource(R.string.routes)
+    Page.ROUTES -> "Маршруты"
     Page.SETTINGS -> stringResource(R.string.settings)
     Page.DIAGNOSTICS -> stringResource(R.string.diagnostics)
 }
