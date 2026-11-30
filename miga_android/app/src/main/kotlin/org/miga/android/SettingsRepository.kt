@@ -501,8 +501,8 @@ class SettingsRepository(
         val exact = old.ipv4Rules.firstOrNull { Ipv4Interval.parse(it.expression) == interval }
         val rule = SavedIpv4Rule(exact?.id ?: existing?.id ?: UUID.randomUUID().toString(), profileId, canonical)
         val remaining = old.ipv4Rules.filterNot { it.id == id || it.id == exact?.id }
-        require(remaining.none { it.profileId != profileId && Ipv4Interval.parse(it.expression).overlaps(interval) }) {
-            "Диапазон пересекает другое правило другого сервера: $canonical"
+        if (remaining.any { it.profileId != profileId && Ipv4Interval.parse(it.expression).overlaps(interval) }) {
+            throw SettingsCorrupt("Диапазон пересекает другое правило другого сервера: $canonical")
         }
         val rules = remaining + rule
         val used = old.assignments.values.toSet() + rules.map { it.profileId } + old.domainRules.map { it.profileId }
@@ -526,8 +526,8 @@ class SettingsRepository(
         val exact = old.domainRules.firstOrNull { it.pattern == canonical }
         val rule = SavedDomainRule(exact?.id ?: existing?.id ?: UUID.randomUUID().toString(), profileId, canonical)
         val remaining = old.domainRules.filterNot { it.id == id || it.id == exact?.id }
-        require(remaining.none { it.profileId != profileId && DomainNames.overlap(it.pattern, canonical) }) {
-            "Домен пересекает другое правило другого сервера: $canonical"
+        if (remaining.any { it.profileId != profileId && DomainNames.overlap(it.pattern, canonical) }) {
+            throw SettingsCorrupt("Домен пересекает другое правило другого сервера: $canonical")
         }
         val rules = remaining + rule
         val used = old.assignments.values.toSet() + old.ipv4Rules.map { it.profileId } + rules.map { it.profileId }
