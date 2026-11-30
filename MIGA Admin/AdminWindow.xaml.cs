@@ -51,7 +51,15 @@ public partial class AdminPanel : UserControl, IDisposable
         this.importNamedQuickProfile = importNamedQuickProfile;
         this.config = config ?? new AdminConfigService();
         sshPasswords = new SshPasswordStore(Path.GetFullPath(this.config.FilePath) + ".ssh-passwords", SshManager.MatchesPinnedIdentity);
-        autosave = new AdminServerAutosave(entries => this.config.SaveAsync(entries), () => { foreach (var server in servers) server.MarkClean(); }, _ => dialogs.ShowError("Не удалось сохранить список серверов. Изменения остаются в окне; повторите сохранение."));
+        autosave = new AdminServerAutosave(entries => this.config.SaveAsync(entries), () =>
+        {
+            RetrySave.Visibility = Visibility.Collapsed;
+            foreach (var server in servers) server.MarkClean();
+        }, _ =>
+        {
+            RetrySave.Visibility = Visibility.Visible;
+            dialogs.ShowError("Не удалось сохранить список серверов. Изменения остаются в окне. Нажмите «Повторить сохранение».");
+        });
         VpsTable.ItemsSource = servers;
         Notifications.ItemsSource = notifications.Items;
     }
@@ -133,7 +141,7 @@ public partial class AdminPanel : UserControl, IDisposable
         }
         target.AdminGrant = grant;
         ScheduleSave();
-        await autosave.FlushAsync();
+        await SaveAsync();
     }
 
     internal Task RefreshQuickProfilesAsync() => Task.WhenAll(servers.Select(server => server.RefreshQuickProfilesAsync()));
@@ -279,7 +287,12 @@ public partial class AdminPanel : UserControl, IDisposable
 
     internal async Task SaveAsync()
     {
-        await autosave.FlushAsync();
+        try { await autosave.FlushAsync(); }
+        catch
+        {
+            RetrySave.Visibility = Visibility.Visible;
+            throw;
+        }
     }
 
     private async void Save_Click(object sender, RoutedEventArgs e)

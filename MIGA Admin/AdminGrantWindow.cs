@@ -68,6 +68,60 @@ internal sealed class AdminGrantWindow : Window
         (panel ?? page).Children.Add(button);
     }
 
+    private Grid AddDeviceTable(bool showCode)
+    {
+        var table = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        table.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        if (showCode)
+            table.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        table.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        int row = AddDeviceTableRow(table);
+        AddDeviceTableCell(table, row, 0, "Устройство", heading: true);
+        if (showCode)
+            AddDeviceTableCell(table, row, 1, "Код", heading: true);
+        AddDeviceTableCell(table, row, table.ColumnDefinitions.Count - 1, "Действия", heading: true);
+        page.Children.Add(table);
+        return table;
+    }
+
+    private static int AddDeviceTableRow(Grid table)
+    {
+        int row = table.RowDefinitions.Count;
+        table.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var separator = new Border { BorderThickness = new Thickness(0, 0, 0, 1) };
+        separator.SetResourceReference(Border.BorderBrushProperty, SystemColors.ControlDarkBrushKey);
+        Grid.SetRow(separator, row);
+        Grid.SetColumnSpan(separator, table.ColumnDefinitions.Count);
+        table.Children.Add(separator);
+        return row;
+    }
+
+    private static void AddDeviceTableCell(Grid table, int row, int column, string value, bool heading = false)
+    {
+        var cell = new TextBlock
+        {
+            Text = value, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 7, 12, 7),
+            FontWeight = heading ? FontWeights.SemiBold : FontWeights.Normal
+        };
+        Grid.SetRow(cell, row);
+        Grid.SetColumn(cell, column);
+        table.Children.Add(cell);
+    }
+
+    private static Panel AddDeviceActions(Grid table, int row)
+    {
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 5, 2, 0)
+        };
+        Grid.SetRow(actions, row);
+        Grid.SetColumn(actions, table.ColumnDefinitions.Count - 1);
+        table.Children.Add(actions);
+        return actions;
+    }
+
     private async Task RunAsync(Func<Task> work)
     {
         if (busy) return;
@@ -162,15 +216,21 @@ internal sealed class AdminGrantWindow : Window
         if (invitation is not { } ready) return;
         var requests = await CallAsync("invite_pending", new { actor = grant.Actor, invitation = ready.Id });
         ShowPage("Запросы устройств", "Сравните код с кодом на телефоне через известный вам канал связи.");
-        if (requests.GetArrayLength() == 0) page.Children.Add(Paragraph("Ожидающих запросов пока нет."));
-        foreach (var request in requests.EnumerateArray())
+        if (requests.GetArrayLength() == 0)
+            page.Children.Add(Paragraph("Ожидающих запросов пока нет."));
+        else
         {
-            string id = Text(request, "id"), device = Text(request, "device"), code = Text(request, "code"), label = Text(request, "label");
-            page.Children.Add(Paragraph(label + " · Код " + code));
-            var row = new WrapPanel();
-            page.Children.Add(row);
-            Button("Подтвердить…", () => DecideAsync(id, device, label, code, true), row);
-            Button("Отклонить…", () => DecideAsync(id, device, label, code, false), row);
+            var table = AddDeviceTable(showCode: true);
+            foreach (var request in requests.EnumerateArray())
+            {
+                string id = Text(request, "id"), device = Text(request, "device"), code = Text(request, "code"), label = Text(request, "label");
+                int row = AddDeviceTableRow(table);
+                AddDeviceTableCell(table, row, 0, label);
+                AddDeviceTableCell(table, row, 1, code);
+                var actions = AddDeviceActions(table, row);
+                Button("Подтвердить…", () => DecideAsync(id, device, label, code, true), actions);
+                Button("Отклонить…", () => DecideAsync(id, device, label, code, false), actions);
+            }
         }
         Button("Обновить запросы", ShowRequestsAsync);
         Button("К приглашению", () => { ShowInvitation(false); return Task.CompletedTask; });
@@ -180,7 +240,7 @@ internal sealed class AdminGrantWindow : Window
     {
         if (!Confirm(approve
                 ? $"Вы сверили на устройстве «{label}» код {code}? Подтверждение даст этому устройству полное управление MIGA."
-                : $"Отклонить запрос устройства «{label}»? Приглашение останется доступным.",
+                : $"Отклонить запрос устройства «{label}» с кодом {code}? Приглашение останется доступным.",
                 approve ? "Подтвердить устройство" : "Отклонить запрос")) return;
         var mutation = Mutation(request, "invite_decide", new { actor = grant.Actor, request, device, approve });
         var reply = await mutation.ExecuteAsync();
@@ -199,11 +259,15 @@ internal sealed class AdminGrantWindow : Window
     {
         var administrators = await CallAsync("grant_list", new { actor = grant.Actor });
         ShowPage("Администраторы MIGA", "Полное управление этим VPS имеют следующие устройства.");
+        var table = AddDeviceTable(showCode: false);
         foreach (var administrator in administrators.EnumerateArray())
         {
             string id = Text(administrator, "id"), label = Text(administrator, "label");
-            page.Children.Add(Paragraph(label + (id == grant.Actor ? " · Это устройство" : "")));
-            if (id != grant.Actor) Button("Отозвать доступ…", () => RevokeAsync(id, label));
+            bool isCurrentDevice = id == grant.Actor;
+            int row = AddDeviceTableRow(table);
+            AddDeviceTableCell(table, row, 0, label + (isCurrentDevice ? " · Это устройство" : ""));
+            if (!isCurrentDevice)
+                Button("Отозвать доступ…", () => RevokeAsync(id, label), AddDeviceActions(table, row));
         }
         Button("Обновить список", ShowAdministratorsAsync);
         Button("Поделиться админкой", () => { ShowIssue(); return Task.CompletedTask; });

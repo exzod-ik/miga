@@ -5,7 +5,7 @@
   <DockPanel Margin="16">
     <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,12">
       <Button x:Name="AddVps" Content="Добавить VPS по SSH" Click="Add_Click" Padding="12,6" Margin="0,0,8,0"/>
-      <Button Content="Сохранить сейчас" Click="Save_Click" Padding="12,6" Margin="0,0,8,0"/>
+      <Button x:Name="RetrySave" Content="Повторить сохранение" Click="Save_Click" Padding="12,6" Margin="0,0,8,0" Visibility="Collapsed"/>
       <Button x:Name="BackToVps" Content="← К списку VPS" Click="BackToVps_Click" Padding="12,6" Visibility="Collapsed"/>
 
     </WrapPanel>
