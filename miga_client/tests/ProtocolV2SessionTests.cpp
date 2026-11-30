@@ -33,10 +33,11 @@ SOCKET DualSocket() {
 }
 #endif
 void Require(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
-SOCKET BoundSocket() {
+SOCKET BoundSocket(uint16_t port = 0) {
     SOCKET socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     Require(socket != INVALID_SOCKET, "socket");
     sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = htons(port);
     if (bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) { closesocket(socket); throw std::runtime_error("bind loopback"); }
     return socket;
 }
@@ -68,13 +69,26 @@ struct Responder {
     uint16_t lastBoundPort = 0;
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
     std::thread thread;
-    explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0)) : tamper(tamperReply), dropBindReady(loseReady), dropAllDuration(loseAll) {
+    explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0),
+                       bool dailyAdmission = false) : tamper(tamperReply), dropBindReady(loseReady), dropAllDuration(loseAll) {
         Require(NoiseHandshake::GenerateKeypair(privateKey, invitation.serverKey), "server keypair");
         Random(invitation.serverSecret.data(), invitation.serverSecret.size());
         Random(invitation.clientSecret.data(), invitation.clientSecret.size());
         Random(invitation.clientId.data(), invitation.clientId.size());
         invitation.host = "127.0.0.1";
         invitation.portStart = invitation.portEnd = Port(control);
+        if (dailyAdmission) {
+            invitation.portStart -= 2;
+            const auto day = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()) / 86400;
+            while (true) {
+                const auto schedule = ScheduleKey(invitation.serverSecret);
+                if (DailyPort(schedule, day, invitation.portStart, invitation.portEnd) == invitation.portEnd &&
+                    DailyPort(schedule, day + 1, invitation.portStart, invitation.portEnd) == invitation.portEnd)
+                    break;
+                Random(invitation.serverSecret.data(), invitation.serverSecret.size());
+            }
+        }
         envelope = EnvelopeKey(invitation.serverSecret);
         thread = std::thread([this] {
             try { Run(); }
@@ -354,10 +368,51 @@ void TamperedReplyAndStop() {
 }
 }
 #ifdef _WIN32
+class TimeResponder {
+public:
+    std::atomic<bool> answering{false};
+    TimeResponder() : socket_(BoundSocket(123)), worker_([this] {
+        while (!stopping_) {
+            fd_set inputs;
+            FD_ZERO(&inputs);
+            FD_SET(socket_, &inputs);
+            timeval timeout{0, 100000};
+            if (select(0, &inputs, nullptr, nullptr, &timeout) != 1) continue;
+            std::array<uint8_t, 48> request{};
+            sockaddr_in peer{};
+            SocketLength length = sizeof(peer);
+            if (recvfrom(socket_, reinterpret_cast<char*>(request.data()), static_cast<int>(request.size()), 0,
+                         reinterpret_cast<sockaddr*>(&peer), &length) != 48 || !answering)
+                continue;
+            const auto utc = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const uint64_t timestamp = uint64_t(static_cast<uint32_t>(utc + 2208988800LL)) << 32 | 1;
+            Bytes reply(24);
+            reply[0] = 0x24;
+            reply[1] = 2;
+            Put64(reply, Get64(request.data() + 40));
+            Put64(reply, timestamp);
+            Put64(reply, timestamp);
+            sendto(socket_, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+        }
+    }) {}
+    ~TimeResponder() {
+        stopping_ = true;
+        worker_.join();
+        closesocket(socket_);
+    }
+private:
+    SOCKET socket_;
+    std::atomic<bool> stopping_{false};
+    std::thread worker_;
+};
+
 void ConfirmedCompatibility() {
     using Mode = ProtocolV2Session::LoginMode;
     using Confirmation = ProtocolV2Session::LoginConfirmation;
-    Responder server;
+    Responder server(false, false, std::chrono::seconds(0), true);
+    TimeResponder timeServer;
     std::atomic<Confirmation> stored{Confirmation::None};
     const auto socket = BoundSocket();
     {
@@ -365,6 +420,10 @@ void ConfirmedCompatibility() {
         session.ConfigureLoginConfirmation(Confirmation::None, [&](Confirmation mode) { stored.store(mode); return true; });
         Require(session.Start(0xc0a80102), "compatibility start");
         Require(!session.RequestCompatibility(true), "legacy action before an unanswered challenge");
+        Await([&] { return session.Status() == "unavailable"; }, server, "SNTP timeout");
+        Require(session.CompatibilityAction().empty() && server.helloCount.load() == 0,
+                "no-time failure reached VPN or offered a mode change");
+        timeServer.answering = true;
         Await([&] { return session.CompatibilityAction() == "try_legacy"; }, server, "legacy offer", std::chrono::seconds(35));
         Require(stored.load() == Confirmation::None && server.helloCount.load() == 0 && !session.Snapshot(), "implicit downgrade on silence");
         Require(session.RequestCompatibility(true), "explicit legacy action");
