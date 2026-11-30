@@ -27,6 +27,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
@@ -357,18 +360,23 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         VariantPrimaryButton("Добавить VPN", ::addConnection)
                     } else {
                         val fullMode = (applied ?: saved)?.full?.enabled == true
-                        if (fullMode) Text("Сейчас выбран полный режим. Эти правила действуют при раздельном туннелировании.")
-                        if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true)
-                            Text("Есть изменения. Примените их в Туннеле.", color = MaterialTheme.colorScheme.primary)
+                        val routeStatus: @Composable () -> Unit = {
+                            if (fullMode) Text("Сейчас выбран полный режим. Эти правила действуют при раздельном туннелировании.")
+                            if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true)
+                                Text("Есть изменения. Примените их в Туннеле.", color = MaterialTheme.colorScheme.primary)
+                        }
                         if (advanced) TextButton(onClick = { advanced = false }) { Text("Вернуться к простому списку") }
                         if (!advanced) SimpleRoutes(saved!!, catalog, applying, directAvailable, model, routeProfile,
-                            { routeProfile = it }, onAdvanced = { advanced = true },
+                            { routeProfile = it }, routeStatus, onAdvanced = { advanced = true },
                             onTunnel = if (fullMode) ({ pageName = Page.TUNNEL.name }) else null)
-                        else RoutesScreen(saved!!, catalog, applying, directAvailable, model, search, { search = it },
-                            assignedOnly, { assignedOnly = it },
-                            if (directAvailable) RouteTab.valueOf(routeTabName) else RouteTab.APPS,
-                            { routeTabName = it.name }, onEdit = { kind, id -> editingId = id; editorName = kind.name },
-                            onReloadApps = { onRoutesVisible(true) }, modifier = Modifier.weight(1f))
+                        else {
+                            routeStatus()
+                            RoutesScreen(saved!!, catalog, applying, directAvailable, model, search, { search = it },
+                                assignedOnly, { assignedOnly = it },
+                                if (directAvailable) RouteTab.valueOf(routeTabName) else RouteTab.APPS,
+                                { routeTabName = it.name }, onEdit = { kind, id -> editingId = id; editorName = kind.name },
+                                onReloadApps = { onRoutesVisible(true) }, modifier = Modifier.weight(1f))
+                        }
                     }
                 }
                 Page.SETTINGS -> PageColumn(base) {
@@ -500,6 +508,7 @@ private fun pageIcon(page: Page) = when (page) {
 @Composable private fun TunnelScreen(phase: Phase, saved: SavedSettings?, applying: Boolean,
     onStart: () -> Unit, onStop: () -> Unit, dark: Boolean, modifier: Modifier = Modifier) {
     val on = tunnelOn(phase)
+    val off = phase == Phase.IDLE || phase == Phase.STOPPED
     val waiting = phase == Phase.PREPARING || phase == Phase.STARTING
     val stopping = phase == Phase.STOPPING
     val label = when {
@@ -515,10 +524,19 @@ private fun pageIcon(page: Page) = when (page) {
     }
     BoxWithConstraints(modifier.padding(top = 10.dp, bottom = 5.dp), contentAlignment = Alignment.Center) {
         val diameter = minOf(236.dp, maxWidth - 16.dp).coerceAtLeast(72.dp)
+        val outline = if (on || !dark) colors.primary else colors.outlineVariant
+        val dashed = off && !dark
+        val ring = if (dashed) Modifier.drawWithContent {
+            drawContent()
+            val width = 2.dp.toPx()
+            drawCircle(outline, radius = (size.minDimension - width) / 2,
+                style = Stroke(width = width,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx()))))
+        } else Modifier
         if (on) Box(Modifier.size(diameter + 12.dp).background(colors.secondaryContainer, CircleShape))
         Surface(onClick = { if (waiting || on) onStop() else onStart() }, enabled = !stopping && !applying,
-            modifier = Modifier.size(diameter).semantics { contentDescription = label },
-            shape = CircleShape, border = BorderStroke(2.dp, if (on || !dark) colors.primary else colors.outlineVariant),
+            modifier = Modifier.size(diameter).then(ring).semantics { contentDescription = label },
+            shape = CircleShape, border = if (dashed) null else BorderStroke(2.dp, outline),
             color = colors.surfaceVariant, contentColor = if (on || !dark) colors.primary else colors.onSurface) {
             val visual = if (on) Modifier.background(Brush.radialGradient(
                 if (dark) listOf(Color(0xFF214442), Color(0xFF152626)) else listOf(Color(0xFFF0FBF8), Color(0xFFC7E8DF))
@@ -528,8 +546,9 @@ private fun pageIcon(page: Page) = when (page) {
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(painterResource(R.drawable.ic_nav_tunnel), contentDescription = null, modifier = Modifier.size(30.dp))
                 BasicText(label, style = MaterialTheme.typography.titleLarge.copy(
-                    color = LocalContentColor.current, textAlign = TextAlign.Center),
-                    maxLines = if (waiting) 2 else 1, autoSize = TextAutoSize.StepBased(12.sp, 22.sp))
+                    color = LocalContentColor.current, textAlign = TextAlign.Center,
+                    fontWeight = if (off) FontWeight.Bold else FontWeight.Normal),
+                    maxLines = if (waiting) 2 else 1, autoSize = TextAutoSize.StepBased(12.sp, if (off) 18.sp else 22.sp))
             }
         }
     }

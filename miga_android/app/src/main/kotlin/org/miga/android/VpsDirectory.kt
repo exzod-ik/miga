@@ -178,11 +178,11 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val discovered = connection?.connected == true && identity != null && identity == connection.identity
         val clean = connection?.connected == true && connection.status.contains("Есть права на установку")
         val active = services[row.id] ?: connection?.serviceActive
-        val serviceTitle = when {
-            active == true -> "Служба MIGA работает"
-            active == false -> "Служба MIGA остановлена"
-            clean -> "MIGA не установлена"
-            else -> "Служба MIGA не проверена"
+        val serviceState = when {
+            active == true -> "Работает"
+            active == false -> "Остановлена"
+            clean -> "Не установлена"
+            else -> "Не проверена"
         }
         val hasCredential by produceState(false, row, credentialRevision) {
             value = false
@@ -265,10 +265,12 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 discovered -> "Требуется восстановление"
                 else -> "Не настроено"
             }
-            val overview = if (sshDetails || serviceDetails) emptyList()
-                else listOf("Управление" to managementState, "SSH" to sshState)
-            VariantIdentity(row.name, row.host + ":" + row.port,
-                if (sshDetails) "SSH: $sshState" else serviceTitle, overview)
+            val overview = when {
+                sshDetails -> listOf("SSH" to sshState)
+                serviceDetails -> listOf("Служба MIGA" to serviceState)
+                else -> listOf("Служба MIGA" to serviceState, "Управление" to managementState, "SSH" to sshState)
+            }
+            VariantIdentity(row.name, row.host + ":" + row.port, details = overview)
             if (sshDetails) {
                 VariantPanel {
                     VariantRow("Пользователь SSH", row.user.ifBlank { "По умолчанию" })

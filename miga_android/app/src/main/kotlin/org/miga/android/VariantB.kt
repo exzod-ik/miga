@@ -94,13 +94,15 @@ internal fun VariantRow(
 @Composable
 internal fun VariantIdentity(name: String, address: String, state: String? = null,
                              details: List<Pair<String, String>> = emptyList()) {
+    val statusArrangement = if (LocalDensity.current.fontScale < 1.4f) Arrangement.SpaceBetween
+        else Arrangement.spacedBy(8.dp)
     VariantPanel {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(name, style = MaterialTheme.typography.titleMedium)
+            Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(address, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             if (state != null) Text(state, style = MaterialTheme.typography.bodyMedium)
             for ((label, value) in details) {
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = statusArrangement) {
                     Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 }

@@ -47,7 +47,7 @@
     <string name="notification_title">M.I.G.A. · Туннель запущен</string><string name="notification_stop">Остановить</string>
     <string name="notification_starting">M.I.G.A. · Запуск туннеля</string><string name="notification_servers">Работают серверы: %1$d из %2$d</string>
     <string name="notification_problem">Проверьте серверы · работают %1$d из %2$d</string>
-    <string name="tunnel_state_off">Туннель выключен</string><string name="state_preparing">Подготовка подключения</string>
+    <string name="tunnel_state_off">VPN выключен</string><string name="state_preparing">Подготовка подключения</string>
     <string name="state_connecting">Запуск подключения</string><string name="state_running">Локальный VPN запущен</string>
     <string name="state_partial">Частичный отказ</string><string name="state_network_wait">Нет сети · ожидание подключения</string>
     <string name="state_retrying">Восстановление подключения</string><string name="state_unavailable">Не удалось запустить туннель</string>

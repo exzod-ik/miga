@@ -23,33 +23,38 @@ private val RouteTab.title get() = when (this) {
 @Composable
 internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked: Boolean,
     directAvailable: Boolean, model: MigaViewModel, chosen: String?, choose: (String?) -> Unit,
-    onAdvanced: () -> Unit, onTunnel: (() -> Unit)?) {
+    status: @Composable () -> Unit, onAdvanced: () -> Unit, onTunnel: (() -> Unit)?) {
     val profile = saved.profiles.find { it.id == chosen }
     if (saved.profiles.isEmpty()) { Text("Сначала добавьте сервер"); return }
     var menu by remember { mutableStateOf(false) }
-    Text("Профиль", style = MaterialTheme.typography.labelLarge)
-    Box {
-        VariantPanel { VariantRow(profile?.name ?: "Все профили", onClick = { menu = true }) }
-        DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem(text = { Text("Все профили") }, onClick = { choose(null); menu = false })
-            saved.profiles.forEach { DropdownMenuItem(text = { Text(it.name) },
-                onClick = { choose(it.id); menu = false }) }
-        }
-    }
     val prefs = LocalContext.current.getSharedPreferences("route_input", 0)
     var type by rememberSaveable { mutableStateOf(RouteTab.APPS) }
     fun visibleProfile(id: String) = profile == null || id == profile.id
-    RouteCategories(type, directAvailable, { type = it }) { tab ->
-        when (tab) {
-            RouteTab.APPS -> saved.assignments.values.count(::visibleProfile)
-            RouteTab.DOMAINS -> saved.domainRules.count { visibleProfile(it.profileId) }
-            RouteTab.IP -> saved.ipv4Rules.count { visibleProfile(it.profileId) }
+    val filters: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            status()
+            Text("Профиль", style = MaterialTheme.typography.labelLarge)
+            Box {
+                VariantPanel { VariantRow(profile?.name ?: "Все профили", onClick = { menu = true }) }
+                DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem(text = { Text("Все профили") }, onClick = { choose(null); menu = false })
+                    saved.profiles.forEach { DropdownMenuItem(text = { Text(it.name) },
+                        onClick = { choose(it.id); menu = false }) }
+                }
+            }
+            RouteCategories(type, directAvailable, { type = it }) { tab ->
+                when (tab) {
+                    RouteTab.APPS -> saved.assignments.values.count(::visibleProfile)
+                    RouteTab.DOMAINS -> saved.domainRules.count { visibleProfile(it.profileId) }
+                    RouteTab.IP -> saved.ipv4Rules.count { visibleProfile(it.profileId) }
+                }
+            }
         }
     }
     var askTarget by rememberSaveable { mutableStateOf(false) }
     var launchAppPicker by rememberSaveable { mutableStateOf(false) }
     if (profile == null) {
-        AllProfileRules(saved, catalog, type, locked, choose, onAdd = { askTarget = true }) {
+        AllProfileRules(saved, catalog, type, locked, choose, onAdd = { askTarget = true }, filters = filters) {
             RouteFooter(onAdvanced, onTunnel)
         }
         if (askTarget) {
@@ -118,6 +123,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
             else transfer = Triple(values, clearInput, transfers)
         }
         LazyColumn(Modifier.fillMaxSize()) {
+            item { filters() }
             item {
                 val hint = when (type) {
                     RouteTab.APPS -> "Имена пакетов Android"
@@ -221,6 +227,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
 
 @Composable private fun AllProfileRules(saved: SavedSettings, catalog: AppCatalogState, type: RouteTab,
                                       locked: Boolean, choose: (String?) -> Unit, onAdd: () -> Unit,
+                                      filters: @Composable () -> Unit,
                                       footer: @Composable () -> Unit) {
     val profiles = remember(saved.profiles) { saved.profiles.associateBy { it.id } }
     val apps = remember(catalog.apps) { catalog.apps.toMap() }
@@ -235,6 +242,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
             profiles[id]?.name?.contains(query.trim(), true) == true
     }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item { filters() }
         item {
             VariantPrimaryButton(if (type == RouteTab.APPS) "Добавить приложения" else "Добавить правило",
                 onAdd, enabled = !locked)
