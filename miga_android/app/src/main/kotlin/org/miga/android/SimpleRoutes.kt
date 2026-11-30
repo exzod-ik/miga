@@ -26,7 +26,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
     var menu by remember { mutableStateOf(false) }
     Text("Направлять через сервер", style = MaterialTheme.typography.labelLarge)
     Box {
-        OutlinedButton({ menu = true }) { Text(profile.name + " ▾") }
+        VariantPanel { VariantRow(profile.name, onClick = { menu = true }) }
         DropdownMenu(menu, { menu = false }) {
             saved.profiles.forEach { DropdownMenuItem(text = { Text(it.name) },
                 onClick = { choose(it.id); menu = false }) }
@@ -68,14 +68,25 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
         var remove by remember { mutableStateOf<Set<String>?>(null) }
         var busy by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf("") }
-        fun submit(values: Set<String>, add: Boolean, clearInput: Boolean = false) {
-            if (locked || busy || values.isEmpty()) return
+        var transfer by remember { mutableStateOf<Triple<Set<String>, Boolean, Map<String, String>>?>(null) }
+        fun write(values: Set<String>, add: Boolean, clearInput: Boolean, approved: Map<String, String> = emptyMap()) {
             busy = true
             error = ""
             model.editRules(profile.id, type, values, add, {
                 if (clearInput) setInput("")
                 busy = false; adding = false; remove = null; selected = emptySet()
-            }, { busy = false; error = it })
+            }, { busy = false; error = it }, approved)
+        }
+        fun submit(values: Set<String>, add: Boolean, clearInput: Boolean = false) {
+            if (locked || busy || values.isEmpty()) return
+            val transfers = try {
+                if (add) saved.ruleTransfers(type, values, profile.id) else emptyMap()
+            } catch (ex: IllegalArgumentException) {
+                error = ex.message ?: "Правило не распознано"
+                return
+            }
+            if (transfers.isEmpty()) write(values, add, clearInput)
+            else transfer = Triple(values, clearInput, transfers)
         }
         LazyColumn(Modifier.fillMaxSize()) {
             item {
@@ -124,7 +135,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
         if (adding) {
             var filter by rememberSaveable { mutableStateOf("") }
             var picks by remember { mutableStateOf(emptySet<String>()) }
-            val available = apps.keys.filter { it !in saved.assignments && label(it).contains(filter.trim(), true) }
+            val available = apps.keys.filter { it !in own && label(it).contains(filter.trim(), true) }
             val values = picks.intersect(available.toSet())
             AlertDialog(onDismissRequest = { if (!busy) adding = false }, title = { Text("Добавить · ${profile.name}") },
                 text = { Column {
@@ -134,7 +145,9 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                     if (catalog.loading) Text("Загрузка приложений…")
                     if (catalog.error) Text("Не удалось загрузить приложения")
                     LazyColumn(Modifier.heightIn(max = 250.dp)) {
-                        items(available, key = { it }) { value -> RuleChoice(label(value), value in picks) {
+                        items(available, key = { it }) { value ->
+                            val owner = saved.profiles.firstOrNull { it.id == saved.assignments[value] }?.name
+                            RuleChoice(label(value) + if (owner == null) "" else " · $owner", value in picks) {
                             picks = if (value in picks) picks - value else picks + value
                         } }
                     }
@@ -142,6 +155,11 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                 } }, confirmButton = { TextButton({ submit(values, true) }, enabled = values.isNotEmpty() && !locked && !busy) {
                     Text("Добавить (${values.size})")
                 } }, dismissButton = { TextButton({ adding = false }, enabled = !busy) { Text("Отмена") } })
+        }
+        transfer?.let { (values, clearInput, transfers) ->
+            RuleTransferDialog(saved.transferDescription(transfers, profile.id),
+                onConfirm = { transfer = null; if (!locked && !busy) write(values, true, clearInput, transfers) },
+                onCancel = { transfer = null })
         }
         remove?.let { values ->
             AlertDialog(onDismissRequest = { if (!busy) remove = null },

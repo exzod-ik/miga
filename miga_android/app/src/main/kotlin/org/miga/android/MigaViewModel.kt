@@ -123,15 +123,16 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     fun setStrictFullMode(strict: Boolean) = change { repository.setStrictFullMode(strict) }
     fun selectProfile(id: String) = change { repository.selectProfile(id) }
     fun togglePackage(name: String) = change { repository.togglePackage(name) }
-    fun assignPackage(name: String, profileId: String?) = change { repository.assignPackage(name, profileId) }
+    fun assignPackage(name: String, profileId: String?, approved: Map<String, String> = emptyMap()) =
+        change { repository.assignPackage(name, profileId, approved) }
     fun selectDnsProfile(id: String) = change { repository.selectDnsProfile(id) }
     fun saveDomainRule(id: String?, profileId: String, pattern: String, onSuccess: () -> Unit = {},
-                       onFailure: (String) -> Unit = {}) =
-        change(onSuccess, onFailure) { repository.saveDomainRule(id, profileId, pattern) }
+                       onFailure: (String) -> Unit = {}, approved: Map<String, String> = emptyMap()) =
+        change(onSuccess, onFailure) { repository.saveDomainRule(id, profileId, pattern, approved) }
     fun deleteDomainRule(id: String) = change { repository.deleteDomainRule(id) }
     fun saveIpv4Rule(id: String?, profileId: String, expression: String, onSuccess: () -> Unit,
-                     onFailure: (String) -> Unit = {}) = change(onSuccess, onFailure) {
-        repository.saveIpv4Rule(id, profileId, expression)
+                     onFailure: (String) -> Unit = {}, approved: Map<String, String> = emptyMap()) = change(onSuccess, onFailure) {
+        repository.saveIpv4Rule(id, profileId, expression, approved)
     }
     fun deleteIpv4Rule(id: String) = change { repository.deleteIpv4Rule(id) }
 
@@ -148,8 +149,8 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun editRules(profile: String, type: RouteTab, values: Set<String>, add: Boolean,
-                           success: () -> Unit, failure: (String) -> Unit) =
-        change(success, failure) { repository.editRules(profile, type, values, add) }
+                           success: () -> Unit, failure: (String) -> Unit, approved: Map<String, String> = emptyMap()) =
+        change(success, failure) { repository.editRules(profile, type, values, add, approved) }
 
     internal suspend fun exportInvitation(id: String) = repository.exportInvitation(id)
     internal var pendingPackageExport: ByteArray? = null

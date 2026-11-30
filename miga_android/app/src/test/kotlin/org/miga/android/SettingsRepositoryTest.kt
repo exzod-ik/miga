@@ -13,6 +13,53 @@ import java.io.DataOutputStream
 import java.util.concurrent.Executors
 
 class SettingsRepositoryTest {
+    @Test fun exactTransfersAreConfirmedAtomicallyAndSurviveReopen() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val repo = SettingsRepository(store, secrets) { false }
+        suspend fun add(name: String, host: String) = repo.saveProfile(null, name, host, "12000", "12000",
+            InvitationSecret(testInvitation(host))).profiles.last().id
+        val a = add("A", "8.8.8.8")
+        val b = add("B", "9.9.9.9")
+        val app = "org.example.client"
+        repo.assignPackage(app, a)
+        repo.saveIpv4Rule(null, a, "8.8.9.15/24")
+        repo.saveDomainRule(null, a, "BÜCHER.Example.")
+        val before = repo.load()
+        val ip = "8.8.9.0-8.8.9.255"
+        val domain = "xn--bcher-kva.example"
+        val cases = mapOf(RouteTab.APPS to app, RouteTab.IP to ip, RouteTab.DOMAINS to domain)
+        for ((type, value) in cases) {
+            assertThrows(IllegalArgumentException::class.java) { runBlocking {
+                repo.editRules(b, type, setOf(value), true)
+            } }
+            assertEquals(before, repo.load())
+        }
+        val appApproval = before.ruleTransfers(RouteTab.APPS, setOf(app), b)
+        repo.editRules(b, RouteTab.APPS, setOf(app, "org.example.second"), true, appApproval)
+        repo.saveIpv4Rule(null, b, ip, before.ruleTransfers(RouteTab.IP, setOf(ip), b))
+        repo.saveDomainRule(null, b, domain, before.ruleTransfers(RouteTab.DOMAINS, setOf(domain), b))
+        val after = SettingsRepository(store, secrets) { false }.load()
+        assertEquals(mapOf(app to b, "org.example.second" to b), after.assignments)
+        assertEquals(b, after.ipv4Rules.single().profileId)
+        assertEquals(b, after.domainRules.single().profileId)
+        assertEquals(before.ipv4Rules.single().id, after.ipv4Rules.single().id)
+        assertEquals(before.domainRules.single().id, after.domainRules.single().id)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking {
+            repo.editRules(b, RouteTab.APPS, setOf(app), true, appApproval)
+        } }
+        repo.editRules(b, RouteTab.IP, setOf("8.8.9.128/25"), true)
+        repo.editRules(b, RouteTab.DOMAINS, setOf("*.xn--bcher-kva.example"), true)
+        val overlapping = repo.load()
+        assertEquals(2, overlapping.ipv4Rules.size)
+        assertEquals(2, overlapping.domainRules.size)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking {
+            repo.editRules(a, RouteTab.IP, setOf("8.8.9.128/25"), true,
+                overlapping.ruleTransfers(RouteTab.IP, setOf("8.8.9.128/25"), a))
+        } }
+        assertEquals(overlapping, repo.load())
+    }
+
     @Test fun repeatedDeviceImportPreservesPrimaryDraftAndRunningSnapshot() = runBlocking {
         var connected = false
         val repo = SettingsRepository(MemorySettings(), MemorySecrets()) { connected }

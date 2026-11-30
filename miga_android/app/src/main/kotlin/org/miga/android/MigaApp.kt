@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -22,7 +23,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
@@ -41,8 +44,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.miga.core.ConnectionState
 
-private val mint = Color(0xFF0CF8B7)
-private val activeText = Color(0xFF0E1347)
 private const val githubUrl = "https://github.com/exzod-ik/miga"
 private val activePhases = setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED,
     Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING)
@@ -72,7 +73,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         ThemeChoice.DARK -> true
         ThemeChoice.LIGHT -> false
     }
-    val colors = if (dark) darkColors else lightColors
+    val colors = if (dark) variantDark else variantLight
     var openedProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var pageName by rememberSaveable { mutableStateOf(Page.TUNNEL.name) }
     var settingsReturnPage by rememberSaveable { mutableStateOf(Page.SERVERS.name) }
@@ -124,6 +125,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         editorName = Editor.ADD.name
     }
     val snack = remember { SnackbarHostState() }
+    val serverScroll = rememberScrollState()
+    LaunchedEffect(vps, sshVpsId) { serverScroll.scrollTo(0) }
     val needInvitation = stringResource(R.string.invitation_required)
     val needRoutes = stringResource(R.string.need_routes)
     val needPublicRules = stringResource(R.string.need_public_rules)
@@ -157,7 +160,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
             containerColor = colors.background,
             snackbarHost = { SnackbarHost(snack) },
             bottomBar = {
-                if (editor == Editor.NONE && page in listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES))
+                if (editor == Editor.NONE && page in listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES) &&
+                    !(page == Page.SERVERS && vps && sshVpsId != null))
                     BoxWithConstraints {
                         val items = listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES)
                         val perRow = if (maxWidth / LocalDensity.current.fontScale < 200.dp) 2 else 4
@@ -181,9 +185,9 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                                 maxLines = 1, autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
                                         }, alwaysShowLabel = true,
                                         colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = colors.onSurface, selectedTextColor = colors.onSurface,
+                                            selectedIconColor = colors.primary, selectedTextColor = colors.primary,
                                             unselectedIconColor = colors.onSurfaceVariant, unselectedTextColor = colors.onSurfaceVariant,
-                                            indicatorColor = colors.surfaceVariant))
+                                            indicatorColor = colors.secondaryContainer))
                                     }
                                 }
                             }
@@ -207,7 +211,13 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     AdminProfiles(context).list().firstOrNull { it.endpoint.installation == openedAdminId }
                 }
                 if (profile == null) LaunchedEffect(Unit) { exitAdmin() }
-                else PageColumn(base) { AdminProfileScreen(profile, model, ::exitAdmin) }
+                else {
+                    val adminScroll = rememberScrollState()
+                    PageColumn(base, adminScroll) {
+                        AdminProfileScreen(profile, model, null, null,
+                            onNavigate = { scope.launch { adminScroll.scrollTo(0) } }, onClose = ::exitAdmin)
+                    }
+                }
             } else if (editor in setOf(Editor.ADD, Editor.ADMIN_ADD) && saved != null) {
                 val adminOnly = editor == Editor.ADMIN_ADD
                 fun leave() { onFileConsumed(); editorName = Editor.NONE.name; startWithQr = false }
@@ -227,7 +237,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     onClose = { editorName = Editor.NONE.name }, modifier = base)
             } else when (page) {
                 Page.TUNNEL -> PageColumn(base) {
-                    Header(stringResource(R.string.app_name), onSettings = {
+                    Header(stringResource(R.string.tunnel), onSettings = {
                         settingsReturnPage = Page.TUNNEL.name; pageName = Page.SETTINGS.name
                     })
                     TunnelScreen(status.phase, saved, applying,
@@ -259,14 +269,16 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 }
                                 else -> onStart()
                             }
-                        }, onStop = onStop, modifier = Modifier.fillMaxWidth().height(195.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.5f)))
+                        }, onStop = onStop, dark = dark, modifier = Modifier.fillMaxWidth())
                     Text(when (status.phase) {
                         Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
                             else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
                         Phase.RUNNING -> stringResource(R.string.await_server_reply)
                         else -> phaseLabel(status.phase)
                     },
-                        Modifier.align(Alignment.CenterHorizontally))
+                        Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
+                        color = if (status.phase == Phase.REPLIED) Color(if (dark) 0xFFA3E9BF else 0xFF11603D)
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
                     val legacyChoices by MigaVpnService.legacyChoices.collectAsStateWithLifecycle()
                     (applied ?: saved)?.profiles?.filter { it.id in legacyChoices }?.forEach { profile ->
                         Text("Сервер «" + profile.name + "» пока не подтвердил подключение.")
@@ -304,12 +316,9 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     Header(pageTitle(page), onSettings = { settingsReturnPage = page.name; pageName = Page.SETTINGS.name })
                     saved?.let { PackageActions(it, locked, model, onAdminInvitation = ::startAdmin) }
                 }
-                Page.SERVERS -> PageColumn(base) {
-                    if (vps && sshVpsId != null && saved != null) {
-                        Header("Управление VPS", onBack = { sshVpsId = null })
-                        BackHandler { sshVpsId = null }
-                    } else {
-                        Header(pageTitle(page), onSettings = { settingsReturnPage = Page.SERVERS.name; pageName = Page.SETTINGS.name })
+                Page.SERVERS -> PageColumn(base, serverScroll) {
+                    if (!(vps && sshVpsId != null && saved != null)) {
+                        Header(if (vps) "Управление VPS" else pageTitle(page), onSettings = { settingsReturnPage = Page.SERVERS.name; pageName = Page.SETTINGS.name })
                         PrimaryTabRow(if (vps) 1 else 0) {
                             ServerTab(!vps, { vps = false }, "Профили VPN")
                             ServerTab(vps, { vps = true }, "Управление VPS")
@@ -318,11 +327,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     if (vps && saved != null) {
                         if (sshVpsId == null) {
                             AdminVpsList(onAdd = { startWithQr = false; editorName = Editor.ADMIN_ADD.name },
-                                onOpen = ::openAdmin, onResume = ::resumeAdmin)
+                                onOpen = { openAdmin(it) }, onResume = ::resumeAdmin)
                             HorizontalDivider()
                             Text("Серверы по SSH", style = MaterialTheme.typography.titleMedium)
                         }
                         VpsDirectory(saved!!, model, selectedId = sshVpsId, onSelect = { sshVpsId = it },
+                            onNavigate = { scope.launch { serverScroll.scrollTo(0) } },
                             onOpen = { id -> openedProfile = id; pageName = Page.TUNNEL.name },
                             canDelete = !applying && (!locked || tunnelOn(status.phase) && applied != null),
                             onDelete = onDeleteConnection)
@@ -341,13 +351,15 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
                     if (saved == null) Text(stringResource(R.string.settings_unavailable))
                     else if (saved!!.profiles.isEmpty()) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Добавьте VPN-профиль, чтобы выбрать приложения и адреса для этого сервера.")
+                        VariantPanel { VariantRow("Нет VPN-профилей", "Добавьте подключение, чтобы назначить правила.") }
                         Button(onClick = { addConnection() }) { Text("Добавить VPN") }
                     } else {
                         if ((applied ?: saved)?.full?.enabled == true) {
                             Text("Сейчас выбран полный режим. Правила начнут действовать при раздельном туннелировании.")
                             TextButton(onClick = { pageName = Page.TUNNEL.name }) { Text("К настройке режима в Туннеле") }
                         }
+                        if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true)
+                            Text("Есть изменения. Примените их в Туннеле.", color = MaterialTheme.colorScheme.primary)
                         TextButton(onClick = { advanced = !advanced }) {
                             Text(if (advanced) "Вернуться к простому списку" else "Расширенные настройки")
                         }
@@ -418,19 +430,6 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     }
 }
 
-private val lightColors = lightColorScheme(background = Color.White, surface = Color.White,
-    surfaceVariant = Color(0xFFF3F3F3), onBackground = Color(0xFF111111), onSurface = Color(0xFF111111),
-    onSurfaceVariant = Color(0xFF626262), primary = Color(0xFF171717), onPrimary = Color.White,
-    secondary = Color(0xFF171717), onSecondary = Color.White, secondaryContainer = Color(0xFFF3F3F3),
-    onSecondaryContainer = Color(0xFF111111), primaryContainer = Color(0xFFF3F3F3),
-    onPrimaryContainer = Color(0xFF111111), surfaceTint = Color.Transparent, outline = Color(0xFFE5E5E5))
-private val darkColors = darkColorScheme(background = Color.Black, surface = Color(0xFF0C0C0C),
-    surfaceVariant = Color(0xFF191919), onBackground = Color(0xFFF5F5F5), onSurface = Color(0xFFF5F5F5),
-    onSurfaceVariant = Color(0xFFABABAB), primary = Color(0xFFF0F0F0), onPrimary = Color.Black,
-    secondary = Color(0xFFF0F0F0), onSecondary = Color.Black, secondaryContainer = Color(0xFF191919),
-    onSecondaryContainer = Color(0xFFF5F5F5), primaryContainer = Color(0xFF191919),
-    onPrimaryContainer = Color(0xFFF5F5F5), surfaceTint = Color.Transparent, outline = Color(0xFF292929))
-
 @Composable private fun pageTitle(page: Page) = when (page) {
     Page.TRANSFER -> "Обмен"
     Page.TUNNEL -> stringResource(R.string.tunnel)
@@ -451,9 +450,10 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     }
 }
 
-@Composable private fun PageColumn(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier.imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
+@Composable private fun PageColumn(modifier: Modifier, scroll: ScrollState = rememberScrollState(),
+                                    content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.imePadding().verticalScroll(scroll).padding(horizontal = 15.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
 }
 
 @Composable internal fun Header(title: String, onBack: (() -> Unit)? = null, onSettings: (() -> Unit)? = null) {
@@ -476,28 +476,35 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
 }
 
 @Composable private fun TunnelScreen(phase: Phase, saved: SavedSettings?, applying: Boolean,
-    onStart: () -> Unit, onStop: () -> Unit, modifier: Modifier = Modifier) {
+    onStart: () -> Unit, onStop: () -> Unit, dark: Boolean, modifier: Modifier = Modifier) {
     val on = tunnelOn(phase)
     val waiting = phase == Phase.PREPARING || phase == Phase.STARTING
     val stopping = phase == Phase.STOPPING
     val label = when {
         stopping -> stringResource(R.string.stopping)
         waiting -> stringResource(R.string.cancel_start)
-        on -> stringResource(R.string.turn_off)
+        on -> "Выключить"
         saved?.vpnProfiles?.isEmpty() == true -> "Добавить VPN"
-        else -> stringResource(R.string.turn_on)
+        else -> "Подключить"
     }
-    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
-        val diameter = minOf(260.dp, maxWidth - 40.dp, maxHeight - 32.dp).coerceAtLeast(120.dp)
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(modifier.padding(top = 10.dp, bottom = 5.dp), contentAlignment = Alignment.Center) {
+        val diameter = minOf(236.dp, maxWidth - 16.dp).coerceAtLeast(72.dp)
+        if (on) Box(Modifier.size(diameter + 12.dp).background(colors.secondaryContainer, CircleShape))
         Surface(onClick = { if (waiting || on) onStop() else onStart() }, enabled = !stopping && !applying,
             modifier = Modifier.size(diameter).semantics { contentDescription = label },
-            shape = CircleShape, border = BorderStroke(3.dp, mint),
-            color = if (on) mint else MaterialTheme.colorScheme.background,
-            contentColor = if (on) activeText else MaterialTheme.colorScheme.onBackground) {
-            Box(Modifier.fillMaxSize().padding(horizontal = diameter * 0.09f), contentAlignment = Alignment.Center) {
-                BasicText(label, style = MaterialTheme.typography.headlineMedium.copy(
+            shape = CircleShape, border = BorderStroke(2.dp, if (on || !dark) colors.primary else colors.outlineVariant),
+            color = colors.surfaceVariant, contentColor = if (on || !dark) colors.primary else colors.onSurface) {
+            val visual = if (on) Modifier.background(Brush.radialGradient(
+                if (dark) listOf(Color(0xFF214442), Color(0xFF152626)) else listOf(Color(0xFFF0FBF8), Color(0xFFC7E8DF))
+            )) else Modifier
+            Column(Modifier.fillMaxSize().clip(CircleShape).then(visual).padding(horizontal = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(painterResource(R.drawable.ic_nav_tunnel), contentDescription = null, modifier = Modifier.size(30.dp))
+                BasicText(label, style = MaterialTheme.typography.titleLarge.copy(
                     color = LocalContentColor.current, textAlign = TextAlign.Center),
-                    maxLines = 3, autoSize = TextAutoSize.StepBased(16.sp, 28.sp))
+                    maxLines = if (on) 1 else 3, autoSize = TextAutoSize.StepBased(14.sp, 22.sp))
             }
         }
     }
@@ -523,12 +530,6 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     if (locked) Text(stringResource(R.string.stop_to_edit), color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (saved.profiles.isEmpty()) Text(stringResource(R.string.no_servers))
     if (saved.profiles.any { it.requiresInvitation }) Text(stringResource(R.string.migration_rules_kept))
-    if (saved.profiles.isNotEmpty()) {
-        Row(Modifier.fillMaxWidth()) {
-            Text("Профиль", Modifier.weight(1f)); Text("VPS · UDP", Modifier.weight(1f))
-            Spacer(Modifier.width(48.dp))
-        }
-    }
     saved.profiles.forEach { profile -> key(profile.id) {
         val assignmentCount = saved.assignments.values.count { it == profile.id }
         val ruleCount = saved.ipv4Rules.count { it.profileId == profile.id } + saved.domainRules.count { it.profileId == profile.id }
@@ -537,18 +538,18 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
         var checking by remember { mutableStateOf(false) }
         var menu by remember { mutableStateOf(false) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(profile.name, style = MaterialTheme.typography.titleMedium)
+            Box(Modifier.weight(1f)) {
                 val server = status.servers[profile.id]
-                Text(when {
+                val secondary = when {
                     profile.requiresInvitation -> stringResource(R.string.invitation_required)
                     server != null && locked -> if (server.noResponse) stringResource(R.string.no_server_reply) else connectionLabel(server.state)
-                    else -> stringResource(R.string.tunnel_state_off)
-                }, style = MaterialTheme.typography.bodySmall)
-            }
-            Column(Modifier.weight(1f)) {
-                Text(profile.address)
-                Text("${profile.firstPort}–${profile.lastPort}", style = MaterialTheme.typography.bodySmall)
+                    else -> null
+                }
+                VariantPanel {
+                    VariantRow(profile.name, listOfNotNull(
+                        profile.address + " · UDP " + profile.firstPort + "–" + profile.lastPort, secondary
+                    ).joinToString("\n"))
+                }
             }
             Box {
                 IconButton(onClick = { menu = true }, modifier = Modifier.semantics { contentDescription = "Меню профиля ${profile.name}" }) { Text("⋮") }
@@ -601,6 +602,12 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
     directAvailable: Boolean, model: MigaViewModel, search: String, onSearch: (String) -> Unit,
     assignedOnly: Boolean, onAssignedOnly: (Boolean) -> Unit, tab: RouteTab, onTab: (RouteTab) -> Unit,
     onEdit: (Editor, String?) -> Unit, onReloadApps: () -> Unit, modifier: Modifier = Modifier) {
+    var transferApp by remember { mutableStateOf<Triple<String, String, Map<String, String>>?>(null) }
+    transferApp?.let { (app, target, transfers) ->
+        RuleTransferDialog(saved.transferDescription(transfers, target),
+            onConfirm = { transferApp = null; model.assignPackage(app, target, transfers) },
+            onCancel = { transferApp = null })
+    }
     val packageManager = LocalContext.current.packageManager
     val sharedUidConflict by produceState(emptySet<String>(), saved.assignments) {
         value = withContext(Dispatchers.IO) {
@@ -680,7 +687,9 @@ private val darkColors = darkColorScheme(background = Color.Black, surface = Col
                                             if (name in sharedUidConflict) Text(stringResource(R.string.shared_uid_conflict),
                                                 color = MaterialTheme.colorScheme.error)
                                             ProfileSelector(saved, saved.assignments[name], locked, includeNone = true) {
-                                                model.assignPackage(name, it)
+                                                val transfers = it?.let { target -> saved.ruleTransfers(RouteTab.APPS, setOf(name), target) }.orEmpty()
+                                                if (it != null && transfers.isNotEmpty()) transferApp = Triple(name, it, transfers)
+                                                else model.assignPackage(name, it)
                                             }
                                         }
                                     }

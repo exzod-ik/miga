@@ -25,14 +25,13 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
     }
     Box(Modifier.fillMaxWidth()) {
         val name = primary?.name ?: "Добавить сервер"
-        if (profiles.size == 1) Card(Modifier.fillMaxWidth()) {
-            Text(name, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
-        } else Card(onClick = { if (profiles.isEmpty()) onAdd() else menu = true },
-            enabled = editable, modifier = Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(name, style = MaterialTheme.typography.titleMedium)
-                if (profiles.size > 1) Text("▾")
-            }
+        VariantPanel {
+            VariantRow("Основной профиль", name, enabled = editable,
+                onClick = when {
+                    profiles.isEmpty() -> onAdd
+                    profiles.size > 1 -> ({ menu = true })
+                    else -> null
+                })
         }
         DropdownMenu(menu, { menu = false }) {
             profiles.forEach { profile -> DropdownMenuItem(text = { Text(profile.name) }, onClick = {
@@ -41,16 +40,13 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
             }) }
         }
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Раздельное туннелирование", Modifier.weight(1f))
-        Switch(!full, onCheckedChange = { request(primary?.id, !it) },
-            colors = SwitchDefaults.colors(
-                checkedTrackColor = androidx.compose.ui.graphics.Color(0xFF0CF8B7),
-                checkedThumbColor = androidx.compose.ui.graphics.Color(0xFF0E1347),
-                uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
-                uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                uncheckedBorderColor = MaterialTheme.colorScheme.onSurfaceVariant),
-            enabled = editable && (full || primary != null))
+    VariantPanel {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Раздельное туннелирование", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Switch(!full, onCheckedChange = { request(primary?.id, !it) },
+                enabled = editable && (full || primary != null))
+        }
     }
     if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
     pending?.let { (id, enabled) ->

@@ -179,7 +179,16 @@ object SettingsCodec {
                 List(size) { SavedDomainRule(input.readUTF(), input.readUTF(), input.readUTF()) }
             } else emptyList()
             if (input.available() != 0) throw SettingsCorrupt("Invalid settings document")
-            return SavedSettings(6, profiles, active, assignments, dns, mode, rules, domains).also(::validate)
+            val profileIds = profiles.map { it.id }.toSet()
+            require(rules.all { it.profileId in profileIds && UUID.fromString(it.id).toString() == it.id })
+            require(domains.all { it.profileId in profileIds && UUID.fromString(it.id).toString() == it.id })
+            require(rules.map { it.id }.distinct().size == rules.size && domains.map { it.id }.distinct().size == domains.size)
+            // Retain the earliest equivalent legacy row, as in the former ordered lookup.
+            val normalizedRules = rules.map { it.copy(expression = Ipv4Interval.normalize(it.expression)) }
+                .distinctBy { Ipv4Interval.parse(it.expression) }
+            val normalizedDomains = domains.map { it.copy(pattern = DomainNames.pattern(it.pattern)) }
+                .distinctBy { it.pattern }
+            return SavedSettings(6, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains).also(::validate)
         } catch (ex: SettingsCorrupt) {
             throw ex
         } catch (_: Exception) {
@@ -216,6 +225,7 @@ object SettingsCodec {
                 StaticIpv4Rule(rule.id, rule.profileId, interval)
             }
         } catch (_: IllegalArgumentException) { throw SettingsCorrupt("Invalid IPv4 rule") }
+        if (parsed.map { it.interval }.distinct().size != parsed.size) throw SettingsCorrupt("Duplicate IPv4 assignment")
         try { StaticIpv4RuleSet(parsed) }
         catch (_: IllegalArgumentException) { throw SettingsCorrupt("IPv4 rules for different profiles overlap") }
         if (settings.domainRules.size > 1000) throw SettingsCorrupt("Invalid domain rule count")
@@ -390,8 +400,10 @@ class SettingsRepository(
         it.copy(full = installed)
     }
 
-    internal suspend fun editRules(profileId: String, type: RouteTab, values: Set<String>, add: Boolean) = mutate(allowDuringSession = true) { old ->
+    internal suspend fun editRules(profileId: String, type: RouteTab, values: Set<String>, add: Boolean,
+        approved: Map<String, String> = emptyMap()) = mutate(allowDuringSession = true) { old ->
         require(old.profiles.any { it.id == profileId }) { "Профиль удалён" }
+        if (add) old.requireRuleApproval(type, values, profileId, approved)
         val updated = when (type) {
             RouteTab.APPS -> {
                 val own = old.assignments.filterValues { it == profileId }.keys
@@ -400,37 +412,40 @@ class SettingsRepository(
                         require(!name.endsWith(".exe", ignoreCase = true)) { "Файлы EXE относятся к Windows. Введите имя пакета Android." }
                         require(name.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))) { "Недопустимое имя пакета Android: $name" }
                     }
-                    values.firstOrNull { it in old.assignments && it !in own }?.let { error("Пакет уже назначен другому серверу: $it") }
                     old.copy(assignments = old.assignments + values.associateWith { profileId })
                 } else old.copy(assignments = old.assignments - values.intersect(own))
             }
             RouteTab.IP -> {
-                val own = old.ipv4Rules.filter { it.profileId == profileId }
                 val rules = if (add) {
-                    val existing = own.map { Ipv4Interval.parse(it.expression) }.toMutableSet()
-                    val fresh = values.map { value ->
-                        try { Ipv4Interval.normalize(value) }
-                        catch (_: IllegalArgumentException) { throw IllegalArgumentException("Нужен публичный IPv4, CIDR или диапазон: $value") }
-                    }.filter { existing.add(Ipv4Interval.parse(it)) }
-                    val other = old.ipv4Rules.filter { it.profileId != profileId }.map { Ipv4Interval.parse(it.expression) }
-                    fresh.firstOrNull { value -> other.any { it.overlaps(Ipv4Interval.parse(value)) } }?.let {
-                        error("Диапазон пересекает правило другого сервера: $it")
+                    val byInterval = old.ipv4Rules.associateBy { Ipv4Interval.parse(it.expression) }
+                    val requested = values.map(Ipv4Interval::normalize).associateBy(Ipv4Interval::parse)
+                    val fixed = old.ipv4Rules.filterNot { Ipv4Interval.parse(it.expression) in requested }
+                    requested.forEach { (interval, value) ->
+                        require(fixed.none { it.profileId != profileId && Ipv4Interval.parse(it.expression).overlaps(interval) }) {
+                            "Диапазон пересекает другое правило другого сервера: $value"
+                        }
                     }
-                    old.ipv4Rules + fresh.map { SavedIpv4Rule(UUID.randomUUID().toString(), profileId, it) }
+                    fixed + requested.map { (interval, value) ->
+                        byInterval[interval]?.let { it.copy(profileId = profileId) }
+                            ?: SavedIpv4Rule(UUID.randomUUID().toString(), profileId, value)
+                    }
                 } else old.ipv4Rules.filterNot { it.profileId == profileId && it.expression in values }
                 old.copy(ipv4Rules = rules)
             }
             RouteTab.DOMAINS -> {
-                val own = old.domainRules.filter { it.profileId == profileId }
                 val rules = if (add) {
-                    val fresh = values.map { value ->
-                        try { DomainNames.pattern(value) }
-                        catch (_: IllegalArgumentException) { throw IllegalArgumentException("Недопустимый домен: $value") }
-                    }.toSet() - own.map { it.pattern }.toSet()
-                    fresh.firstOrNull { value -> old.domainRules.any { it.profileId != profileId && DomainNames.overlap(it.pattern, value) } }?.let {
-                        error("Домен пересекает правило другого сервера: $it")
+                    val requested = values.map(DomainNames::pattern).toSet()
+                    val fixed = old.domainRules.filterNot { it.pattern in requested }
+                    requested.forEach { value ->
+                        require(fixed.none { it.profileId != profileId && DomainNames.overlap(it.pattern, value) }) {
+                            "Домен пересекает другое правило другого сервера: $value"
+                        }
                     }
-                    old.domainRules + fresh.map { SavedDomainRule(UUID.randomUUID().toString(), profileId, it) }
+                    val byPattern = old.domainRules.associateBy { it.pattern }
+                    fixed + requested.map { value ->
+                        byPattern[value]?.let { it.copy(profileId = profileId) }
+                            ?: SavedDomainRule(UUID.randomUUID().toString(), profileId, value)
+                    }
                 } else old.domainRules.filterNot { it.profileId == profileId && it.pattern in values }
                 old.copy(domainRules = rules)
             }
@@ -457,9 +472,10 @@ class SettingsRepository(
             ?: id.takeIf { it in used } ?: used.sorted().firstOrNull())
     }
 
-    suspend fun assignPackage(name: String, profileId: String?): SavedSettings = mutate(allowDuringSession = true) {
+    suspend fun assignPackage(name: String, profileId: String?, approved: Map<String, String> = emptyMap()): SavedSettings = mutate(allowDuringSession = true) {
         require(name.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))) { "Invalid package name" }
         require(profileId == null || it.profiles.any { profile -> profile.id == profileId }) { "Profile no longer exists" }
+        if (profileId != null) it.requireRuleApproval(RouteTab.APPS, setOf(name), profileId, approved)
         val assignments = if (profileId == null) it.assignments - name else it.assignments + (name to profileId)
         val used = assignments.values.toSet() + it.ipv4Rules.map { rule -> rule.profileId } +
             it.domainRules.map { rule -> rule.profileId }
@@ -475,13 +491,20 @@ class SettingsRepository(
         it.copy(dnsProfileId = id)
     }
 
-    suspend fun saveIpv4Rule(id: String?, profileId: String, expression: String): SavedSettings = mutate(allowDuringSession = true) { old ->
+    suspend fun saveIpv4Rule(id: String?, profileId: String, expression: String, approved: Map<String, String> = emptyMap()): SavedSettings = mutate(allowDuringSession = true) { old ->
         require(old.profiles.any { it.id == profileId }) { "Profile no longer exists" }
         val canonical = Ipv4Interval.normalize(expression)
         val existing = old.ipv4Rules.firstOrNull { it.id == id }
         require(id == null || existing != null) { "Rule no longer exists" }
-        val rule = SavedIpv4Rule(existing?.id ?: UUID.randomUUID().toString(), profileId, canonical)
-        val rules = if (existing == null) old.ipv4Rules + rule else old.ipv4Rules.map { if (it.id == id) rule else it }
+        old.requireRuleApproval(RouteTab.IP, setOf(expression), profileId, approved)
+        val interval = Ipv4Interval.parse(canonical)
+        val exact = old.ipv4Rules.firstOrNull { Ipv4Interval.parse(it.expression) == interval }
+        val rule = SavedIpv4Rule(exact?.id ?: existing?.id ?: UUID.randomUUID().toString(), profileId, canonical)
+        val remaining = old.ipv4Rules.filterNot { it.id == id || it.id == exact?.id }
+        require(remaining.none { it.profileId != profileId && Ipv4Interval.parse(it.expression).overlaps(interval) }) {
+            "Диапазон пересекает другое правило другого сервера: $canonical"
+        }
+        val rules = remaining + rule
         val used = old.assignments.values.toSet() + rules.map { it.profileId } + old.domainRules.map { it.profileId }
         old.copy(ipv4Rules = rules, dnsProfileId = old.dnsProfileId?.takeIf { it in used } ?: profileId)
     }
@@ -494,13 +517,19 @@ class SettingsRepository(
             ?: old.activeProfileId?.takeIf { it in used } ?: used.sorted().firstOrNull())
     }
 
-    suspend fun saveDomainRule(id: String?, profileId: String, pattern: String): SavedSettings = mutate(allowDuringSession = true) { old ->
+    suspend fun saveDomainRule(id: String?, profileId: String, pattern: String, approved: Map<String, String> = emptyMap()): SavedSettings = mutate(allowDuringSession = true) { old ->
         require(old.profiles.any { it.id == profileId }) { "Profile no longer exists" }
         val existing = old.domainRules.firstOrNull { it.id == id }
         require(id == null || existing != null) { "Rule no longer exists" }
-        val rule = SavedDomainRule(existing?.id ?: UUID.randomUUID().toString(), profileId,
-            DomainNames.pattern(pattern))
-        val rules = if (existing == null) old.domainRules + rule else old.domainRules.map { if (it.id == id) rule else it }
+        old.requireRuleApproval(RouteTab.DOMAINS, setOf(pattern), profileId, approved)
+        val canonical = DomainNames.pattern(pattern)
+        val exact = old.domainRules.firstOrNull { it.pattern == canonical }
+        val rule = SavedDomainRule(exact?.id ?: existing?.id ?: UUID.randomUUID().toString(), profileId, canonical)
+        val remaining = old.domainRules.filterNot { it.id == id || it.id == exact?.id }
+        require(remaining.none { it.profileId != profileId && DomainNames.overlap(it.pattern, canonical) }) {
+            "Домен пересекает другое правило другого сервера: $canonical"
+        }
+        val rules = remaining + rule
         val used = old.assignments.values.toSet() + old.ipv4Rules.map { it.profileId } + rules.map { it.profileId }
         old.copy(domainRules = rules, dnsProfileId = old.dnsProfileId?.takeIf { it in used } ?: profileId)
     }

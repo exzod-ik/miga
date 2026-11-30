@@ -191,27 +191,24 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
         OutlinedButton(onClick = { qrError = ""; qrSource = true }, enabled = !busy,
             modifier = action) { Text("Считать QR-код") }
     } else {
-        val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        Column {
-            OutlinedButton(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
-                Text("Открыть файл MIGA")
-            }
-            Text("Приглашение или настройки.", style = MaterialTheme.typography.bodyMedium)
-        }
-        OutlinedButton(enabled = !busy, modifier = action, onClick = {
+        VariantPanel { VariantRow("Открыть файл MIGA", "Приглашение или настройки.", "▤", enabled = !busy) {
+            open.launch(arrayOf("*/*"))
+        } }
+        VariantPanel { VariantRow("Считать QR-код", "Камера или изображение", "↔", enabled = !busy) {
             qrError = ""
             qrSource = true
-        }) { Text("Считать QR-код") }
-        OutlinedButton(enabled = !busy && accessProfiles.isNotEmpty(), modifier = action, onClick = {
+        } }
+        if (accessProfiles.isNotEmpty()) VariantPanel { VariantRow("Поделиться VPN-доступом", enabled = !busy) {
             val profile = accessProfiles.singleOrNull()
             if (profile != null) showAccess(profile) else showShareProfiles = true
-        }) { Text("Поделиться VPN-доступом") }
-        OutlinedButton(onClick = {
+        } }
+        if (saved.profiles.isNotEmpty()) VariantPanel { VariantRow("Поделиться настройками", "Один файл без ключей", enabled = !busy) {
             val onlyProfile = saved.profiles.singleOrNull()
             if (onlyProfile == null) exporting = true
-            else saveSettings(setOf(onlyProfile.id), {}, { message = "Не удалось подготовить настройки" })
-        }, enabled = !busy && saved.profiles.isNotEmpty(), modifier = action) { Text("Поделиться настройками") }
+            else saveSettings(setOf(onlyProfile.id), {}, { message = "Не удалось экспортировать настройки" })
+        } }
     }
+
     if (qrSource) {
         AlertDialog(onDismissRequest = { if (!busy) qrSource = false },
             title = { Text("Считать QR-код") },

@@ -41,7 +41,8 @@ internal object VpsAccess {
         print(json.dumps(dict(host=config["host"], public=public)))
     """.trimIndent()
 
-    class Connection internal constructor(private val session: Session, val identity: VpnIdentity?, val ready: Boolean, val status: String) {
+    class Connection internal constructor(private val session: Session, val identity: VpnIdentity?, val ready: Boolean, val status: String,
+                                          val serviceActive: Boolean? = null) {
         val connected get() = session.isConnected
         fun close() = session.disconnect()
 
@@ -217,7 +218,7 @@ internal object VpsAccess {
                     if state == 0:
                         probe = subprocess.run([cli, "client", "capabilities", "--json"], stdout=subprocess.PIPE)
                         ready = probe.returncode == 0 and json.loads(probe.stdout).get("add_request_id") is True
-                    print(json.dumps(dict(state="managed", host=config["host"], public=public, ready=ready)))
+                    print(json.dumps(dict(state="managed", host=config["host"], public=public, ready=ready, active=state == 0)))
                 """.trimIndent()
                 val obj = execute(session, script, probeRights = true)
                 when (obj.getString("state")) {
@@ -227,7 +228,8 @@ internal object VpsAccess {
                         val address = SessionValidator.endpoint(obj.getString("host"), "1024", "1024").first
                         val key = obj.getString("public")
                         require(key.matches(Regex("[A-Za-z0-9_-]{43}")))
-                        Connection(session, VpnIdentity(address, key), obj.getBoolean("ready"), "SSH подключён · Управление доступно")
+                        Connection(session, VpnIdentity(address, key), obj.getBoolean("ready"),
+                            "SSH подключён · Управление доступно", obj.getBoolean("active"))
                     }
                     else -> error("Неизвестный ответ VPS")
                 }

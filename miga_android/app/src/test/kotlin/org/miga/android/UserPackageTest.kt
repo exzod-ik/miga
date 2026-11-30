@@ -132,6 +132,35 @@ class UserPackageTest {
         assertEquals(before.profiles.first().secretRef,after.profiles.first().secretRef)
     }
 
+    @Test fun exactIpAndDomainConflictsAreVisibleAndNeverCreateTwoOwners() = runBlocking {
+        val fixture = Fixture()
+        val a = fixture.add("A", "8.8.8.8")
+        val b = fixture.add("B", "9.9.9.9")
+        fixture.repo.saveIpv4Rule(null, a, "8.8.4.7/24")
+        fixture.repo.saveDomainRule(null, a, "BÜCHER.example.")
+        val source = SharedServer(newId(), "B", "9.9.9.9", 12000, 12000, emptyList(),
+            listOf("8.8.4.0-8.8.4.255"), listOf("xn--bcher-kva.example"), null)
+        val packet = decode(UserPackageCodec.encode(UserPackage(listOf(source), "android", null)))
+        val before = fixture.repo.load()
+        val targets = mapOf(source.id to ImportTarget.Local(b))
+        val supplement = fixture.repo.previewPackage(packet, false, false, targets)
+        assertEquals(2, supplement.changes.count { it.startsWith("Конфликт ") })
+        assertEquals(before.ipv4Rules, supplement.after.ipv4Rules)
+        assertEquals(before.domainRules, supplement.after.domainRules)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking {
+            fixture.repo.previewPackage(packet, true, false, targets)
+        } }
+        assertEquals(before, fixture.repo.load())
+        val sourceA = SharedServer(newId(), "A", "8.8.8.8", 12000, 12000, emptyList(),
+            listOf("8.8.4.0/24"), listOf("xn--bcher-kva.example"), null)
+        val both = decode(UserPackageCodec.encode(UserPackage(listOf(source, sourceA), "android", null)))
+        for (replace in listOf(false, true)) assertThrows(IllegalArgumentException::class.java) { runBlocking {
+            fixture.repo.previewPackage(both, replace, false,
+                mapOf(source.id to ImportTarget.Local(b), sourceA.id to ImportTarget.Local(a)))
+        } }
+        assertEquals(before, fixture.repo.load())
+    }
+
     @Test fun twoSourcesCanShareOneTargetInBothModes() = runBlocking {
         for (replace in listOf(false, true)) {
             val fixture = Fixture()

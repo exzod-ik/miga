@@ -131,6 +131,12 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
     } else emptyMap()
     val incomingIp = pack.servers.flatMap { s -> s.ipv4.map { Ipv4Interval.parse(it) to mapping.getValue(s.id) } }.toSet()
     val incomingDomains = pack.servers.flatMap { s -> s.domains.map { it to mapping.getValue(s.id) } }.toSet()
+    for ((rule, owners) in incomingIp.groupBy({ it.first }, { it.second })) {
+        require(owners.size == 1) { "IPv4 ${Ipv4Interval.canonical(rule)} назначен разным целям. Укажите одну целевую запись." }
+    }
+    for ((rule, owners) in incomingDomains.groupBy({ it.first }, { it.second })) {
+        require(owners.size == 1) { "Домен $rule назначен разным целям. Укажите одну целевую запись." }
+    }
     if (replace && !pack.legacy) {
         if (pack.platform == "android") apps.entries.removeAll { (app, owner) ->
             (owner in scope && incomingApps[app] != owner).also { if (it) changes += "Удалить назначение $app" }

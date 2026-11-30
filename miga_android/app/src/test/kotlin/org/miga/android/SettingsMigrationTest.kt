@@ -15,7 +15,8 @@ class SettingsMigrationTest {
     private val ipRule = "55555555-5555-4555-8555-555555555555"
     private val domainRule = "66666666-6666-4666-8666-666666666666"
 
-    private fun document(version: Int, duplicateProfile: Boolean = false, missingRuleProfile: Boolean = false): String {
+    private fun document(version: Int, duplicateProfile: Boolean = false, missingRuleProfile: Boolean = false,
+                         repeatedRules: Boolean = false): String {
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { out ->
             out.writeInt(version)
@@ -43,19 +44,42 @@ class SettingsMigrationTest {
             }
             if (version >= 3) {
                 out.writeUTF("PUBLIC_IPV4_RULES")
-                out.writeInt(1)
+                out.writeInt(if (repeatedRules) 3 else 1)
                 out.writeUTF(ipRule)
                 out.writeUTF(if (missingRuleProfile) firstSecret else second)
                 out.writeUTF("9.9.9.0/24")
+                if (repeatedRules) {
+                    out.writeUTF("77777777-7777-4777-8777-777777777777")
+                    out.writeUTF(second)
+                    out.writeUTF("9.9.9.0-9.9.9.255")
+                    out.writeUTF("88888888-8888-4888-8888-888888888888")
+                    out.writeUTF(second)
+                    out.writeUTF("9.9.9.128/25")
+                }
             }
             if (version >= 4) {
-                out.writeInt(1)
+                out.writeInt(if (repeatedRules) 2 else 1)
                 out.writeUTF(domainRule)
                 out.writeUTF(first)
                 out.writeUTF("*.example.org")
+                if (repeatedRules) {
+                    out.writeUTF("99999999-9999-4999-8999-999999999999")
+                    out.writeUTF(first)
+                    out.writeUTF("*.Example.ORG.")
+                }
             }
         }
         return Base64.getEncoder().encodeToString(bytes.toByteArray())
+    }
+
+    @Test fun legacyEquivalentRowsCollapseWhileDistinctOverlapsSurviveReopen() = runBlocking {
+        val store = Store(document(5, repeatedRules = true))
+        val configured = SettingsRepository(store, Secrets()) { false }.load()
+        assertEquals(listOf(ipRule, "88888888-8888-4888-8888-888888888888"), configured.ipv4Rules.map { it.id })
+        assertEquals(listOf(domainRule), configured.domainRules.map { it.id })
+        assertEquals(mapOf("org.example.one" to first, "org.example.two" to second), configured.assignments)
+        assertEquals(configured, SettingsRepository(store, Secrets()) { false }.load())
+        assertEquals(1, store.writes)
     }
 
     private class Store(var value: String?) : SettingsStore {

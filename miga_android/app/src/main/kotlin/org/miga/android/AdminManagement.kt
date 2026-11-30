@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -49,7 +50,10 @@ internal class AdminProfiles(context: Context) {
 internal fun AdminVpsList(onAdd: () -> Unit,
     onOpen: (AdminProfile) -> Unit, onResume: (PendingAdminRequest) -> Unit) {
     val context = LocalContext.current
-    val profiles = remember { AdminProfiles(context).list() }
+    val profiles = remember {
+        val sshKeys = VpsAccess.confirmed(context).map { it.publicKey }.toSet()
+        AdminProfiles(context).list().filterNot { it.endpoint.installation in sshKeys }
+    }
     val pending = remember { PendingAdminRequests(context).list() }
     Text("Админка MIGA", style = MaterialTheme.typography.titleLarge)
     Button(onClick = onAdd, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -57,20 +61,10 @@ internal fun AdminVpsList(onAdd: () -> Unit,
     }
     Text("По приглашению MIGA.", style = MaterialTheme.typography.bodyMedium)
     pending.forEach { request ->
-        ElevatedCard(onClick = { onResume(request) }, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(request.endpoint.host, style = MaterialTheme.typography.titleMedium)
-                Text("Ожидает подтверждения · Открыть запрос")
-            }
-        }
+        VariantPanel { VariantRow(request.endpoint.host, "Ожидает подтверждения", onClick = { onResume(request) }) }
     }
     profiles.forEach { profile ->
-        ElevatedCard(onClick = { onOpen(profile) }, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(profile.endpoint.host, style = MaterialTheme.typography.titleMedium)
-                Text("Административный доступ · Открыть управление")
-            }
-        }
+        VariantPanel { VariantRow(profile.endpoint.host, "Административный доступ", onClick = { onOpen(profile) }) }
     }
 }
 
@@ -130,8 +124,17 @@ internal fun AdminPortsImport(model: MigaViewModel) {
     }
 }
 
+internal enum class AdminSection(val title: String, val symbol: String) {
+    ACCESS("VPN-доступы", "▤"),
+    PORTS("Порты MIGA", "↔"),
+    ADMINS("Администраторы", "◎"),
+    SERVICE("Действия службы", "↻"),
+}
+
 @Composable
-internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onClose: () -> Unit) {
+internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, initial: AdminSection?,
+                                name: String?, onService: (Boolean?) -> Unit = {},
+                                onNavigate: () -> Unit = {}, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val client = remember(profile) { AdminClient(context, profile.endpoint) }
@@ -143,7 +146,10 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
             AdminInvitation.parse(invitationFile.read(invitationRef, invitationBinding))
         }.getOrNull())
     }
-    var section by remember(profile) { mutableIntStateOf(0) }
+    var section by rememberSaveable(profile.endpoint.installation) { mutableStateOf(initial) }
+    var serviceActive by remember { mutableStateOf<Boolean?>(null) }
+    var servicePresent by remember { mutableStateOf<Boolean?>(null) }
+    var accessRevoked by remember { mutableStateOf(false) }
     val localOps = remember { context.getSharedPreferences("miga_admin_local_operations", 0) }
     val issueKey = profile.grant + "/issue"
     val removalKey = profile.grant + "/remove"
@@ -155,7 +161,7 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var qr by remember { mutableStateOf<Bitmap?>(null) }
-    var message by remember { mutableStateOf("Не проверен") }
+    var message by remember { mutableStateOf("") }
     var vpnClients by remember { mutableStateOf<List<JSONObject>?>(null) }
     var nextClient by remember { mutableStateOf<String?>(null) }
     var vpnDraft by remember { mutableStateOf<JSONObject?>(null) }
@@ -182,10 +188,14 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
         scope.launch {
             try {
                 val result = client.call(operation, values.put("actor", profile.grant), id)
+                accessRevoked = false
                 message = "Управление доступно"
                 apply(result)
             } catch (error: CancellationException) { throw error }
-            catch (error: AdminCommandFailure) { message = if (error.reason == "access_denied") "Доступ отозван" else "VPS отклонил команду" }
+            catch (error: AdminCommandFailure) {
+                accessRevoked = error.reason == "access_denied"
+                message = if (accessRevoked) "Доступ отозван" else "VPS отклонил команду"
+            }
             catch (_: Exception) { message = "Результат неизвестен" }
             finally { busy = false }
         }
@@ -201,6 +211,18 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
     val receipt: (Any) -> Unit = { value ->
         val answer = value as JSONObject
         val reply = answer.optJSONObject("reply")
+        if (answer.optString("state") == "succeeded") when (reply?.optString("status")) {
+            "installed" -> {
+                servicePresent = true
+                serviceActive = reply.optBoolean("active")
+                onService(serviceActive)
+            }
+            "clean", "removed" -> {
+                servicePresent = false
+                serviceActive = null
+                onService(null)
+            }
+        }
         message = when (answer.getString("state")) {
             "succeeded" -> when {
                 reply?.optString("status") == "removed" -> "MIGA удалена с VPS"
@@ -218,37 +240,62 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
             apply(List(array.length()) { array.getJSONObject(it) })
         }
     }
-    BackHandler { if (!busy) onClose() }
-    Header("Управление VPS", onBack = { if (!busy) onClose() })
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(profile.endpoint.host, style = MaterialTheme.typography.titleLarge)
-            Text(if (busy) "Выполняем действие…" else message)
-        }
+    fun back() {
+        if (busy) return
+        if (section == null || section == initial) onClose() else { section = null; onNavigate() }
     }
-    val sections = listOf("Служба", "VPN-доступы", "Порты", "Администраторы")
-    sections.chunked(2).forEachIndexed { row, labels ->
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            labels.forEachIndexed { col, label ->
-                val index = row * 2 + col
-                FilterChip(selected = section == index, onClick = { section = index },
-                    enabled = !busy, label = { Text(label) }, modifier = Modifier.weight(1f))
+    BackHandler { back() }
+    Header(section?.title ?: "Управление VPS", onBack = ::back)
+    val service = when (serviceActive) {
+        true -> "Служба MIGA работает"
+        false -> "Служба MIGA остановлена"
+        null -> if (servicePresent == false) "MIGA не установлена" else "Служба MIGA не проверена"
+    }
+    val address = profile.endpoint.host + ":" + profile.endpoint.port
+    VariantIdentity(name ?: profile.endpoint.host, address, if (busy) "Выполняем действие…" else service)
+    if (message.isNotEmpty()) Text(message,
+        color = if (accessRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+    if (accessRevoked) {
+        Text("Откройте новое приглашение для повторного доступа.")
+        return
+    }
+    if (section == null) {
+        VariantPanel {
+            listOf(AdminSection.ACCESS, AdminSection.PORTS, AdminSection.ADMINS).forEachIndexed { index, item ->
+                if (index != 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                VariantRow(item.title, symbol = item.symbol, enabled = !busy) { section = item; onNavigate() }
             }
         }
+        VariantPanel { VariantRow(AdminSection.SERVICE.title, symbol = AdminSection.SERVICE.symbol) { section = AdminSection.SERVICE; onNavigate() } }
     }
-    Text(sections[section], style = MaterialTheme.typography.titleMedium)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (section == 0) {
-                TextButton(enabled = !busy, onClick = { run("server_inspect", apply = receipt) }) { Text("Проверить состояние службы") }
-                listOf("Запустить" to "server_start", "Остановить" to "server_stop",
-                    "Перезапустить" to "server_restart", "Восстановить управление" to "server_recover",
-                    "Переустановить MIGA" to "server_update").forEach { (label, op) ->
-                    TextButton(enabled = !busy, onClick = {
-                        if (op in listOf("server_start", "server_recover")) run(op, apply = receipt)
-                        else confirm = label to { run(op, apply = receipt) }
-                    }) { Text(label) }
+                if (section == AdminSection.SERVICE) {
+                VariantPanel {
+                    VariantRow("Проверить состояние службы", enabled = !busy) { run("server_inspect", apply = receipt) }
+                    if (serviceActive == false) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        VariantRow("Запустить MIGA", enabled = !busy) { run("server_start", apply = receipt) }
+                    }
+                    if (serviceActive == true) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        VariantRow("Остановить…", enabled = !busy) {
+                            confirm = "Остановить службу? Активные VPN-сеансы прервутся." to { run("server_stop", apply = receipt) }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        VariantRow("Перезапустить…", enabled = !busy) {
+                            confirm = "Перезапустить службу? VPN-сеансы временно прервутся." to { run("server_restart", apply = receipt) }
+                        }
+                    }
+                    if (servicePresent == true) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        VariantRow("Обновить или переустановить MIGA…", enabled = !busy) {
+                            confirm = "Обновить установленную MIGA с сохранением настроек и клиентских доступов?" to {
+                                run("server_update", apply = receipt)
+                            }
+                        }
+                    }
                 }
-                TextButton(enabled = !busy, onClick = {
+                if (servicePresent == true)                 TextButton(enabled = !busy, onClick = {
                     run("server_remove_preview") { value ->
                         val reply = (value as JSONObject).optJSONObject("reply")
                         removeToken = reply?.optString("token")?.takeIf { it.isNotEmpty() }
@@ -270,7 +317,7 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
                     }) { Text("Проверить результат удаления") }
                 }
                 }
-                if (section == 1) {
+                if (section == AdminSection.ACCESS) {
                 OutlinedButton(enabled = !busy, onClick = {
                     run("client_list", JSONObject().put("after", JSONObject.NULL)) { value ->
                         val answer = value as JSONObject
@@ -279,13 +326,14 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
                         vpnClients = List(clients.length()) { clients.getJSONObject(it) }
                         nextClient = result.optString("next").takeUnless { it == "null" || it.isEmpty() }
                     }
-                }) { Text("Приглашения VPN") }
+                }) { Text("Обновить список доступов") }
                 if (vpnClients != null) {
                     TextButton(onClick = { vpnDraft = JSONObject().put("name", "").put("limit", 1) }) {
                         Text("Новое приглашение VPN")
                     }
                     vpnClients.orEmpty().forEach { row ->
-                        Text(row.getString("name") + " · Подключений: " + row.optInt("sessions"))
+                        VariantIdentity(row.getString("name"), "Подключений: " + row.optInt("sessions"),
+                            "Лимит: " + row.optInt("limit").let { if (it == 0) "без лимита" else it.toString() })
                         TextButton(onClick = { vpnDraft = row }) { Text("Изменить имя и лимит") }
                         for ((caption, op) in listOf("Отключить сессии" to "client_disconnect", "Отозвать VPN-доступ" to "client_revoke")) {
                             TextButton(enabled = !busy, onClick = {
@@ -325,14 +373,14 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
                     }) { Text("Добавить себе") }
                 }
                 }
-                if (section == 2) {
+                if (section == AdminSection.PORTS) {
                 OutlinedButton(enabled = !busy, onClick = {
                     run("ports_read") { value ->
                         receipt(value)
                         portStatus = (value as JSONObject).optJSONObject("reply")
                         portUpdate = portStatus?.optJSONObject("update")
                     }
-                }) { Text("Порты MIGA") }
+                }) { Text("Прочитать порты MIGA") }
                 portStatus?.let { ports ->
                     Text("Текущий UDP: " + ports.optInt("start") + "–" + ports.optInt("end"))
                     Text(if (ports.optBoolean("active")) "Служба работает" else "Служба остановлена")
@@ -364,7 +412,7 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, onC
                     Text("Сохранить обновление портов")
                 }
                 }
-                if (section == 3) {
+                if (section == AdminSection.ADMINS) {
                 HorizontalDivider()
                 OutlinedButton(enabled = !busy, onClick = {
                     run("invite_issue", id = nextIssueId()) { value ->
