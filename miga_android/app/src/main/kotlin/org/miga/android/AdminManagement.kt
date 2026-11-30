@@ -64,7 +64,7 @@ internal fun AdminVpsList(onAdd: () -> Unit,
         VariantPanel { VariantRow(request.endpoint.host, "Ожидает подтверждения", onClick = { onResume(request) }) }
     }
     profiles.forEach { profile ->
-        VariantPanel { VariantRow(profile.endpoint.host, "Административный доступ", onClick = { onOpen(profile) }) }
+        VariantPanel { VariantRow(profile.endpoint.host, "Доступ к управлению", onClick = { onOpen(profile) }) }
     }
 }
 

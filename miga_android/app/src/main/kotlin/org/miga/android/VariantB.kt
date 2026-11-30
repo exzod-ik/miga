@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 
@@ -60,7 +61,7 @@ internal fun VariantRow(
     val click = if (onClick == null) Modifier else Modifier.clickable(enabled, role = Role.Button, onClick = onClick)
     Row(Modifier.fillMaxWidth().then(click).heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (symbol != null) Text(symbol, color = colors.primary, style = MaterialTheme.typography.titleLarge)
+        if (symbol != null && LocalDensity.current.fontScale < 1.75f) Text(symbol, color = colors.primary, style = MaterialTheme.typography.titleLarge)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             val tint = when {
                 !enabled -> colors.onSurface.copy(alpha = .48f)

@@ -459,7 +459,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
 @Composable internal fun Header(title: String, onBack: (() -> Unit)? = null, onSettings: (() -> Unit)? = null) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (onBack != null) BackArrow(onClick = onBack)
-        if (title == stringResource(R.string.routes)) {
+        if (title == stringResource(R.string.routes) || title == AdminSection.ADMINS.title) {
             BasicText(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall.copy(
                 color = LocalContentColor.current), maxLines = 1, autoSize = TextAutoSize.StepBased(14.sp, 24.sp))
         } else Text(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
