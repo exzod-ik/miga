@@ -42,6 +42,18 @@ internal val variantDark = darkColorScheme(
 )
 
 @Composable
+internal fun VariantPrimaryButton(label: String, onClick: () -> Unit,
+                                  enabled: Boolean = true, modifier: Modifier = Modifier.fillMaxWidth()) {
+    val colors = MaterialTheme.colorScheme
+    OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, if (enabled) colors.primary else colors.outlineVariant),
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.primaryContainer, contentColor = colors.onSurface)) {
+        Text(label, textAlign = androidx.compose.ui.text.style.TextAlign.Center, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
 internal fun VariantPanel(content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,

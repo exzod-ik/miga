@@ -17,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -56,9 +55,7 @@ internal fun AdminVpsList(onAdd: () -> Unit,
     }
     val pending = remember { PendingAdminRequests(context).list() }
     Text("Админка MIGA", style = MaterialTheme.typography.titleLarge)
-    Button(onClick = onAdd, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-        Text("Добавить админку", textAlign = TextAlign.Center)
-    }
+    VariantPrimaryButton("Добавить админку", onAdd)
     Text("По приглашению MIGA.", style = MaterialTheme.typography.bodyMedium)
     pending.forEach { request ->
         VariantPanel { VariantRow(request.endpoint.host, "Ожидает подтверждения", onClick = { onResume(request) }) }

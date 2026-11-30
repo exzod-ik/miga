@@ -161,7 +161,8 @@ internal fun AdminEnrollmentScreen(
                 Text("Код этого телефона", style = MaterialTheme.typography.labelLarge)
                 Text(waiting.code, style = MaterialTheme.typography.headlineLarge)
             } else Text("Проверяем состояние запроса…")
-            Text("В MIGA на ПК откройте приглашение, нажмите «Проверить запросы» и подтвердите этот код. После подтверждения управление откроется здесь автоматически.")
+            Text("Попросите администратора, который выдал приглашение, сверить этот код и подтвердить устройство в MIGA.")
+            Text("На Android администратор открывает выданное приглашение и нажимает «Проверить запросы». Управление откроется здесь автоматически.")
             OutlinedButton(onClick = { retry++ }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text("Проверить сейчас")
             }

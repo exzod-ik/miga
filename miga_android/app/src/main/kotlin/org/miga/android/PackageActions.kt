@@ -38,7 +38,7 @@ private class SharedAccess(val invitation: String, val qr: Bitmap)
 internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaViewModel,
     adding: Boolean = false, externalFile: android.net.Uri? = null,
     onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {},
-    onAdminInvitation: (AdminInvitation) -> Unit, adminOnly: Boolean = false, startWithQr: Boolean = false) {
+    onAdminInvitation: (AdminInvitation) -> Unit, adminOnly: Boolean = false) {
     val context = LocalContext.current
     val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
@@ -46,7 +46,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     var exporting by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var pack by remember { mutableStateOf<UserPackage?>(null) }
-    var qrSource by remember { mutableStateOf(startWithQr) }
+    var qrSource by remember { mutableStateOf(false) }
     var qrError by remember { mutableStateOf("") }
     var pastedInput by remember { mutableStateOf<String?>(null) }
     var pasteError by remember { mutableStateOf("") }

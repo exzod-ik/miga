@@ -4,10 +4,13 @@ import android.app.Application
 import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
@@ -60,12 +63,35 @@ private object VpnJournal {
     var level by remember { mutableStateOf(VpnJournal.level(context)) }
     var open by remember { mutableStateOf(false) }
     var content by remember { mutableStateOf("") }
-    Text("Уровень логирования", style = MaterialTheme.typography.titleMedium)
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        JournalLevel.entries.forEach { value -> FilterChip(level == value,
-            { VpnJournal.setLevel(context, value); level = value }, label = { Text(value.label) }) }
+    var pendingLevel by remember { mutableStateOf<JournalLevel?>(null) }
+    Text("Журнал и логирование", style = MaterialTheme.typography.titleMedium)
+    VariantPanel {
+        VariantRow("Уровень логирования", level.label, onClick = { pendingLevel = level })
+        HorizontalDivider()
+        VariantRow("Открыть журнал", onClick = { open = true })
     }
-    OutlinedButton({ open = true }) { Text("Открыть журнал") }
+    pendingLevel?.let { chosen ->
+        AlertDialog(onDismissRequest = { pendingLevel = null }, title = { Text("Уровень логирования") },
+            text = { Column {
+                JournalLevel.entries.forEach { item ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .selectable(item == chosen, role = Role.RadioButton, onClick = { pendingLevel = item }),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(item == chosen, onClick = null)
+                        Spacer(Modifier.width(12.dp))
+                        Text(item.label)
+                    }
+                }
+            } },
+            confirmButton = {
+                TextButton(onClick = {
+                    VpnJournal.setLevel(context, chosen)
+                    level = chosen
+                    pendingLevel = null
+                }) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton(onClick = { pendingLevel = null }) { Text("Отмена") } })
+    }
     if (open) {
         LaunchedEffect(Unit) {
             content = withContext(Dispatchers.IO) {

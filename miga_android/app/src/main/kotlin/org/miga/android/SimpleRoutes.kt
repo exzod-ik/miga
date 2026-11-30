@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -20,30 +22,50 @@ private val RouteTab.title get() = when (this) {
 
 @Composable
 internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked: Boolean,
-    directAvailable: Boolean, model: MigaViewModel, chosen: String?, choose: (String) -> Unit) {
-    val profile = saved.profiles.find { it.id == chosen } ?: saved.primaryVpnProfile ?: saved.profiles.firstOrNull()
-    if (profile == null) { Text("Сначала добавьте сервер"); return }
+    directAvailable: Boolean, model: MigaViewModel, chosen: String?, choose: (String?) -> Unit,
+    onAdvanced: () -> Unit, onTunnel: (() -> Unit)?) {
+    val profile = saved.profiles.find { it.id == chosen }
+    if (saved.profiles.isEmpty()) { Text("Сначала добавьте сервер"); return }
     var menu by remember { mutableStateOf(false) }
-    Text("Направлять через сервер", style = MaterialTheme.typography.labelLarge)
+    Text("Профиль", style = MaterialTheme.typography.labelLarge)
     Box {
-        VariantPanel { VariantRow(profile.name, onClick = { menu = true }) }
+        VariantPanel { VariantRow(profile?.name ?: "Все профили", onClick = { menu = true }) }
         DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem(text = { Text("Все профили") }, onClick = { choose(null); menu = false })
             saved.profiles.forEach { DropdownMenuItem(text = { Text(it.name) },
                 onClick = { choose(it.id); menu = false }) }
         }
     }
     val prefs = LocalContext.current.getSharedPreferences("route_input", 0)
     var type by rememberSaveable { mutableStateOf(RouteTab.APPS) }
-    PrimaryTabRow(type.ordinal) {
-        RouteTab.entries.forEach { tab -> Tab(type == tab, { type = tab },
-            enabled = directAvailable || tab == RouteTab.APPS, text = {
-                val count = when (tab) {
-                    RouteTab.APPS -> saved.assignments.values.count { it == profile.id }
-                    RouteTab.DOMAINS -> saved.domainRules.count { it.profileId == profile.id }
-                    RouteTab.IP -> saved.ipv4Rules.count { it.profileId == profile.id }
-                }
-                Text("${tab.title} ($count)")
-            }) }
+    fun visibleProfile(id: String) = profile == null || id == profile.id
+    RouteCategories(type, directAvailable, { type = it }) { tab ->
+        when (tab) {
+            RouteTab.APPS -> saved.assignments.values.count(::visibleProfile)
+            RouteTab.DOMAINS -> saved.domainRules.count { visibleProfile(it.profileId) }
+            RouteTab.IP -> saved.ipv4Rules.count { visibleProfile(it.profileId) }
+        }
+    }
+    var askTarget by rememberSaveable { mutableStateOf(false) }
+    var launchAppPicker by rememberSaveable { mutableStateOf(false) }
+    if (profile == null) {
+        AllProfileRules(saved, catalog, type, locked, choose, onAdd = { askTarget = true }) {
+            RouteFooter(onAdvanced, onTunnel)
+        }
+        if (askTarget) {
+            AlertDialog(onDismissRequest = { askTarget = false }, title = { Text("Направить через") },
+                text = { Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    saved.profiles.forEach { target ->
+                        VariantRow(target.name, onClick = {
+                            askTarget = false
+                            launchAppPicker = type == RouteTab.APPS
+                            choose(target.id)
+                        })
+                    }
+                } },
+                confirmButton = { TextButton(onClick = { askTarget = false }) { Text("Отмена") } })
+        }
+        return
     }
     key(profile.id, type) {
         val own = when (type) {
@@ -55,6 +77,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
         fun label(value: String) = if (type == RouteTab.APPS && value in apps) "${apps[value]} · $value" else value
         var query by rememberSaveable { mutableStateOf("") }
         var selected by remember { mutableStateOf(emptySet<String>()) }
+        var managingSelection by rememberSaveable { mutableStateOf(false) }
         val visible = own.distinct().filter { label(it).contains(query.trim(), true) }
         val checked = selected.intersect(visible.toSet())
         val inputKey = "${profile.id}/${type.name}"
@@ -64,6 +87,12 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
             prefs.edit().putString(inputKey, value).apply()
         }
         var adding by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(launchAppPicker) {
+            if (launchAppPicker) {
+                adding = type == RouteTab.APPS && !locked
+                launchAppPicker = false
+            }
+        }
         var manualApps by rememberSaveable { mutableStateOf(false) }
         var remove by remember { mutableStateOf<Set<String>?>(null) }
         var busy by remember { mutableStateOf(false) }
@@ -96,8 +125,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                     RouteTab.IP -> "IPv4, CIDR или диапазоны"
                 }
                 if (type == RouteTab.APPS) {
-                    Button({ error = ""; adding = true }, enabled = !locked && !busy,
-                        modifier = Modifier.fillMaxWidth()) { Text("Выбрать приложения") }
+                    VariantPrimaryButton("Добавить приложения", { error = ""; adding = true }, enabled = !locked && !busy)
                     TextButton({ manualApps = !manualApps }) {
                         Text(if (manualApps) "Скрыть ручной ввод" else "Ввести имя пакета вручную")
                     }
@@ -111,13 +139,18 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                     }, enabled = !locked && !busy && input.isNotBlank()) { Text("Добавить") }
                 }
                 OutlinedTextField(query, { query = it; selected = emptySet() }, Modifier.fillMaxWidth(),
-                    singleLine = true, label = { Text("Поиск правил") })
-                SelectionButtons(query, visible, checked, { selected = it })
-                TextButton({ remove = checked }, enabled = checked.isNotEmpty() && !locked && !busy) {
-                    Text("Удалить выбранные (${checked.size})")
+                    singleLine = true, label = { Text("Поиск по списку") })
+                if (own.isNotEmpty()) TextButton(onClick = { managingSelection = !managingSelection }) {
+                    Text(if (managingSelection) "Скрыть управление правилами" else "Выбрать и удалить правила")
                 }
-                TextButton({ remove = own.toSet() }, enabled = own.isNotEmpty() && !locked && !busy) {
-                    Text("Удалить все правила этого типа (${own.size})")
+                if (own.isNotEmpty() && (managingSelection || checked.isNotEmpty())) {
+                    SelectionButtons(query, visible, checked, { selected = it })
+                    TextButton({ remove = checked }, enabled = checked.isNotEmpty() && !locked && !busy) {
+                        Text("Удалить выбранные (${checked.size})")
+                    }
+                    TextButton({ remove = own.toSet() }, enabled = own.isNotEmpty() && !locked && !busy) {
+                        Text("Удалить все правила этого типа (${own.size})")
+                    }
                 }
                 if (error.isNotEmpty() && !adding && remove == null) Text(error)
             }
@@ -128,9 +161,12 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                     else -> "Правил пока нет. Добавьте адреса для " + profile.name + "."
                 })
             }
-            items(visible, key = { it }) { value -> RuleChoice(label(value), value in checked) {
-                selected = if (value in checked) checked - value else checked + value
-            } }
+            items(visible, key = { it }) { value ->
+                RuleChoice(label(value), value in checked, packageName = value.takeIf { type == RouteTab.APPS }) {
+                    selected = if (value in checked) checked - value else checked + value
+                }
+            }
+            item { RouteFooter(onAdvanced, onTunnel) }
         }
         if (adding) {
             var filter by rememberSaveable { mutableStateOf("") }
@@ -147,9 +183,10 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
                     LazyColumn(Modifier.heightIn(max = 250.dp)) {
                         items(available, key = { it }) { value ->
                             val owner = saved.profiles.firstOrNull { it.id == saved.assignments[value] }?.name
-                            RuleChoice(label(value) + if (owner == null) "" else " · $owner", value in picks) {
-                            picks = if (value in picks) picks - value else picks + value
-                        } }
+                            val description = label(value) + if (owner == null) "" else " · $owner"
+                            RuleChoice(description, value in picks, packageName = value) {
+                                picks = if (value in picks) picks - value else picks + value
+                            } }
                     }
                     if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
                 } }, confirmButton = { TextButton({ submit(values, true) }, enabled = values.isNotEmpty() && !locked && !busy) {
@@ -171,9 +208,76 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable private fun RouteCategories(type: RouteTab, directAvailable: Boolean, onSelect: (RouteTab) -> Unit,
+                                        count: (RouteTab) -> Int) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        RouteTab.entries.forEach { tab ->
+            FilterChip(selected = type == tab, enabled = directAvailable || tab == RouteTab.APPS,
+                onClick = { onSelect(tab) }, label = { Text("${tab.title} · ${count(tab)}") })
+        }
+    }
+}
+
+@Composable private fun AllProfileRules(saved: SavedSettings, catalog: AppCatalogState, type: RouteTab,
+                                      locked: Boolean, choose: (String?) -> Unit, onAdd: () -> Unit,
+                                      footer: @Composable () -> Unit) {
+    val profiles = remember(saved.profiles) { saved.profiles.associateBy { it.id } }
+    val apps = remember(catalog.apps) { catalog.apps.toMap() }
+    val rules = when (type) {
+        RouteTab.APPS -> saved.assignments.map { (name, id) -> id to name }
+        RouteTab.DOMAINS -> saved.domainRules.map { it.profileId to it.pattern }
+        RouteTab.IP -> saved.ipv4Rules.map { it.profileId to it.expression }
+    }
+    var query by rememberSaveable(type) { mutableStateOf("") }
+    val visible = rules.filter { (id, value) ->
+        value.contains(query.trim(), true) || (type == RouteTab.APPS && apps[value]?.contains(query.trim(), true) == true) ||
+            profiles[id]?.name?.contains(query.trim(), true) == true
+    }
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item {
+            VariantPrimaryButton(if (type == RouteTab.APPS) "Добавить приложения" else "Добавить правило",
+                onAdd, enabled = !locked)
+            if (rules.isNotEmpty()) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(),
+                singleLine = true, label = { Text("Поиск по списку") })
+        }
+        if (visible.isEmpty()) item { Text(if (query.isBlank()) "Правил пока нет." else "Совпадений нет.") }
+        items(visible) { (id, value) ->
+            profiles[id]?.let { target ->
+                VariantPanel {
+                    Row(Modifier.fillMaxWidth().clickable { choose(target.id) }
+                        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (type == RouteTab.APPS) RouteAppIcon(value)
+                        Column(Modifier.weight(1f)) {
+                            Text(if (type == RouteTab.APPS) apps[value] ?: value else value)
+                            Text(target.name, style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Text("›", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
+                    }
+                }
+            }
+        }
+        if (rules.isNotEmpty()) item {
+            Text("Чтобы выбрать и удалить правила, откройте профиль.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        item { footer() }
+    }
+}
+
+@Composable private fun RouteFooter(onAdvanced: () -> Unit, onTunnel: (() -> Unit)?) {
+    Column {
+        TextButton(onClick = onAdvanced) { Text("Расширенные настройки") }
+        if (onTunnel != null) TextButton(onClick = onTunnel) { Text("К настройке режима в Туннеле") }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable private fun SelectionButtons(query: String, visible: List<String>, checked: Set<String>,
     select: (Set<String>) -> Unit) {
-    Row {
+    FlowRow {
         TextButton({ select(visible.toSet()) }, enabled = visible.size > checked.size) {
             Text(if (query.isBlank()) "Выбрать все" else "Выбрать найденные (${visible.size})")
         }
@@ -181,10 +285,14 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
     }
 }
 
-@Composable private fun RuleChoice(label: String, selected: Boolean, toggle: () -> Unit) {
+@Composable private fun RuleChoice(label: String, selected: Boolean, packageName: String?, toggle: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = toggle).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Checkbox(selected, onCheckedChange = null, modifier = Modifier.padding(8.dp))
-        Text(label)
+        if (packageName != null) {
+            RouteAppIcon(packageName)
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(label, Modifier.weight(1f))
     }
 }
