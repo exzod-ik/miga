@@ -95,3 +95,14 @@ object SessionValidator {
         return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation))
     }
 }
+
+/** Eligibility requires the exact existing local identity, credentials and transport endpoint. */
+internal fun sameSimpleModeTransport(previous: SessionSettings, next: SessionSettings): Boolean {
+    if (setOf(previous.captureMode, next.captureMode) !=
+        setOf(CaptureMode.FULL_PUBLIC_IPV4, CaptureMode.ASSIGNED_APPS)) return false
+    val old = previous.profiles.entries.singleOrNull() ?: return false
+    val replacement = next.profiles.entries.singleOrNull() ?: return false
+    return old.key == replacement.key && old.value.loginKey == replacement.value.loginKey &&
+        old.value.invitation == replacement.value.invitation && old.value.serverIp == replacement.value.serverIp &&
+        old.value.firstPort == replacement.value.firstPort && old.value.lastPort == replacement.value.lastPort
+}

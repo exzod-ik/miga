@@ -551,7 +551,10 @@ class MultiTunnelEngine(
         runCatching { device.close() }.onFailure(errors::add)
         worker?.interrupt()
         (old.map { it.reader } + listOfNotNull(tunReader, worker)).forEach {
-            if (it !== Thread.currentThread()) runCatching { it.join(1_500) }.onFailure(errors::add)
+            if (it !== Thread.currentThread()) runCatching {
+                it.join(1_500)
+                check(!it.isAlive) { "VPN packet thread did not finish" }
+            }.onFailure(errors::add)
         }
         queue.clear()
         if (errors.isNotEmpty()) throw IOException("Multi-server tunnel cleanup failed").also { failure ->

@@ -39,6 +39,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val modeChangeFrom = mutableStateOf<SavedSettings?>(null)
+
     private var externalFile = mutableStateOf<android.net.Uri?>(null)
 
     private fun receiveFile(intent: Intent?) {
@@ -64,6 +66,7 @@ class MainActivity : ComponentActivity() {
             MigaApp(model, appsState.value, DirectSupport.available(this),
                 onStart = { prepareStart() }, onStop = ::stopRequested,
                 onDeleteConnection = ::deleteConnection, onReconfigure = ::reconfigure, applying = applying.value, applyError = applyError.value,
+                modeChangeFrom = modeChangeFrom.value,
                 onRoutesVisible = ::routesVisible,
                 externalFile = externalFile.value,
                 onFileConsumed = { externalFile.value = null; setIntent(Intent(Intent.ACTION_MAIN)) })
@@ -141,6 +144,7 @@ class MainActivity : ComponentActivity() {
         val live = VpnState.applied.value
         if (live == null && (editsLocked(VpnState.status.value.phase) || mode == null)) return
         applyError.value = ""
+        modeChangeFrom.value = if (mode == null) null else live
         applying.value = true
         lifecycleScope.launch {
             try {
@@ -169,7 +173,10 @@ class MainActivity : ComponentActivity() {
                 applyError.value = ex.message ?: "Не удалось применить настройки VPN"
                 if (mode != null) model.report(ex)
             }
-            finally { applying.value = false }
+            finally {
+                modeChangeFrom.value = null
+                applying.value = false
+            }
         }
     }
 

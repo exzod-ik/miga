@@ -60,6 +60,7 @@ internal enum class Editor { NONE, ADD, ADMIN_ADD, ADMIN_JOIN, ADMIN_VPS, SERVER
 @Composable
 internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvailable: Boolean,
             onStart: () -> Unit, onStop: () -> Unit, onReconfigure: (FullPreferences?) -> Unit, onDeleteConnection: (String, Boolean) -> Unit, applying: Boolean, applyError: String, onRoutesVisible: (Boolean) -> Unit,
+            modeChangeFrom: SavedSettings? = null,
             externalFile: android.net.Uri? = null, onFileConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -281,7 +282,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 else -> onStart()
                             }
                         }, onStop = onStop, dark = dark, modifier = Modifier.fillMaxWidth())
-                    Text(when (status.phase) {
+                    val shownSettings = modeChangeFrom ?: applied ?: saved
+                    Text(if (modeChangeFrom != null) "Применяем режим VPN…" else when (status.phase) {
                         Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
                             else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
                         Phase.RUNNING -> "Ожидаем ответа сервера"
@@ -289,7 +291,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     },
                         Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (status.phase == Phase.REPLIED) Color(if (dark) 0xFFA3E9BF else 0xFF11603D)
+                        color = if (modeChangeFrom == null && status.phase == Phase.REPLIED) Color(if (dark) 0xFFA3E9BF else 0xFF11603D)
                             else MaterialTheme.colorScheme.onSurfaceVariant)
                     val legacyChoices by MigaVpnService.legacyChoices.collectAsStateWithLifecycle()
                     (applied ?: saved)?.profiles?.filter { it.id in legacyChoices }?.forEach { profile ->
@@ -305,9 +307,9 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         if (settings.vpnProfiles.isEmpty()) {
                             Text("Добавьте приглашение MIGA, чтобы подключиться к VPN.")
                         } else {
-                            HomeRouting(applied ?: settings, status.phase, applying, onReconfigure,
+                            HomeRouting(shownSettings ?: settings, status.phase, applying, onReconfigure,
                                 onAdd = { addConnection() })
-                            if (!(applied ?: settings).full.enabled) TextButton(onClick = { pageName = Page.ROUTES.name }) {
+                            if (!(shownSettings ?: settings).full.enabled) TextButton(onClick = { pageName = Page.ROUTES.name }) {
                                 Text("Выбрать, что направить через VPN")
                             }
                         }
@@ -320,7 +322,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         }
                         if (applyError.isNotEmpty()) Text(applyError, color = MaterialTheme.colorScheme.error)
                     }
-                    (applied ?: saved)?.full?.takeIf { it.enabled }?.let { full ->
+                    shownSettings?.full?.takeIf { it.enabled && modeChangeFrom == null }?.let { full ->
                         Text(stringResource(if (full.strict) R.string.full_scope_strict else R.string.full_scope))
                     }
                 }

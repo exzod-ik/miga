@@ -4,16 +4,19 @@ import android.net.Network
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.util.Log
 import java.net.DatagramSocket
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import org.miga.core.DatagramTransport
 import org.miga.core.ReceivedDatagram
 import org.miga.core.SessionCodec
 
-internal class ProtocolV2Transport(service: VpnService, network: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {
+internal class ProtocolV2Transport(service: VpnService, val network: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {
     private val data = DatagramSocket(null)
     private val control = DatagramSocket(null)
     private val receiveBuffer = ByteArray(65508)
@@ -55,11 +58,16 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
 
     init {
         try {
+            try { data.receiveBufferSize = DATA_RECEIVE_BUFFER_BYTES }
+            catch (_: SocketException) { Log.w(TAG, "UDP data receive buffer request rejected") }
+            data.soTimeout = 150
             for (socket in listOf(data, control)) {
                 socket.bind(InetSocketAddress(0))
                 check(service.protect(socket)) { "VPN socket protection failed" }
                 network.bindSocket(socket)
             }
+            val effectiveBuffer = try { data.receiveBufferSize } catch (_: SocketException) { null }
+            Log.i(TAG, "UDP data receive buffer requested=$DATA_RECEIVE_BUFFER_BYTES actual=$effectiveBuffer local_port=${data.localPort}")
             ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
                     handle = ProtocolV2Native.open(profile.invitation, profile.serverIp, dataFd.fd, controlFd.fd, legacy)
@@ -96,14 +104,36 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
         val generation = ProtocolV2Native.probeGeneration(handle)
         health.check(now, generation) { ProtocolV2Native.sendProbe(handle, generation, serverIp) }
     }
-    override fun receive(): ReceivedDatagram? {
+    override fun receive(): ReceivedDatagram? = receiveUntil { false }
+
+    private fun receiveUntil(retired: () -> Boolean): ReceivedDatagram? {
         val packet = receivePacket
-        packet.length = receiveBuffer.size
-        try { data.receive(packet) } catch (error: SocketException) { if (closed) return null else throw error }
-        val address = packet.address.address
-        val ip = if (address.size == 4) address.fold(0) { result, octet -> (result shl 8) or (octet.toInt() and 255) } else 0
-        return ReceivedDatagram(receiveBuffer.copyOf(packet.length), ip, packet.port)
+        while (!closed && !retired()) {
+            packet.length = receiveBuffer.size
+            try { data.receive(packet) }
+            catch (_: SocketTimeoutException) { continue }
+            catch (error: SocketException) { if (closed) return null else throw error }
+            if (retired()) return null
+            val address = packet.address.address
+            val ip = if (address.size == 4) address.fold(0) { result, octet ->
+                (result shl 8) or (octet.toInt() and 255)
+            } else 0
+            return ReceivedDatagram(receiveBuffer.copyOf(packet.length), ip, packet.port)
+        }
+        return null
     }
+
+    /** An engine may end its readership while the controller keeps both VPN sockets open. */
+    fun lease(): DatagramTransport = object : DatagramTransport {
+        private val retired = AtomicBoolean()
+        override fun receive() = receiveUntil(retired::get)
+        override fun send(bytes: ByteArray, destinationPort: Int) {
+            if (retired.get()) throw SocketException("Retired VPN capture")
+            this@ProtocolV2Transport.send(bytes, destinationPort)
+        }
+        override fun close() { retired.set(true) }
+    }
+
     override fun close() {
         synchronized(lock) {
             if (closed) return
@@ -114,6 +144,9 @@ internal class ProtocolV2Transport(service: VpnService, network: Network, profil
         }
     }
 }
+
+private const val TAG = "MigaUdpBuffer"
+private const val DATA_RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
 
 // SessionValidator builds the key from profile ID, pinned public key and client ID.
 internal fun challengePin(loginKey: String) = "challenge/" + loginKey
