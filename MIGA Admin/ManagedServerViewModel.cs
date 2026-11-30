@@ -372,6 +372,11 @@ namespace MIGA_Agent.ViewModels
             }
             if (!managementRestored) return ServerState.Recoverable;
 
+            return await ReadInstalledBuildStateAsync(inspected);
+        }
+
+        private async Task<ServerState> ReadInstalledBuildStateAsync(ServerLifecycle.Result inspected)
+        {
             try
             {
                 if (File.Exists(BundledServerBinary) && !await IsBundledServerInstalledAsync()) return ServerState.DifferentBuild;
@@ -381,7 +386,7 @@ namespace MIGA_Agent.ViewModels
                 return ServerState.BuildCheckFailed;
             }
 
-            return installation.Active ? ServerState.Running : ServerState.Stopped;
+            return inspected.Active ? ServerState.Running : ServerState.Stopped;
         }
 
         private async Task<bool> IsBundledServerInstalledAsync()

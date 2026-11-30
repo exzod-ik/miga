@@ -30,6 +30,7 @@ public partial class ManagedServerViewModel
 
         async Task<BoundVpsSsh.Result> RunAsync()
         {
+            var inspectedState = ServerState.Unknown;
             var result = await runner.RunAsync(accepted, action, IsCurrent,
                 binding => IsSshConnected && connectedHost == binding.SshHost && connectedUser == binding.SshUser,
                 binding =>
@@ -51,9 +52,10 @@ public partial class ManagedServerViewModel
                         ServerLogLevel = LogLevels.Contains(inspection.Log ?? "") ? inspection.Log! : "none";
                         DnsServer = inspection.Dns ?? "";
                     }
-                    SetServerState(inspection.Active ? ServerState.Running : ServerState.Stopped);
+                    SetServerState(inspectedState);
                     await execute(inspection);
-                });
+                },
+                async inspection => { inspectedState = await ReadInstalledBuildStateAsync(inspection); });
 
             if (!_sshManager.IsConnected && IsSshConnected) DisconnectSsh();
             return result;

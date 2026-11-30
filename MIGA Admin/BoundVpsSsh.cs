@@ -25,7 +25,8 @@ internal sealed class BoundVpsSsh(ISshManager ssh,
 
     internal Task<Result> RunAsync(VerifiedVpsManagement binding, string action,
         Func<bool> isCurrent, Func<VerifiedVpsManagement, bool> isConnectedTo, Action<VerifiedVpsManagement> recordConnection,
-        Func<Task<Credentials?>> requestPassword, Func<ServerLifecycle.Result, Task> execute)
+        Func<Task<Credentials?>> requestPassword, Func<ServerLifecycle.Result, Task> execute,
+        Func<ServerLifecycle.Result, Task>? prepare = null)
     {
         var key = (binding, action);
         Task<Result>? previous;
@@ -47,7 +48,7 @@ internal sealed class BoundVpsSsh(ISshManager ssh,
             {
                 Result result = previous is null ? Result.Completed : await previous;
                 if (result == Result.Completed)
-                    result = await RunCoreAsync(binding, isCurrent, isConnectedTo, recordConnection, requestPassword, execute);
+                    result = await RunCoreAsync(binding, isCurrent, isConnectedTo, recordConnection, requestPassword, execute, prepare);
                 completion.SetResult(result);
             }
             catch (Exception error) { completion.SetException(error); }
@@ -64,7 +65,7 @@ internal sealed class BoundVpsSsh(ISshManager ssh,
 
     private async Task<Result> RunCoreAsync(VerifiedVpsManagement binding, Func<bool> isCurrent,
         Func<VerifiedVpsManagement, bool> isConnectedTo, Action<VerifiedVpsManagement> recordConnection, Func<Task<Credentials?>> requestPassword,
-        Func<ServerLifecycle.Result, Task> execute)
+        Func<ServerLifecycle.Result, Task> execute, Func<ServerLifecycle.Result, Task>? prepare)
     {
         bool HasCurrentPin() => isCurrent() && IsFingerprint(binding.SshFingerprint) &&
             IsFingerprint(binding.VpnFingerprint) && verifyPin(binding.SshHost, binding.SshPort, binding.SshFingerprint);
@@ -110,6 +111,11 @@ internal sealed class BoundVpsSsh(ISshManager ssh,
 
         credentials?.SaveAfterAuthentication?.Invoke();
         if (!HasCurrentPin() || !HasLivePin()) return Refuse(Result.BindingChanged);
+        if (prepare is not null)
+        {
+            await prepare(inspection);
+            if (!HasCurrentPin() || !HasLivePin()) return Refuse(Result.BindingChanged);
+        }
         await execute(inspection);
         return Result.Completed;
     }

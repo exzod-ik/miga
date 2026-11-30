@@ -1,5 +1,6 @@
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
@@ -54,7 +55,68 @@ internal static class BoundVpsSshTests
         Check(await oldRow == Result.BindingChanged && transport.Connections == 2 && actions == 2,
             "a row change during the prompt caused an SSH login");
         await CheckSavedCredentialAsync();
+        await CheckInstalledBuildAsync();
         Console.WriteLine("Bound VPS SSH: one login, duplicate coalescing, fresh rights and both fingerprints checked");
+    }
+
+    private static async Task CheckInstalledBuildAsync()
+    {
+        string binary = Path.Combine(AppContext.BaseDirectory, "miga_server");
+        byte[] fixture = [1, 2, 3];
+        using (var stream = new FileStream(binary, FileMode.CreateNew))
+            stream.Write(fixture);
+
+        try
+        {
+            var ssh = DispatchProxy.Create<ISshManager, FakeSsh>();
+            var transport = (FakeSsh)(object)ssh;
+            transport.ExpectedPort = 22;
+            var accepted = Binding with { SshPort = 22 };
+            var server = new ManagedServerViewModel(DispatchProxy.Create<IDialogService, UnifiedServersTests.TestDialogs>(),
+                ssh, _ => Task.FromResult(false))
+            {
+                ServerIp = accepted.SshHost,
+                ServerSshUser = accepted.SshUser,
+                AcceptedManagement = accepted
+            };
+            transport.Inspection = JsonSerializer.Serialize(new
+            {
+                status = "installed", active = true, version = "1.3.0.1",
+                server_fingerprint = accepted.VpnFingerprint
+            });
+            bool current = true;
+            int commands = 0;
+            Task<Result> Refresh() => server.RunAcceptedManagementAsync("status", () => current,
+                () => Task.FromResult<ManagedServerViewModel.VpsPasswordInput?>(new("fixture", false)),
+                _ => { commands++; return Task.CompletedTask; },
+                (host, port, key) => host == accepted.SshHost && port == accepted.SshPort && key == accepted.SshFingerprint);
+            string Digest(string hex) => hex + "  /usr/local/miga_server\n";
+            transport.ReadDigest = () => Task.FromResult(Digest(new string('0', 64)));
+            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Обновить MIGA" &&
+                server.AcceptedManagement == accepted && server.VerifiedManagement == accepted,
+                "a bound running VPS with another build did not offer an update");
+
+            string installedDigest = Digest(Convert.ToHexString(SHA256.HashData(fixture)));
+            transport.ReadDigest = () => Task.FromResult(installedDigest);
+            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Остановить" &&
+                transport.Connections == 1, "after the installed build changed, refresh did not show the running state");
+
+            transport.ReadDigest = () => Task.FromResult("invalid digest");
+            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Повторить проверку",
+                "a build verification failure appeared as a confirmed build");
+
+            var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var digest = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            transport.ReadDigest = () => { reading.SetResult(); return digest.Task; };
+            var refresh = Refresh();
+            await reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            current = false;
+            digest.SetResult(installedDigest);
+            Check(await refresh == Result.BindingChanged && commands == 3 && server.AcceptedManagement == accepted &&
+                server.DynamicDemoButtonText != "Остановить", "an old digest check applied after leaving the VPS");
+        }
+        finally { File.Delete(binary); }
+        Console.WriteLine("Bound VPS build: mismatch, matched build, failed checksum and stale result checked");
     }
 
     private static async Task CheckSavedCredentialAsync()
@@ -105,6 +167,7 @@ internal static class BoundVpsSshTests
         public int Connections { get; private set; }
         public int Inspections { get; private set; }
         public bool Connected { get; private set; }
+        public Func<Task<string>>? ReadDigest { get; set; }
         public string Inspection { get; set; } = JsonSerializer.Serialize(
             new { status = "installed", server_fingerprint = Binding.VpnFingerprint });
 
@@ -123,6 +186,12 @@ internal static class BoundVpsSshTests
                     return Task.CompletedTask;
                 case "Disconnect": Connected = false; return null;
                 case "ExecuteCheckedAsync":
+                    if ((string?)args?[0] == "test -f /usr/local/miga_server && sha256sum -- /usr/local/miga_server")
+                    {
+                        Check(Connected && Inspections > 0 && ReadDigest is not null,
+                            "the installed build was checked before the VPS identity");
+                        return ReadDigest!();
+                    }
                     Check(Connected && ((string?)args?[0])?.Contains("python3 - inspect") == true,
                         "authority was not checked through the existing lifecycle contract");
                     Inspections++;
