@@ -273,10 +273,11 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     Text(when (status.phase) {
                         Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
                             else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
-                        Phase.RUNNING -> stringResource(R.string.await_server_reply)
+                        Phase.RUNNING -> "Ожидаем ответа сервера"
                         else -> phaseLabel(status.phase)
                     },
                         Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = if (status.phase == Phase.REPLIED) Color(if (dark) 0xFFA3E9BF else 0xFF11603D)
                             else MaterialTheme.colorScheme.onSurfaceVariant)
                     val legacyChoices by MigaVpnService.legacyChoices.collectAsStateWithLifecycle()
@@ -484,10 +485,15 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         stopping -> stringResource(R.string.stopping)
         waiting -> stringResource(R.string.cancel_start)
         on -> "Выключить"
-        saved?.vpnProfiles?.isEmpty() == true -> "Добавить VPN"
         else -> "Подключить"
     }
     val colors = MaterialTheme.colorScheme
+    if (!on && !waiting && !stopping && saved?.vpnProfiles?.isEmpty() == true) {
+        Button(onClick = onStart, enabled = !applying, modifier = modifier.heightIn(min = 48.dp)) {
+            Text("Добавить сервер", textAlign = TextAlign.Center)
+        }
+        return
+    }
     BoxWithConstraints(modifier.padding(top = 10.dp, bottom = 5.dp), contentAlignment = Alignment.Center) {
         val diameter = minOf(236.dp, maxWidth - 16.dp).coerceAtLeast(72.dp)
         if (on) Box(Modifier.size(diameter + 12.dp).background(colors.secondaryContainer, CircleShape))

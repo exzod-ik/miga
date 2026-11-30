@@ -13,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 internal val variantLight = lightColorScheme(
@@ -55,6 +57,7 @@ internal fun VariantRow(
     symbol: String? = null,
     enabled: Boolean = true,
     destructive: Boolean = false,
+    labelStyle: TextStyle? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -68,20 +71,28 @@ internal fun VariantRow(
                 destructive -> colors.error
                 else -> colors.onSurface
             }
-            Text(label, color = tint, style = MaterialTheme.typography.bodyLarge)
+            Text(label, color = tint, style = labelStyle ?: MaterialTheme.typography.bodyLarge)
             if (detail != null) Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
         if (onClick != null) Text("›", color = colors.primary, style = MaterialTheme.typography.titleLarge)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun VariantIdentity(name: String, address: String, state: String? = null) {
+internal fun VariantIdentity(name: String, address: String, state: String? = null,
+                             details: List<Pair<String, String>> = emptyList()) {
     VariantPanel {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium)
             Text(address, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             if (state != null) Text(state, style = MaterialTheme.typography.bodyMedium)
+            for ((label, value) in details) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }

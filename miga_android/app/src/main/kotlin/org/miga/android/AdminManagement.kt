@@ -133,7 +133,7 @@ internal enum class AdminSection(val title: String, val symbol: String) {
 
 @Composable
 internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, initial: AdminSection?,
-                                name: String?, onService: (Boolean?) -> Unit = {},
+                                name: String?, sshAddress: String? = null, onService: (Boolean?) -> Unit = {},
                                 onNavigate: () -> Unit = {}, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -251,8 +251,9 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, ini
         false -> "Служба MIGA остановлена"
         null -> if (servicePresent == false) "MIGA не установлена" else "Служба MIGA не проверена"
     }
-    val address = profile.endpoint.host + ":" + profile.endpoint.port
-    VariantIdentity(name ?: profile.endpoint.host, address, if (busy) "Выполняем действие…" else service)
+    VariantIdentity(name ?: profile.endpoint.host, sshAddress ?: profile.endpoint.host,
+        if (busy) "Выполняем действие…" else service,
+        listOf("Порт управления" to profile.endpoint.port.toString()))
     if (message.isNotEmpty()) Text(message,
         color = if (accessRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     if (accessRevoked) {

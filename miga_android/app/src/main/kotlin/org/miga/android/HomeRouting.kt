@@ -26,7 +26,7 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
     Box(Modifier.fillMaxWidth()) {
         val name = primary?.name ?: "Добавить сервер"
         VariantPanel {
-            VariantRow("Основной профиль", name, enabled = editable,
+            VariantRow("Основной профиль", name, enabled = editable, labelStyle = MaterialTheme.typography.bodyMedium,
                 onClick = when {
                     profiles.isEmpty() -> onAdd
                     profiles.size > 1 -> ({ menu = true })

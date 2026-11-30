@@ -244,7 +244,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         }
         if (expanded && delegatedSection != null && management != null) {
             key(delegatedSection) {
-                AdminProfileScreen(management, model, delegatedSection, row.name,
+                AdminProfileScreen(management, model, delegatedSection, row.name, sshAddress = row.host + ":" + row.port,
                     onService = { if (it == null) services.remove(row.id) else services[row.id] = it }
                 ) { delegatedSection = null; onNavigate() }
             }
@@ -255,8 +255,20 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 serviceDetails -> "Действия службы"
                 else -> "Управление VPS"
             }, onBack = ::goBack)
-            VariantIdentity(row.name, row.host + ":" + row.port, if (sshDetails)
-                if (connection?.connected == true) "SSH подключён" else "Нет активной сессии" else serviceTitle)
+            val sshState = when {
+                connection?.connected == true -> "Подключён"
+                hasCredential -> "Пароль сохранён"
+                else -> "Нет активной сессии"
+            }
+            val managementState = when {
+                management != null -> "Привязано"
+                discovered -> "Требуется восстановление"
+                else -> "Не настроено"
+            }
+            val overview = if (sshDetails || serviceDetails) emptyList()
+                else listOf("Управление" to managementState, "SSH" to sshState)
+            VariantIdentity(row.name, row.host + ":" + row.port,
+                if (sshDetails) "SSH: $sshState" else serviceTitle, overview)
             if (sshDetails) {
                 VariantPanel {
                     VariantRow("Пользователь SSH", row.user.ifBlank { "По умолчанию" })
@@ -293,19 +305,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                     }
                 }
             } else {
-                VariantPanel {
-                    VariantRow("Управление", when {
-                        management != null -> "Привязано"
-                        discovered -> "Требуется восстановление"
-                        else -> "Не настроено"
-                    })
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    VariantRow("SSH", when {
-                        connection?.connected == true -> "Подключён"
-                        hasCredential -> "Пароль сохранён"
-                        else -> "Нет активной сессии"
-                    })
-                }
                 outcomes[row.id]?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (management != null) VariantPanel {
                     listOf(AdminSection.ACCESS, AdminSection.PORTS, AdminSection.ADMINS).forEachIndexed { index, item ->
