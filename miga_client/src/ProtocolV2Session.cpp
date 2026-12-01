@@ -209,7 +209,8 @@ bool ProtocolV2Session::IsControlTuple(uint32_t remoteIp, uint16_t remotePort, u
     if (remoteIp != ntohl(serverIp_)) return false;
     if (localPort == controlLocal_.load() && localPort != 0)
         return (loginMode_ == LoginMode::Challenge && (
-            remotePort == entryPort_.load() || (remotePort == SntpPort && readingTime_.load()))) ||
+            remotePort == entryPort_.load() ||
+            (readingTime_.load() && (remotePort == SntpPort || remotePort == invitation_.portStart)))) ||
             remotePort == dailyPrevious_.load() || remotePort == dailyCurrent_.load() || remotePort == dailyNext_.load();
     const auto current = Snapshot();
     return (outbound || binding_.load()) && localPort == dataLocal_.load() &&
@@ -411,21 +412,33 @@ uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
 }
 bool ProtocolV2Session::Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline) {
     if (uint32_t(invitation_.portStart) + 2 > invitation_.portEnd) return false;
+    request = NewRequest();
+    readingTime_.store(true);
+    const bool service = BootstrapAt(request, challenge, invitation_.portStart,
+                                    (std::min)(deadline, Clock::now() + std::chrono::milliseconds(1100)), true);
+    readingTime_.store(false);
+    if (service) {
+        port = dailyCurrent_.load();
+        entryPort_.store(port);
+        return port != 0;
+    }
+    // Shipped SNTP-based servers remain reachable while a fleet is being upgraded.
     port = DailyEntryPort((std::min)(deadline, Clock::now() + std::chrono::milliseconds(700)));
     if (!port) return false;
     entryPort_.store(port);
     request = NewRequest();
     return BootstrapAt(request, challenge, port, (std::min)(deadline, Clock::now() + std::chrono::seconds(5)));
 }
-bool ProtocolV2Session::BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline) {
-    Message request{Operation::Bootstrap, id, {}}, response{};
+bool ProtocolV2Session::BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline, bool service) {
+    Message request{service ? Operation::ServiceBootstrap : Operation::Bootstrap, id, {}}, response{};
     request.body.assign(invitation_.clientId.begin(), invitation_.clientId.end());
     const auto proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, invitation_.clientId, request.request, {});
     request.body.insert(request.body.end(), proof.begin(), proof.end());
     const bool received = Exchange(Seal(envelope_, EncodeMessage(request)), control_, port, request.request,
-                  Operation::BootstrapReply, nullptr, response, deadline, port);
+                  service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply,
+                  nullptr, response, deadline, port);
 #ifdef _WIN32
-    if (rememberLogin_) unansweredChallenge_.store(!received && response.request != request.request && !stopping_.load());
+    if (!service && rememberLogin_) unansweredChallenge_.store(!received && response.request != request.request && !stopping_.load());
 #endif
     if (!received || response.body.size() != 72) return false;
     Bytes hint(response.body.begin(), response.body.begin() + 40);

@@ -5,6 +5,8 @@
 
 static std::atomic<int64_t> offset{0};
 static std::atomic<int64_t> frozenUtc{0};
+static std::atomic<int64_t> bootTicks{10};
+static int64_t TestBootSeconds() { return bootTicks.load(); }
 extern "C" time_t __real_time(time_t*);
 extern "C" time_t __wrap_time(time_t* output) {
     const auto frozen = frozenUtc.load();
@@ -192,6 +194,11 @@ struct V2ServerTests {
         frozenUtc = 0;
     }
     static void Run(const std::string& deviceDirectory = {}) {
+        const auto realTick = BootSeconds();
+        assert(realTick >= 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        assert(BootSeconds() > realTick);
+        puts("service_boot_clock_ticked_in_real_time");
         assert(Initialize());
         char pattern[] = "/tmp/miga-clock-XXXXXX";
         const std::string directory = mkdtemp(pattern);
@@ -213,7 +220,9 @@ struct V2ServerTests {
             invite.portStart = 30711;
             invite.portEnd = 30719;
         }
-        for (int boot = 0; boot < 2; ++boot) {
+        constexpr char firstBoot[] = "00000000-0000-0000-0000-000000000001";
+        constexpr char secondBoot[] = "00000000-0000-0000-0000-000000000002";
+        for (int boot = 0; boot < 3; ++boot) {
             offset = (boot ? -360 : 180) * 86400;
             int tun[2];
             assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, tun) == 0);
@@ -248,8 +257,18 @@ struct V2ServerTests {
                 CheckDailyEntry(impl, invite);
                 impl.Maintain();
             }
-            std::unique_ptr<TestTimeResponder> clock;
-            if (deviceDirectory.empty()) clock = std::make_unique<TestTimeResponder>([] { return std::time(nullptr); });
+            impl.serviceTicks = TestBootSeconds;
+            if (boot == 2) bootTicks = 4; // A new kernel resets its uptime.
+            assert(impl.StartServiceClock(boot == 2 ? secondBoot : firstBoot));
+            const uint64_t expected = boot == 0 ? 86400 : boot == 1 ? 172804 : 259200;
+            assert(impl.ServiceTime() == expected);
+            ++bootTicks;
+            assert(impl.ServiceTime() == expected + 1);
+            printf("service_clock_%s_%llu_to_%llu\n", boot == 0 ? "start" : boot == 1 ? "restart" : "reboot",
+                   static_cast<unsigned long long>(expected), static_cast<unsigned long long>(impl.ServiceTime()));
+            impl.Maintain();
+            assert(impl.controls.count(DailyChallengePort(impl.schedule, expected / 86400, invite.portStart, invite.portEnd)));
+            // The new transport must connect and resume without an NTP responder on UDP 123.
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
             if (!deviceDirectory.empty()) {
@@ -303,6 +322,7 @@ struct V2ServerTests {
             sendData();
             const auto previous = client.Snapshot();
             offset += 23 * 86400;
+            if (boot == 0) bootTicks = 86414;
             std::this_thread::sleep_for(std::chrono::milliseconds(1300));
             client.RequestResume();
             Await([&] { auto next = client.Snapshot(); return next && next->generation > previous->generation; });
@@ -311,6 +331,8 @@ struct V2ServerTests {
             client.Stop();
             running = false;
             thread.join();
+            if (boot == 0) assert(impl.ServiceTime() == 172804);
+            if (boot == 1) assert(impl.ServiceTime() == 172805);
             close(data);
             close(tun[1]);
         }

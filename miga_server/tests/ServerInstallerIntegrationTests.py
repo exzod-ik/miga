@@ -142,9 +142,6 @@ class IntegratedEnvironment(migration.Environment):
             text = (SOURCE / name).read_text()
             text = re.sub(r'/(?:usr/local|etc|var/lib|proc|sys|run)(?=/)', lambda match: self.root.as_posix() + match.group(), text)
             text = text.replace('[ "$EUID" -eq 0 ]', 'true').replace('[ "$EUID" -ne 0 ]', 'false')
-            if name == 'prepare-dependencies.sh':
-                # The installer suites isolate process and rollback behavior from time provisioning.
-                text = 'if [ "${1:-}" = --sntp ]; then exit 0; fi\n' + text
             (stage / name).write_bytes(text.encode('utf-8'))
         (stage / 'update-v2.py').write_bytes((SOURCE / 'update-v2.py').read_bytes())
         (stage / 'ServerVersion.inc').write_bytes((SOURCE / 'ServerVersion.inc').read_bytes())

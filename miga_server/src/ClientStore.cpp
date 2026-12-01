@@ -84,6 +84,8 @@ bool ClientStore::Open(const std::string &path)
                  "KEY(client,request));"
                  "CREATE INDEX IF NOT EXISTS requests_age ON requests(accepted);"
                  "CREATE TABLE IF NOT EXISTS clock(id INTEGER PRIMARY KEY CHECK(id=1),high_water INTEGER NOT NULL);"
+                 "CREATE TABLE IF NOT EXISTS service_clock(id INTEGER PRIMARY KEY CHECK(id=1),"
+                 "boot TEXT NOT NULL,base INTEGER NOT NULL,tick INTEGER NOT NULL);"
                  "CREATE TABLE IF NOT EXISTS addresses(value INTEGER PRIMARY KEY);"
                  "CREATE TABLE IF NOT EXISTS ports(value INTEGER PRIMARY KEY);"))
         return false;
@@ -93,6 +95,34 @@ bool ClientStore::Open(const std::string &path)
     if (sqlite3_step(clock.value) == SQLITE_ROW)
         lastWall_ = sqlite3_column_int64(clock.value, 0);
     return true;
+}
+
+bool ClientStore::LoadServiceClock(std::string &boot, int64_t &base, int64_t &tick)
+{
+    Statement query(db_, "SELECT boot,base,tick FROM service_clock WHERE id=1");
+    if (!query.value) return false;
+    const auto result = sqlite3_step(query.value);
+    if (result == SQLITE_DONE) {
+        boot.clear();
+        base = tick = 0;
+        return true;
+    }
+    if (result != SQLITE_ROW) return false;
+    const auto *value = reinterpret_cast<const char *>(sqlite3_column_text(query.value, 0));
+    if (!value || sqlite3_column_bytes(query.value, 0) != 36) return false;
+    boot.assign(value, 36);
+    base = sqlite3_column_int64(query.value, 1);
+    tick = sqlite3_column_int64(query.value, 2);
+    return base >= 86400 && tick >= 0;
+}
+
+bool ClientStore::SaveServiceClock(const std::string &boot, int64_t base, int64_t tick)
+{
+    Statement query(db_, "INSERT INTO service_clock(id,boot,base,tick) VALUES(1,?,?,?) "
+                         "ON CONFLICT(id) DO UPDATE SET boot=excluded.boot,base=excluded.base,tick=excluded.tick");
+    return query.value && sqlite3_bind_text(query.value, 1, boot.c_str(), 36, SQLITE_TRANSIENT) == SQLITE_OK &&
+           sqlite3_bind_int64(query.value, 2, base) == SQLITE_OK && sqlite3_bind_int64(query.value, 3, tick) == SQLITE_OK &&
+           sqlite3_step(query.value) == SQLITE_DONE;
 }
 
 bool ClientStore::Add(const ClientRecord &record)

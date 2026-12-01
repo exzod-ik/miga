@@ -44,6 +44,13 @@ namespace
 {
 constexpr int ClientPageSize = 64;
 constexpr size_t AdminResponseLimit = 128 * 1024;
+constexpr int64_t ServicePeriodSeconds = 86400;
+
+int64_t BootSeconds()
+{
+    timespec ticks{};
+    return clock_gettime(CLOCK_BOOTTIME, &ticks) == 0 ? ticks.tv_sec : -1;
+}
 
 std::string TextIp(uint32_t host)
 {
@@ -531,12 +538,16 @@ class V2Server::Impl
     InterfaceIpCache interfaceIp;
     std::map<uint16_t, int> controls;
     bool pingPortCarriesControl = false;
+    std::string serviceBoot;
+    int64_t serviceBase = 0, serviceTick = 0;
+    int64_t (*serviceTicks)() = BootSeconds;
     Bucket pingBucket, bootstrapBucket;
     struct Challenge {
         Key token;
         sockaddr_in peer;
         Clock::time_point until;
         uint16_t port;
+        uint64_t serviceTime = 0;
     };
     std::map<std::pair<Id, Id>, Challenge> challenges;
     std::map<Id, std::unique_ptr<Session>> sessions;
@@ -796,6 +807,8 @@ class V2Server::Impl
     bool Initialize(const std::string &path);
     void Maintain();
     void Control(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length);
+    bool StartServiceClock(const std::string &boot);
+    uint64_t ServiceTime();
     uint16_t AdmissionPort(int fd) const;
     void Bootstrap(int fd, const sockaddr_in &peer, const Message &message);
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
@@ -947,6 +960,10 @@ bool V2Server::Impl::Initialize(const std::string &path)
         if (!SecureDirectory(directory) || !LoadIdentity(directory, privateKey, publicKey, shared) ||
             !store.Open(directory + "/clients.sqlite3"))
             return false;
+        std::ifstream bootFile("/proc/sys/kernel/random/boot_id");
+        std::string boot;
+        if (!(bootFile >> boot) || !StartServiceClock(boot))
+            return false;
         envelope = EnvelopeKey(shared);
         schedule = ScheduleKey(shared);
         tun = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -1027,6 +1044,11 @@ bool V2Server::Impl::Initialize(const std::string &path)
         if (!bound || chmod(adminPath.c_str(), 0600) != 0 || listen(admin, 8) != 0)
             return false;
         Maintain();
+        if (uint32_t(portStart) + 2 <= portEnd) {
+            const auto serviceTime = ServiceTime();
+            return serviceTime && controls.count(portStart) &&
+                   controls.count(DailyChallengePort(schedule, serviceTime / ServicePeriodSeconds, portStart, portEnd));
+        }
         return std::any_of(controls.begin(), controls.end(), [this](const auto &entry) {
             return entry.first != portStart || pingPortCarriesControl;
         });
@@ -1035,6 +1057,42 @@ bool V2Server::Impl::Initialize(const std::string &path)
     {
         return false;
     }
+}
+
+bool V2Server::Impl::StartServiceClock(const std::string &boot)
+{
+    std::string savedBoot;
+    int64_t base = 0, anchor = 0;
+    const auto now = serviceTicks();
+    if (boot.size() != 36 || now < 0 || !store.LoadServiceClock(savedBoot, base, anchor))
+        return false;
+    if (boot != savedBoot) {
+        // A kernel restart resets the boot clock. Start a fresh period beyond the durable high-water mark.
+        if (base > std::numeric_limits<int64_t>::max() - ServicePeriodSeconds) return false;
+        base = (base / ServicePeriodSeconds + 1) * ServicePeriodSeconds;
+        anchor = now;
+        if (!store.SaveServiceClock(boot, base, anchor)) return false;
+    }
+    if (now < anchor) return false;
+    serviceBoot = boot;
+    serviceBase = base;
+    serviceTick = anchor;
+    return ServiceTime() != 0;
+}
+
+uint64_t V2Server::Impl::ServiceTime()
+{
+    if (serviceBoot.empty()) return 0;
+    const auto now = serviceTicks();
+    if (now < serviceTick || now - serviceTick > std::numeric_limits<int64_t>::max() - serviceBase)
+        return 0;
+    const auto seconds = serviceBase + (now - serviceTick);
+    if (seconds / ServicePeriodSeconds != serviceBase / ServicePeriodSeconds) {
+        if (!store.SaveServiceClock(serviceBoot, seconds, now)) return 0;
+        serviceBase = seconds;
+        serviceTick = now;
+    }
+    return static_cast<uint64_t>(seconds);
 }
 
 void V2Server::Impl::Maintain()
@@ -1053,6 +1111,18 @@ void V2Server::Impl::Maintain()
         addDay(day - 1);
     if (utc % 86400 >= 86100)
         addDay(day + 1);
+    if (const auto serviceTime = ServiceTime()) {
+        const auto servicePeriod = serviceTime / ServicePeriodSeconds;
+        const auto addServicePeriod = [&](uint64_t period) {
+            if (const auto port = DailyChallengePort(schedule, period, portStart, portEnd))
+                required.insert(port);
+        };
+        addServicePeriod(servicePeriod);
+        if (serviceTime % ServicePeriodSeconds < 300)
+            addServicePeriod(servicePeriod - 1);
+        if (serviceTime % ServicePeriodSeconds >= ServicePeriodSeconds - 300)
+            addServicePeriod(servicePeriod + 1);
+    }
     pingPortCarriesControl = required.count(portStart) != 0;
     required.insert(portStart);
     for (const auto port : required)
@@ -1210,8 +1280,10 @@ uint16_t V2Server::Impl::AdmissionPort(int fd) const
 void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &message)
 {
     const auto now = Clock::now();
-    const uint16_t port = AdmissionPort(fd);
-    if (!port || message.body.size() != 48 || !bootstrapBucket.Take(100, 100, now))
+    const uint16_t listener = AdmissionPort(fd);
+    const bool service = message.operation == Operation::ServiceBootstrap;
+    if (!listener || (service && listener != portStart) || message.body.size() != 48 ||
+        !bootstrapBucket.Take(100, 100, now))
         return;
     Id id{};
     std::copy_n(message.body.begin(), id.size(), id.begin());
@@ -1224,14 +1296,20 @@ void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &m
     {
         if (challenges.size() >= 4 * maxSessions || (clientBuckets.count(id) == 0 && clientBuckets.size() >= 65536) ||
             !clientBuckets[id].Take(1, 4, now)) return;
-        Challenge challenge{{}, peer, now + std::chrono::seconds(45), port};
+        const auto serviceTime = service ? ServiceTime() : uint64_t{0};
+        if (service && !serviceTime) return;
+        const auto port = service ? DailyChallengePort(schedule, serviceTime / ServicePeriodSeconds, portStart, portEnd) : listener;
+        if (!port || !controls.count(port)) return;
+        Challenge challenge{{}, peer, now + std::chrono::seconds(45), port, serviceTime};
         Random(challenge.token.data(), challenge.token.size());
         found = challenges.emplace(std::make_pair(id, message.request), challenge).first;
     }
-    if (found->second.port != port || !SamePeer(found->second.peer, peer) || found->second.until <= now) return;
-    const auto &token = found->second.token;
-    Message response{Operation::BootstrapReply, message.request, Bytes(token.begin(), token.end())};
-    Put64(response.body, static_cast<uint64_t>(std::time(nullptr)));
+    const auto &issued = found->second;
+    if (service != (issued.serviceTime != 0) || (!service && issued.port != listener) ||
+        !controls.count(issued.port) || !SamePeer(issued.peer, peer) || issued.until <= now) return;
+    Message response{service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply, message.request,
+                     Bytes(issued.token.begin(), issued.token.end())};
+    Put64(response.body, service ? issued.serviceTime : static_cast<uint64_t>(std::time(nullptr)));
     const auto mac = BootstrapProof(client.secret, response.operation, publicKey, id, message.request, response.body);
     response.body.insert(response.body.end(), mac.begin(), mac.end());
     // Fixed minimum envelope size bounds the answer by the smallest bootstrap datagram we accept.
@@ -1280,7 +1358,10 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     {
         challenge = challenges.find({hello.client, message.request});
         if (challenge == challenges.end() || challenge->second.port != bootstrapPort || challenge->second.until <= now ||
-            !SamePeer(challenge->second.peer, peer) || !VerifyBootstrapProof(challenge->second.token, message.body.data()))
+            // A destination-dependent NAT may choose a new source port for the computed listener.
+            (challenge->second.serviceTime ? challenge->second.peer.sin_addr.s_addr != peer.sin_addr.s_addr
+                                           : !SamePeer(challenge->second.peer, peer)) ||
+            !VerifyBootstrapProof(challenge->second.token, message.body.data()))
             return;
     }
     if (clientBuckets.count(hello.client) == 0 && clientBuckets.size() >= 65536)
@@ -1364,7 +1445,8 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
     const auto first = controls.find(portStart);
     const bool firstPort = first != controls.end() && first->second == fd;
     const bool decoded = DecodeMessage(outer, message);
-    if (decoded && message.operation == Operation::Bootstrap && length >= 384)
+    if (decoded && (message.operation == Operation::Bootstrap || message.operation == Operation::ServiceBootstrap) &&
+        length >= 384)
     {
         Bootstrap(fd, peer, message);
         return;

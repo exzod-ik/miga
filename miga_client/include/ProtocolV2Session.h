@@ -85,7 +85,7 @@ private:
     bool Resume(const SessionSnapshot& session);
     void CloseSession(const SessionSnapshot& session);
     bool Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline);
-    bool BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline);
+    bool BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline, bool service = false);
     uint16_t DailyEntryPort(Clock::time_point deadline);
     uint64_t ScheduleSeconds() const;
     void UpdatePorts();

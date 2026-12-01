@@ -13,7 +13,7 @@ using Prefix = std::array<uint8_t, 4>;
 constexpr size_t MaxControl = 1200;
 constexpr size_t MaxInner = 65499;
 constexpr uint64_t DataProbeCapability = uint64_t{1} << 63;
-enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello };
+enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello, ServiceBootstrap, ServiceBootstrapReply };
 struct Invitation {
     ~Invitation();
     std::string host;

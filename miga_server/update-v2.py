@@ -388,12 +388,6 @@ def update(source, host):
     forwarding = run('sysctl', '-n', 'net.ipv4.ip_forward').stdout.strip()
     if forwarding not in ('0', '1'):
         raise ValueError('invalid_forwarding_state')
-    time_service = run('bash', str(source / 'prepare-dependencies.sh'), '--sntp', host, interface, check=False, timeout=420)
-    if time_service.returncode:
-        for line in time_service.stderr.splitlines():
-            if re.fullmatch(r'server_dependency_error manager=[a-z-]+ stage=sntp reason=[a-z0-9_]+ code=[0-9]+', line):
-                print(line, file=sys.stderr)
-        raise RuntimeError('sntp_preparation_failed')
     network = firewall_snapshot()
     directory = Path(tempfile.mkdtemp(prefix='miga-update-', dir='/var/backups'))
     os.chmod(directory, 0o700)

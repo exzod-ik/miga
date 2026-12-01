@@ -50,6 +50,8 @@ class ClientStore
     Admission Admit(const ClientId &client, const ClientId &request, const std::vector<uint8_t> &fingerprint,
                     uint32_t address, uint16_t port, int64_t requestTime, int64_t now, uint32_t maxSessions);
     bool Purge(int64_t now);
+    bool LoadServiceClock(std::string &boot, int64_t &base, int64_t &tick);
+    bool SaveServiceClock(const std::string &boot, int64_t base, int64_t tick);
     bool ReserveAddress(uint32_t address);
     bool ReleaseAddress(uint32_t address);
     bool ReservedAddresses(std::vector<uint32_t> &addresses);

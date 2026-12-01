@@ -241,7 +241,7 @@ Bytes EncodeMessage(const Message &message) {
 }
 bool DecodeMessage(const Bytes &bytes, Message &message) {
     if (bytes.size() < 22 || bytes.size() > MaxControl || Get16(bytes.data()) != 2 || Get16(bytes.data() + 2) < 1 ||
-        Get16(bytes.data() + 2) > uint16_t(Operation::FreshHello))
+        Get16(bytes.data() + 2) > uint16_t(Operation::ServiceBootstrapReply))
         return false;
     const auto length = Get16(bytes.data() + 20);
     if (length > bytes.size() - 22)

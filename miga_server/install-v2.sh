@@ -139,9 +139,6 @@ with open(temporary, 'w') as target:
     os.fsync(target.fileno())
 os.chmod(temporary, 0o600)
 PY
-if [ -z "$update_mode" ]; then
-    bash "$source_dir/prepare-dependencies.sh" --sntp "$host" "$interface"
-fi
 was_active=0
 if systemctl is-active --quiet miga_server.service; then was_active=1; fi
 [ ! -L /usr/local/miga_server ] && [ ! -L /etc/miga/config.json ] && [ ! -L /etc/systemd/system/miga_server.service ]
