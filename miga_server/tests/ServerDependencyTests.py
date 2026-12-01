@@ -98,7 +98,11 @@ timeout() {
         for filename in ('install-v2.sh', 'update-v2.py'):
             script = (SOURCE / filename).read_text(encoding='utf8')
             self.assertLess(script.index('prepare-dependencies.sh'), script.index("systemctl', 'stop'" if filename.endswith('.py') else 'systemctl stop'))
-        agent = (SOURCE.parent / 'MIGA Agent/ViewModels/ServerTabViewModel.cs').read_text(encoding='utf8')
+        installer = (SOURCE / 'install-v2.sh').read_text(encoding='utf8')
+        updater = (SOURCE / 'update-v2.py').read_text(encoding='utf8')
+        self.assertLess(installer.index('--sntp'), installer.index('systemctl stop'))
+        self.assertLess(updater.index('--sntp'), updater.index("run('systemctl', 'stop', SERVICE)", updater.index("def update(")))
+        agent = (SOURCE.parent / 'MIGA Admin/ManagedServerViewModel.cs').read_text(encoding='utf8')
         self.assertIn('bash prepare-dependencies.sh && python3 update-v2.py', agent)
 
 
