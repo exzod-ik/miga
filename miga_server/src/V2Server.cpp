@@ -479,9 +479,9 @@ class V2Server::Impl
   public:
     struct Socket
     {
-        // Endpoint roaming over authenticated data stays off until the datagram carries a replay
-        // counter; enabling it without one would let a captured packet move the downlink.
-        static constexpr bool kAllowRoaming = false;
+        // Endpoint roaming is safe now that data datagrams carry an authenticated counter: a
+        // replayed packet is rejected by the replay window before it can move the peer.
+        static constexpr bool kAllowRoaming = true;
         int fd = -1;
         uint16_t port = 0;
         uint32_t diagnosticIdentity = 0;
@@ -1759,7 +1759,7 @@ void V2Server::Impl::DataLoop()
     };
     // A tagged socket numbers its datagrams from one shared counter; an untagged one keeps the
     // random nonce so legacy clients see exactly the previous wire format.
-    const auto tagCounter = [](const Socket &socket, uint64_t &value) -> uint64_t * {
+    const auto tagCounter = [](Socket &socket, uint64_t &value) -> uint64_t * {
         if (!socket.tagged.load(std::memory_order_relaxed)) return nullptr;
         value = socket.dataCounter.fetch_add(1, std::memory_order_relaxed);
         return &value;

@@ -124,7 +124,10 @@ class MigaVpnService : VpnService() {
             .setUnderlyingNetworks(networks)
         val full = settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4
         val strict = full && settings.strictFullMode
-        if (!strict) builder.allowFamily(OsConstants.AF_INET6)
+        // The v2 tunnel carries IPv4. For a per-app VPN, Android should block
+        // IPv6 for the selected UIDs so their connections stay on the assigned path.
+        if (!strict && settings.captureMode != CaptureMode.ASSIGNED_APPS)
+            builder.allowFamily(OsConstants.AF_INET6)
         val routes = if (full) PublicRoutes.fullCaptureCidrs(strict) else PublicRoutes.publicCidrs()
         for (route in routes) builder.addRoute(route.address.toAddress(), route.prefix)
         val assignments = settings.assignments

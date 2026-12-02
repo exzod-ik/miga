@@ -13,6 +13,7 @@
 #ifdef __ANDROID__
 #include <time.h>
 #include <android/log.h>
+#include <sys/system_properties.h>
 #define MIGA_TRACE(...) __android_log_print(ANDROID_LOG_INFO, "MigaSession", __VA_ARGS__)
 #else
 #define MIGA_TRACE(...) do {} while (0)
@@ -370,6 +371,25 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
             if (daySecond < 300) destination = dailyPrevious_.load();
             else if (daySecond >= 86100) destination = dailyNext_.load();
         }
+#ifdef __ANDROID__
+        // Opt-in physical-device QA trial. Use the same socket/peer as the exchange;
+        // the server discards these packets before session authentication.
+        const bool enteringPath = !session || (socket == reservation_ && binding_.load());
+        if (attempt == 0 && enteringPath) {
+            char trial[PROP_VALUE_MAX]{};
+            __system_property_get("debug.miga.udp_trial", trial);
+            if (std::strcmp(trial, "1") == 0) {
+                const Bytes sample(1000, 0);
+                for (int i = 0; i < 6; ++i) {
+                    if (stopping_.load() || socketEpoch_.load() != entryEpoch || Clock::now() >= deadline)
+                        return false;
+                    if (!Send(socket, serverIp_, destination, sample)) return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                }
+                MIGA_TRACE("mobile UDP trial port=%u local=%u", unsigned(destination), unsigned(LocalPort(socket)));
+            }
+        }
+#endif
         ++attempt;
         // A send that never leaves the socket means the bound network is gone; failing
         // fast lets the controller rebind instead of waiting out the whole deadline.
