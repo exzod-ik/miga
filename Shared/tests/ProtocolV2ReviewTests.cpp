@@ -258,7 +258,7 @@ void DataAuthentication() {
     Require(!EncryptData(key, prefix, overflows.data(), overflows.size(), tagged, 65507, &auth), "tag over the UDP payload cap accepted");
     Require(EncryptData(key, prefix, inner.data(), inner.size(), tagged, 65507, &auth) && tagged.size() == inner.size() + 8 + DataTagSize, "ordinary packet with a tag");
     std::array<uint8_t, 1288 + DataTagSize> direct{};
-    std::fill(direct.begin(), direct.end(), 0xa5);
+    direct.fill(0xa5);
     Require(!EncryptDataInto(key, prefix, inner.data(), inner.size(), direct.data(), inner.size() + 8, 65507, &auth), "tag written without capacity");
     Require(std::all_of(direct.begin(), direct.end(), [](uint8_t value) { return value == 0xa5; }), "rejected tagged encryption modified the buffer");
     Require(EncryptDataInto(key, prefix, inner.data(), inner.size(), direct.data(), direct.size(), 65507, &auth) == direct.size(), "tagged conversion length");

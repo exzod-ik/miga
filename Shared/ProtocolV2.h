@@ -69,12 +69,17 @@ bool UnsealControl(const Key& envelope, const Key& control, const uint8_t* data,
 // the sender instead of trusting the source address, so a client whose carrier translation
 // changed keeps working without a full RESUME (WireGuard-style endpoint roaming).
 constexpr size_t DataTagSize = 8;
-size_t EncryptDataInto(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, uint8_t* output, size_t capacity, size_t maximumPayload = 65507, const Key* auth = nullptr);
-bool EncryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr);
-bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr);
-bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth = nullptr);
+// The 8-byte field in front of the ciphertext is a random nonce by default. When a counter is
+// supplied it becomes a monotonically increasing value covered by the MAC, which lets the peer
+// reject replayed datagrams. The counter must be shared by every sender that uses the same key.
+size_t EncryptDataInto(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, uint8_t* output, size_t capacity, size_t maximumPayload = 65507, const Key* auth = nullptr, uint64_t* counter = nullptr);
+bool EncryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr, uint64_t* counter = nullptr);
+bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr, uint64_t* counter = nullptr);
+bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth = nullptr, uint64_t* counter = nullptr);
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token);
-bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, bool* tagged = nullptr, const Key* auth = nullptr);
+// `counter`, when supplied, receives the value from the datagram field; it is only meaningful
+// when the function returns true.
+bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, bool* tagged = nullptr, const Key* auth = nullptr, uint64_t* counter = nullptr);
 bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool& keepalive);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);
 void Put16(Bytes& bytes, uint16_t value);

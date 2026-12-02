@@ -643,6 +643,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
         boundSession_ = pending->session;
         pending->dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
         pending->dataAuthSupported = (boundGeneration_ & DataAuthCapability) != 0;
+        pending->dataCounter = std::make_shared<std::atomic<uint64_t>>(1);
         boundObservedAt_ = NowMillis();
     }
     hash_ = hash;
@@ -805,6 +806,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                     boundSession_ = pending_->session;
                     pending_->dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
                     pending_->dataAuthSupported = (boundGeneration_ & DataAuthCapability) != 0;
+                    pending_->dataCounter = std::make_shared<std::atomic<uint64_t>>(1);
                     boundObservedAt_ = NowMillis();
                 }
                 hash_ = pendingHash_;
@@ -966,8 +968,15 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
 #endif
         ) {
             Bytes keepalive;
+            uint64_t keepaliveCounter = 0;
+            uint64_t *keepaliveNumber = nullptr;
+            if (current->dataCounter) {
+                keepaliveCounter = current->dataCounter->fetch_add(1, std::memory_order_relaxed);
+                keepaliveNumber = &keepaliveCounter;
+            }
+            const auto *keepaliveAuth = current->dataAuthSupported ? &current->keys.dataAuthC2S : nullptr;
             if (EncryptKeepalive(current->keys.dataC2S, current->keys.prefixC2S, keepalive, maximumPayload_.load(std::memory_order_relaxed),
-                                 current->dataAuthSupported ? &current->keys.dataAuthC2S : nullptr) && Send(reservation_, serverIp_, current->port, keepalive)) {
+                                 keepaliveAuth, keepaliveNumber) && Send(reservation_, serverIp_, current->port, keepalive)) {
 #ifdef __ANDROID__
                 if (const auto now = BootMillis(); now && current->sendActivity)
                     current->sendActivity->lastKeepalive.store(now, std::memory_order_relaxed);

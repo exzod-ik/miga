@@ -493,6 +493,11 @@ class V2Server::Impl
         sockaddr_in peer{};
         // Set once a client datagram proved its tag; only then are S2C datagrams tagged back.
         std::atomic<bool> tagged{false};
+        // Outgoing data counter: monotonic per socket and covered by the MAC, so the client can
+        // apply the same replay window to this direction. Reset together with the keys.
+        std::atomic<uint64_t> dataCounter{0};
+        // Replay window over the client's counters; only fed by datagrams that carried a valid tag.
+        ReplayWindow dataReplay{};
         // Roaming a tagged peer is rate-limited so a burst cannot drag the endpoint around.
         Clock::time_point peerUpdated{};
         bool bound = false;
@@ -1752,6 +1757,13 @@ void V2Server::Impl::DataLoop()
     const auto authKey = [](const Socket &socket) -> const Key * {
         return socket.tagged.load(std::memory_order_relaxed) ? &socket.keys.dataAuthS2C : nullptr;
     };
+    // A tagged socket numbers its datagrams from one shared counter; an untagged one keeps the
+    // random nonce so legacy clients see exactly the previous wire format.
+    const auto tagCounter = [](const Socket &socket, uint64_t &value) -> uint64_t * {
+        if (!socket.tagged.load(std::memory_order_relaxed)) return nullptr;
+        value = socket.dataCounter.fetch_add(1, std::memory_order_relaxed);
+        return &value;
+    };
     while (dataRunning.load(std::memory_order_relaxed))
     {
         const auto current = std::atomic_load(&dataSnapshot);
@@ -1836,8 +1848,9 @@ void V2Server::Impl::DataLoop()
                             InFlight operation(socket);
                             if (!operation.active)
                                 continue;
+                            uint64_t counter = 0;
                             if (EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, fragment.data(),
-                                            fragment.size(), encrypted, 65507, authKey(socket)))
+                                            fragment.size(), encrypted, 65507, authKey(socket), tagCounter(socket, counter)))
                                 SendDataToClient(socket, encrypted);
                         }
                         continue;
@@ -1856,7 +1869,8 @@ void V2Server::Impl::DataLoop()
                     if (!operation.active)
                         continue;
                     diagnostics.LoadPacket(miga::diagnostics::LoadCounters::TunRead, buffer.data(), actual, socket.diagnosticIdentity);
-                    const bool sent = EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), actual, encrypted, 65507, authKey(socket)) && SendDataToClient(socket, encrypted);
+                    uint64_t counter = 0;
+                    const bool sent = EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), actual, encrypted, 65507, authKey(socket), tagCounter(socket, counter)) && SendDataToClient(socket, encrypted);
                     diagnostics.LoadPacket(miga::diagnostics::LoadCounters::WireSent, buffer.data(), actual, socket.diagnosticIdentity, sent);
                 }
                 else
@@ -1872,9 +1886,10 @@ void V2Server::Impl::DataLoop()
                     if (!Socket::kAllowRoaming && !SamePeer(socket.peer, peer))
                         continue;
                     bool tagged = false;
+                    uint64_t counter = 0;
                     if (!DecryptData(socket.keys.dataC2S, socket.keys.prefixC2S,
                                      receiveBuffers[batch].data(), length, plaintext, &tagged,
-                                     DataAuthAdvertised() ? &socket.keys.dataAuthC2S : nullptr))
+                                     DataAuthAdvertised() ? &socket.keys.dataAuthC2S : nullptr, &counter))
                         continue;
                     // Without the replay counter a tagged datagram may only come from the pinned
                     // peer: accepting a replayed one from any other address would let an attacker
@@ -1889,15 +1904,20 @@ void V2Server::Impl::DataLoop()
                     bool keepalive = false;
                     if (!ValidateInner(plaintext.data(), plaintext.size(), actual, keepalive))
                         continue;
-                    if (tagged)
+                    if (tagged) {
+                        // Only a datagram with a valid tag carries a counter; an untagged one
+                        // still has a random nonce in that field.
+                        if (!socket.dataReplay.Accept(counter)) continue;
                         socket.tagged.store(true, std::memory_order_relaxed);
+                    }
                     if (keepalive)
                     {
                         socket.received.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
                         Id token{};
                         if (ReadDataProbe(socket.keys.dataC2S, plaintext, false, token))
                         {
-                            if (EncryptDataProbe(socket.keys.dataS2C, socket.keys.prefixS2C, token, true, encrypted, authKey(socket)))
+                            uint64_t counter = 0;
+                            if (EncryptDataProbe(socket.keys.dataS2C, socket.keys.prefixS2C, token, true, encrypted, authKey(socket), tagCounter(socket, counter)))
                                 SendDataToClient(socket, encrypted);
                         }
                         else
@@ -1927,8 +1947,9 @@ void V2Server::Impl::DataLoop()
                     socket.accepted.fetch_add(1, std::memory_order_relaxed);
                     if (diagnostics.Echo(plaintext.data(), actual, socket.diagnosticIdentity,
                                          [&](uint8_t *packet, size_t size) {
+                                             uint64_t counter = 0;
                                              return EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, packet,
-                                                               size, encrypted, 65507, authKey(socket)) &&
+                                                               size, encrypted, 65507, authKey(socket), tagCounter(socket, counter)) &&
                                                     SendDataToClient(socket, encrypted);
                                          }))
                         continue;

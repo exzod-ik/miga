@@ -843,8 +843,14 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
             const size_t maximumPayload = ready.mtu > 28 + tagSize ? ready.mtu - 28 - tagSize : 0;
             const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload)) + tagSize;
             return datagram.BuildGenerated(capacity, [&](uint8_t* output, size_t available) {
+                uint64_t counter = 0;
+                uint64_t* number = nullptr;
+                if (state->dataCounter) {
+                    counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
+                    number = &counter;
+                }
                 return miga::v2::EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
-                    packet, length, output, available, maximumPayload, dataAuth);
+                    packet, length, output, available, maximumPayload, dataAuth, number);
             }, ready.path.source, transport->destination, transport->localPort, state->port, ++packetId,
                 ready.mtu, sendBatch, options.dontFragment);
         };

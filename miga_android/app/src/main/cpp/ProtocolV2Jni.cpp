@@ -92,8 +92,14 @@ extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_sendPro
         Random(context->probe.data(), context->probe.size());
         context->probeGeneration = 0;
         Bytes packet;
+        uint64_t counter = 0;
+        uint64_t* number = nullptr;
+        if (state->dataCounter) {
+            counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
+            number = &counter;
+        }
         if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet,
-                              state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr)) return;
+                              state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr, number)) return;
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
         endpoint.sin_addr.s_addr = htonl(static_cast<uint32_t>(ip));
@@ -115,8 +121,14 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_e
         if (!state || !state->addresses.count(original)) { context->session->RequestAddress(original); return nullptr; }
         if (port != state->port || !TranslateAddress(packet.data(), packet.size(), original, state->addresses.at(original), true)) return nullptr;
         Bytes output;
+        uint64_t counter = 0;
+        uint64_t* number = nullptr;
+        if (state->dataCounter) {
+            counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
+            number = &counter;
+        }
         if (!EncryptData(state->keys.dataC2S, state->keys.prefixC2S, packet.data(), packet.size(), output, 1408,
-                         state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr)) return nullptr;
+                         state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr, number)) return nullptr;
         return Write(env, output);
     } catch (...) { return nullptr; }
 }

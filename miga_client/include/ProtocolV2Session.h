@@ -43,6 +43,9 @@ struct SessionSnapshot {
     // The server accepts data datagrams carrying the trailing 8-byte MAC, so this session may
     // authenticate its endpoint with the datagram itself instead of the source address.
     bool dataAuthSupported = false;
+    // Shared by every sender that uses the data keys: the data path (JNI or Windows) and the
+    // native keepalive/probe. A per-caller counter would reuse nonces under one key.
+    std::shared_ptr<std::atomic<uint64_t>> dataCounter;
 #ifdef __ANDROID__
     std::shared_ptr<AndroidSendActivity> sendActivity;
 #endif

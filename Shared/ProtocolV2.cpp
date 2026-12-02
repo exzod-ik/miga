@@ -456,7 +456,7 @@ bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &kee
     }
     return true;
 }
-size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, uint8_t *output, size_t capacity, size_t maximumPayload, const Key *auth) {
+size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, uint8_t *output, size_t capacity, size_t maximumPayload, const Key *auth, uint64_t *counter) {
     size_t actual;
     bool keepalive;
     if (!output || length > MaxInner || !ValidateInner(packet, length, actual, keepalive) || actual != length)
@@ -473,7 +473,14 @@ size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *pack
         return 0;
     if (capacity < padded + 8 + trailer)
         return 0;
-    Random(output, 8);
+    if (counter) {
+        // Monotonic instead of random: the peer keeps a replay window over these values, and the
+        // MAC covers them, so a captured datagram cannot be replayed without a fresh counter.
+        const auto value = (*counter)++;
+        for (size_t i = 0; i < 8; ++i) output[i] = uint8_t(value >> (i * 8));
+    } else {
+        Random(output, 8);
+    }
     std::array<uint8_t, 12> nonce{};
     std::copy(prefix.begin(), prefix.end(), nonce.begin());
     std::copy_n(output, 8, nonce.data() + 4);
@@ -496,17 +503,17 @@ size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *pack
     }
     return padded + 8;
 }
-bool EncryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, size_t maximumPayload, const Key *auth) {
+bool EncryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, size_t maximumPayload, const Key *auth, uint64_t *counter) {
     if (length > MaxInner) {
         output.clear();
         return false;
     }
     output.resize(std::max(length + 8, std::min(size_t(256), maximumPayload)) + (auth ? DataTagSize : 0));
-    const auto written = EncryptDataInto(key, prefix, packet, length, output.data(), output.size(), maximumPayload, auth);
+    const auto written = EncryptDataInto(key, prefix, packet, length, output.data(), output.size(), maximumPayload, auth, counter);
     output.resize(written);
     return written != 0;
 }
-bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_t maximumPayload, const Key *auth) {
+bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_t maximumPayload, const Key *auth, uint64_t *counter) {
     // The MAC is added on top of the payload budget, so it has to be reserved here too or the
     // datagram would exceed the path budget the caller asked for.
     const auto tagLen = auth ? DataTagSize : 0;
@@ -519,14 +526,14 @@ bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_
     Bytes plaintext(size - 8);
     Random(plaintext.data(), plaintext.size());
     plaintext[0] = uint8_t((plaintext[0] & 15) | 0x60);
-    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, size, auth);
+    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, size, auth, counter);
 }
-bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth) {
+bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth, uint64_t* counter) {
     Bytes plaintext{static_cast<uint8_t>(reply ? 0x72 : 0x71)};
     plaintext.insert(plaintext.end(), token.begin(), token.end());
     const auto mac = Hmac(key, plaintext.data(), plaintext.size());
     plaintext.insert(plaintext.end(), mac.begin(), mac.end());
-    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, plaintext.size() + 8, auth);
+    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, plaintext.size() + 8, auth, counter);
 }
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token) {
     const size_t header = 1 + token.size();
@@ -538,12 +545,17 @@ bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token
     std::copy_n(plaintext.data() + 1, token.size(), token.begin());
     return true;
 }
-bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, bool *tagged, const Key *auth) {
+bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, bool *tagged, const Key *auth, uint64_t *counter) {
     output.clear();
     if (tagged)
         *tagged = false;
     if (!packet || length < 9 || length > 65507)
         return false;
+    if (counter) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < 8; ++i) value |= uint64_t(packet[i]) << (i * 8);
+        *counter = value;
+    }
     size_t body = length;
     bool hasTag = false;
     // A tagged datagram ends with a MAC over its own body. Verify it first so the caller can
