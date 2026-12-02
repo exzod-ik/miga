@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$ProductVersion = '1.3.5',
+    [string]$ProductVersion = '1.3.26',
     [string]$ServerBinary,
     [string]$ServerOpenSslLicense,
     [string]$ServerAdminPackage,

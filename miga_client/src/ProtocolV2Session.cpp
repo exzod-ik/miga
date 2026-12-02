@@ -13,7 +13,6 @@
 #ifdef __ANDROID__
 #include <time.h>
 #include <android/log.h>
-#include <sys/system_properties.h>
 #define MIGA_TRACE(...) __android_log_print(ANDROID_LOG_INFO, "MigaSession", __VA_ARGS__)
 #else
 #define MIGA_TRACE(...) do {} while (0)
@@ -93,8 +92,24 @@ uint32_t Uniform(uint32_t bound) {
     return random % bound;
 }
 }
-ProtocolV2Session::ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation, LoginMode loginMode)
-    : invitation_(std::move(invitation)), loginMode_(loginMode), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation) {}
+ProtocolV2Session::ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation, LoginMode loginMode,
+                                     bool mobilePath, int warmupCount, int warmupSize, int warmupFill,
+                                     int warmupPause, int warmupContent)
+    : invitation_(std::move(invitation)), loginMode_(loginMode), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation)
+#ifdef __ANDROID__
+    , mobilePath_(mobilePath), warmupCount_(warmupCount), warmupSize_(warmupSize), warmupFill_(warmupFill),
+      warmupPause_(warmupPause), warmupContent_(warmupContent)
+#endif
+{
+#ifndef __ANDROID__
+    (void)mobilePath;
+    (void)warmupCount;
+    (void)warmupSize;
+    (void)warmupFill;
+    (void)warmupPause;
+    (void)warmupContent;
+#endif
+}
 ProtocolV2Session::~ProtocolV2Session() { Stop(); }
 bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     if (thread_.joinable() || reservation_ == INVALID_SOCKET || !Initialize()) {
@@ -111,7 +126,7 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     if (control_ == INVALID_SOCKET) return false;
     sockaddr_in local{};
     local.sin_family = AF_INET;
-    if ((control == INVALID_SOCKET && bind(control_, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) || !LocalPort(control_)) {
+    if ((control == INVALID_SOCKET && ::bind(control_.load(), reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) || !LocalPort(control_)) {
         closesocket(control_);
         control_ = INVALID_SOCKET;
         return false;
@@ -119,6 +134,9 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     controlLocal_.store(LocalPort(control_));
     stopping_.store(false);
     resumeRequested_.store(false);
+#ifdef __ANDROID__
+    warmedPaths_.clear();
+#endif
 #ifdef _WIN32
     unansweredChallenge_.store(false);
     compatibilityRequest_.store(0);
@@ -234,7 +252,7 @@ void ProtocolV2Session::RequestResume() {
     if (Snapshot()) state_.store(State::Recovering);
     wake_.notify_one();
 }
-bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control) {
+bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, bool mobilePath, int warmupCount, int warmupSize, int warmupFill, int warmupPause, int warmupContent) {
     if (reservation == INVALID_SOCKET || control == INVALID_SOCKET) return false;
     if (!Snapshot()) return false;
     SOCKET previousReservation = INVALID_SOCKET;
@@ -243,12 +261,12 @@ bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control) {
         std::lock_guard lock(mutex_);
         // Checked under the lock that installs the pair, so a rebind cannot slip past Stop().
         if (stopping_.load()) return false;
+        // Reserve before mutating the fields: a failed allocation must not lose the old handles.
+        retired_.reserve(retired_.size() + 2);
         previousReservation = reservation_;
         previousControl = control_;
         reservation_ = reservation;
         control_ = control;
-        // Reserve before mutating the fields: a failed allocation must not lose the old handles.
-        retired_.reserve(retired_.size() + 2);
         if (previousReservation != reservation && previousReservation != INVALID_SOCKET)
             retired_.push_back(previousReservation);
         if (previousControl != control && previousControl != INVALID_SOCKET)
@@ -257,6 +275,23 @@ bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control) {
         const auto dataPort = LocalPort(reservation_);
         if (controlPort) controlLocal_.store(controlPort);
         if (dataPort) dataLocal_.store(dataPort);
+#ifdef __ANDROID__
+        // The replacement pair is a new path: carry its classification and warmup config with
+        // it. Warm keys are keyed by the epoch, so entries of the previous pair stop matching.
+        mobilePath_.store(mobilePath, std::memory_order_relaxed);
+        warmupCount_.store(warmupCount, std::memory_order_relaxed);
+        warmupSize_.store(warmupSize, std::memory_order_relaxed);
+        warmupFill_.store(warmupFill, std::memory_order_relaxed);
+        warmupPause_.store(warmupPause, std::memory_order_relaxed);
+        warmupContent_.store(warmupContent, std::memory_order_relaxed);
+#else
+        (void)mobilePath;
+        (void)warmupCount;
+        (void)warmupSize;
+        (void)warmupFill;
+        (void)warmupPause;
+        (void)warmupContent;
+#endif
         socketEpoch_.fetch_add(1, std::memory_order_relaxed);
     }
     // The worker may be parked in select() on the old descriptors; the wake below sends it back
@@ -294,7 +329,7 @@ void ProtocolV2Session::UpdatePorts() {
     dailyCurrent_.store(schedule(key, day, invitation_.portStart, invitation_.portEnd));
     dailyNext_.store(schedule(key, day + 1, invitation_.portStart, invitation_.portEnd));
 }
-int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until) {
+int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until, bool preciseWait) {
     while (!stopping_.load() && Clock::now() < until) {
         // One descriptor for the whole iteration: RebindSockets may swap the field between the
         // readiness wait and the read, and the two must not refer to different sockets.
@@ -302,16 +337,22 @@ int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_
         // The callers loop while the result is non-zero, so an invalid descriptor must report
         // "nothing received" rather than an error code.
         if (control == INVALID_SOCKET) return 0;
+        int waitMillis = 100;
+        if (preciseWait) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
+            if (remaining <= 0) return 0;
+            if (remaining < waitMillis) waitMillis = static_cast<int>(remaining);
+        }
         #ifdef _WIN32
         fd_set read;
         FD_ZERO(&read);
         FD_SET(control, &read);
-        timeval timeout{0, 100000};
+        timeval timeout{0, waitMillis * 1000};
         if (select(0, &read, nullptr, nullptr, &timeout) <= 0) continue;
         constexpr int flags = 0;
         #else
         pollfd ready{control, POLLIN, 0};
-        if (poll(&ready, 1, 100) <= 0 || !(ready.revents & POLLIN)) continue;
+        if (poll(&ready, 1, waitMillis) <= 0 || !(ready.revents & POLLIN)) continue;
         // Never block here: a swapped-in control socket has no receive timeout set.
         constexpr int flags = MSG_DONTWAIT;
         #endif
@@ -337,10 +378,10 @@ int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_
     }
     return 0;
 }
-bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort) {
+bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort, bool preciseWait) {
     std::array<uint8_t, MaxControl + 1> buffer{};
     uint16_t port = 0;
-    while (const int count = ReceiveDatagram(buffer.data(), buffer.size(), port, until)) {
+    while (const int count = ReceiveDatagram(buffer.data(), buffer.size(), port, until, preciseWait)) {
         if (count > static_cast<int>(MaxControl)) continue;
         if (sourcePort) {
             if (port != sourcePort) continue;
@@ -357,9 +398,73 @@ bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session
     }
     return false;
 }
-bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort) {
+#ifdef __ANDROID__
+bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
+                                          Clock::time_point deadline, PathStage stage, const Bytes& packet) {
+    if (!mobilePath_.load(std::memory_order_relaxed)) return true;
+    if (warmedEpoch_ != epoch) {
+        warmedPaths_.clear();
+        warmedEpoch_ = epoch;
+    }
+    // A control and a reservation socket can independently use the same server port.
+    const bool dataPath = stage == PathStage::Bind || stage == PathStage::MobileBind;
+    const auto key = (static_cast<uint32_t>(dataPath) << 16) | destination;
+    const int count = std::clamp(warmupCount_.load(std::memory_order_relaxed), 0, 6);
+    if (!count || warmedPaths_.count(key)) return true;
+    const int size = std::clamp(warmupSize_.load(std::memory_order_relaxed), 1, 1400);
+    const int pause = std::clamp(warmupPause_.load(std::memory_order_relaxed), 0, 1000);
+    const bool handshake = warmupContent_.load(std::memory_order_relaxed) != 0;
+    const auto fill = static_cast<uint8_t>(warmupFill_.load(std::memory_order_relaxed) & 0xff);
+    const Bytes padding(handshake ? 0 : static_cast<size_t>(size), fill);
+    const auto& datagram = handshake ? packet : padding;
+    const auto cancelled = [this, epoch] {
+        return stopping_.load() || socketEpoch_.load(std::memory_order_relaxed) != epoch;
+    };
+    const auto started = Clock::now();
+    int sent = 0;
+    for (; sent < count; ++sent) {
+        {
+            std::lock_guard lock(mutex_);
+            if (cancelled() || Clock::now() >= deadline) return false;
+            if (!Send(socket, serverIp_, destination, datagram)) {
+                MIGA_TRACE("udp path warm failed sent=%d count=%d local=%u destination=%u", sent, count,
+                           unsigned(LocalPort(socket)), unsigned(destination));
+                break;
+            }
+        }
+        // A partial burst must not start over after the first datagram left the socket.
+        if (!sent) warmedPaths_.insert(key);
+        if (pause && sent + 1 < count) {
+            std::unique_lock lock(mutex_);
+            wake_.wait_until(lock, (std::min)(deadline, Clock::now() + std::chrono::milliseconds(pause)), cancelled);
+        }
+    }
+    const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    MIGA_TRACE("udp path warm count=%d sent=%d size=%u fill=0x%02x pause_ms=%d content=%s local=%u destination=%u duration_ms=%lld",
+               count, sent, static_cast<unsigned>(datagram.size()), unsigned(fill), pause, handshake ? "handshake" : "padding",
+               unsigned(LocalPort(socket)), unsigned(destination), static_cast<long long>(duration));
+    return !cancelled() && Clock::now() < deadline;
+}
+#endif
+bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
-    const auto entryEpoch = socketEpoch_.load(std::memory_order_relaxed);
+    if (packet.empty()) return false;
+    SOCKET control, socket;
+    uint64_t entryEpoch;
+    bool dataPath;
+    {
+        std::lock_guard lock(mutex_);
+        control = control_.load();
+#ifdef __ANDROID__
+        if (stage == PathStage::Bind && mobilePath_.load(std::memory_order_relaxed)) stage = PathStage::MobileBind;
+#endif
+        dataPath = stage == PathStage::Bind || stage == PathStage::MobileBind;
+        socket = dataPath ? reservation_.load() : control;
+        entryEpoch = socketEpoch_.load(std::memory_order_relaxed);
+    }
+    const bool mobileBind = stage == PathStage::MobileBind && session;
+    Id statusRequest{};
+    bool statusSent = false;
     size_t attempt = 0;
     for (int delay : retries) {
         // A rebind replaced the socket pair: retrying against the old one only burns the deadline.
@@ -367,38 +472,47 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
         if (stopping_.load() || Clock::now() >= deadline) return false;
         uint16_t destination = port;
         const auto daySecond = ScheduleSeconds() % 86400;
-        if (!sourcePort && (session || loginMode_ == LoginMode::LegacyUtc) && socket == control_ && port == dailyCurrent_.load() && attempt % 2 == 1) {
+        if (!sourcePort && (session || loginMode_ == LoginMode::LegacyUtc) && !dataPath && port == dailyCurrent_.load() && attempt % 2 == 1) {
             if (daySecond < 300) destination = dailyPrevious_.load();
             else if (daySecond >= 86100) destination = dailyNext_.load();
         }
 #ifdef __ANDROID__
-        // Opt-in physical-device QA trial. Use the same socket/peer as the exchange;
-        // the server discards these packets before session authentication.
-        const bool enteringPath = !session || (socket == reservation_ && binding_.load());
-        if (attempt == 0 && enteringPath) {
-            char trial[PROP_VALUE_MAX]{};
-            __system_property_get("debug.miga.udp_trial", trial);
-            if (std::strcmp(trial, "1") == 0) {
-                const Bytes sample(1000, 0);
-                for (int i = 0; i < 6; ++i) {
-                    if (stopping_.load() || socketEpoch_.load() != entryEpoch || Clock::now() >= deadline)
-                        return false;
-                    if (!Send(socket, serverIp_, destination, sample)) return false;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                }
-                MIGA_TRACE("mobile UDP trial port=%u local=%u", unsigned(destination), unsigned(LocalPort(socket)));
+        if (stage != PathStage::None && !PrepareMobilePath(socket, destination, entryEpoch, deadline, stage, packet))
+            return false;
+#endif
+        if (mobileBind && attempt == 0) delay = 150;
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_.load() || socketEpoch_.load(std::memory_order_relaxed) != entryEpoch || Clock::now() >= deadline)
+                return false;
+            // A send that never leaves the socket means the bound network is gone.
+            if (!Send(socket, serverIp_, destination, packet)) return false;
+            if (mobileBind && attempt == 1) {
+                // The promoted work socket can ignore the retried BIND. Ask for STATUS on the
+                // control path while still accepting the original READY.
+                statusRequest = NewRequest();
+                UpdatePorts();
+                const auto statusPacket = SealControl(envelope_, session->keys.controlC2S, session->session,
+                                                      ++counter_, {Operation::Status, statusRequest, {}});
+                statusSent = Send(control, serverIp_, sourcePort ? sourcePort : dailyCurrent_.load(), statusPacket);
             }
         }
-#endif
         ++attempt;
-        // A send that never leaves the socket means the bound network is gone; failing
-        // fast lets the controller rebind instead of waiting out the whole deadline.
-        if (!Send(socket, serverIp_, destination, packet)) return false;
         uint32_t random = 0;
         Random(reinterpret_cast<uint8_t*>(&random), sizeof(random));
         const auto until = (std::min)(deadline, Clock::now() + std::chrono::milliseconds(delay * (800 + random % 401) / 1000));
-        while (Receive(response, session, until, sourcePort)) {
+        while (Receive(response, session, until, sourcePort, mobileBind && attempt == 1)) {
             if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return false;
+            if (statusSent && response.request == statusRequest && response.operation == Operation::Ready &&
+                response.body.size() == 16) {
+                const auto observed = Get64(response.body.data() + 8) & GenerationMask;
+                const auto previous = boundGeneration_ & GenerationMask;
+                if (observed && (boundSession_ != session->session || observed > previous)) {
+                    MIGA_TRACE("connect: bind confirmed by status generation=%llu",
+                               static_cast<unsigned long long>(observed));
+                    return true;
+                }
+            }
             if (response.request != request) continue;
             if (response.operation == Operation::Error) return false;
             if (response.operation == expected) return true;
@@ -406,11 +520,11 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
     }
     return false;
 }
-bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, SOCKET socket, uint16_t port, Clock::time_point deadline, uint16_t sourcePort) {
+bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port, Clock::time_point deadline, uint16_t sourcePort, PathStage stage) {
     UpdatePorts();
     Message request{operation, NewRequest(), body};
-    auto packet = SealControl(envelope_, session.keys.controlC2S, session.session, ++counter_, request);
-    const bool result = Exchange(packet, socket == INVALID_SOCKET ? control_ : socket, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort);
+    const auto packet = SealControl(envelope_, session.keys.controlC2S, session.session, ++counter_, request);
+    const bool result = Exchange(packet, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort, stage);
     return result;
 }
 #ifdef _WIN32
@@ -510,7 +624,7 @@ uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
 bool ProtocolV2Session::Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline) {
     if (uint32_t(invitation_.portStart) + 2 > invitation_.portEnd) return false;
     MIGA_TRACE("bootstrap: mode=%s port_start=%u control=%d", loginMode_.load() == LoginMode::Challenge ? "challenge" : "legacy",
-               unsigned(invitation_.portStart), int(control_));
+               unsigned(invitation_.portStart), int(control_.load()));
     request = NewRequest();
     readingTime_.store(true);
     const bool service = BootstrapAt(request, challenge, invitation_.portStart,
@@ -534,9 +648,10 @@ bool ProtocolV2Session::BootstrapAt(const Id& id, Bytes& challenge, uint16_t por
     request.body.assign(invitation_.clientId.begin(), invitation_.clientId.end());
     const auto proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, invitation_.clientId, request.request, {});
     request.body.insert(request.body.end(), proof.begin(), proof.end());
-    const bool received = Exchange(Seal(envelope_, EncodeMessage(request)), control_, port, request.request,
+    const auto packet = Seal(envelope_, EncodeMessage(request));
+    const bool received = Exchange(packet, port, request.request,
                   service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply,
-                  nullptr, response, deadline, port);
+                  nullptr, response, deadline, port, PathStage::Bootstrap);
 #ifdef _WIN32
     if (!service && rememberLogin_) unansweredChallenge_.store(!received && response.request != request.request && !stopping_.load());
 #endif
@@ -579,7 +694,7 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     request.body.insert(request.body.end(), encoded.begin(), encoded.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
     const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
-    if (!Exchange(packet, control_, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort)) {
+    if (!Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello)) {
         MIGA_TRACE("connect: hello reply missing local=%u remote=%u", unsigned(LocalPort(control_)), unsigned(port));
         return false;
     }
@@ -610,11 +725,13 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     const Bytes challenge(reply.challenge.begin(), reply.challenge.end());
     const auto previousGeneration = boundGeneration_;
     bool splitDetected = false;
-    bool ready = Control(*pending, Operation::Bind, challenge, Operation::Ready, response, reservation_, reply.port,
-                         (std::min)(deadline, Clock::now() + std::chrono::seconds(8)), readyPort);
+    // BIND is the first exchange on the reservation socket and goes to the server's work port;
+    // the data-path warmup uses exactly this socket and destination.
+    bool ready = Control(*pending, Operation::Bind, challenge, Operation::Ready, response, reply.port,
+                         (std::min)(deadline, Clock::now() + std::chrono::seconds(8)), readyPort, PathStage::Bind);
     MIGA_TRACE("connect: bind %s work_port=%u", ready ? "ok" : "failed", unsigned(reply.port));
     if (!ready && !stopping_.load()) {
-        ready = Control(*pending, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, readyPort, deadline, readyPort);
+        ready = Control(*pending, Operation::Status, {}, Operation::Ready, response, readyPort, deadline, readyPort);
         // Status answers Ready from the still-live previous session. Only a BIND advances
         // session.generation, so an unchanged value means this work port was never bound
         // and publishing it would leave the client and the server on different endpoints.
@@ -701,7 +818,7 @@ bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
     for (const auto& address : session.addresses) Put32(body, address.first);
     Message response;
     OpenReply reply;
-    if (!Control(session, Operation::Resume, body, Operation::OpenReply, response, INVALID_SOCKET, 0, deadline) || !DecodeOpenReply(response.body, reply)) return false;
+    if (!Control(session, Operation::Resume, body, Operation::OpenReply, response, 0, deadline, 0, PathStage::Resume) || !DecodeOpenReply(response.body, reply)) return false;
     if (reply.session != session.session || reply.port == session.port || reply.addresses.size() != session.addresses.size()) return false;
     for (const auto& address : reply.addresses) {
         const auto existing = session.addresses.find(address.first);
@@ -801,7 +918,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             // cleared if no new socket pair was installed meanwhile.
             const auto pendingEpoch = socketEpoch_.load(std::memory_order_relaxed);
             Message response;
-            if (Control(*pending_, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, pendingReadyPort_,
+            if (Control(*pending_, Operation::Status, {}, Operation::Ready, response, pendingReadyPort_,
                         (std::min)(pendingUntil_, Clock::now() + std::chrono::seconds(10)), pendingReadyPort_)) {
                 if (response.body.size() == 16) {
                     const auto pendingGeneration = Get64(response.body.data() + 8) & GenerationMask;
@@ -938,7 +1055,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
         if (diagnostic) {
             Message response;
             const bool received = Control(*current, Operation::DiagnosticOpen, {}, Operation::DiagnosticReply,
-                response, INVALID_SOCKET, 0, Clock::now() + std::chrono::seconds(8));
+                response, 0, Clock::now() + std::chrono::seconds(8));
             diagnostic->set_value(received ? std::move(response.body) : Bytes{});
         }
         uint32_t address = 0;

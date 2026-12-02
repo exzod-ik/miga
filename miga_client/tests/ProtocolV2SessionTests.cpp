@@ -7,15 +7,24 @@
 
 using namespace miga::v2;
 using Clock = std::chrono::steady_clock;
-#ifdef _WIN32
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
+#ifdef _WIN32
     static void SetSuspendedMillis(ProtocolV2Session& session, int64_t (*clock)()) {
         session.suspendedMillis_ = clock;
     }
+#endif
+    static bool Bind(ProtocolV2Session& client, const SessionSnapshot& pending, uint16_t port, SOCKET control,
+                     Message& response, uint64_t previousGeneration) {
+        client.control_ = control;
+        if (previousGeneration) client.boundSession_ = pending.session;
+        client.boundGeneration_ = previousGeneration;
+        return client.Control(pending, Operation::Bind, Bytes(32, 42), Operation::Ready, response,
+                              pending.port, Clock::now() + std::chrono::milliseconds(900),
+                              port, ProtocolV2Session::PathStage::MobileBind);
+    }
 };
 }
-#endif
 namespace {
 #ifdef _WIN32
 using SocketLength = int;
@@ -420,7 +429,9 @@ void ConfirmedCompatibility() {
         session.ConfigureLoginConfirmation(Confirmation::None, [&](Confirmation mode) { stored.store(mode); return true; });
         Require(session.Start(0xc0a80102), "compatibility start");
         Require(!session.RequestCompatibility(true), "legacy action before an unanswered challenge");
-        Await([&] { return session.Status() == "unavailable"; }, server, "SNTP timeout");
+        // The service path waits up to 3 s for an answer the responder never gives and the daily
+        // fallback another 2 s, so the default Await budget is shorter than the failure path.
+        Await([&] { return session.Status() == "unavailable"; }, server, "SNTP timeout", std::chrono::seconds(8));
         Require(session.CompatibilityAction().empty() && server.helloCount.load() == 0,
                 "no-time failure reached VPN or offered a mode change");
         timeServer.answering = true;
@@ -433,7 +444,9 @@ void ConfirmedCompatibility() {
         server.answerChallenge.store(true);
         Require(session.RequestCompatibility(false), "explicit protected reset");
         Require(stored.load() != Confirmation::LegacyUtc, "reset not persisted before acknowledgement");
-        Await([&] { return stored.load() == Confirmation::Challenge && session.Status() == "ready"; }, server, "protected ready");
+        // A protected reconnect runs the service bootstrap first, which waits three seconds for an
+        // answer the responder never gives, so the default Await budget is too short here.
+        Await([&] { return stored.load() == Confirmation::Challenge && session.Status() == "ready"; }, server, "protected ready", std::chrono::seconds(10));
         Require(session.CompatibilityAction().empty() && !session.RequestCompatibility(true), "protected profile offered downgrade");
         session.Stop();
     }
@@ -451,6 +464,80 @@ void ConfirmedCompatibility() {
     std::puts("Windows admission: pinned Noise/READY, explicit legacy, durable reset and protected restart passed");
 }
 #endif
+namespace {
+enum class BindLoss { FirstBind, FirstReady, StaleStatus };
+
+void MobileBindRecovery(BindLoss loss) {
+    const SOCKET serverControl = BoundSocket(), serverData = BoundSocket();
+    const SOCKET clientControl = BoundSocket(), clientData = BoundSocket();
+    Invitation invitation;
+    invitation.portStart = invitation.portEnd = Port(serverControl);
+    Random(invitation.serverSecret.data(), invitation.serverSecret.size());
+    const auto envelope = EnvelopeKey(invitation.serverSecret);
+    SessionSnapshot pending;
+    Random(pending.session.data(), pending.session.size());
+    Key secret{}, hash{};
+    Random(secret.data(), secret.size());
+    Random(hash.data(), hash.size());
+    pending.keys = DeriveSession(secret, hash, invitation.clientId, pending.session);
+    pending.port = Port(serverData);
+    ProtocolV2Session client(invitation, htonl(INADDR_LOOPBACK), clientData, ProtocolV2Session::LoginMode::LegacyUtc);
+    const auto receive = [](SOCKET socket, sockaddr_in& peer, const char* reason) {
+        fd_set read;
+        FD_ZERO(&read);
+        FD_SET(socket, &read);
+        timeval timeout{0, 800000};
+        const int selected = select(static_cast<int>(socket) + 1, &read, nullptr, nullptr, &timeout);
+        Require(selected > 0, reason);
+        Bytes packet(MaxControl);
+        SocketLength size = sizeof(peer);
+        const int length = recvfrom(socket, reinterpret_cast<char*>(packet.data()), static_cast<int>(packet.size()), 0,
+                                    reinterpret_cast<sockaddr*>(&peer), &size);
+        Require(length > 0, "mobile bind recv");
+        packet.resize(static_cast<size_t>(length));
+        return packet;
+    };
+    const uint64_t previousGeneration = loss == BindLoss::StaleStatus ? 1 : 0;
+    const auto promotedGeneration = previousGeneration + 1;
+    auto responder = std::async(std::launch::async, [&] {
+        sockaddr_in peer{};
+        const auto firstBind = receive(serverData, peer, "mobile initial BIND datagram");
+        const auto retryBind = receive(serverData, peer, "mobile retried BIND datagram");
+        Require(firstBind == retryBind, "mobile BIND retry changed sealed bytes");
+        Id id{};
+        uint64_t counter = 0;
+        Message bind{};
+        Require(UnsealControl(envelope, pending.keys.controlC2S, retryBind.data(), retryBind.size(), id, counter, bind) &&
+                id == pending.session && bind.operation == Operation::Bind, "authenticated mobile BIND retry");
+        const auto statusPacket = receive(serverControl, peer, "mobile STATUS datagram");
+        Message status{};
+        Require(UnsealControl(envelope, pending.keys.controlC2S, statusPacket.data(), statusPacket.size(), id, counter, status) &&
+                id == pending.session && status.operation == Operation::Status && status.body.empty() &&
+                status.request != bind.request && counter > 1, "fresh authenticated STATUS");
+        if (loss != BindLoss::FirstBind) {
+            Message answer{Operation::Ready, status.request, {}};
+            Put64(answer.body, 0);
+            Put64(answer.body, loss == BindLoss::StaleStatus ? previousGeneration : promotedGeneration);
+            Send(serverControl, peer, SealControl(envelope, pending.keys.controlS2C, pending.session, 1, answer));
+        }
+        if (loss != BindLoss::FirstReady) {
+            Message answer{Operation::Ready, bind.request, {}};
+            Put64(answer.body, 0);
+            Put64(answer.body, promotedGeneration);
+            Send(serverControl, peer, SealControl(envelope, pending.keys.controlS2C, pending.session, 2, answer));
+        }
+    });
+    Message response{};
+    const bool bound = ProtocolV2SessionTestAccess::Bind(client, pending, invitation.portStart, clientControl, response, previousGeneration);
+    responder.get();
+    closesocket(serverControl);
+    closesocket(serverData);
+    closesocket(clientData);
+    Require(bound && response.body.size() == 16 && Get64(response.body.data() + 8) == promotedGeneration,
+            "mobile bind confirmation must describe the promoted generation");
+}
+}
+
 int main() {
 #ifdef _WIN32
     WSADATA winsock{};
@@ -465,6 +552,10 @@ int main() {
         Require(!activity.Stale(169999) && activity.Stale(170000), "Android keepalive extends activity deadline");
         activity.lastData.store(150000);
         Require(!activity.Stale(239999) && activity.Stale(240000), "Android data extends activity deadline");
+        MobileBindRecovery(BindLoss::FirstBind);
+        MobileBindRecovery(BindLoss::FirstReady);
+        MobileBindRecovery(BindLoss::StaleStatus);
+        std::puts("Mobile BIND: lost BIND, lost READY, and stale STATUS passed");
         ConnectedLifecycle();
 #ifndef _WIN32
         ConnectedLifecycle(true);

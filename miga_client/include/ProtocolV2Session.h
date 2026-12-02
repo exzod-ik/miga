@@ -21,6 +21,7 @@ constexpr int SOCKET_ERROR = -1;
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace miga::v2 {
@@ -55,8 +56,13 @@ class ProtocolV2Session {
     friend struct ProtocolV2SessionTestAccess;
 public:
     enum class LoginMode { Challenge, LegacyUtc };
+    // mobilePath and the warmup tuple describe the Android transport path and are read before
+    // the worker starts. The defaults keep Windows and the C++ tests at zero warmup datagrams.
     ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation,
-                      LoginMode loginMode = LoginMode::Challenge);
+                      LoginMode loginMode = LoginMode::Challenge,
+                      bool mobilePath = false, int warmupCount = 0,
+                      int warmupSize = 1000, int warmupFill = 0,
+                      int warmupPause = 150, int warmupContent = 0);
     ~ProtocolV2Session();
     bool Start(uint32_t localAddress, SOCKET control = INVALID_SOCKET);
     void Stop();
@@ -73,7 +79,10 @@ public:
     // Android: the VPN sockets are recreated when the underlying network changes.
     // Swap them and let the worker re-authenticate the endpoint with RESUME, so the
     // session, its keys and its virtual addresses survive the new NAT mapping.
-    bool RebindSockets(SOCKET reservation, SOCKET control);
+    // mobilePath and the warmup tuple classify the replacement path; other platforms ignore them.
+    bool RebindSockets(SOCKET reservation, SOCKET control, bool mobilePath = false,
+                       int warmupCount = 0, int warmupSize = 1000, int warmupFill = 0,
+                       int warmupPause = 150, int warmupContent = 0);
 #ifdef _WIN32
     using LoginConfirmation = miga::v2::LoginConfirmation;
     using RememberLogin = std::function<bool(LoginConfirmation)>;
@@ -85,14 +94,19 @@ public:
     bool IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound = false) const;
 private:
     using Clock = std::chrono::steady_clock;
+    enum class PathStage { None, Bootstrap, Hello, Bind, MobileBind, Resume };
     void Publish(std::shared_ptr<const SessionSnapshot> state);
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
     bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, uint16_t readyPort = 0);
-    bool Exchange(const Bytes& packet, SOCKET socket, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0);
-    bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, SOCKET socket = INVALID_SOCKET, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0);
-    bool Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort);
-    int ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until);
+    bool Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None);
+    bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0, PathStage stage = PathStage::None);
+#ifdef __ANDROID__
+    bool PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
+                           Clock::time_point deadline, PathStage stage, const Bytes& packet);
+#endif
+    bool Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort, bool preciseWait = false);
+    int ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until, bool preciseWait = false);
     bool Resume(const SessionSnapshot& session);
     void CloseSession(const SessionSnapshot& session);
     bool Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline);
@@ -135,8 +149,8 @@ private:
     Id boundSession_{};
     int64_t boundObservedAt_ = 0;
     uint32_t serverIp_;
-    SOCKET reservation_;
-    SOCKET control_ = INVALID_SOCKET;
+    std::atomic<SOCKET> reservation_;
+    std::atomic<SOCKET> control_{INVALID_SOCKET};
     // Sockets replaced by RebindSockets. They are closed by the worker, the only thread that
     // reads them, so a swapped descriptor number cannot be reused under an in-flight read.
     std::vector<SOCKET> retired_;
@@ -149,6 +163,16 @@ private:
     // the swap must not keep retrying against the replaced socket, and the pending-Ready path
     // uses it to tell "this attempt's request" from one that arrived meanwhile.
     std::atomic<uint64_t> socketEpoch_{0};
+#ifdef __ANDROID__
+    std::atomic<bool> mobilePath_{false};
+    std::atomic<int> warmupCount_{0};
+    std::atomic<int> warmupSize_{1000};
+    std::atomic<int> warmupFill_{0};
+    std::atomic<int> warmupPause_{150};
+    std::atomic<int> warmupContent_{0};
+    uint64_t warmedEpoch_ = 0;
+    std::unordered_set<uint32_t> warmedPaths_;
+#endif
     std::atomic<int64_t> lastActivity_{0};
     std::atomic<uint64_t> sent_{0};
     std::atomic<size_t> maximumPayload_{65507};
