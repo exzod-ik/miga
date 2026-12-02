@@ -21,6 +21,7 @@ constexpr int SOCKET_ERROR = -1;
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace miga::v2 {
 #ifdef _WIN32
@@ -39,6 +40,9 @@ struct SessionSnapshot {
     uint16_t port = 0;
     uint64_t generation = 0;
     bool dataProbeSupported = false;
+    // The server accepts data datagrams carrying the trailing 8-byte MAC, so this session may
+    // authenticate its endpoint with the datagram itself instead of the source address.
+    bool dataAuthSupported = false;
 #ifdef __ANDROID__
     std::shared_ptr<AndroidSendActivity> sendActivity;
 #endif
@@ -63,6 +67,10 @@ public:
     void MarkAndroidDataSent(uint16_t port);
 #endif
     void RequestResume();
+    // Android: the VPN sockets are recreated when the underlying network changes.
+    // Swap them and let the worker re-authenticate the endpoint with RESUME, so the
+    // session, its keys and its virtual addresses survive the new NAT mapping.
+    bool RebindSockets(SOCKET reservation, SOCKET control);
 #ifdef _WIN32
     using LoginConfirmation = miga::v2::LoginConfirmation;
     using RememberLogin = std::function<bool(LoginConfirmation)>;
@@ -118,15 +126,26 @@ private:
     Clock::time_point pendingUntil_{};
     uint16_t pendingReadyPort_ = 0;
     uint64_t boundAccepted_ = 0, boundGeneration_ = 0;
+    // Session that produced boundGeneration_. Server generations restart at 1 for every session,
+    // so the split check must also compare the session id or a fresh session after a server
+    // restart looks like a stale Ready from the previous one.
+    Id boundSession_{};
     int64_t boundObservedAt_ = 0;
     uint32_t serverIp_;
     SOCKET reservation_;
     SOCKET control_ = INVALID_SOCKET;
+    // Sockets replaced by RebindSockets. They are closed by the worker, the only thread that
+    // reads them, so a swapped descriptor number cannot be reused under an in-flight read.
+    std::vector<SOCKET> retired_;
     std::atomic<uint16_t> controlLocal_{0}, dataLocal_{0};
     std::atomic<uint16_t> dailyPrevious_{0}, dailyCurrent_{0}, dailyNext_{0}, pendingPort_{0};
     std::atomic<uint16_t> entryPort_{0};
     std::atomic<bool> readingTime_{false};
     std::atomic<bool> stopping_{false}, binding_{false}, resumeRequested_{false};
+    // Incremented whenever RebindSockets installs a new pair. An exchange that started before
+    // the swap must not keep retrying against the replaced socket, and the pending-Ready path
+    // uses it to tell "this attempt's request" from one that arrived meanwhile.
+    std::atomic<uint64_t> socketEpoch_{0};
     std::atomic<int64_t> lastActivity_{0};
     std::atomic<uint64_t> sent_{0};
     std::atomic<size_t> maximumPayload_{65507};

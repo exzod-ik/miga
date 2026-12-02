@@ -13,6 +13,9 @@ struct Transport {
     uint16_t localPort = 0;
     SOCKET reservation = INVALID_SOCKET;
     std::shared_ptr<miga::v2::ProtocolV2Session> session;
+    // Generation in which the server first proved that it tags its S2C datagrams. From then on an
+    // untagged reply in the same generation is treated as an attempt to strip the authentication.
+    std::atomic<uint64_t> taggedGeneration{0};
     ~Transport();
 };
 struct Server {

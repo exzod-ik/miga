@@ -47,6 +47,8 @@ Invitation::~Invitation() {
 SessionKeys::~SessionKeys() {
     sodium_memzero(dataC2S.data(), dataC2S.size());
     sodium_memzero(dataS2C.data(), dataS2C.size());
+    sodium_memzero(dataAuthC2S.data(), dataAuthC2S.size());
+    sodium_memzero(dataAuthS2C.data(), dataAuthS2C.size());
     sodium_memzero(controlC2S.data(), controlC2S.size());
     sodium_memzero(controlS2C.data(), controlS2C.size());
     sodium_memzero(resume.data(), resume.size());
@@ -171,6 +173,12 @@ Key Hmac(const Key &key, const uint8_t *data, size_t length) {
     crypto_auth_hmacsha256(out.data(), data, length, key.data());
     return out;
 }
+std::array<uint8_t, DataTagSize> DataTag(const Key &key, const uint8_t *data, size_t length) {
+    const auto full = Hmac(key, data, length);
+    std::array<uint8_t, DataTagSize> out{};
+    std::copy_n(full.begin(), DataTagSize, out.begin());
+    return out;
+}
 Bytes Hkdf(const Key &secret, const std::string &label, const Bytes &context, size_t length) {
     if (length > 255 * 32)
         return {};
@@ -222,6 +230,8 @@ SessionKeys DeriveSession(const Key &secret, const Key &hash, const Id &client, 
     keys.controlC2S = ExpandKey(secret, "miga-v2/control/c2s", context);
     keys.controlS2C = ExpandKey(secret, "miga-v2/control/s2c", context);
     keys.resume = ExpandKey(secret, "miga-v2/resume", context);
+    keys.dataAuthC2S = ExpandKey(secret, "miga-v2/data/auth/c2s", context);
+    keys.dataAuthS2C = ExpandKey(secret, "miga-v2/data/auth/s2c", context);
     auto prefix = Hkdf(secret, "miga-v2/prefix/c2s", context, 4);
     std::copy(prefix.begin(), prefix.end(), keys.prefixC2S.begin());
     prefix = Hkdf(secret, "miga-v2/prefix/s2c", context, 4);
@@ -446,7 +456,7 @@ bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &kee
     }
     return true;
 }
-size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, uint8_t *output, size_t capacity, size_t maximumPayload) {
+size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, uint8_t *output, size_t capacity, size_t maximumPayload, const Key *auth) {
     size_t actual;
     bool keepalive;
     if (!output || length > MaxInner || !ValidateInner(packet, length, actual, keepalive) || actual != length)
@@ -457,7 +467,11 @@ size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *pack
         const auto low = std::min(ceiling, std::max(size_t(96), length + 8));
         padded = low + randombytes_uniform(uint32_t(ceiling - low + 1)) - 8;
     }
-    if (capacity < padded + 8)
+    const auto trailer = auth ? DataTagSize : 0;
+    // A tagged datagram must still fit the UDP payload limit, otherwise sendto rejects it.
+    if (padded + 8 + trailer > 65507)
+        return 0;
+    if (capacity < padded + 8 + trailer)
         return 0;
     Random(output, 8);
     std::array<uint8_t, 12> nonce{};
@@ -475,20 +489,29 @@ size_t EncryptDataInto(const Key &key, const Prefix &prefix, const uint8_t *pack
             return 0;
         std::copy_n(padding.data() + offset, paddingLength, output + 8 + length);
     }
+    if (auth) {
+        const auto mac = DataTag(*auth, output, padded + 8);
+        std::copy(mac.begin(), mac.end(), output + padded + 8);
+        return padded + 8 + DataTagSize;
+    }
     return padded + 8;
 }
-bool EncryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, size_t maximumPayload) {
+bool EncryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, size_t maximumPayload, const Key *auth) {
     if (length > MaxInner) {
         output.clear();
         return false;
     }
-    output.resize(std::max(length + 8, std::min(size_t(256), maximumPayload)));
-    const auto written = EncryptDataInto(key, prefix, packet, length, output.data(), output.size(), maximumPayload);
+    output.resize(std::max(length + 8, std::min(size_t(256), maximumPayload)) + (auth ? DataTagSize : 0));
+    const auto written = EncryptDataInto(key, prefix, packet, length, output.data(), output.size(), maximumPayload, auth);
     output.resize(written);
     return written != 0;
 }
-bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_t maximumPayload) {
-    const auto ceiling = std::min(size_t(256), maximumPayload);
+bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_t maximumPayload, const Key *auth) {
+    // The MAC is added on top of the payload budget, so it has to be reserved here too or the
+    // datagram would exceed the path budget the caller asked for.
+    const auto tagLen = auth ? DataTagSize : 0;
+    const auto budget = maximumPayload > tagLen ? maximumPayload - tagLen : 0;
+    const auto ceiling = std::min(size_t(256), budget);
     if (ceiling < 9)
         return false;
     const auto low = std::min(size_t(96), ceiling);
@@ -496,14 +519,14 @@ bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_
     Bytes plaintext(size - 8);
     Random(plaintext.data(), plaintext.size());
     plaintext[0] = uint8_t((plaintext[0] & 15) | 0x60);
-    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, size);
+    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, size, auth);
 }
-bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output) {
+bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth) {
     Bytes plaintext{static_cast<uint8_t>(reply ? 0x72 : 0x71)};
     plaintext.insert(plaintext.end(), token.begin(), token.end());
-    const auto tag = Hmac(key, plaintext.data(), plaintext.size());
-    plaintext.insert(plaintext.end(), tag.begin(), tag.end());
-    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, plaintext.size() + 8);
+    const auto mac = Hmac(key, plaintext.data(), plaintext.size());
+    plaintext.insert(plaintext.end(), mac.begin(), mac.end());
+    return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, plaintext.size() + 8, auth);
 }
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token) {
     const size_t header = 1 + token.size();
@@ -515,15 +538,30 @@ bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token
     std::copy_n(plaintext.data() + 1, token.size(), token.begin());
     return true;
 }
-bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output) {
+bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output, bool *tagged, const Key *auth) {
     output.clear();
+    if (tagged)
+        *tagged = false;
     if (!packet || length < 9 || length > 65507)
+        return false;
+    size_t body = length;
+    bool hasTag = false;
+    // A tagged datagram ends with a MAC over its own body. Verify it first so the caller can
+    // authenticate a packet that arrived from a different client address than the last one.
+    if (auth && length >= 9 + DataTagSize) {
+        const auto mac = DataTag(*auth, packet, length - DataTagSize);
+        if (sodium_memcmp(mac.data(), packet + length - DataTagSize, DataTagSize) == 0) {
+            body = length - DataTagSize;
+            hasTag = true;
+        }
+    }
+    if (body < 9)
         return false;
     std::array<uint8_t, 12> nonce{};
     std::copy(prefix.begin(), prefix.end(), nonce.begin());
     std::copy_n(packet, 8, nonce.data() + 4);
-    output.resize(length - 8);
-    if (crypto_stream_chacha20_ietf_xor_ic(output.data(), packet + 8, length - 8, nonce.data(), 0, key.data()) != 0)
+    output.resize(body - 8);
+    if (crypto_stream_chacha20_ietf_xor_ic(output.data(), packet + 8, body - 8, nonce.data(), 0, key.data()) != 0)
         return false;
     size_t actual;
     bool keepalive;
@@ -532,6 +570,8 @@ bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, si
         return false;
     }
     output.resize(actual);
+    if (tagged)
+        *tagged = hasTag;
     return true;
 }
 bool TranslateAddress(uint8_t *packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source) {

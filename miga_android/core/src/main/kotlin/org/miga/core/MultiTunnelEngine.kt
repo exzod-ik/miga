@@ -68,6 +68,8 @@ class MultiTunnelEngine(
     }
     private val lock = Any()
     private val active = mutableMapOf<String, Active>()
+    // Readers that ended for good; a transport whose reader died must be recreated, not rebound.
+    private val deadReaders = mutableSetOf<String>()
     private var direct: DirectActive? = null
     private val routePolicy = StaticRoutePolicy(uidProfiles.toMap(), rules)
     private val dnsRules = domainRules ?: DomainRuleSet(emptyList())
@@ -128,6 +130,7 @@ class MultiTunnelEngine(
             check(server.profileId !in active)
             active[server.profileId] = Active(server, reader)
             stats[server.profileId] = TunnelStats()
+            deadReaders.remove(server.profileId)
         }
         reader.start()
     }
@@ -137,6 +140,7 @@ class MultiTunnelEngine(
             val current = active[id] ?: return
             if (current.server.generation != generation) return
             active.remove(id)
+            deadReaders.remove(id)
             auxiliaryPorts.entries.removeIf {
                 if (it.value.profileId == id && it.value.generation == generation) {
                     retireAuxiliaryPort(it.key); true
@@ -188,19 +192,47 @@ class MultiTunnelEngine(
     }
 
     private fun readUdp(server: ServerTransport) {
+        // A rebind swaps the socket under this reader, so a transient exception must not end the
+        // loop: a dead reader keeps the tunnel sending while nothing is ever received again.
+        var attempt = 0
         try {
             while (running.get()) {
-                val received = server.transport.receive()
-                if (received == null) {
-                    signalFailure(server.profileId, server.generation)
-                    break
+                try {
+                    val received = server.transport.receive()
+                    if (received == null) {
+                        signalFailure(server.profileId, server.generation)
+                        break
+                    }
+                    attempt = 0
+                    if (!queue.offer(Event.In(server.profileId, server.generation, received))) queueDrops.incrementAndGet()
+                } catch (_: Exception) {
+                    if (++attempt > 3) {
+                        // Mark the reader dead before escalating: onFailure asks readerAlive()
+                        // whether a rebind may keep this transport. The generation check keeps a
+                        // stale reader from poisoning the transport that replaced it.
+                        synchronized(lock) {
+                            if (active[server.profileId]?.server?.generation == server.generation) deadReaders.add(server.profileId)
+                        }
+                        signalFailure(server.profileId, server.generation)
+                        break
+                    }
+                    try {
+                        Thread.sleep(when (attempt) { 1 -> 100L; 2 -> 300L; else -> 600L })
+                    } catch (_: InterruptedException) {
+                        signalFailure(server.profileId, server.generation)
+                        break
+                    }
                 }
-                if (!queue.offer(Event.In(server.profileId, server.generation, received))) queueDrops.incrementAndGet()
             }
-        } catch (_: Exception) {
-            signalFailure(server.profileId, server.generation)
+        } finally {
+            synchronized(lock) {
+                if (active[server.profileId]?.server?.generation == server.generation) deadReaders.add(server.profileId)
+            }
         }
     }
+
+    fun readerAlive(id: String, generation: Long): Boolean =
+        synchronized(lock) { active[id]?.server?.generation == generation && id !in deadReaders }
 
     private fun signalFailure(id: String, generation: Long) {
         val current = synchronized(lock) { running.get() && active[id]?.server?.generation == generation }
@@ -413,7 +445,7 @@ class MultiTunnelEngine(
         }
         if (!owned) { rejectDirectReply(); return }
         try { device.write(event.bytes) }
-        catch (_: IOException) { onFatal(); return }
+        catch (_: Exception) { onFatal(); return }
         synchronized(lock) {
             if (direct?.generation == event.generation)
                 directCounts = directCounts.copy(received = directCounts.received + 1)
@@ -441,7 +473,7 @@ class MultiTunnelEngine(
             val answer = dnsRouting.answer(packet, event.id, event.generation)
             if (answer != null) {
                 answer.packet?.let {
-                    try { device.write(it) } catch (_: IOException) { onFatal(); return }
+                    try { device.write(it) } catch (_: Exception) { onFatal(); return }
                     update(event.id, event.generation) { stat -> stat.copy(received = stat.received + 1,
                         lastReplyMillis = clock.elapsedMillis(), unansweredSinceMillis = 0) }
                 }
@@ -473,7 +505,7 @@ class MultiTunnelEngine(
                 primary = event.id).accepted) return
         }
         try { device.write(payload) }
-        catch (_: IOException) { onFatal(); return }
+        catch (_: Exception) { onFatal(); return }
         update(event.id, event.generation) { it.copy(received = it.received + 1, lastReplyMillis = now, unansweredSinceMillis = 0) }
     }
 

@@ -1,6 +1,7 @@
 #include "../include/ProtocolV2Session.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <utility>
@@ -11,6 +12,10 @@
 #endif
 #ifdef __ANDROID__
 #include <time.h>
+#include <android/log.h>
+#define MIGA_TRACE(...) __android_log_print(ANDROID_LOG_INFO, "MigaSession", __VA_ARGS__)
+#else
+#define MIGA_TRACE(...) do {} while (0)
 #endif
 
 namespace miga::v2 {
@@ -20,9 +25,13 @@ constexpr size_t NtpHeader = 48;
 constexpr uint64_t NtpUnixEpoch = 2208988800;
 #ifdef _WIN32
 using SocketLength = int;
+int LastSocketError() { return WSAGetLastError(); }
+void shutdownSocket(SOCKET socket) { shutdown(socket, SD_BOTH); }
 #else
 using SocketLength = socklen_t;
 void closesocket(SOCKET socket) { close(socket); }
+int LastSocketError() { return errno; }
+void shutdownSocket(SOCKET socket) { shutdown(socket, SHUT_RDWR); }
 #endif
 uint16_t LocalPort(SOCKET socket) {
     sockaddr_storage address{};
@@ -57,14 +66,24 @@ bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
         target.sin6_addr.s6_addr[10] = 0xff;
         target.sin6_addr.s6_addr[11] = 0xff;
         std::memcpy(target.sin6_addr.s6_addr + 12, &ip, sizeof(ip));
-        return sendto(socket, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == static_cast<ssize_t>(bytes.size());
+        const auto sent = sendto(socket, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+        if (sent != static_cast<ssize_t>(bytes.size())) {
+            MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), LastSocketError());
+            return false;
+        }
+        return true;
     }
 #endif
     sockaddr_in target{};
     target.sin_family = AF_INET;
     target.sin_addr.s_addr = ip;
     target.sin_port = htons(port);
-    return sendto(socket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == static_cast<int>(bytes.size());
+    const auto sent = sendto(socket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+    if (sent != static_cast<int>(bytes.size())) {
+        MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), LastSocketError());
+        return false;
+    }
+    return true;
 }
 Id NewRequest() { Id id{}; Random(id.data(), id.size()); return id; }
 uint32_t Uniform(uint32_t bound) {
@@ -128,10 +147,20 @@ void ProtocolV2Session::Stop() {
     stopping_.store(true);
     wake_.notify_all();
     if (thread_.joinable()) thread_.join();
-    if (control_ != INVALID_SOCKET) {
-        closesocket(control_);
+    SOCKET staleControl = INVALID_SOCKET;
+    {
+        // Anything RebindSockets queued after the worker's last iteration, and the active control
+        // socket: both are retired under the lock so a late rebind cannot capture a closed handle.
+        std::lock_guard guard(mutex_);
+        for (const auto socket : retired_) {
+            shutdownSocket(socket);
+            closesocket(socket);
+        }
+        retired_.clear();
+        staleControl = control_;
         control_ = INVALID_SOCKET;
     }
+    if (staleControl != INVALID_SOCKET) closesocket(staleControl);
     controlLocal_.store(0);
     dataLocal_.store(0);
     pendingPort_.store(0);
@@ -204,6 +233,39 @@ void ProtocolV2Session::RequestResume() {
     if (Snapshot()) state_.store(State::Recovering);
     wake_.notify_one();
 }
+bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control) {
+    if (reservation == INVALID_SOCKET || control == INVALID_SOCKET) return false;
+    if (!Snapshot()) return false;
+    SOCKET previousReservation = INVALID_SOCKET;
+    SOCKET previousControl = INVALID_SOCKET;
+    {
+        std::lock_guard lock(mutex_);
+        // Checked under the lock that installs the pair, so a rebind cannot slip past Stop().
+        if (stopping_.load()) return false;
+        previousReservation = reservation_;
+        previousControl = control_;
+        reservation_ = reservation;
+        control_ = control;
+        // Reserve before mutating the fields: a failed allocation must not lose the old handles.
+        retired_.reserve(retired_.size() + 2);
+        if (previousReservation != reservation && previousReservation != INVALID_SOCKET)
+            retired_.push_back(previousReservation);
+        if (previousControl != control && previousControl != INVALID_SOCKET)
+            retired_.push_back(previousControl);
+        const auto controlPort = LocalPort(control_);
+        const auto dataPort = LocalPort(reservation_);
+        if (controlPort) controlLocal_.store(controlPort);
+        if (dataPort) dataLocal_.store(dataPort);
+        socketEpoch_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // The worker may be parked in select() on the old descriptors; the wake below sends it back
+    // through Resume() with the new sockets and the existing session keys. The old descriptors are
+    // queued for the worker to close: a thread blocked in recvfrom is not woken by close() on
+    // Linux, and closing from another thread could let the number be reused under an in-flight read.
+    resumeRequested_.store(true);
+    wake_.notify_one();
+    return true;
+}
 void ProtocolV2Session::SetMaximumPayload(size_t payload) { maximumPayload_.store((std::min)(size_t(65507), payload), std::memory_order_relaxed); }
 bool ProtocolV2Session::IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound) const {
     if (remoteIp != ntohl(serverIp_)) return false;
@@ -233,19 +295,28 @@ void ProtocolV2Session::UpdatePorts() {
 }
 int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until) {
     while (!stopping_.load() && Clock::now() < until) {
+        // One descriptor for the whole iteration: RebindSockets may swap the field between the
+        // readiness wait and the read, and the two must not refer to different sockets.
+        const SOCKET control = control_;
+        // The callers loop while the result is non-zero, so an invalid descriptor must report
+        // "nothing received" rather than an error code.
+        if (control == INVALID_SOCKET) return 0;
         #ifdef _WIN32
         fd_set read;
         FD_ZERO(&read);
-        FD_SET(control_, &read);
+        FD_SET(control, &read);
         timeval timeout{0, 100000};
         if (select(0, &read, nullptr, nullptr, &timeout) <= 0) continue;
+        constexpr int flags = 0;
         #else
-        pollfd ready{control_, POLLIN, 0};
+        pollfd ready{control, POLLIN, 0};
         if (poll(&ready, 1, 100) <= 0 || !(ready.revents & POLLIN)) continue;
+        // Never block here: a swapped-in control socket has no receive timeout set.
+        constexpr int flags = MSG_DONTWAIT;
         #endif
         sockaddr_storage peer{};
         SocketLength peerLength = sizeof(peer);
-        const int count = recvfrom(control_, reinterpret_cast<char*>(buffer), static_cast<int>(capacity), 0, reinterpret_cast<sockaddr*>(&peer), &peerLength);
+        const int count = recvfrom(control, reinterpret_cast<char*>(buffer), static_cast<int>(capacity), flags, reinterpret_cast<sockaddr*>(&peer), &peerLength);
         if (count <= 0) continue;
         uint32_t peerIp = 0;
         if (peer.ss_family == AF_INET) {
@@ -287,8 +358,11 @@ bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session
 }
 bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
+    const auto entryEpoch = socketEpoch_.load(std::memory_order_relaxed);
     size_t attempt = 0;
     for (int delay : retries) {
+        // A rebind replaced the socket pair: retrying against the old one only burns the deadline.
+        if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return false;
         if (stopping_.load() || Clock::now() >= deadline) return false;
         uint16_t destination = port;
         const auto daySecond = ScheduleSeconds() % 86400;
@@ -297,11 +371,14 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, SOCKET socket, uint16_t po
             else if (daySecond >= 86100) destination = dailyNext_.load();
         }
         ++attempt;
-        Send(socket, serverIp_, destination, packet);
+        // A send that never leaves the socket means the bound network is gone; failing
+        // fast lets the controller rebind instead of waiting out the whole deadline.
+        if (!Send(socket, serverIp_, destination, packet)) return false;
         uint32_t random = 0;
         Random(reinterpret_cast<uint8_t*>(&random), sizeof(random));
         const auto until = (std::min)(deadline, Clock::now() + std::chrono::milliseconds(delay * (800 + random % 401) / 1000));
         while (Receive(response, session, until, sourcePort)) {
+            if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return false;
             if (response.request != request) continue;
             if (response.operation == Operation::Error) return false;
             if (response.operation == expected) return true;
@@ -412,18 +489,21 @@ uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
 }
 bool ProtocolV2Session::Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline) {
     if (uint32_t(invitation_.portStart) + 2 > invitation_.portEnd) return false;
+    MIGA_TRACE("bootstrap: mode=%s port_start=%u control=%d", loginMode_.load() == LoginMode::Challenge ? "challenge" : "legacy",
+               unsigned(invitation_.portStart), int(control_));
     request = NewRequest();
     readingTime_.store(true);
     const bool service = BootstrapAt(request, challenge, invitation_.portStart,
-                                    (std::min)(deadline, Clock::now() + std::chrono::milliseconds(1100)), true);
+                                    (std::min)(deadline, Clock::now() + std::chrono::milliseconds(3000)), true);
     readingTime_.store(false);
+    MIGA_TRACE("bootstrap: service path=%s port=%u", service ? "ok" : "fail", unsigned(invitation_.portStart));
     if (service) {
         port = dailyCurrent_.load();
         entryPort_.store(port);
         return port != 0;
     }
     // Shipped SNTP-based servers remain reachable while a fleet is being upgraded.
-    port = DailyEntryPort((std::min)(deadline, Clock::now() + std::chrono::milliseconds(700)));
+    port = DailyEntryPort((std::min)(deadline, Clock::now() + std::chrono::milliseconds(2000)));
     if (!port) return false;
     entryPort_.store(port);
     request = NewRequest();
@@ -468,7 +548,8 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
         hello.time = ScheduleSeconds();
         hello.proof = HelloProof(invitation_.clientSecret, hello.client, hello.time, request.request, invitation_.serverKey, hello.noise);
     } else {
-        if (!Bootstrap(request.body, request.request, port, deadline)) return false;
+        if (!Bootstrap(request.body, request.request, port, deadline)) { MIGA_TRACE("connect: bootstrap failed"); return false; }
+        MIGA_TRACE("connect: bootstrap ok port=%u", unsigned(port));
         request.operation = Operation::FreshHello;
         Bytes transcript = request.body;
         transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
@@ -478,7 +559,11 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     request.body.insert(request.body.end(), encoded.begin(), encoded.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
     const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
-    if (!Exchange(packet, control_, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort)) return false;
+    if (!Exchange(packet, control_, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort)) {
+        MIGA_TRACE("connect: hello reply missing local=%u remote=%u", unsigned(LocalPort(control_)), unsigned(port));
+        return false;
+    }
+    MIGA_TRACE("connect: hello reply received");
     Bytes replyPayload;
     Key hash{};
     OpenReply reply;
@@ -503,12 +588,44 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     binding_.store(true);
     Message response;
     const Bytes challenge(reply.challenge.begin(), reply.challenge.end());
+    const auto previousGeneration = boundGeneration_;
+    bool splitDetected = false;
     bool ready = Control(*pending, Operation::Bind, challenge, Operation::Ready, response, reservation_, reply.port,
                          (std::min)(deadline, Clock::now() + std::chrono::seconds(8)), readyPort);
-    if (!ready && !stopping_.load()) ready = Control(*pending, Operation::Status, {}, Operation::Ready, response,
-                                                     INVALID_SOCKET, readyPort, deadline, readyPort);
+    MIGA_TRACE("connect: bind %s work_port=%u", ready ? "ok" : "failed", unsigned(reply.port));
+    if (!ready && !stopping_.load()) {
+        ready = Control(*pending, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, readyPort, deadline, readyPort);
+        // Status answers Ready from the still-live previous session. Only a BIND advances
+        // session.generation, so an unchanged value means this work port was never bound
+        // and publishing it would leave the client and the server on different endpoints.
+        if (ready && response.body.size() == 16) {
+            const auto generation = Get64(response.body.data() + 8) & GenerationMask;
+            // Only the same session can answer a stale generation: a new session starts again
+            // from 1 after a server restart and must not be mistaken for the old one.
+            if (previousGeneration != 0 && boundSession_ == pending->session &&
+                generation == (previousGeneration & GenerationMask)) {
+                MIGA_TRACE("connect: ready ignored stale generation=%llu", static_cast<unsigned long long>(generation));
+                ready = false;
+                splitDetected = true;
+            }
+        }
+    }
+    MIGA_TRACE("connect: ready %s", ready ? "ok" : "failed");
     binding_.store(false);
     if (!ready) {
+        if (splitDetected && !stopping_.load()) {
+            // Retrying Status would only see the same generation again, so drop the published
+            // session and let the state machine negotiate a brand new one.
+            MIGA_TRACE("connect: resetting after split");
+            pending_.reset();
+            pendingPort_.store(0);
+            Publish({});
+            entryPort_.store(0);
+            state_.store(State::Unavailable);
+            counter_ = oldCounter;
+            receiveWindow_ = oldWindow;
+            return false;
+        }
         if (!stopping_.load()) {
             pending_ = pending;
             pendingHash_ = hash;
@@ -523,7 +640,9 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     if (response.body.size() == 16) {
         boundAccepted_ = Get64(response.body.data());
         boundGeneration_ = Get64(response.body.data() + 8);
+        boundSession_ = pending->session;
         pending->dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
+        pending->dataAuthSupported = (boundGeneration_ & DataAuthCapability) != 0;
         boundObservedAt_ = NowMillis();
     }
     hash_ = hash;
@@ -545,6 +664,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     return true;
 }
 bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
+    MIGA_TRACE("resume: start generation=%llu", static_cast<unsigned long long>(session.generation));
     state_.store(State::Recovering);
     const auto deadline = Clock::now() + std::chrono::seconds(30);
     if (loginMode_ == LoginMode::Challenge) {
@@ -582,6 +702,7 @@ int64_t ProtocolV2Session::SuspendedMillis() {
 void ProtocolV2Session::Run(uint32_t localAddress) {
     int64_t observedActivity = 0;
     int64_t keepaliveDeadline = 0;
+    uint64_t observedGeneration = 0;
     Clock::time_point resumeFailure{};
     int64_t healthDeadline = NowMillis() + 90000 + Uniform(60001);
     int64_t healthObservedAt = 0;
@@ -637,18 +758,53 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
         }
     };
     while (!stopping_.load()) {
+        // Descriptors replaced by RebindSockets are closed here, by the only thread that reads
+        // them, so a swapped number cannot be reused under an in-flight poll/recvfrom.
+        {
+            std::vector<SOCKET> retired;
+            {
+                std::lock_guard guard(mutex_);
+                retired.swap(retired_);
+            }
+            for (const auto socket : retired) {
+                shutdownSocket(socket);
+                closesocket(socket);
+            }
+        }
 #ifdef _WIN32
         observeSleep();
         ApplyCompatibilityRequest();
 #endif
         if (pending_) {
+            // A rebind that arrives while this attempt runs must survive it: the request is only
+            // cleared if no new socket pair was installed meanwhile.
+            const auto pendingEpoch = socketEpoch_.load(std::memory_order_relaxed);
             Message response;
             if (Control(*pending_, Operation::Status, {}, Operation::Ready, response, INVALID_SOCKET, pendingReadyPort_,
                         (std::min)(pendingUntil_, Clock::now() + std::chrono::seconds(10)), pendingReadyPort_)) {
                 if (response.body.size() == 16) {
+                    const auto pendingGeneration = Get64(response.body.data() + 8) & GenerationMask;
+                    // Only the same session can answer with a stale generation; a new session
+                    // starts again from 1 after a server restart.
+                    if (boundGeneration_ != 0 && boundSession_ == pending_->session &&
+                        pendingGeneration == (boundGeneration_ & GenerationMask)) {
+                        // The server answered from the session that is already published, so this
+                        // endpoint was never bound. Publishing it would split both sides; drop the
+                        // published session and negotiate a fresh one instead.
+                        MIGA_TRACE("resume: pending ready ignored stale generation=%llu", static_cast<unsigned long long>(pendingGeneration));
+                        pending_.reset();
+                        pendingPort_.store(0);
+                        Publish({});
+                        entryPort_.store(0);
+                        state_.store(State::Unavailable);
+                        resumeFailure = {};
+                        continue;
+                    }
                     boundAccepted_ = Get64(response.body.data());
                     boundGeneration_ = Get64(response.body.data() + 8);
+                    boundSession_ = pending_->session;
                     pending_->dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
+                    pending_->dataAuthSupported = (boundGeneration_ & DataAuthCapability) != 0;
                     boundObservedAt_ = NowMillis();
                 }
                 hash_ = pendingHash_;
@@ -672,7 +828,8 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 state_.store(State::Ready);
                 pending_.reset();
                 healthObservedAt = 0;
-                resumeRequested_.store(false);
+                // Completing this attempt must not consume a rebind that arrived during it.
+                if (socketEpoch_.load(std::memory_order_relaxed) == pendingEpoch) resumeRequested_.store(false);
 #ifdef _WIN32
                 observeSleep();
                 expiredDuringSleep = false;
@@ -719,6 +876,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 addresses_.pop_front();
             }
             if (!Connect(localAddress)) {
+                MIGA_TRACE("connect: attempt failed, retrying in 5s");
                 if (!pending_) entryPort_.store(0);
                 state_.store(State::Unavailable);
 #ifdef _WIN32
@@ -783,9 +941,24 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
         }
         current = Snapshot();
         const auto activity = lastActivity_.load(std::memory_order_relaxed);
+        // A fresh session is unauthenticated until the first tagged datagram, so a new session
+        // sends one immediately instead of waiting for the idle timer.
+        if (current && current->dataAuthSupported && observedGeneration != current->generation) {
+            observedGeneration = current->generation;
+            keepaliveDeadline = NowMillis();
+            observedActivity = activity;
+        }
         if (activity != observedActivity || !keepaliveDeadline) {
             observedActivity = activity;
+#ifdef __ANDROID__
+            // Mobile carriers let a CGNAT UDP mapping expire long before the desktop
+            // interval does. Once it is recreated with a new public port the server
+            // drops every data packet until an authenticated RESUME, so a short idle
+            // keepalive keeps the mapping the session was bound to alive.
+            keepaliveDeadline = activity + 5000 + Uniform(2001);
+#else
             keepaliveDeadline = activity + 30000 + Uniform(30001);
+#endif
         }
         if (NowMillis() >= keepaliveDeadline
 #ifdef __ANDROID__
@@ -793,12 +966,17 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
 #endif
         ) {
             Bytes keepalive;
-            if (EncryptKeepalive(current->keys.dataC2S, current->keys.prefixC2S, keepalive, maximumPayload_.load(std::memory_order_relaxed)) && Send(reservation_, serverIp_, current->port, keepalive)) {
+            if (EncryptKeepalive(current->keys.dataC2S, current->keys.prefixC2S, keepalive, maximumPayload_.load(std::memory_order_relaxed),
+                                 current->dataAuthSupported ? &current->keys.dataAuthC2S : nullptr) && Send(reservation_, serverIp_, current->port, keepalive)) {
 #ifdef __ANDROID__
                 if (const auto now = BootMillis(); now && current->sendActivity)
                     current->sendActivity->lastKeepalive.store(now, std::memory_order_relaxed);
 #endif
                 MarkActivity();
+            } else {
+                // Retry soon, but not on every loop tick: an expired deadline would otherwise
+                // re-send the keepalive roughly four times a second while the socket is unusable.
+                keepaliveDeadline = NowMillis() + 1000;
             }
         }
         if (NowMillis() >= healthDeadline) {
@@ -808,13 +986,20 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 if (Control(*current, Operation::Status, {}, Operation::Ready, response) && response.body.size() == 16) {
                     const auto accepted = Get64(response.body.data());
                     const auto generation = Get64(response.body.data() + 8);
-                    if (healthObservedAt && generation == healthGeneration && accepted == healthAccepted && outgoing > healthSent && NowMillis() - healthObservedAt >= 30000)
+                    if (healthObservedAt && generation == healthGeneration && accepted == healthAccepted && outgoing > healthSent && NowMillis() - healthObservedAt >= 30000) {
+                        // Traffic leaves and nothing is accepted back: a one-way outage on the
+                        // pinned endpoint. Recover here for platforms without a probe timer.
+                        MIGA_TRACE("health: accepted stalled=%llu generation=%llu outgoing=%llu", static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(generation), static_cast<unsigned long long>(outgoing));
                         RequestResume();
+                    }
                     healthObservedAt = NowMillis();
                     healthAccepted = accepted;
                     healthGeneration = generation;
                     healthSent = outgoing;
-                } else if (!stopping_.load()) RequestResume();
+                } else if (!stopping_.load()) {
+                    MIGA_TRACE("health: status failed");
+                    RequestResume();
+                }
             }
             healthDeadline = NowMillis() + 90000 + Uniform(60001);
         }

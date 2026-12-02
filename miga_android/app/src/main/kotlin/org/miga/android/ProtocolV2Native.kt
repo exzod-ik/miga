@@ -3,6 +3,7 @@ package org.miga.android
 internal object ProtocolV2Native {
     init { System.loadLibrary("miga-v2") }
     external fun open(invitation: String, ip: Int, data: Int, control: Int, legacyUtc: Boolean): Long
+    external fun rebind(handle: Long, data: Int, control: Int): Boolean
     external fun port(handle: Long): Int
     external fun ready(handle: Long): Boolean
     external fun sendStale(handle: Long): Boolean

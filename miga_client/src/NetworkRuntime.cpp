@@ -795,8 +795,14 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
     if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(view.tuple))
         options = diagnostics.Options(view.tuple, server.transport->id, work, view.length);
     if (!options.preserveMss) dirty |= ClampMss(work, view, config->mss);
+    const auto& transport = server.transport;
+    auto state = transport->session->Snapshot();
+    // A tagged datagram carries an 8-byte MAC after the ciphertext, so it costs the path MTU
+    // exactly like the 8-byte v2 header does.
+    const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr;
+    const auto tagSize = dataAuth ? miga::v2::DataTagSize : size_t{0};
     if (options.dontFragment) {
-        if (view.length + 36 > ready.mtu) {
+        if (view.length + 36 + tagSize > ready.mtu) {
             diagnostics.RejectBeforeSend(options.session);
             return;
         }
@@ -804,11 +810,9 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         dirty = true;
     }
     if (!options.preserveMss && view.tuple.protocol == 6 && view.syn) {
-        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4);
+        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4 + tagSize);
         if (ready.mtu > overhead) dirty |= ClampMss(work, view, static_cast<uint16_t>((std::min)(uint32_t(config->mss), ready.mtu - overhead)));
     }
-    const auto& transport = server.transport;
-    auto state = transport->session->Snapshot();
     if (!state || !state->addresses.count(view.tuple.localIp)) {
         transport->session->RequestAddress(view.tuple.localIp);
         if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
@@ -836,17 +840,17 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
     if (state) {
         const auto transmit = [&](uint8_t* packet, size_t length) {
             if (!miga::v2::TranslateAddress(packet, length, view.tuple.localIp, state->addresses.at(view.tuple.localIp), true)) return false;
-            const size_t maximumPayload = ready.mtu > 28 ? ready.mtu - 28 : 0;
-            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload));
+            const size_t maximumPayload = ready.mtu > 28 + tagSize ? ready.mtu - 28 - tagSize : 0;
+            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload)) + tagSize;
             return datagram.BuildGenerated(capacity, [&](uint8_t* output, size_t available) {
                 return miga::v2::EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
-                    packet, length, output, available, maximumPayload);
+                    packet, length, output, available, maximumPayload, dataAuth);
             }, ready.path.source, transport->destination, transport->localPort, state->port, ++packetId,
                 ready.mtu, sendBatch, options.dontFragment);
         };
-        if (view.length > miga::v2::MaxInner) {
+        if (view.length > miga::v2::MaxInner - tagSize) {
             std::vector<miga::v2::Bytes> fragments; miga::v2::Bytes icmp;
-            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp)) {Drop("v2_fragment_invalid"); return;}
+            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp, miga::v2::MaxInner - tagSize)) {Drop("v2_fragment_invalid"); return;}
             if (!icmp.empty()) {
                 auto reply = address; reply.Outbound = 0; reply.IPChecksum = 1;
                 reinject.Send(network, icmp.data(), icmp.size(), &reply, 1); return;
@@ -924,7 +928,19 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     const auto decodedState = remote->transport->session->Snapshot();
     {
         const auto& state = decodedState;
-        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2)) {Drop("v2_invalid_payload"); return;}
+        // The server tags its data datagrams only after this session negotiated the capability,
+        // and DecryptData verifies and strips the MAC when the key is supplied.
+        const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr;
+        bool tagged = false;
+        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2, &tagged, dataAuth)) {Drop("v2_invalid_payload"); return;}
+        // Symmetry with the Android path: once the server has tagged a datagram in this generation,
+        // an untagged reply is an authentication downgrade and must not be accepted.
+        if (tagged)
+            remote->transport->taggedGeneration.store(state->generation, std::memory_order_relaxed);
+        else if (state->dataAuthSupported && remote->transport->taggedGeneration.load(std::memory_order_relaxed) == state->generation) {
+            Drop("v2_unauthenticated_payload");
+            return;
+        }
         inner = decryptedV2.data();
         if (decryptedV2.size() < 20 || (inner[0] >> 4) != 4) {Drop("v2_invalid_response"); return;}
         const auto virtualIp = miga::v2::Get32(inner + 16);
@@ -963,7 +979,8 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         uint16_t maximum = config->mss;
         if (decodedState && decoded.tuple.protocol == 6 && decoded.syn) {
             const auto route = routes.find(remote->transport->id);
-            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4);
+            const auto tagSize = decodedState->dataAuthSupported ? miga::v2::DataTagSize : size_t{0};
+            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4 + tagSize);
             if (route != routes.end() && route->second.mtu > overhead)
                 maximum = static_cast<uint16_t>((std::min)(uint32_t(maximum), route->second.mtu - overhead));
         }

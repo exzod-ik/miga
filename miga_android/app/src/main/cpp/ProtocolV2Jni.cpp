@@ -1,20 +1,26 @@
 #include <jni.h>
 #include <sodium.h>
+#include <android/log.h>
 #include "../../../../../miga_client/include/ProtocolV2Session.h"
 #include "ProtocolV2Packets.h"
 #include "ControlPortSignature.h"
 #include <memory>
 #include <algorithm>
+#include <atomic>
 
 namespace {
 using namespace miga::v2;
 struct Context {
-    int data = -1;
+    std::atomic<int> data{-1};
     std::unique_ptr<ProtocolV2Session> session;
     Ipv4Reassembler fragments;
     Id probe{};
     uint64_t probeGeneration = 0;
-    ~Context() { session.reset(); if (data >= 0) close(data); }
+    // Generation in which the server first proved it tags its datagrams; from then on an
+    // untagged reply is treated as an attempt to strip the authentication.
+    uint64_t serverTaggedGeneration = 0;
+    uint32_t untaggedDrops = 0;
+    ~Context() { session.reset(); if (const int fd = data.load(); fd >= 0) close(fd); }
 };
 Context* Get(jlong handle) { return reinterpret_cast<Context*>(handle); }
 Bytes Read(JNIEnv* env, jbyteArray input) {
@@ -42,9 +48,10 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         Invitation invitation;
         if (!ParseInvitation(encoded, invitation)) return 0;
         auto context = std::make_unique<Context>();
-        context->data = dup(data);
-        if (context->data < 0) return 0;
-        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), context->data,
+        context->data.store(dup(data));
+        const int dataSocket = context->data.load();
+        if (dataSocket < 0) return 0;
+        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
             legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge);
         context->session->SetMaximumPayload(1408);
         const auto controlCopy = dup(control);
@@ -85,12 +92,13 @@ extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_sendPro
         Random(context->probe.data(), context->probe.size());
         context->probeGeneration = 0;
         Bytes packet;
-        if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet)) return;
+        if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet,
+                              state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr)) return;
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
         endpoint.sin_addr.s_addr = htonl(static_cast<uint32_t>(ip));
         endpoint.sin_port = htons(state->port);
-        if (sendto(context->data, packet.data(), packet.size(), MSG_DONTWAIT,
+        if (sendto(context->data.load(), packet.data(), packet.size(), MSG_DONTWAIT,
                    reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) == static_cast<ssize_t>(packet.size()))
             context->probeGeneration = state->generation;
     } catch (...) {}
@@ -107,7 +115,8 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_e
         if (!state || !state->addresses.count(original)) { context->session->RequestAddress(original); return nullptr; }
         if (port != state->port || !TranslateAddress(packet.data(), packet.size(), original, state->addresses.at(original), true)) return nullptr;
         Bytes output;
-        if (!EncryptData(state->keys.dataC2S, state->keys.prefixC2S, packet.data(), packet.size(), output, 1408)) return nullptr;
+        if (!EncryptData(state->keys.dataC2S, state->keys.prefixC2S, packet.data(), packet.size(), output, 1408,
+                         state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr)) return nullptr;
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
@@ -119,7 +128,20 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         if (!state || state->port != port) return nullptr;
         auto packet = Read(env, input);
         Bytes output;
-        if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output)) return nullptr;
+        bool tagged = false;
+        if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output, &tagged,
+                         state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr)) return nullptr;
+        if (tagged)
+            context->serverTaggedGeneration = state->generation;
+        else if (state->dataAuthSupported && context->serverTaggedGeneration == state->generation) {
+            // Silent here would look exactly like the old "server answers but nothing arrives"
+            // failure, so record the first occurrences.
+            if (context->untaggedDrops++ < 5) {
+                __android_log_print(ANDROID_LOG_WARN, "MigaUdpBuffer", "dropped untagged S2C generation=%llu",
+                                    static_cast<unsigned long long>(state->generation));
+            }
+            return nullptr;
+        }
         if ((output[0] >> 4) != 4) {
             Id token{};
             if (context->probeGeneration != state->generation ||
@@ -140,6 +162,34 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         }
         return Write(env, output);
     } catch (...) { return nullptr; }
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rebind(JNIEnv*, jobject, jlong handle, jint data, jint control) {
+    auto* context = Get(handle);
+    if (!context || !context->session) return JNI_FALSE;
+    const int dataCopy = dup(data);
+    const int controlCopy = dup(control);
+    if (dataCopy < 0 || controlCopy < 0) {
+        if (dataCopy >= 0) close(dataCopy);
+        if (controlCopy >= 0) close(controlCopy);
+        return JNI_FALSE;
+    }
+    // RebindSockets may allocate while queuing the retired descriptors; an exception must not
+    // cross the JNI boundary, so both copies are closed here on any failure.
+    try {
+        if (!context->session->RebindSockets(dataCopy, controlCopy)) {
+            close(dataCopy);
+            close(controlCopy);
+            return JNI_FALSE;
+        }
+    } catch (...) {
+        close(dataCopy);
+        close(controlCopy);
+        return JNI_FALSE;
+    }
+    // RebindSockets took ownership of both copies and closed the previous descriptors,
+    // so the context only has to remember the new data socket.
+    context->data.store(dataCopy);
+    return JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_close(JNIEnv*, jobject, jlong handle) { delete Get(handle); }
 

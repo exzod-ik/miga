@@ -13,6 +13,9 @@ using Prefix = std::array<uint8_t, 4>;
 constexpr size_t MaxControl = 1200;
 constexpr size_t MaxInner = 65499;
 constexpr uint64_t DataProbeCapability = uint64_t{1} << 63;
+// Set by the server when it accepts authenticated data datagrams, so a client may roam.
+constexpr uint64_t DataAuthCapability = uint64_t{1} << 62;
+constexpr uint64_t GenerationMask = DataAuthCapability - 1;
 enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello, ServiceBootstrap, ServiceBootstrapReply };
 struct Invitation {
     ~Invitation();
@@ -25,6 +28,9 @@ struct Message { Operation operation = Operation::Error; Id request{}; Bytes bod
 struct SessionKeys {
     ~SessionKeys();
     Key dataC2S{}, dataS2C{}, controlC2S{}, controlS2C{}, resume{};
+    // Dedicated keys for the data datagram MAC: authenticating with a key that never encrypts
+    // keeps the two uses independent.
+    Key dataAuthC2S{}, dataAuthS2C{};
     Prefix prefixC2S{}, prefixS2C{};
 };
 struct Hello { Id client{}; uint64_t time = 0; Bytes noise; Key proof{}; };
@@ -59,12 +65,16 @@ Bytes EncodeOpenReply(const OpenReply& reply);
 bool DecodeOpenReply(const Bytes& body, OpenReply& reply);
 Bytes SealControl(const Key& envelope, const Key& control, const Id& session, uint64_t counter, const Message& message);
 bool UnsealControl(const Key& envelope, const Key& control, const uint8_t* data, size_t length, Id& session, uint64_t& counter, Message& message);
-size_t EncryptDataInto(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, uint8_t* output, size_t capacity, size_t maximumPayload = 65507);
-bool EncryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, size_t maximumPayload = 65507);
-bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_t maximumPayload = 65507);
-bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output);
+// A data datagram can carry an 8-byte MAC over its own bytes. With it the server authenticates
+// the sender instead of trusting the source address, so a client whose carrier translation
+// changed keeps working without a full RESUME (WireGuard-style endpoint roaming).
+constexpr size_t DataTagSize = 8;
+size_t EncryptDataInto(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, uint8_t* output, size_t capacity, size_t maximumPayload = 65507, const Key* auth = nullptr);
+bool EncryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr);
+bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr);
+bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth = nullptr);
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token);
-bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output);
+bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, bool* tagged = nullptr, const Key* auth = nullptr);
 bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool& keepalive);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);
 void Put16(Bytes& bytes, uint16_t value);

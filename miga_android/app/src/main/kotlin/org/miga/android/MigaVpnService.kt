@@ -162,7 +162,7 @@ class MigaVpnService : VpnService() {
         val id = next.profiles.keys.single()
         val token = checkNotNull(controllers[id]).token
         val transport = checkNotNull(transports[id])
-        val networks = arrayOf(transport.network)
+        val networks = arrayOf(transport.currentNetwork)
         // Build and validate the new allowlist before stopping packet processing on the old TUN.
         val prepared = prepareCapture(next, networks)
         ++captureGeneration
@@ -254,7 +254,8 @@ class MigaVpnService : VpnService() {
                 { state, _ -> if (generation == session) {
                     VpnState.updateServerState(id, state)
                     updateOverall()
-                } })
+                } },
+                { network: Network, token: Long -> rebindTransport(id, network, token) })
         }
         if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
             VpnState.updateDirectState(ConnectionState.WAITING_NETWORK)
@@ -348,11 +349,51 @@ class MigaVpnService : VpnService() {
         return created
     }
 
+    private fun rebindTransport(id: String, network: Network, token: Long): Boolean {
+        val transport = transports[id] ?: return false
+        if (controllers[id]?.token != token || transport.sessionReady().not()) return false
+        // A successful rebind keeps the transport, but a dead reader would never come back.
+        // Refuse it so the controller closes the transport and starts a fresh reader instead.
+        if (engine?.readerAlive(id, token) != true) return false
+        return try {
+            // The callback that produced this Network may already be stale by the time we get
+            // here, so resolve the network that actually carries traffic right now.
+            val target = resolveUnderlyingNetwork() ?: network
+            transport.rebind(target)
+            // WireGuard-style: the sockets are protected and follow the system default network,
+            // so the VPN must not pin an underlying network that may already be gone.
+            check(setUnderlyingNetworks(null)) { "Could not clear underlying network" }
+            true
+        } catch (ex: Exception) {
+            false
+        }
+    }
+
+    // Returns the validated non-VPN network with the best transport, or null when the device
+    // currently has no usable physical network.
+    private fun resolveUnderlyingNetwork(): Network? {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return null
+        var best: Network? = null
+        var bestRank = Int.MAX_VALUE
+        for (candidate in manager.allNetworks) {
+            val value = rank(manager.getNetworkCapabilities(candidate)) ?: continue
+            if (value < bestRank) {
+                best = candidate
+                bestRank = value
+            }
+        }
+        return best
+    }
+
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
-        val transport = ProtocolV2Transport(this, network, profile, legacyAttempts.remove(id))
+        // Binding to the Network carried by the controller callback fails silently once that
+        // network is replaced (sendto succeeds, packets are dropped), so prefer the network that
+        // is actually validated right now and declare it as the underlying one first.
+        val target = resolveUnderlyingNetwork() ?: network
+        val transport = ProtocolV2Transport(this, target, profile, legacyAttempts.remove(id))
         try {
-            check(setUnderlyingNetworks(arrayOf(network))) { "Could not set underlying network" }
+            check(setUnderlyingNetworks(null)) { "Could not clear underlying network" }
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
             check(generation == session)
             eventDispatcher?.advance(id, token)
