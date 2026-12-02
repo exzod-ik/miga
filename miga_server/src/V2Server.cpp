@@ -579,6 +579,7 @@ class V2Server::Impl
     std::unordered_map<uint32_t, Session *> destinations;
     std::set<uint32_t> allocated;
     std::vector<Quarantine> quarantine;
+    std::map<uint16_t, Clock::time_point> occupiedRetiredPorts;
     std::vector<AddressQuarantine> retiredAddresses;
     std::map<std::pair<Id, Id>, FirstReply> firstReplies;
     std::map<Id, Bucket> clientBuckets;
@@ -766,6 +767,31 @@ class V2Server::Impl
         quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
         socket.reset();
     }
+    bool RestoreRetiredPort(uint16_t port)
+    {
+        const auto until = Clock::now() + std::chrono::minutes(2);
+        const int fd = BindPort(port, 256 * 1024, listenAddress);
+        if (fd < 0)
+        {
+            if (errno != EADDRINUSE)
+                return false;
+            // The SQLite reservation prevents reuse by MIGA. Do not touch firewall
+            // rules for a port still owned by another UDP socket.
+            occupiedRetiredPorts.emplace(port, until);
+            return true;
+        }
+        if (!Drop(port, true))
+        {
+            close(fd);
+            return false;
+        }
+        Allow(port, false);
+        auto socket = std::make_shared<Socket>();
+        socket->fd = fd;
+        socket->port = port;
+        quarantine.push_back({socket, until, true});
+        return true;
+    }
     void Close(Session &session)
     {
         if (session.diagnosticIdentity) diagnostics.Revoke(session.diagnosticIdentity);
@@ -783,7 +809,7 @@ class V2Server::Impl
     }
     std::shared_ptr<Socket> Reserve()
     {
-        size_t pending = 0, sockets = quarantine.size();
+        size_t pending = 0, sockets = quarantine.size() + occupiedRetiredPorts.size();
         for (const auto &session : sessions)
         {
             if (session.second->pending)
@@ -1047,20 +1073,8 @@ bool V2Server::Impl::Initialize(const std::string &path)
         }
         for (const auto port : oldPorts)
         {
-            if (port < 1024 || (port >= portStart && port <= portEnd))
+            if (port < 1024 || (port >= portStart && port <= portEnd) || !RestoreRetiredPort(port))
                 return false;
-            const int fd = BindPort(port, 256 * 1024, listenAddress);
-            if (fd < 0 || !Drop(port, true))
-            {
-                if (fd >= 0)
-                    close(fd);
-                return false;
-            }
-            Allow(port, false);
-            auto socket = std::make_shared<Socket>();
-            socket->fd = fd;
-            socket->port = port;
-            quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2), true});
         }
         if (!interfaceIp.Start(interface) || !diagnostics.Configure(settings.value("diagnostics", Json())))
             return false;
@@ -1267,6 +1281,13 @@ void V2Server::Impl::Maintain()
         if (it->dropped && now >= it->until && it->socket.use_count() == 1 && Drop(it->socket->port, false) &&
             store.ReleasePort(it->socket->port))
             it = quarantine.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = occupiedRetiredPorts.begin(); it != occupiedRetiredPorts.end();)
+    {
+        if (now >= it->second && store.ReleasePort(it->first))
+            it = occupiedRetiredPorts.erase(it);
         else
             ++it;
     }

@@ -225,6 +225,23 @@ struct V2ServerTests
             impl.controls[controlPort] = listener;
             impl.Maintain();
             assert(impl.controls.count(impl.portStart) == 1);
+            const int occupied = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
+            assert(occupied >= 0);
+            sockaddr_in owner{};
+            socklen_t ownerLength = sizeof(owner);
+            assert(getsockname(occupied, reinterpret_cast<sockaddr *>(&owner), &ownerLength) == 0);
+            const uint16_t occupiedPort = ntohs(owner.sin_port);
+            assert(occupiedPort > impl.portEnd);
+            assert(impl.store.ReservePort(occupiedPort) && impl.RestoreRetiredPort(occupiedPort));
+            assert(impl.quarantine.empty() && impl.occupiedRetiredPorts.count(occupiedPort) == 1);
+            assert(!impl.store.ReservePort(occupiedPort));
+            impl.occupiedRetiredPorts.at(occupiedPort) = Clock::now();
+            impl.Maintain();
+            assert(impl.occupiedRetiredPorts.empty());
+            assert(impl.store.ReservePort(occupiedPort) && impl.store.ReleasePort(occupiedPort));
+            // Expiry releases the database reservation while the original socket stays bound.
+            assert(BindPort(occupiedPort) < 0 && errno == EADDRINUSE);
+            close(occupied);
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
 
