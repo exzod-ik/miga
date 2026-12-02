@@ -659,15 +659,19 @@ namespace MIGA_Agent.ViewModels
             (StopLocalServiceCommand as IAsyncRelayCommand)?.NotifyCanExecuteChanged();
         }
 
-        private Task StartLocalServiceAsync() => ChangeServiceStateAsync(
-            _localService.Start, "Запускается…", "Служба запущена", "Ошибка запуска службы");
+        private Task<bool> StartLocalServiceAsync(string? revision = null) => ChangeServiceStateAsync(
+            _localService.Start, System.ServiceProcess.ServiceControllerStatus.Running,
+            "Запускается…", "Служба запущена", "Ошибка запуска службы", revision);
 
-        private Task StopLocalServiceAsync() => ChangeServiceStateAsync(
-            _localService.Stop, "Останавливается…", "Служба остановлена", "Ошибка остановки службы");
+        private Task<bool> StopLocalServiceAsync() => ChangeServiceStateAsync(
+            _localService.Stop, System.ServiceProcess.ServiceControllerStatus.Stopped,
+            "Останавливается…", "Служба остановлена", "Ошибка остановки службы");
 
-        private async Task ChangeServiceStateAsync(Action operation, string pending, string success, string failure)
+        private async Task<bool> ChangeServiceStateAsync(Action operation,
+            System.ServiceProcess.ServiceControllerStatus expectedState, string pending, string success, string failure,
+            string? revision = null)
         {
-            if (_serviceTransitionInProgress) return;
+            if (_serviceTransitionInProgress) return false;
             _serviceTransitionInProgress = true;
             ++_serviceStatusRequest;
             ++_homeSequence;
@@ -679,9 +683,15 @@ namespace MIGA_Agent.ViewModels
             StopLocalServiceCommand.NotifyCanExecuteChanged();
 
             string? error = null;
+            bool revisionUnconfirmed = false;
             try
             {
                 await Task.Run(operation);
+                if (revision != null && !await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision))
+                {
+                    revisionUnconfirmed = true;
+                    throw new InvalidOperationException("Служба не подтвердила загруженную конфигурацию.");
+                }
             }
             catch (Exception ex)
             {
@@ -690,14 +700,19 @@ namespace MIGA_Agent.ViewModels
             finally
             {
                 await UpdateServiceStatusAsync();
+                if (revisionUnconfirmed && _localState == System.ServiceProcess.ServiceControllerStatus.Running)
+                    _exchangeNeedsReload = true;
                 _serviceTransitionInProgress = false;
                 NotifyHomeStatus();
                 RefreshServiceStatusCommand.NotifyCanExecuteChanged();
                 StartLocalServiceCommand.NotifyCanExecuteChanged();
                 StopLocalServiceCommand.NotifyCanExecuteChanged();
             }
+            if (error == null && _localState != expectedState)
+                error = "Служба не осталась в ожидаемом состоянии.";
             if (error == null) _dialogService.ShowInfo(success);
             else _dialogService.ShowError(error, failure);
+            return error == null;
         }
 
         private async Task<bool> ReloadLocalServiceAsync(bool quietWhenStopped = false, string? expectedRevision = null, bool reportOutcome = true)

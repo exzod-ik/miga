@@ -254,7 +254,13 @@ public partial class MainViewModel
             {
                 if (!await CommitPreparedConfigurationAsync(starting: true)) return;
             }
-            else await StartLocalServiceAsync();
+            else
+            {
+                var snapshot = await _configService.ReadSnapshotAsync();
+                if (snapshot.Revision == null || _effectiveConfig is not { } effective || !SameConfig(effective, snapshot.Config))
+                    throw new IOException("Конфигурация изменилась. Откройте MIGA заново перед подключением.");
+                if (!await StartLocalServiceAsync(snapshot.Revision)) return;
+            }
             await RefreshHomeSessionAsync();
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or InvalidDataException)
@@ -326,25 +332,21 @@ public partial class MainViewModel
             config.RoutingMode = nextMode;
             config.FullRoutingProfileId = nextFull;
             config.PrimaryProfileId = id;
-            if (!await _configService.TrySaveAsync(config, snapshot))
+            string revision = await _configService.TrySaveWithRevisionAsync(config, snapshot) ??
                 throw new IOException("Конфигурация изменилась. Повторите выбор.");
 
             if (confirmAtRuntime)
             {
                 _exchangeNeedsReload = true;
-                var written = await _configService.ReadSnapshotAsync();
-                if (!SameConfig(config, written.Config) || written.Revision is not { } revision)
-                    throw new IOException("Конфигурация изменилась до применения.");
+                var written = new ClientConfigSnapshot(config, revision, false);
                 if (!await ReloadLocalServiceAsync(expectedRevision: revision, reportOutcome: false))
                 {
                     config.RoutingMode = oldMode;
                     config.FullRoutingProfileId = oldFull;
                     config.PrimaryProfileId = oldPrimary;
-                    if (!await _configService.TrySaveAsync(config, written))
+                    string oldRevision = await _configService.TrySaveWithRevisionAsync(config, written) ??
                         throw new IOException("Настройки изменены другим процессом. Откройте MIGA заново.");
-                    var restored = await _configService.ReadSnapshotAsync();
-                    if (SameConfig(config, restored.Config) && restored.Revision is { } oldRevision)
-                        _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: oldRevision, reportOutcome: false);
+                    _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: oldRevision, reportOutcome: false);
                     _dialogService.ShowWarning(_exchangeNeedsReload
                         ? "Прежний режим восстановлен в настройках. Служба пока не подтвердила его применение."
                         : "Смена режима не подтверждена. Сохранён прежний режим.");
@@ -360,7 +362,7 @@ public partial class MainViewModel
 
             return true;
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or InvalidDataException)
         {
             _dialogService.ShowError(error.Message, "Настройки туннеля");
             return false;

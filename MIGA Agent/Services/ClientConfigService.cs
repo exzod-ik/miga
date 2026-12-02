@@ -101,7 +101,7 @@ namespace MIGA_Agent.Services
             var snapshot = await ReadSnapshotAsync(path);
             if (snapshot.Revision == null || snapshot.RequiresMigration)
             {
-                if (!await SaveAsync(path, snapshot.Config, expected: snapshot))
+                if (await SaveAsync(path, snapshot.Config, expected: snapshot) == null)
                     throw new IOException("Конфигурация изменилась при чтении. Откройте её повторно.");
             }
             return snapshot.Config;
@@ -115,20 +115,30 @@ namespace MIGA_Agent.Services
             if (data == null) return new(new ClientConfig(), null, false);
 
             using var reader = new StreamReader(new MemoryStream(data, writable: false));
-            var config = ClientConfigCodec.Decode(reader.ReadToEnd(), out bool migrated);
-            return new(config, Revision(data), migrated);
+            try
+            {
+                var config = ClientConfigCodec.Decode(reader.ReadToEnd(), out bool migrated);
+                return new(config, Revision(data), migrated);
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidDataException("Файл конфигурации MIGA содержит некорректный JSON.", ex);
+            }
         }
 
         public async Task SaveAsync(ClientConfig config) =>
             await SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected: null);
 
-        public Task<bool> TrySaveAsync(ClientConfig config, ClientConfigSnapshot expected) =>
+        public async Task<bool> TrySaveAsync(ClientConfig config, ClientConfigSnapshot expected) =>
+            await TrySaveWithRevisionAsync(config, expected) != null;
+
+        public Task<string?> TrySaveWithRevisionAsync(ClientConfig config, ClientConfigSnapshot expected) =>
             SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected);
 
-        private static async Task<bool> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
+        private static async Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
         {
             ClientConfigCodec.Validate(config);
-            string json = JsonSerializer.Serialize(config, SerializerOptions);
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(config, SerializerOptions);
 
             await WriteGate.WaitAsync();
             try
@@ -137,8 +147,8 @@ namespace MIGA_Agent.Services
                 string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    await File.WriteAllTextAsync(temporary, json);
-                    return await CommitTemporaryAsync(temporary, path, expected);
+                    await File.WriteAllBytesAsync(temporary, data);
+                    return await CommitTemporaryAsync(temporary, path, expected) ? Revision(data) : null;
                 }
                 finally
                 {

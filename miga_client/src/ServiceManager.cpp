@@ -1,5 +1,6 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
+#include <mutex>
 
 #pragma comment(lib , "Advapi32.lib")
 
@@ -26,6 +27,9 @@ SERVICE_STATUS ServiceManager::m_Status;
 SERVICE_STATUS_HANDLE ServiceManager::m_StatusHandle;
 
 extern CMigaClient* g_Client;
+namespace {
+std::mutex serviceStatusMutex;
+}
 
 bool ServiceManager::Install() {
     SC_HANDLE scm = OpenSCManager(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
@@ -37,7 +41,7 @@ bool ServiceManager::Install() {
     WCHAR path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
 
-    wstring cmdLine = wstring(path) + L" --service";
+    wstring cmdLine = L"\"" + wstring(path) + L"\" --service";
 
     SC_HANDLE service = CreateServiceW(
         scm,
@@ -134,7 +138,24 @@ bool ServiceManager::IsInstalled() {
     return true;
 }
 
-void WINAPI ServiceManager::ServiceMain(DWORD argc, LPWSTR* argv) {
+bool ServiceManager::PublishStatus(DWORD state, DWORD error) {
+    const bool pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
+    m_Status = {SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0u,
+        error, 0, pending ? 1u : 0u, pending ? 30'000u : 0u};
+    return SetServiceStatus(m_StatusHandle, &m_Status) != FALSE;
+}
+
+bool ServiceManager::ReportRunning() {
+    std::lock_guard lock(serviceStatusMutex);
+    return m_Status.dwCurrentState == SERVICE_START_PENDING && PublishStatus(SERVICE_RUNNING);
+}
+
+void ServiceManager::ReportStopping() {
+    std::lock_guard lock(serviceStatusMutex);
+    if (m_Status.dwCurrentState != SERVICE_STOP_PENDING) PublishStatus(SERVICE_STOP_PENDING);
+}
+
+void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
     if (!g_Client) return;
 
     m_StatusHandle = RegisterServiceCtrlHandlerExW(
@@ -144,53 +165,47 @@ void WINAPI ServiceManager::ServiceMain(DWORD argc, LPWSTR* argv) {
 
     if (!m_StatusHandle) return;
 
-    WCHAR path[MAX_PATH];
-    if (GetModuleFileNameW(NULL, path, MAX_PATH)) {
-        WCHAR* lastSlash = wcsrchr(path, L'\\');
-        if (lastSlash) {
-            *lastSlash = L'\0';
-            SetCurrentDirectoryW(path);
+    {
+        std::lock_guard lock(serviceStatusMutex);
+        if (!PublishStatus(SERVICE_START_PENDING)) return;
+    }
+    DWORD result = ERROR_SUCCESS;
+    WCHAR path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (!length) result = GetLastError();
+    else if (length >= ARRAYSIZE(path)) result = ERROR_FILENAME_EXCED_RANGE;
+    else if (auto* slash = wcsrchr(path, L'\\')) {
+        *slash = L'\0';
+        if (!SetCurrentDirectoryW(path)) result = GetLastError();
+    } else result = ERROR_INVALID_NAME;
+    if (result == ERROR_SUCCESS) {
+        try { result = g_Client->RunService(ReportRunning, ReportStopping); }
+        catch (...) {
+            ReportStopping();
+            try { g_Client->Stop(); } catch (...) {}
+            result = ERROR_UNHANDLED_EXCEPTION;
         }
     }
-    m_Status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-    m_Status.dwCurrentState = SERVICE_START_PENDING;
-    m_Status.dwControlsAccepted = SERVICE_ACCEPT_STOP;
-    m_Status.dwWin32ExitCode = NO_ERROR;
-    m_Status.dwCheckPoint = 1;
-    m_Status.dwWaitHint = 30000;
-    SetServiceStatus(m_StatusHandle, &m_Status);
-
-    if (!g_Client->Initialize(CONFIG_FILE_NAME, false)) {
-        m_Status.dwCurrentState = SERVICE_STOPPED;
-        SetServiceStatus(m_StatusHandle, &m_Status);
-        return;
-    }
-
-    m_Status.dwCurrentState = SERVICE_RUNNING;
-    m_Status.dwCheckPoint = 0;
-    m_Status.dwWaitHint = 0;
-    SetServiceStatus(m_StatusHandle, &m_Status);
-
-    g_Client->RunService();
-
     FlushDnsCache();
-
-    m_Status.dwCurrentState = SERVICE_STOPPED;
-    SetServiceStatus(m_StatusHandle, &m_Status);
+    std::lock_guard lock(serviceStatusMutex);
+    PublishStatus(SERVICE_STOPPED, result);
 }
 
-DWORD WINAPI ServiceManager::ServiceCtrlHandler(DWORD control, DWORD eventType,
-    LPVOID eventData, LPVOID context) {
+DWORD WINAPI ServiceManager::ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LPVOID) {
+    std::lock_guard lock(serviceStatusMutex);
     switch (control) {
     case SERVICE_CONTROL_STOP:
+        if (m_Status.dwCurrentState == SERVICE_STOP_PENDING) return NO_ERROR;
+        if (m_Status.dwCurrentState != SERVICE_RUNNING && m_Status.dwCurrentState != SERVICE_START_PENDING)
+            return ERROR_SERVICE_NOT_ACTIVE;
         if (g_Client) {
             g_Client->RequestStop();
         }
-        m_Status.dwCurrentState = SERVICE_STOP_PENDING;
-        SetServiceStatus(m_StatusHandle, &m_Status);
+        PublishStatus(SERVICE_STOP_PENDING);
         return NO_ERROR;
 
     case 128:
+        if (m_Status.dwCurrentState != SERVICE_RUNNING) return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
         if (g_Client) {
             g_Client->RequestReloadConfig();
         }

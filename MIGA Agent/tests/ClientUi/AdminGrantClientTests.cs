@@ -72,6 +72,7 @@ internal static class AdminGrantClientTests
         string request = Read(waiting, "id");
         Check(Read(waiting, "state") == "pending", "opening the request granted authority before approval");
         await CheckDenied(() => Call(recipient, "grant_list", new { actor = ownerActor }));
+        await CheckDenied(() => Call(recipient, "invite_active", new { actor = ownerActor }));
         var seen = (await Call(owner, "invite_pending", new { actor = ownerActor, invitation = invitationId })).EnumerateArray().Single();
         Check(Read(seen, "device") == recipientKey.PublicKey && Read(seen, "code") == Read(waiting, "code"),
             "confirmation was not tied to the receiving device");
@@ -81,6 +82,18 @@ internal static class AdminGrantClientTests
             "recipient could not resume the approved grant");
         Check((await Call(recipient, "grant_list", new { actor = recipientActor })).GetArrayLength() == 2,
             "recipient could not list the VPS administrators");
+        var cross = await Call(recipient, "invite_issue", new { actor = recipientActor });
+        string crossId = Read(cross, "id");
+        var thirdKey = AdminDeviceKey.LoadOrCreate(ownerPath + ".third");
+        using var third = new AdminGrantClient(endpoint, pin, Installation, thirdKey);
+        var crossRequest = await Call(third, "invite_submit", new { invitation = crossId, token = Read(cross, "token"), label = "Ещё одно устройство" });
+        var crossListed = (await Call(freshOwner, "invite_active", new { actor = ownerActor })).EnumerateArray()
+            .Single(row => Read(row, "id") == crossId);
+        Check(crossListed.GetProperty("token").ValueKind == JsonValueKind.Null && crossListed.GetProperty("pending").GetInt32() == 1,
+            "owner did not recover the other device’s QR or received its token");
+        await Call(freshOwner, "invite_cancel", new { actor = ownerActor, invitation = crossId });
+        Check(Read(await Call(third, "invite_status", new { request = Read(crossRequest, "id") }), "state") == "cancelled",
+            "cancelling another administrator’s invitation did not close its pending request");
         await Call(recipient, "grant_revoke", new { actor = recipientActor, target = ownerActor });
         await CheckDenied(() => Call(owner, "grant_list", new { actor = ownerActor }));
         await CheckDenied(() => resumed.ExecuteAsync());

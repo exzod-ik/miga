@@ -148,6 +148,8 @@ internal static class OptionDraftTests
         private ServiceControllerStatus _status = startingStatus;
         public int Applied { get; private set; }
         public int Starts { get; private set; }
+        public async Task<bool> HasAppliedConfigurationAsync(string path, string revision) =>
+            _status == ServiceControllerStatus.Running && (await config.ReadSnapshotAsync()).Revision == revision;
         public ClientConfig? Started { get; private set; }
         public ServiceControllerStatus? GetStatus() => _status;
         public void Start() { Started = config.ReadSnapshotAsync().GetAwaiter().GetResult().Config; Starts++; _status = ServiceControllerStatus.Running; }

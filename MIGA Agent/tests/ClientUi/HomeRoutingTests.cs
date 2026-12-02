@@ -27,12 +27,33 @@ internal static class HomeRoutingTests
             await CheckCardAsync(directory, 0);
             await CheckCardAsync(directory, 1);
             await CheckSwitchAndRulesAsync(directory);
+            await CheckCorruptHomeConfigAsync(directory);
         }
         finally
         {
             resources.Remove(pages);
             resources.Remove(fluent);
         }
+    }
+
+    private static async Task CheckCorruptHomeConfigAsync(string directory)
+    {
+        string path = Path.Combine(directory, "home-corrupt.json");
+        var storage = new ClientConfigService(path);
+        await storage.SaveAsync(new ClientConfig { Servers = [Profile('a', "First"), Profile('b', "Second")] });
+        var dialogs = DispatchProxy.Create<IDialogService, global::TestDialogs>();
+        var errors = ((global::TestDialogs)(object)dialogs).Errors;
+        var model = new MainViewModel(new SimulatedRuntime(ServiceControllerStatus.Stopped), storage, dialogs, new Profiles());
+        await model.Initialization;
+        await File.WriteAllTextAsync(path, "{ invalid config");
+        await model.HomeToggleCommand.ExecuteAsync(null);
+        Check(!await model.ChooseHomeProfileAsync(model.HomeProfiles.Last()), "corrupt file was replaced from Home");
+        Check(errors.Count == 2 && errors.All(error => error.Contains("некорректный JSON")) &&
+            (await File.ReadAllTextAsync(path)) == "{ invalid config", "Home did not handle corrupt config without overwriting it");
+        Check(LocalServiceManager.MatchesReceipt("abcd\n42:3", "ABCD", 42) &&
+            !LocalServiceManager.MatchesReceipt("abcd\n41:3", "ABCD", 42) &&
+            !LocalServiceManager.MatchesReceipt("abcd\n42:0", "ABCD", 42),
+            "service receipts are not scoped to the active process and application attempt");
     }
 
     private static ServerEntry Profile(char id, string name) => new()

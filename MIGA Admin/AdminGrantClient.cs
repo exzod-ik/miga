@@ -183,7 +183,7 @@ internal sealed class AdminGrantClient : IDisposable
     }
 
     private static bool IsOperation(string value) => value is "invite_issue" or "invite_submit" or "invite_status" or
-        "invite_pending" or "invite_decide" or "invite_cancel" or "grant_list" or "grant_revoke" or
+        "invite_active" or "invite_pending" or "invite_decide" or "invite_cancel" or "grant_list" or "grant_revoke" or
         "client_list" or "client_add" or "client_update" or "client_disconnect" or "client_revoke" or "settings_get" or "settings_set" or
         "server_inspect" or "server_recover" or "server_start" or "server_stop" or "server_restart" or "server_update" or
         "server_remove_preview" or "server_remove" or "server_remove_receipt" or

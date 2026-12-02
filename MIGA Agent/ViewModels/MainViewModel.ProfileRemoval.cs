@@ -122,8 +122,7 @@ public partial class MainViewModel
             ClientConfigCodec.Validate(next);
             if (disconnect)
             {
-                await StopLocalServiceAsync();
-                if (_localState != ServiceControllerStatus.Stopped) return false;
+                if (!await StopLocalServiceAsync()) return false;
             }
 
             if (!await _configService.TrySaveAsync(next, before))

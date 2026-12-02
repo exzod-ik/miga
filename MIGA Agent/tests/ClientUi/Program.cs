@@ -33,6 +33,16 @@ internal static class Program
                     app.Shutdown();
                     return;
                 }
+                if (args is ["--home-and-service"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-client-home-test-");
+                    await CheckClientAsync(directory.FullName);
+                    await CheckHomeAsync(directory.FullName);
+                    await HomeRoutingTests.RunAsync(directory.FullName);
+                    Console.WriteLine("Windows Home, service transitions, bad config and receipt checks passed");
+                    app.Shutdown();
+                    return;
+                }
                 AdminGrantClientTests.CheckInvitationEnvelope();
                 await BoundVpsSshTests.RunAsync();
                 if (args is ["--bound-vps-ssh"])
@@ -700,6 +710,8 @@ internal static class Program
         private ServiceControllerStatus status = ServiceControllerStatus.Stopped;
 
         public ServiceControllerStatus? GetStatus() => status;
+        public Task<bool> HasAppliedConfigurationAsync(string path, string revision) =>
+            Task.FromResult(status == ServiceControllerStatus.Running);
         public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token) { ReloadConfig(); return Task.CompletedTask; }
 
         public void ReloadConfig() => throw new NotSupportedException();

@@ -228,6 +228,8 @@ internal static class DraftRoutingTests
         public List<ClientConfig> Applied { get; } = [];
         public ClientConfig? StartedConfig { get; private set; }
         public ServiceControllerStatus? GetStatus() => status;
+        public async Task<bool> HasAppliedConfigurationAsync(string path, string revision) =>
+            status == ServiceControllerStatus.Running && (await config.ReadSnapshotAsync()).Revision == revision;
         public void Start() { StartedConfig = config.ReadSnapshotAsync().GetAwaiter().GetResult().Config; status = ServiceControllerStatus.Running; }
         public void Stop() => status = ServiceControllerStatus.Stopped;
         public Task StopAsyncForTest() { Stop(); return Task.CompletedTask; }

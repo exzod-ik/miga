@@ -27,5 +27,6 @@ namespace MIGA_Agent.Services
 
         Task<ClientConfigSnapshot> ReadSnapshotAsync();
         Task<bool> TrySaveAsync(ClientConfig config, ClientConfigSnapshot expected);
+        Task<string?> TrySaveWithRevisionAsync(ClientConfig config, ClientConfigSnapshot expected);
     }
 }

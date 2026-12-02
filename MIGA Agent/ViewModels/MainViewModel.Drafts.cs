@@ -315,17 +315,15 @@ public partial class MainViewModel
 
         var desired = CaptureClientConfig();
         bool changed = !SameConfig(previous.Config, desired);
-        if (changed && !await _configService.TrySaveAsync(desired, previous))
-            throw new IOException("Конфигурация изменилась. Черновик сохранён.");
-        var written = changed ? await _configService.ReadSnapshotAsync() : previous;
-        if (!SameConfig(written.Config, desired) || written.Revision is not { } revision)
+        var revision = (changed ? await _configService.TrySaveWithRevisionAsync(desired, previous) : previous.Revision) ??
             throw new IOException("Конфигурация изменилась до применения. Черновик сохранён.");
+        var written = new ClientConfigSnapshot(desired, revision, false);
 
         bool success;
+        bool previouslyNeededReload = _exchangeNeedsReload;
         if (starting)
         {
-            await StartLocalServiceAsync();
-            success = _localState == ServiceControllerStatus.Running;
+            success = await StartLocalServiceAsync(revision);
         }
         else
         {
@@ -336,13 +334,15 @@ public partial class MainViewModel
 
         if (!success)
         {
-            if (changed && !await _configService.TrySaveAsync(previous.Config, written))
-                throw new IOException("Не удалось восстановить действующую конфигурацию. Черновик сохранён.");
-            if (!starting && changed && _localState == ServiceControllerStatus.Running)
+            if (changed)
             {
-                var restored = await _configService.ReadSnapshotAsync();
-                _exchangeNeedsReload |= restored.Revision is not { } priorRevision ||
-                    !await ReloadLocalServiceAsync(expectedRevision: priorRevision, reportOutcome: false);
+                var priorRevision = await _configService.TrySaveWithRevisionAsync(previous.Config, written) ??
+                    throw new IOException("Не удалось восстановить действующую конфигурацию. Черновик сохранён.");
+                if (_localState == ServiceControllerStatus.Running)
+                {
+                    bool restored = await ReloadLocalServiceAsync(expectedRevision: priorRevision, reportOutcome: false);
+                    _exchangeNeedsReload = previouslyNeededReload || !restored;
+                }
             }
             ApplyPreparedError = "Служба не подтвердила применение. Черновик сохранён.";
             _dialogService.ShowWarning(ApplyPreparedError);
