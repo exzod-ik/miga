@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$ProductVersion = '1.3.26',
+    [string]$ProductVersion = '1.3.27',
     [string]$ServerBinary,
     [string]$ServerOpenSslLicense,
     [string]$ServerAdminPackage,
@@ -108,6 +108,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE.txt') -Destination $payload
     Copy-Item -LiteralPath $ServerOpenSslLicense -Destination (Join-Path $payload 'OpenSSL-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ZXing-LICENSE.txt') -Destination $payload
+    & $msbuild (Join-Path $PSScriptRoot 'ServiceState.vcxproj') /t:Build /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64
+    if ($LASTEXITCODE -ne 0) { throw 'Installer service-state helper build failed.' }
     & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion" "/p:HasServerAdminPackage=$([bool]$ServerAdminPackage)"
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed.' }
     $relativePackage = "MigaInstaller.Wix\bin\Release\ru-RU\MIGA-$ProductVersion-x64.msi"

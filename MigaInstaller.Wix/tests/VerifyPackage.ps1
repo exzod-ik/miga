@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.26-x64.msi' }
+if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.27-x64.msi' }
 if (!$ReportDirectory) { $ReportDirectory = Join-Path $repo 'Artifacts\msi-verification' }
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
@@ -174,12 +174,57 @@ if ($association.Count -ne 1 -or $openCommand.Count -ne 1) { throw 'Missing or m
 $upgrades = @(Query 'SELECT `VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' 4)
 $productVersion = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0][0]
 $productCode = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1)[0][0]
+if (@(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''MSIRESTARTMANAGERCONTROL''' 1)[0][0] -ne 'DisableShutdown') {
+    throw 'Restart Manager can stop the previous service before the rollback actions are registered.'
+}
 $inclusive = @($upgrades | Where-Object { $_[1] -eq $productVersion -and ([int]$_[2] -band 512) -ne 0 -and ([int]$_[2] -band 1) -eq 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
 if ($inclusive.Count -ne 1) { throw 'Same-version replacement range missing.' }
-$sequence = @(Query 'SELECT `Action`,`Sequence` FROM `InstallExecuteSequence`' 2)
-$remove = [int](@($sequence | Where-Object { $_[0] -eq 'RemoveExistingProducts' })[0][1])
-$initialize = [int](@($sequence | Where-Object { $_[0] -eq 'InstallInitialize' })[0][1])
-if ($remove -ne $initialize + 1) { throw 'Unexpected legacy package removal sequence.' }
+$sequence = @{}
+$conditions = @{}
+foreach ($row in (Query 'SELECT `Action`,`Sequence`,`Condition` FROM `InstallExecuteSequence`' 3)) {
+    $sequence[$row[0]] = [int]$row[1]
+    $conditions[$row[0]] = [string]$row[2]
+}
+$remove = $sequence.RemoveExistingProducts
+if (!($sequence.FindRelatedProducts -lt $sequence.SetREINSTALLMODE -and
+      $sequence.SetREINSTALLMODE -lt $sequence.CostFinalize -and
+      $sequence.FindRelatedProducts -lt $sequence.CaptureMigaServiceState -and
+      $sequence.CaptureMigaServiceState -lt $sequence.InstallValidate -and
+      $sequence.InstallInitialize -lt $sequence.RestoreOldMigaService -and
+      $sequence.RestoreOldMigaService -lt $sequence.ProcessComponents -and
+      $sequence.InstallServices -lt $sequence.InstallExecute -and
+      $remove -eq $sequence.InstallExecute + 1 -and
+      $remove -lt $sequence.StopReplacementMigaService -and
+      $sequence.StopReplacementMigaService -lt $sequence.RestoreNewMigaService -and
+      $sequence.RestoreNewMigaService -lt $sequence.InstallFinalize)) {
+    throw 'Unexpected service state or legacy package removal sequence.'
+}
+$expectedServiceActions = @{
+    CaptureMigaServiceState = @(1, 'CaptureServiceState')
+    RestoreOldMigaService = @(3393, 'RestoreServiceState')
+    StopReplacementMigaService = @(3393, 'StopReplacementService')
+    RestoreNewMigaService = @(3073, 'RestoreServiceState')
+}
+$reinstall = @(Query 'SELECT `Type`,`Source`,`Target` FROM `CustomAction` WHERE `Action` = ''SetREINSTALLMODE''' 3)
+if ($reinstall.Count -ne 1 -or ($reinstall[0] -join ',') -ne '51,REINSTALLMODE,amus' -or
+    $conditions.SetREINSTALLMODE -ne 'WIX_UPGRADE_DETECTED AND NOT Installed') {
+    throw 'Upgrade does not replace equal-file-version binaries.'
+}
+foreach ($row in (Query 'SELECT `Action`,`Type`,`Source`,`Target` FROM `CustomAction`' 4)) {
+    if (!$expectedServiceActions.ContainsKey($row[0])) { continue }
+    $action = $expectedServiceActions[$row[0]]
+    if ([int]$row[1] -ne $action[0] -or $row[2] -ne 'MigaServiceState' -or $row[3] -ne $action[1] -or
+        $conditions[$row[0]] -notmatch 'WIX_UPGRADE_DETECTED AND NOT Installed') {
+        throw "Unexpected service transaction action: $($row[0])"
+    }
+    $expectedServiceActions.Remove($row[0])
+}
+if ($expectedServiceActions.Count) { throw 'Missing upgrade service state actions.' }
+$helper = Join-Path $BuildOutputRoot 'ServiceState\bin\x64\Release\ServiceState.dll'
+$helperHash = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash
+if ((Get-ExtractedSha256 (Join-Path $extracted 'Binary\MigaServiceState')) -ne $helperHash) {
+    throw 'Packaged service-state helper does not match the build.'
+}
 $result = [pscustomobject]@{
     msi=[IO.Path]::GetFullPath($MsiPath)
     product_version=$productVersion
@@ -198,6 +243,8 @@ $result = [pscustomobject]@{
     common_runtime_required_for_all_feature_selections=$true
     application_bundles_use_private_runtime_only=$true
     same_version_upgrade_inclusive=$true
+    upgrade_service_transaction_sequence_verified=$true
+    service_state_helper_sha256=$helperHash
     remove_existing_products_sequence=$remove
     client_service_component_guid=[string]$service.ParentNode.Guid
     installation_executed=$false
