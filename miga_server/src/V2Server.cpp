@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
 #include <string_view>
 #include <ctime>
 #include <fcntl.h>
@@ -536,12 +537,14 @@ class V2Server::Impl
         std::shared_ptr<Socket> socket;
         Clock::time_point until;
         bool dropped = false;
+        Clock::time_point retryAt{};
     };
     struct AddressQuarantine
     {
         uint32_t address;
         Clock::time_point until;
         bool cleaned;
+        Clock::time_point retryAt{};
     };
     struct FirstReply
     {
@@ -558,6 +561,9 @@ class V2Server::Impl
     uint32_t listenAddress = INADDR_ANY;
     std::string directory, host, interface, cidr, adminPath;
     int tun = -1, admin = -1;
+    std::map<int, Clock::time_point> adminPending;
+    uint64_t controlReadyDelayMs = 0;
+    uint64_t maintenanceDurationMs = 0;
     DiagnosticControl diagnostics;
     uint16_t diagnosticFirewallPort = 0;
     InterfaceIpCache interfaceIp;
@@ -578,9 +584,9 @@ class V2Server::Impl
     std::map<Id, std::unique_ptr<Session>> sessions;
     std::unordered_map<uint32_t, Session *> destinations;
     std::set<uint32_t> allocated;
-    std::vector<Quarantine> quarantine;
+    std::deque<Quarantine> quarantine;
     std::map<uint16_t, Clock::time_point> occupiedRetiredPorts;
-    std::vector<AddressQuarantine> retiredAddresses;
+    std::deque<AddressQuarantine> retiredAddresses;
     std::map<std::pair<Id, Id>, FirstReply> firstReplies;
     std::map<Id, Bucket> clientBuckets;
     std::unordered_map<uint32_t, Bucket> ipBuckets;
@@ -635,6 +641,8 @@ class V2Server::Impl
         }
         if (admin >= 0)
         {
+            for (const auto &entry : adminPending)
+                close(entry.first);
             close(admin);
             unlink(adminPath.c_str());
         }
@@ -803,7 +811,7 @@ class V2Server::Impl
         {
             destinations.erase(address.second);
             retiredAddresses.push_back(
-                {address.second, Clock::now() + std::chrono::minutes(2), Conntrack(address.second)});
+                {address.second, Clock::now() + std::chrono::minutes(2), false});
         }
         session.addresses.clear();
     }
@@ -899,7 +907,7 @@ class V2Server::Impl
     void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
     Json AdminCommand(const Json &command);
-    void PollAdmin();
+    void PollAdmin(bool acceptReady);
     void Run(const std::atomic<bool> &running);
     void Publish();
     void DataLoop();
@@ -1069,7 +1077,7 @@ bool V2Server::Impl::Initialize(const std::string &path)
             if (address <= subnet + 1 || address >= subnet + 65535)
                 return false;
             allocated.insert(address);
-            retiredAddresses.push_back({address, Clock::now() + std::chrono::minutes(2), Conntrack(address)});
+            retiredAddresses.push_back({address, Clock::now() + std::chrono::minutes(2), false});
         }
         for (const auto port : oldPorts)
         {
@@ -1265,24 +1273,42 @@ void V2Server::Impl::Maintain()
                 return true;
         return false;
     };
-    for (auto it = quarantine.begin(); it != quarantine.end();)
+    // Limit work between UDP polls and rotate deferred entries so a failed rule
+    // cannot delay cleanup of all following ports. A started command retains its own timeout.
+    const auto portDeadline = Clock::now() + std::chrono::milliseconds(25);
+    size_t portOperations = 0;
+    for (size_t remaining = quarantine.size(); remaining && portOperations < 8 && Clock::now() < portDeadline; --remaining)
     {
-        if (!it->dropped && !portLive(it->socket->port))
-            it->dropped = Drop(it->socket->port, true) && Allow(it->socket->port, false);
-        else if (!it->dropped && now >= it->until)
+        auto entry = std::move(quarantine.front());
+        quarantine.pop_front();
+        const auto port = entry.socket->port;
+        const bool live = portLive(port);
+        if (!entry.dropped && live && now >= entry.until)
         {
             // The port stayed in use past the quarantine deadline. Waiting for it to become free
             // would pin the retired descriptor forever, so drop the record: the live session owns
             // the port and this entry never installed a DROP rule on it. Its reservation belongs
             // to that session now, so it must not be released here.
-            it = quarantine.erase(it);
             continue;
         }
-        if (it->dropped && now >= it->until && it->socket.use_count() == 1 && Drop(it->socket->port, false) &&
-            store.ReleasePort(it->socket->port))
-            it = quarantine.erase(it);
-        else
-            ++it;
+        if (!live && now >= entry.retryAt)
+        {
+            if (!entry.dropped)
+            {
+                ++portOperations;
+                entry.dropped = Drop(port, true) && Allow(port, false);
+                if (!entry.dropped)
+                    entry.retryAt = Clock::now() + std::chrono::seconds(5);
+            }
+            else if (now >= entry.until && entry.socket.use_count() == 1)
+            {
+                ++portOperations;
+                if (Drop(port, false) && store.ReleasePort(port))
+                    continue;
+                entry.retryAt = Clock::now() + std::chrono::seconds(5);
+            }
+        }
+        quarantine.push_back(std::move(entry));
     }
     for (auto it = occupiedRetiredPorts.begin(); it != occupiedRetiredPorts.end();)
     {
@@ -1291,21 +1317,31 @@ void V2Server::Impl::Maintain()
         else
             ++it;
     }
-    for (auto it = retiredAddresses.begin(); it != retiredAddresses.end();)
+    const auto addressDeadline = Clock::now() + std::chrono::milliseconds(25);
+    size_t addressOperations = 0;
+    for (size_t remaining = retiredAddresses.size(); remaining && addressOperations < 8 && Clock::now() < addressDeadline; --remaining)
     {
-        if (!it->cleaned)
+        auto entry = retiredAddresses.front();
+        retiredAddresses.pop_front();
+        if (now >= entry.retryAt && (!entry.cleaned || now >= entry.until))
         {
-            it->cleaned = Conntrack(it->address);
-            if (it->cleaned)
-                it->until = now + std::chrono::minutes(2);
+            ++addressOperations;
+            if (Conntrack(entry.address))
+            {
+                if (!entry.cleaned)
+                {
+                    entry.cleaned = true;
+                    entry.until = Clock::now() + std::chrono::minutes(2);
+                }
+                else if (store.ReleaseAddress(entry.address))
+                {
+                    allocated.erase(entry.address);
+                    continue;
+                }
+            }
+            entry.retryAt = Clock::now() + std::chrono::seconds(5);
         }
-        if (it->cleaned && now >= it->until && Conntrack(it->address) && store.ReleaseAddress(it->address))
-        {
-            allocated.erase(it->address);
-            it = retiredAddresses.erase(it);
-        }
-        else
-            ++it;
+        retiredAddresses.push_back(entry);
     }
     for (auto it = challenges.begin(); it != challenges.end();)
     {
@@ -1347,6 +1383,12 @@ void V2Server::Impl::Maintain()
                    " tun_write_errno=" + std::to_string(lastTunWriteError.load(std::memory_order_relaxed)) +
                    " tun_read_errno=" + std::to_string(lastTunReadError.load(std::memory_order_relaxed));
         });
+    if (controlReadyDelayMs >= 100 || maintenanceDurationMs >= 100)
+        logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+            return "control_loop_delay ready_to_dispatch_ms=" + std::to_string(controlReadyDelayMs) +
+                   " prior_maintenance_ms=" + std::to_string(maintenanceDurationMs);
+        });
+    controlReadyDelayMs = 0;
     nextMaintenance = now + std::chrono::seconds(1);
     Publish();
 }
@@ -2141,9 +2183,10 @@ Json V2Server::Impl::AdminCommand(const Json &command)
     return Json{{"ok", true}};
 }
 
-void V2Server::Impl::PollAdmin()
+void V2Server::Impl::PollAdmin(bool acceptReady)
 {
-    for (size_t batch = 0; batch < 8; ++batch)
+    const auto now = Clock::now();
+    for (size_t batch = 0; acceptReady && batch < 8 && adminPending.size() < 32; ++batch)
     {
         const int connection = accept4(admin, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (connection < 0)
@@ -2155,14 +2198,21 @@ void V2Server::Impl::PollAdmin()
             close(connection);
             continue;
         }
-        pollfd pending{connection, POLLIN, 0};
-        if (poll(&pending, 1, 500) <= 0)
+        adminPending.emplace(connection, now + std::chrono::milliseconds(500));
+    }
+    size_t handled = 0;
+    for (auto it = adminPending.begin(); it != adminPending.end() && handled < 8;)
+    {
+        const int connection = it->first;
+        std::array<char, 4097> data{};
+        const auto count = recv(connection, data.data(), data.size(), MSG_DONTWAIT | MSG_TRUNC);
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) && now < it->second)
         {
-            close(connection);
+            ++it;
             continue;
         }
-        std::array<char, 4097> data{};
-        const auto count = recv(connection, data.data(), data.size(), 0);
+        ++handled;
+        it = adminPending.erase(it);
         if (count > 0 && count <= 4096)
         {
             Json response;
@@ -2194,7 +2244,7 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
     while (running.load(std::memory_order_relaxed))
     {
         std::vector<pollfd> descriptors;
-        descriptors.push_back({admin, POLLIN, 0});
+        descriptors.push_back({adminPending.size() < 32 ? admin : -1, POLLIN, 0});
         std::vector<std::shared_ptr<Socket>> pending;
         for (const auto &entry : controls)
             descriptors.push_back({entry.second, POLLIN, 0});
@@ -2207,11 +2257,13 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                 pending.push_back(entry.second->pending);
                 descriptors.push_back({entry.second->pending->fd, POLLIN, 0});
             }
+        const size_t udpEnd = descriptors.size();
+        for (const auto &entry : adminPending)
+            descriptors.push_back({entry.first, POLLIN, 0});
         if (poll(descriptors.data(), descriptors.size(), 100) > 0)
         {
-            if (descriptors[0].revents & POLLIN)
-                PollAdmin();
-            for (size_t i = 1; i < descriptors.size(); ++i)
+            const auto readyAt = Clock::now();
+            for (size_t i = 1; i < udpEnd; ++i)
             {
                 if (!(descriptors[i].revents & POLLIN))
                     continue;
@@ -2223,6 +2275,8 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                                                  reinterpret_cast<sockaddr *>(&peer), &peerLength);
                     if (length < 0)
                         break;
+                    controlReadyDelayMs = std::max(controlReadyDelayMs, static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyAt).count()));
                     if (i < controlEnd)
                     {
                         const int fd = descriptors[i].fd;
@@ -2249,8 +2303,15 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                 }
             }
         }
+        if ((descriptors[0].revents & POLLIN) || !adminPending.empty())
+            PollAdmin(descriptors[0].revents & POLLIN);
         if (Clock::now() >= nextMaintenance)
+        {
+            const auto started = Clock::now();
             Maintain();
+            maintenanceDurationMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - started).count());
+        }
     }
     dataRunning = false;
     if (dataWorker.joinable())

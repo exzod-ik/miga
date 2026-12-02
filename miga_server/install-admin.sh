@@ -14,8 +14,22 @@ sha256sum -c SHA256SUMS
 state=/var/lib/miga-admin
 root=/usr/local/lib/miga-admin
 config=/etc/miga/config.json
-install -d -m 0700 "$state" "$root" "$root/versions"
-if [[ -L "$state" || -L "$root" || -L "$root/versions" ]]; then exit 1; fi
+valid_regular_path() {
+    [[ ! -L "$1" && ( ! -e "$1" || ( -f "$1" && $(stat -c '%u:%h' -- "$1") == 0:1 ) ) ]]
+}
+
+valid_directory_path() {
+    local directory=$1
+    while [[ "$directory" != / ]]; do
+        [[ ! -L "$directory" ]] || return 1
+        if [[ -e "$directory" ]]; then
+            [[ -d "$directory" && $(stat -c '%u' -- "$directory") == 0 ]] || return 1
+        fi
+        directory=$(dirname -- "$directory")
+    done
+}
+valid_directory_path /run && valid_regular_path /run/miga-admin-install.lock &&
+    valid_regular_path /run/miga-update.lock || { echo unsafe_admin_lock_paths >&2; exit 1; }
 exec 9>>/run/miga-admin-install.lock
 flock -n 9 || { echo admin_install_busy >&2; exit 1; }
 # A restart terminates the Admin cgroup, including any running VPN maintenance
@@ -24,8 +38,12 @@ flock -n 9 || { echo admin_install_busy >&2; exit 1; }
 exec 8>>/run/miga-update.lock
 flock -n 8 || { echo server_maintenance_busy >&2; exit 1; }
 unit=/etc/systemd/system/miga-admin.service
+valid_directory_path "$state" && valid_directory_path "$root/versions" &&
+    valid_directory_path "$(dirname -- "$unit")" || { echo unsafe_admin_install_paths >&2; exit 1; }
+install -d -m 0700 "$state" "$root" "$root/versions"
 transaction="$state/.admin-install-transaction"
 new_unit=
+new_port=
 staged=
 tls=
 snapshot=
@@ -80,7 +98,7 @@ validate_transaction() {
 valid_destinations() {
     local item
     for item in "$unit" "$state/port" "$state/installation" "$state/tls-key.pem" "$state/tls.pem"; do
-        [[ ! -L "$item" && ( ! -e "$item" || -f "$item" ) ]] || return 1
+        valid_regular_path "$item" || return 1
     done
     [[ ! -e "$root/current" || -L "$root/current" ]]
 }
@@ -134,6 +152,7 @@ restore() {
     trap '' HUP INT TERM
     set +e
     if [[ -n "$new_unit" ]]; then rm -f -- "$new_unit"; fi
+    if [[ -n "$new_port" ]]; then rm -f -- "$new_port"; fi
     if [[ -n "$staged" && -d "$staged" ]]; then rm -rf -- "$staged"; fi
     if [[ -n "$tls" && -d "$tls" ]]; then rm -rf -- "$tls"; fi
     if [[ -n "$snapshot" && -d "$snapshot" ]]; then rm -rf -- "$snapshot"; fi
@@ -263,7 +282,9 @@ then
 fi
 mark enable
 systemctl enable miga-admin.service
-printf '%s\n' "$port" > "$state/port"
+new_port=$(mktemp "$state/.port.XXXXXX")
+printf '%s\n' "$port" > "$new_port"
+mv -Tf -- "$new_port" "$state/port"
 fingerprint=$(openssl x509 -in "$state/tls.pem" -outform DER | sha256sum | cut -d ' ' -f 1)
 sync -f "$(dirname -- "$unit")" "$root" "$state"
 mark committed

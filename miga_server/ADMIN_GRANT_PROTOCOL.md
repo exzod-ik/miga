@@ -15,6 +15,8 @@ The transcript is the bytes MIGA-ADMIN-REQUEST-1 followed by LF, then a compact 
 | invite_issue | actor |
 | invite_submit | invitation, token, label |
 | invite_status | request |
+| invite_request_cancel | request |
+| invite_active | actor |
 | invite_pending | actor, invitation |
 | invite_decide | actor, request, device, approve |
 | invite_cancel | actor, invitation |
@@ -22,6 +24,10 @@ The transcript is the bytes MIGA-ADMIN-REQUEST-1 followed by LF, then a compact 
 | grant_revoke | actor, target |
 
 Actor is the grant ID on this installation. The grant must belong to the signing key. The recipient authenticates with their own key for submit and status. Confirmation selects a specific pending request and device key after independent verification of its code. The HMAC-based token derivation key lives in the private installation database. Raw invitation tokens are not stored in rows or routine logs. A repeated invite_issue under the same active grant and operation ID recovers the original invitation. The operation type and exact body digest are bound to the ID. All authenticated grant mutations share the same per-grant scope inside the installation database. Reusing the ID with a different operation or body conflicts, including after restart. Submission prior to authorization has a separate scope keyed by the signing device and operation ID. A revoked actor is denied before returning the original response.
+
+The requester may sign `invite_request_cancel` with the original device key. It cancels only that device's pending, unexpired request and returns the same fields as `invite_status`. Repeated calls return the current terminal state, including an approval that completed before cancellation. A different requester receives `request_not_found`. The invitation and other requests remain valid until their own lifecycle changes.
+
+An authorized administrator may use `invite_active` to enumerate the newest 128 open, unexpired invitations across administrator devices. Each result carries `id`, `expires`, `installation`, `token` and a `pending` count of unexpired requests. The signing issuer receives its invitation token. Other administrators receive null for that field and can use the invitation ID for pending, decision or cancellation. Older listeners reject the two added operations with `unsupported_operation`.
 
 ## Privileged operations and outstanding platform work
 

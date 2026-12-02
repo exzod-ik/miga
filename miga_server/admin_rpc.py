@@ -54,6 +54,8 @@ class AdminRPC:
             "invite_issue": {"actor"},
             "invite_submit": {"invitation", "token", "label"},
             "invite_status": {"request"},
+            "invite_request_cancel": {"request"},
+            "invite_active": {"actor"},
             "invite_pending": {"actor", "invitation"},
             "invite_decide": {"actor", "request", "device", "approve"},
             "invite_cancel": {"actor", "invitation"},
@@ -108,6 +110,10 @@ class AdminRPC:
             return store.submit(body["invitation"], body["token"], device, body["label"], *record)
         if req.operation == "invite_status":
             return store.status(body["request"], device)
+        if req.operation == "invite_request_cancel":
+            return store.cancel_request(body["request"], device)
+        if req.operation == "invite_active":
+            return store.active_invitations(actor, device)
         if req.operation == "invite_pending":
             return store.pending(actor, device, body["invitation"])
         if req.operation == "invite_decide":

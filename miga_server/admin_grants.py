@@ -148,6 +148,12 @@ class GrantStore:
                 raise GrantError("already_initialized")
             return self._new_grant(db, device, label)
 
+    def _invitation(self, db, invitation, expires):
+        key = db.execute("SELECT key FROM invitation_key").fetchone()["key"]
+        message = b"MIGA-ADMIN-INVITATION-1\n" + invitation.encode("ascii")
+        token = base64.urlsafe_b64encode(hmac.digest(key, message, "sha256")).decode("ascii").rstrip("=")
+        return dict(id=invitation, token=token, expires=expires, installation=self.installation)
+
     def issue(self, actor, device, operation_id, body_sha256=None):
         if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
             raise GrantError("invalid_operation_context")
@@ -162,16 +168,34 @@ class GrantStore:
                 raise GrantError("operation_conflict")
             invitation = previous["id"] if previous else secrets.token_hex(16)
             expires = previous["expires"] if previous else int(self.clock()) + 86400
-            key = db.execute("SELECT key FROM invitation_key").fetchone()["key"]
-            message = b"MIGA-ADMIN-INVITATION-1\n" + invitation.encode("ascii")
-            token = base64.urlsafe_b64encode(hmac.digest(key, message, "sha256")).decode("ascii").rstrip("=")
+            issued = self._invitation(db, invitation, expires)
             if not previous:
                 db.execute("INSERT INTO invitations(id,secret,expires) VALUES (?,?,?)",
-                           (invitation, hashlib.sha256(token.encode("ascii")).digest(), expires))
+                           (invitation, hashlib.sha256(issued["token"].encode("ascii")).digest(), expires))
                 db.execute("INSERT INTO operations VALUES (?,?, 'invite_issue', ?, 'succeeded')",
                            (actor, operation_id, body_sha256))
                 db.execute("INSERT INTO invitation_issuance VALUES (?,?,?)", (actor, operation_id, invitation))
-            return dict(id=invitation, token=token, expires=expires, installation=self.installation)
+            return issued
+
+    def active_invitations(self, actor, device):
+        with self._transaction() as db:
+            self._authorized(db, actor, device)
+            now = int(self.clock())
+            rows = db.execute("""SELECT i.id, i.expires, x.actor,
+                (SELECT count(*) FROM requests r WHERE r.invitation=i.id AND r.state='pending' AND r.expires>?) AS pending
+                FROM invitation_issuance x
+                JOIN invitations i ON i.id=x.invitation
+                WHERE i.state='open' AND i.expires>?
+                ORDER BY x.rowid DESC LIMIT 128""", (now, now))
+            invitations = []
+            for row in rows:
+                if row["actor"] == actor:
+                    invitation = self._invitation(db, row["id"], row["expires"])
+                else:
+                    invitation = dict(id=row["id"], token=None, expires=row["expires"], installation=self.installation)
+                invitation["pending"] = row["pending"]
+                invitations.append(invitation)
+            return invitations
 
     def submit(self, invitation, token, device, label, operation_id=None, body_sha256=None):
         """The transport has already verified proof for this exact invitation and device."""
@@ -237,6 +261,14 @@ class GrantStore:
         with self._transaction() as db:
             self._require_live(db)
             return self._status(db, request, device, int(self.clock()))
+
+    def cancel_request(self, request, device):
+        with self._transaction() as db:
+            self._require_live(db)
+            now = int(self.clock())
+            db.execute("""UPDATE requests SET state='cancelled'
+                WHERE id=? AND device=? AND state='pending' AND expires>?""", (request, device, now))
+            return self._status(db, request, device, now)
 
     def pending(self, actor, device, invitation):
         with self._transaction() as db:

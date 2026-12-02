@@ -225,6 +225,28 @@ struct V2ServerTests
             impl.controls[controlPort] = listener;
             impl.Maintain();
             assert(impl.controls.count(impl.portStart) == 1);
+            // A bounded sweep rotates failed cleanup and backs off before trying it again.
+            impl.firewall = false;
+            for (uint16_t port = 16001; port <= 16012; ++port)
+            {
+                auto retired = std::make_shared<V2Server::Impl::Socket>();
+                retired->port = port;
+                impl.quarantine.push_back({retired, Clock::now() + std::chrono::minutes(2)});
+            }
+            impl.Maintain();
+            const auto attempted = [&] {
+                return std::count_if(impl.quarantine.begin(), impl.quarantine.end(), [](const auto &entry) {
+                    return entry.retryAt != Clock::time_point{};
+                });
+            };
+            assert(attempted() == 8 && impl.quarantine.front().socket->port == 16009);
+            impl.Maintain();
+            assert(attempted() == 12 && impl.quarantine.front().socket->port == 16009);
+            const auto deferred = impl.quarantine.front().retryAt;
+            impl.Maintain();
+            assert(impl.quarantine.front().retryAt == deferred);
+            impl.quarantine.clear();
+            impl.firewall = true;
             const int occupied = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
             assert(occupied >= 0);
             sockaddr_in owner{};
@@ -543,7 +565,18 @@ struct V2ServerTests
                 assert(status == 0);
                 return Json::parse(response.str());
             };
+            std::array<int, 4> idleAdminConnections{};
+            for (auto &connection : idleAdminConnections)
+            {
+                connection = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+                assert(connection >= 0);
+                assert(connect(connection, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
+            }
+            const auto adminStarted = Clock::now();
             const auto all = listCommand(false);
+            assert(Clock::now() - adminStarted < std::chrono::seconds(1));
+            for (const int connection : idleAdminConnections)
+                close(connection);
             assert(all.is_array() && all.size() == listed.size() && all.dump().size() > 200 * 1024);
             const auto first = listCommand(true);
             assert(first.at("clients").size() == ClientPageSize && first.at("next").is_string());

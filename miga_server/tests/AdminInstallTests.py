@@ -199,6 +199,27 @@ esac""")
         self.assertEqual(payload.read_text(), "leave me")
         self.assertFalse(self.unit.exists())
 
+    def test_preflight_preserves_symlink_target_mode(self):
+        self.state.parent.mkdir(parents=True)
+        foreign = self.base / "different-directory"
+        foreign.mkdir(mode=0o755)
+        self.state.symlink_to(foreign)
+        failed = self.run_install(42000)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("unsafe_admin_install_paths", failed.stderr)
+        self.assertEqual(foreign.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(list(foreign.iterdir()), [])
+
+    def test_preflight_does_not_overwrite_linked_port(self):
+        self.state.mkdir(parents=True, mode=0o700)
+        foreign = self.base / "other-file"
+        foreign.write_text("leave me")
+        os.link(foreign, self.state / "port")
+        failed = self.run_install(42000)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("unsafe_admin_install_paths", failed.stderr)
+        self.assertEqual(foreign.read_text(), "leave me")
+
 
 if __name__ == "__main__":
     unittest.main()

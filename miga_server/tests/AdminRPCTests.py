@@ -68,6 +68,32 @@ class AdminRPCTests(unittest.TestCase):
         with self.assertRaisesRegex(GrantError, "access_denied"):
             self.pc("invite_issue", {"actor": self.owner}, operation_id)
 
+    def test_requester_cancel_and_cross_device_owner_discovery(self):
+        invite = self.pc("invite_issue", {"actor": self.owner})
+        body = {"invitation": invite["id"], "token": invite["token"], "label": "Phone"}
+        waiting = self.phone("invite_submit", body)
+        self.assertEqual(self.pc("invite_active", {"actor": self.owner}), [dict(invite, pending=1)])
+        request = {"request": waiting["id"]}
+        with self.assertRaisesRegex(GrantError, "request_not_found"):
+            self.pc("invite_request_cancel", request)
+        cancelled = self.phone("invite_request_cancel", request)
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(self.phone("invite_request_cancel", request), cancelled)
+        self.assertEqual(self.pc("invite_pending", {"actor": self.owner, "invitation": invite["id"]}), [])
+        self.assertEqual(self.pc("invite_active", {"actor": self.owner}), [dict(invite, pending=0)])
+        waiting = self.phone("invite_submit", body)
+        self.assertNotEqual(waiting["id"], request["request"])
+        approved = self.pc("invite_decide", {"actor": self.owner, "request": waiting["id"],
+                                             "device": self.phone_device, "approve": True})
+        self.assertEqual(self.phone("invite_request_cancel", {"request": waiting["id"]}), approved)
+        phone_actor = approved["grant_id"]
+        phone_invite = self.phone("invite_issue", {"actor": phone_actor})
+        self.restart()
+        self.assertEqual(self.phone("invite_active", {"actor": phone_actor}), [dict(phone_invite, pending=0)])
+        self.assertEqual(self.pc("invite_active", {"actor": self.owner}), [dict(phone_invite, token=None, pending=0)])
+        self.assertEqual(self.pc("invite_cancel", {"actor": self.owner, "invitation": phone_invite["id"]}), {"ok": True})
+        self.assertEqual(self.phone("invite_active", {"actor": phone_actor}), [])
+
 
 import hashlib
 import http.client
@@ -120,7 +146,7 @@ class AdminHTTPSTests(AdminRPCTests):
             data = json.loads(reply.read())
             if reply.status == 400:
                 error = data["error"]
-                if error == "access_denied":
+                if error in ("access_denied", "request_not_found"):
                     raise GrantError(error)
                 raise RequestError(error)
             self.assertEqual(reply.status, 200)
