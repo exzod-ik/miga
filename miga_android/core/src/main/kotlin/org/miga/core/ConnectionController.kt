@@ -11,6 +11,7 @@ class ConnectionController<N : Any>(
     private val onState: (ConnectionState, N?) -> Unit,
     /** Keeps the authenticated session across a network change. Returns false to reopen. */
     private val rebind: ((N, Long) -> Boolean)? = null,
+    private val recover: ((N, Long) -> Boolean)? = rebind,
 ) : Closeable {
     private val candidates = linkedMapOf<N, Int>()
     private var selected: N? = null
@@ -37,7 +38,7 @@ class ConnectionController<N : Any>(
         if (stopped || token != generation || connection == null) return
         // A dead data path is usually a changed NAT mapping, not a lost session:
         // re-bind the endpoint first and fall back to a new session only if that fails.
-        val move = rebind
+        val move = recover
         val target = selected
         if (move != null && target != null && move(target, generation)) {
             onState(ConnectionState.RUNNING, target)

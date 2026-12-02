@@ -20,19 +20,22 @@ struct Context {
     uint64_t probePath = 0;
     bool awaitingProbeReply = false;
     bool firstProbeReplyReceived = false;
+    bool pathAuthenticated = false;
+    uint64_t decodedAuthenticatedPath = 0;
     uint64_t UpdateProbePath(const SessionSnapshot& state) {
         if (probePath == 0 || probeSession != state.session || probeSessionGeneration != state.generation) {
             probeSession = state.session;
             probeSessionGeneration = state.generation;
             awaitingProbeReply = false;
             firstProbeReplyReceived = false;
+            pathAuthenticated = false;
             ++probePath;
         }
         return probePath;
     }
     // Generation in which the server first proved it tags its datagrams; from then on an
     // untagged reply is treated as an attempt to strip the authentication.
-    uint64_t serverTaggedGeneration = 0;
+    uint64_t serverTaggedPath = 0;
     uint32_t untaggedDrops = 0;
     ~Context() { session.reset(); if (const int fd = data.load(); fd >= 0) close(fd); }
 };
@@ -99,7 +102,13 @@ extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_dataSen
 extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_probePath(JNIEnv*, jobject, jlong handle) {
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;
-    return state && state->dataProbeSupported ? static_cast<jlong>(context->UpdateProbePath(*state)) : 0;
+    return state ? static_cast<jlong>(context->UpdateProbePath(*state)) : 0;
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_authenticatedPath(JNIEnv*, jobject, jlong handle, jlong path, jboolean latestDecode) {
+    auto* context = Get(handle);
+    const auto state = context ? context->session->Snapshot() : nullptr;
+    return state && context->UpdateProbePath(*state) == static_cast<uint64_t>(path) &&
+        (latestDecode ? context->decodedAuthenticatedPath == static_cast<uint64_t>(path) : context->pathAuthenticated);
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong path, jint ip) {
     try {
@@ -153,6 +162,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
     try {
         auto* context = Get(handle);
         if (!context) return nullptr;
+        context->decodedAuthenticatedPath = 0;
         const auto state = context->session->Snapshot();
         if (!state || state->port != port) return nullptr;
         auto packet = Read(env, input);
@@ -160,9 +170,10 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         bool tagged = false;
         if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output, &tagged,
                          state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr)) return nullptr;
+        const auto path = context->UpdateProbePath(*state);
         if (tagged)
-            context->serverTaggedGeneration = state->generation;
-        else if (state->dataAuthSupported && context->serverTaggedGeneration == state->generation) {
+            context->serverTaggedPath = path;
+        else if (state->dataAuthSupported && context->serverTaggedPath == path) {
             // Silent here would look exactly like the old "server answers but nothing arrives"
             // failure, so record the first occurrences.
             if (context->untaggedDrops++ < 5) {
@@ -174,10 +185,11 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         if (output.empty()) return nullptr;
         if ((output[0] >> 4) != 4) {
             Id token{};
-            context->UpdateProbePath(*state);
             if (!context->awaitingProbeReply ||
                 !ReadDataProbe(state->keys.dataS2C, output, true, token) || token != context->probe) return nullptr;
             context->awaitingProbeReply = false;
+            context->pathAuthenticated = true;
+            context->decodedAuthenticatedPath = path;
             if (!context->firstProbeReplyReceived) {
                 context->firstProbeReplyReceived = true;
                 __android_log_print(ANDROID_LOG_INFO, "MigaUdpBuffer",
@@ -196,6 +208,10 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
             identity.append(reinterpret_cast<const char*>(&state->generation), sizeof(state->generation));
             if (context->fragments.Add(output.data(), output.size(), joined, identity) != Ipv4Reassembler::Result::Complete) return nullptr;
             output = std::move(joined);
+        }
+        if (tagged) {
+            context->pathAuthenticated = true;
+            context->decodedAuthenticatedPath = path;
         }
         return Write(env, output);
     } catch (...) { return nullptr; }

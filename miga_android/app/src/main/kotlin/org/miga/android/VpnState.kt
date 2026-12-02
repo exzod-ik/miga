@@ -65,8 +65,7 @@ object VpnState {
         val current = mutable.value
         val previous = current.servers[id] ?: return
         if (previous.state != ConnectionState.RUNNING) return
-        val next = current.servers + (id to previous.copy(stats = stats,
-            noResponse = previous.noResponse && stats.received <= previous.stats.received))
+        val next = current.servers + (id to previous.copy(stats = stats))
         val aggregate = next.values.fold(TunnelStats()) { total, server ->
             total.copy(sent = total.sent + server.stats.sent, received = total.received + server.stats.received,
                 malformed = total.malformed + server.stats.malformed,
@@ -92,11 +91,10 @@ object VpnState {
         mutable.value = mutable.value.copy(dns = counters)
     }
 
-    fun checkNoResponse(now: Long) {
+    internal fun updateServerResponse(id: String, noResponse: Boolean) {
         val current = mutable.value
-        mutable.value = current.copy(servers = current.servers.mapValues { (_, server) ->
-            server.copy(noResponse = server.state == ConnectionState.RUNNING &&
-                server.stats.unansweredSinceMillis > 0 && now - server.stats.unansweredSinceMillis > 15_000)
-        })
+        val server = current.servers[id] ?: return
+        if (server.noResponse == noResponse) return
+        mutable.value = current.copy(servers = current.servers + (id to server.copy(noResponse = noResponse)))
     }
 }

@@ -19,15 +19,18 @@ internal class DataPathHealth {
         failures = 0
     }
 
-    fun check(now: Long, currentGeneration: Long, probe: () -> Unit): Boolean {
+    fun usePath(path: Long) {
+        if (generation == path) return
+        generation = path
+        replied()
+    }
+
+    fun noResponse(now: Long): Boolean = unansweredSince?.let { now - it > 15_000 } == true
+
+    fun check(now: Long, probe: () -> Unit): Boolean {
         // The server pins the client endpoint at BIND, so a carrier translation change stops the
         // downlink while the uplink keeps working. A few unanswered data probes are the only
         // reliable signal of that, and they must trigger a re-bind.
-        if (generation != currentGeneration) {
-            generation = currentGeneration
-            deadline = null
-            failures = 0
-        }
         val since = unansweredSince ?: return false
         if (now - lastSend >= 60_000) {
             replied()

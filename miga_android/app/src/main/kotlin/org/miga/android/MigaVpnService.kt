@@ -17,6 +17,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.OsConstants
+import android.util.Log
 import org.miga.core.ConnectionController
 import org.miga.core.ConnectionOwnerResolver
 import org.miga.core.ConnectionState
@@ -234,6 +235,7 @@ class MigaVpnService : VpnService() {
                 val noResponse = VpnState.status.value.servers[id]?.noResponse == true
                 val priorReplies = VpnState.status.value.servers[id]?.stats?.received ?: 0
                 VpnState.updateServerStats(id, stats)
+                VpnState.updateServerResponse(id, transports[id]?.dataPathNoResponse(SystemClock.elapsedRealtime()) == true)
                 if ((priorReplies == 0L && stats.received > 0) ||
                     noResponse && VpnState.status.value.servers[id]?.noResponse == false) updateOverall()
             }
@@ -258,7 +260,8 @@ class MigaVpnService : VpnService() {
                     VpnState.updateServerState(id, state)
                     updateOverall()
                 } },
-                { network: Network, token: Long -> rebindTransport(id, network, token) })
+                rebind = { network: Network, token: Long -> rebindTransport(id, network, token, force = false) },
+                recover = { network: Network, token: Long -> rebindTransport(id, network, token, force = true) })
         }
         if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
             VpnState.updateDirectState(ConnectionState.WAITING_NETWORK)
@@ -300,10 +303,14 @@ class MigaVpnService : VpnService() {
                 if (generation != session) return
                 val now = SystemClock.elapsedRealtime()
                 legacyChoices.value = transports.filterValues { it.mayTryLegacy(now) }.keys.toSet()
-                VpnState.checkNoResponse(now)
                 safeConnectionEvent {
                     controllers.forEach { (id, controller) ->
-                        if (transports[id]?.checkDataPath(now) == true) controller.failed(controller.token)
+                        val transport = transports[id] ?: return@forEach
+                        val network = controller.activeNetwork
+                        if ((network != null && transport.physicalPathChanged(network)) || transport.checkDataPath(now)) {
+                            controller.failed(controller.token)
+                        }
+                        VpnState.updateServerResponse(id, transports[id]?.dataPathNoResponse(now) == true)
                     }
                 }
                 if (generation != session) return
@@ -352,46 +359,27 @@ class MigaVpnService : VpnService() {
         return created
     }
 
-    private fun rebindTransport(id: String, network: Network, token: Long): Boolean {
+    private fun rebindTransport(id: String, network: Network, token: Long, force: Boolean): Boolean {
         val transport = transports[id] ?: return false
-        if (controllers[id]?.token != token || transport.sessionReady().not()) return false
+        if (controllers[id]?.token != token) return false
         // A successful rebind keeps the transport, but a dead reader would never come back.
         // Refuse it so the controller closes the transport and starts a fresh reader instead.
         if (engine?.readerAlive(id, token) != true) return false
+        if (!force && !transport.physicalPathChanged(network)) return true
+        if (!transport.sessionReady()) return false
         return try {
-            // The callback that produced this Network may already be stale by the time we get
-            // here, so resolve the network that actually carries traffic right now.
-            val target = resolveUnderlyingNetwork() ?: network
-            transport.rebind(target)
+            transport.rebind(network)
             true
         } catch (ex: Exception) {
             false
         }
     }
 
-    // Returns the validated non-VPN network with the best transport, or null when the device
-    // currently has no usable physical network.
-    private fun resolveUnderlyingNetwork(): Network? {
-        val manager = getSystemService(ConnectivityManager::class.java) ?: return null
-        var best: Network? = null
-        var bestRank = Int.MAX_VALUE
-        for (candidate in manager.allNetworks) {
-            val value = rank(manager.getNetworkCapabilities(candidate)) ?: continue
-            if (value < bestRank) {
-                best = candidate
-                bestRank = value
-            }
-        }
-        return best
-    }
-
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
         // Binding to the Network carried by the controller callback fails silently once that
-        // network is replaced (sendto succeeds, packets are dropped), so prefer the network that
-        // is actually validated right now and let protected sockets follow the system default.
-        val target = resolveUnderlyingNetwork() ?: network
-        val transport = ProtocolV2Transport(this, target, profile, legacyAttempts.remove(id))
+        // network is replaced, so protected sockets follow the system default.
+        val transport = ProtocolV2Transport(this, network, profile, legacyAttempts.remove(id))
         try {
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
             check(generation == session)
@@ -429,12 +417,12 @@ class MigaVpnService : VpnService() {
         val states = servers.values.map { it.state }
         val noReply = servers.values.count { it.noResponse }
         val authenticated = servers.count { (id, server) ->
-            server.state == ConnectionState.RUNNING && transports[id]?.sessionReady() == true
+            server.state == ConnectionState.RUNNING && transports[id]?.dataPathReady() == true
         }
         val directState = VpnState.status.value.directState
         val directReady = captureMode != CaptureMode.PUBLIC_IPV4_RULES || directState == ConnectionState.RUNNING
         val phase = when {
-            !directReady && states.any { it == ConnectionState.RUNNING } -> Phase.PARTIAL
+            !directReady && authenticated > 0 -> Phase.PARTIAL
             !directReady && directState == ConnectionState.RETRYING -> Phase.RETRYING
             !directReady -> Phase.WAITING
             states.isEmpty() -> Phase.RUNNING
@@ -444,7 +432,7 @@ class MigaVpnService : VpnService() {
             authenticated == servers.size -> Phase.REPLIED
             authenticated > 0 -> Phase.PARTIAL
             states.all { it == ConnectionState.RUNNING } -> Phase.RUNNING
-            states.any { it == ConnectionState.RUNNING } -> Phase.PARTIAL
+            states.any { it == ConnectionState.RUNNING } -> Phase.RUNNING
             states.any { it == ConnectionState.RETRYING } -> Phase.RETRYING
             else -> Phase.STARTING
         }
@@ -476,6 +464,7 @@ class MigaVpnService : VpnService() {
     }
 
     private fun show(phase: Phase, message: String) {
+        if (VpnState.status.value.phase != phase) Log.i("MigaVpnState", "phase=$phase $message")
         VpnState.update(phase, message)
         startForeground(NOTIFICATION_ID, notification())
     }

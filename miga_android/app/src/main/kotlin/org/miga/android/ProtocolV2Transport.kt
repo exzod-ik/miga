@@ -49,6 +49,8 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     private var sentDatagrams = 0
     private var receivedDatagrams = 0
     private var initialProbePath = 0L
+    private var retiredPath = 0L
+    private var egressPath: PhysicalPath? = null
 
     private fun confirmedPort(): Int {
         val activePort = if (handle == 0L) 0 else ProtocolV2Native.port(handle)
@@ -64,6 +66,24 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
     fun sessionReady(): Boolean = synchronized(lock) {
         confirmedPort() != 0 && ProtocolV2Native.ready(handle)
+    }
+
+    private fun currentPath(): Long = if (handle == 0L || !ProtocolV2Native.ready(handle)) 0L
+        else ProtocolV2Native.probePath(handle).takeUnless { it == retiredPath } ?: 0L
+
+    fun dataPathReady(): Boolean = synchronized(lock) {
+        val path = currentPath()
+        path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = false)
+    }
+
+    fun dataPathNoResponse(now: Long): Boolean = synchronized(lock) {
+        health.usePath(currentPath())
+        health.noResponse(now)
+    }
+
+    fun physicalPathChanged(target: Network): Boolean {
+        val observed = physicalEgress(target)
+        return synchronized(lock) { egressPath.requiresRebind(observed) }
     }
 
     /**
@@ -98,7 +118,8 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                     }
                 }
             }
-            val egress = physicalEgress(target)
+            val path = physicalEgress(target)
+            val egress = path?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
             val warmup = udpWarmupConfig(service)
             // close() frees the native handle under the same lock, so the rebind call and the
@@ -107,6 +128,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             synchronized(lock) {
                 check(!closed) { "Retired VPN capture" }
                 check(handle != 0L) { "Retired VPN capture" }
+                val previousPath = ProtocolV2Native.probePath(handle)
                 val rebound = ParcelFileDescriptor.fromDatagramSocket(freshData).use { dataFd ->
                     ParcelFileDescriptor.fromDatagramSocket(freshControl).use { controlFd ->
                         ProtocolV2Native.rebind(handle, dataFd.fd, controlFd.fd, mobile,
@@ -118,8 +140,11 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                 previousControl = control
                 data = freshData
                 control = freshControl
+                retiredPath = previousPath
+                egressPath = path
+                health.usePath(0L)
                 Log.i(TAG, "UDP sockets rebound to a new network local_port=${freshData.localPort} " +
-                    "egress=${egress.label} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
+                    "egress=${egress.label} egress_handle=${path?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
             }
         } catch (error: Throwable) {
             freshData.close()
@@ -138,8 +163,8 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     // UDP connect selects the route and source address without transmitting a packet. Use a
     // separate socket with the same protection and binding policy, leaving the session sockets
     // unconnected so their endpoints can change during negotiation and resume.
-    private fun physicalEgress(target: Network): PhysicalEgress {
-        val manager = connectivity ?: return PhysicalEgress.UNKNOWN
+    private fun physicalEgress(target: Network): PhysicalPath? {
+        val manager = connectivity ?: return null
         return try {
             val source = protectedRouteSource(target)
             val candidates = manager.allNetworks.mapNotNull { candidate ->
@@ -153,18 +178,12 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> PhysicalEgress.CELLULAR
                     else -> PhysicalEgress.UNKNOWN
                 }
-                val matchesSource = source != null && manager.getLinkProperties(candidate)?.linkAddresses
-                    ?.any { it.address == source } == true
-                egress to matchesSource
+                val addresses = manager.getLinkProperties(candidate)?.linkAddresses?.map { it.address }.orEmpty()
+                PhysicalCandidate(candidate.networkHandle, egress, addresses)
             }
-            val matching = candidates.filter { it.second }.map { it.first }.distinct()
-            if (matching.isNotEmpty()) return matching.singleOrNull() ?: PhysicalEgress.UNKNOWN
-
-            // The route lookup may fail during a handover, and CLAT addresses can be absent
-            // from LinkProperties. Fall back only when every candidate has the same transport.
-            candidates.map { it.first }.distinct().singleOrNull() ?: PhysicalEgress.UNKNOWN
+            observePhysicalPath(candidates, source)
         } catch (_: Exception) {
-            PhysicalEgress.UNKNOWN
+            null
         }
     }
 
@@ -188,10 +207,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
     }
 
-    private enum class PhysicalEgress(val label: String) {
-        WIFI("wifi"), ETHERNET("ethernet"), CELLULAR("cellular"), UNKNOWN("unknown"),
-    }
-
     // The warmup tuple is read here (open) and again in rebind(); count 0 disables it.
     init {
         try {
@@ -211,11 +226,12 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                     }
                 }
             }
-            val egress = physicalEgress(initialNetwork)
+            egressPath = physicalEgress(initialNetwork)
+            val egress = egressPath?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
             val warmup = udpWarmupConfig(service)
             Log.i(TAG, "sockets ready bindToNetwork=$BIND_TO_NETWORK network=$initialNetwork " +
-                "egress=${egress.label} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
+                "egress=${egress.label} egress_handle=${egressPath?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
             val effectiveBuffer = try { data.receiveBufferSize } catch (_: SocketException) { null }
             Log.i(TAG, "UDP data receive buffer requested=$DATA_RECEIVE_BUFFER_BYTES actual=$effectiveBuffer local_port=${data.localPort}")
             ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
@@ -246,7 +262,9 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         if (handle == 0L) return@synchronized null
         if (confirmedPort() == 0) return@synchronized null
         val packet = ProtocolV2Native.decode(handle, datagram, port) ?: return@synchronized null
-        health.replied()
+        val path = currentPath()
+        health.usePath(path)
+        if (path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = true)) health.replied()
         packet.takeUnless { it.isEmpty() }
     }
     override fun send(bytes: ByteArray, destinationPort: Int) {
@@ -266,20 +284,25 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         synchronized(lock) {
             if (handle != 0L) {
                 ProtocolV2Native.dataSent(handle, destinationPort)
-                health.sent(SystemClock.elapsedRealtime())
+                val path = currentPath()
+                health.usePath(path)
+                if (path != 0L) health.sent(SystemClock.elapsedRealtime())
             }
         }
     }
     fun checkDataPath(now: Long): Boolean = synchronized(lock) {
         if (handle == 0L) return@synchronized false
         if (ProtocolV2Native.sendStale(handle)) return@synchronized true
-        val path = ProtocolV2Native.probePath(handle)
+        val path = currentPath()
+        health.usePath(path)
         if (path != 0L && path != initialProbePath && confirmedPort() != 0 &&
             ProtocolV2Native.ready(handle) && ProtocolV2Native.sendProbe(handle, path, serverIp)) {
             initialProbePath = path
+            health.sent(now)
             return@synchronized false
         }
-        health.check(now, path) {
+        if (path == 0L || path != initialProbePath) return@synchronized false
+        health.check(now) {
             if (ProtocolV2Native.sendProbe(handle, path, serverIp)) Log.i(TAG, "data probe sent path=$path")
         }
     }

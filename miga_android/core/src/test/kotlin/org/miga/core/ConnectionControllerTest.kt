@@ -7,6 +7,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectionControllerTest {
+    @Test fun preferenceChangeAndDataPathRecoveryUseDistinctActions() {
+        val moves = mutableListOf<String>()
+        val controller = ConnectionController(Scheduler(), { 0 }, { it: String -> it.hashCode().toLong() },
+            { _: String, _: Long -> Closeable {} }, { _: ConnectionState, _: String? -> },
+            rebind = { network, _ -> moves.add("preferred:$network") },
+            recover = { network, _ -> moves.add("recover:$network") })
+        controller.available("cell", 2)
+        controller.available("wifi", 0)
+        controller.failed(controller.token)
+        assertEquals(listOf("preferred:wifi", "recover:wifi"), moves)
+        controller.close()
+    }
     private class Scheduler : RetryScheduler {
         data class Job(val delay: Long, val run: () -> Unit, var cancelled: Boolean = false)
         val jobs = mutableListOf<Job>()

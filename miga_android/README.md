@@ -114,9 +114,9 @@ The 1.3.0 release optimization check built signed APK and AAB artifacts, ran app
 The VPS installer in the Android app takes its Linux payload from the assets directory passed with `-PmigaAdminAssets`. The release.ps1 entry point generates this directory automatically. For a manual Gradle build, generate it from the repository root with Python 3.9 or newer and the approved x86-64 Linux ELF.
 
 ```powershell
-py -3 miga_server/build-admin-bundle.py --server $env:MIGA_SERVER_ELF --server-sha256 091232e15bce2d226c64f554f5bea394621a116f5a688d87c25f77781b353a92 --assets-dir Build/android/admin-assets
+py -3 miga_server/build-admin-bundle.py --server $env:MIGA_SERVER_ELF --server-sha256 c72f42175d38af6ff3912de38fb167f8b57924afb0a33a1c37516087e46e7d3e --assets-dir Build/android/admin-assets
 cd miga_android
 .\gradlew.bat "-PmigaAdminAssets=$((Resolve-Path ../Build/android/admin-assets).Path)" :app:assembleDebug
 ```
 
-Set `MIGA_SERVER_ELF` to the reviewed `miga_server` 1.3.0.4 ELF for this QA build. The portable ELF recipe is `miga_server/build-portable.py` with the approved static OpenSSL 3.5.9. With the reviewed ELF and this source revision, `server-bundle.dat` reproduces SHA-256 `f90d435bca678a7e27db6f60c0c9366765dc5af19c3a3cf20c0d9d947e531ece`. The generator also reproduces the outer checksum file. Run `build-v2.py` and `build-hev.ps1` for a checkout that does not already have the four Android JNI builds.
+Set `MIGA_SERVER_ELF` to the reviewed `miga_server` 1.3.0.5 ELF for this QA build. The portable ELF recipe is `miga_server/build-portable.py` with the approved static OpenSSL 3.5.9. With the reviewed ELF and this source revision, `server-bundle.dat` reproduces SHA-256 `69952fb37cc650afd1a0cf61791805d44be64e612f10e9835ecd3a11e11b982a`. The generator also reproduces the outer checksum file. Run `build-v2.py` and `build-hev.ps1` for a checkout that does not already have the four Android JNI builds.
