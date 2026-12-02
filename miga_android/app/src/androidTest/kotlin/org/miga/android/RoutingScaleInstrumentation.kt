@@ -35,7 +35,9 @@ class RoutingScaleInstrumentation : Instrumentation() {
         java.net.DatagramSocket().use { data -> java.net.DatagramSocket().use { control ->
             android.os.ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 android.os.ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
-                    val handle = ProtocolV2Native.open(invitation, ip, dataFd.fd, controlFd.fd, legacy)
+                    // The emulator fixture is loopback: no cellular path and no warmup burst.
+                    val handle = ProtocolV2Native.open(invitation, ip, dataFd.fd, controlFd.fd, legacy,
+                        false, 0, 1000, 0, 150, 0)
                     check(handle != 0L)
                     try {
                         val expectRejection = oldServer && !legacy

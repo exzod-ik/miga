@@ -1,7 +1,10 @@
 param(
     [switch] $CreateKey,
     [switch] $RevealPassword,
-    [switch] $SkipCoreTests
+    [switch] $SkipCoreTests,
+    [string] $ServerBinary = $env:MIGA_SERVER_ELF,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')]
+    [string] $ServerSha256 = '091232e15bce2d226c64f554f5bea394621a116f5a688d87c25f77781b353a92'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,6 +59,7 @@ $plainBytes = [Security.Cryptography.ProtectedData]::Unprotect(
 $environmentNames = @('MIGA_RELEASE_STORE_FILE', 'MIGA_RELEASE_STORE_PASSWORD', 'MIGA_RELEASE_KEY_ALIAS', 'MIGA_RELEASE_KEY_PASSWORD')
 $previousEnvironment = @{}
 $environmentWasSet = $false
+$assets = $null
 try {
     $password = [Text.Encoding]::UTF8.GetString($plainBytes)
     if ($RevealPassword) {
@@ -72,7 +76,12 @@ try {
     $env:MIGA_RELEASE_KEY_PASSWORD = $password
     $tasks = @(':app:testDebugUnitTest', ':app:lintRelease', ':app:assembleRelease', ':app:bundleRelease')
     if (-not $SkipCoreTests) { $tasks = @(':core:test') + $tasks }
-    & (Join-Path $PSScriptRoot 'gradlew.bat') -p $PSScriptRoot -g (Join-Path $env:USERPROFILE '.gradle') --offline @tasks --console=plain
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    if (!$ServerBinary) { $ServerBinary = Join-Path $repoRoot 'Build/miga_server-portable' }
+    $assets = Join-Path $repoRoot ('Build/android/release-assets/' + [guid]::NewGuid().ToString('N'))
+    & python (Join-Path $repoRoot 'miga_server/build-admin-bundle.py') --server $ServerBinary --server-sha256 $ServerSha256 --assets-dir $assets
+    if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Linux administration assets.' }
+    & (Join-Path $PSScriptRoot 'gradlew.bat') -p $PSScriptRoot -g (Join-Path $env:USERPROFILE '.gradle') "-PmigaAdminAssets=$assets" --offline @tasks --console=plain
     if ($LASTEXITCODE -ne 0) { throw "Release build failed with exit code $LASTEXITCODE" }
 } finally {
     [Array]::Clear($plainBytes, 0, $plainBytes.Length)
@@ -81,5 +90,14 @@ try {
         foreach ($name in $environmentNames) {
             [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
         }
+    }
+    if ($assets -and (Test-Path -LiteralPath $assets)) {
+        $bundleDirectory = Join-Path $assets 'admin-server'
+        foreach ($name in @('server-bundle.dat', 'SHA256SUMS')) {
+            $generatedFile = Join-Path $bundleDirectory $name
+            if ([IO.File]::Exists($generatedFile)) { [IO.File]::Delete($generatedFile) }
+        }
+        if ([IO.Directory]::Exists($bundleDirectory)) { [IO.Directory]::Delete($bundleDirectory) }
+        [IO.Directory]::Delete($assets)
     }
 }

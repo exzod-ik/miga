@@ -118,10 +118,11 @@ class MigaVpnService : VpnService() {
 
     private data class PreparedCapture(val builder: Builder, val uidProfiles: Map<Int, String?>)
 
-    private fun prepareCapture(settings: SessionSettings, networks: Array<Network> = emptyArray()): PreparedCapture {
+    private fun prepareCapture(settings: SessionSettings): PreparedCapture {
         val builder = Builder().setSession("M.I.G.A.").setMtu(TunnelPacketLimits.TUN_MTU)
             .setBlocking(false).addAddress("10.254.83.2", 32).addDnsServer("1.1.1.1")
-            .setUnderlyingNetworks(networks)
+            // Protected transport sockets follow the system default network.
+            .setUnderlyingNetworks(null)
         val full = settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4
         val strict = full && settings.strictFullMode
         // The v2 tunnel carries IPv4. For a per-app VPN, Android should block
@@ -165,9 +166,8 @@ class MigaVpnService : VpnService() {
         val id = next.profiles.keys.single()
         val token = checkNotNull(controllers[id]).token
         val transport = checkNotNull(transports[id])
-        val networks = arrayOf(transport.currentNetwork)
         // Build and validate the new allowlist before stopping packet processing on the old TUN.
-        val prepared = prepareCapture(next, networks)
+        val prepared = prepareCapture(next)
         ++captureGeneration
         runCatching { auxiliaryDnsTcp?.close() }
         auxiliaryDnsTcp = null
@@ -185,7 +185,7 @@ class MigaVpnService : VpnService() {
             try {
                 engine?.close()
                 engine = null
-                installCapture(previous, prepareCapture(previous, networks), id, token, transport, delivery)
+                installCapture(previous, prepareCapture(previous), id, token, transport, delivery)
             } catch (rollback: Exception) {
                 release()
                 VpnState.update(Phase.UNAVAILABLE, "Не удалось восстановить VPN")
@@ -363,9 +363,6 @@ class MigaVpnService : VpnService() {
             // here, so resolve the network that actually carries traffic right now.
             val target = resolveUnderlyingNetwork() ?: network
             transport.rebind(target)
-            // WireGuard-style: the sockets are protected and follow the system default network,
-            // so the VPN must not pin an underlying network that may already be gone.
-            check(setUnderlyingNetworks(null)) { "Could not clear underlying network" }
             true
         } catch (ex: Exception) {
             false
@@ -392,11 +389,10 @@ class MigaVpnService : VpnService() {
                               session: Long, token: Long): Closeable {
         // Binding to the Network carried by the controller callback fails silently once that
         // network is replaced (sendto succeeds, packets are dropped), so prefer the network that
-        // is actually validated right now and declare it as the underlying one first.
+        // is actually validated right now and let protected sockets follow the system default.
         val target = resolveUnderlyingNetwork() ?: network
         val transport = ProtocolV2Transport(this, target, profile, legacyAttempts.remove(id))
         try {
-            check(setUnderlyingNetworks(null)) { "Could not clear underlying network" }
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
             check(generation == session)
             eventDispatcher?.advance(id, token)
@@ -415,7 +411,6 @@ class MigaVpnService : VpnService() {
 
     private fun openDirect(network: Network, created: MultiTunnelEngine,
                            session: Long, token: Long): Closeable {
-        check(setUnderlyingNetworks(arrayOf(network))) { "Could not set DIRECT underlying network" }
         val stack = HevDirectPacketStack(this, network,
             { bytes -> created.offerDirectResponse(token, bytes) },
             { main.post {

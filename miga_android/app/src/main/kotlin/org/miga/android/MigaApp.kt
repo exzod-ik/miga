@@ -327,7 +327,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     Text("Профили VPN", style = MaterialTheme.typography.titleMedium)
                     val settings = saved
                     if (settings == null) Text(stringResource(R.string.settings_unavailable))
-                    else ServersScreen(settings, status, locked,
+                    else ServersScreen(settings, status, locked, applied != null,
                         onEdit = { id -> editingId = id; editorName = Editor.SERVER.name },
                         model = model,
                         onRoutes = { id -> routeProfile = id; advanced = false; pageName = Page.ROUTES.name },
@@ -567,7 +567,7 @@ private fun pageIcon(page: Page) = when (page) {
         dismissButton = { TextButton(onClick = close) { Text("Отмена") } })
 }
 
-@Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, locked: Boolean,
+@Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, locked: Boolean, hasAppliedSettings: Boolean,
     onEdit: (String) -> Unit, model: MigaViewModel, onRoutes: (String) -> Unit,
     onDeleteConnection: (String, Boolean) -> Unit, changing: Boolean) {
     val scope = rememberCoroutineScope()
@@ -611,7 +611,7 @@ private fun pageIcon(page: Page) = when (page) {
                     DropdownMenuItem(text = { Text("Посмотреть правила маршрутизации") },
                         onClick = { menu = false; onRoutes(profile.id) })
                     DropdownMenuItem(text = { Text("Удалить подключение с этого устройства") },
-                        enabled = !checking && !changing && (!locked || tunnelOn(status.phase) && VpnState.applied.value != null),
+                        enabled = !checking && !changing && (!locked || tunnelOn(status.phase) && hasAppliedSettings),
                         onClick = {
                             menu = false
                             checking = true

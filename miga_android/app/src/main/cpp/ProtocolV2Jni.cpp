@@ -15,7 +15,21 @@ struct Context {
     std::unique_ptr<ProtocolV2Session> session;
     Ipv4Reassembler fragments;
     Id probe{};
-    uint64_t probeGeneration = 0;
+    Id probeSession{};
+    uint64_t probeSessionGeneration = 0;
+    uint64_t probePath = 0;
+    bool awaitingProbeReply = false;
+    bool firstProbeReplyReceived = false;
+    uint64_t UpdateProbePath(const SessionSnapshot& state) {
+        if (probePath == 0 || probeSession != state.session || probeSessionGeneration != state.generation) {
+            probeSession = state.session;
+            probeSessionGeneration = state.generation;
+            awaitingProbeReply = false;
+            firstProbeReplyReceived = false;
+            ++probePath;
+        }
+        return probePath;
+    }
     // Generation in which the server first proved it tags its datagrams; from then on an
     // untagged reply is treated as an attempt to strip the authentication.
     uint64_t serverTaggedGeneration = 0;
@@ -38,7 +52,7 @@ jbyteArray Write(JNIEnv* env, const Bytes& bytes) {
     return result;
 }
 }
-extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(JNIEnv* env, jobject, jstring text, jint ip, jint data, jint control, jboolean legacy) {
+extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(JNIEnv* env, jobject, jstring text, jint ip, jint data, jint control, jboolean legacy, jboolean mobile, jint warmupCount, jint warmupSize, jint warmupFill, jint warmupPause, jint warmupContent) {
     try {
         if (!text || !miga::v2::Initialize()) return 0;
         const char* characters = env->GetStringUTFChars(text, nullptr);
@@ -51,8 +65,11 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         context->data.store(dup(data));
         const int dataSocket = context->data.load();
         if (dataSocket < 0) return 0;
+        // The Kotlin transport classifies the physical egress and reads the warmup tuple;
+        // the session only stores it for the worker.
         context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
-            legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge);
+            legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge,
+            mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent);
         context->session->SetMaximumPayload(1408);
         const auto controlCopy = dup(control);
         // The VpnService interface always owns 10.254.83.2/32. Start admission
@@ -79,18 +96,18 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sen
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_dataSent(JNIEnv*, jobject, jlong handle, jint port) {
     if (auto* context = Get(handle)) context->session->MarkAndroidDataSent(static_cast<uint16_t>(port));
 }
-extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_probeGeneration(JNIEnv*, jobject, jlong handle) {
+extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_probePath(JNIEnv*, jobject, jlong handle) {
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;
-    return state && state->dataProbeSupported ? static_cast<jlong>(state->generation) : 0;
+    return state && state->dataProbeSupported ? static_cast<jlong>(context->UpdateProbePath(*state)) : 0;
 }
-extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong generation, jint ip) {
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong path, jint ip) {
     try {
         auto* context = Get(handle);
         const auto state = context ? context->session->Snapshot() : nullptr;
-        if (!state || !state->dataProbeSupported || state->generation != static_cast<uint64_t>(generation)) return;
+        if (!state || !state->dataProbeSupported || context->UpdateProbePath(*state) != static_cast<uint64_t>(path)) return JNI_FALSE;
         Random(context->probe.data(), context->probe.size());
-        context->probeGeneration = 0;
+        context->awaitingProbeReply = false;
         Bytes packet;
         uint64_t counter = 0;
         uint64_t* number = nullptr;
@@ -99,15 +116,15 @@ extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_sendPro
             number = &counter;
         }
         if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet,
-                              state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr, number)) return;
+                              state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr, number)) return JNI_FALSE;
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
         endpoint.sin_addr.s_addr = htonl(static_cast<uint32_t>(ip));
         endpoint.sin_port = htons(state->port);
-        if (sendto(context->data.load(), packet.data(), packet.size(), MSG_DONTWAIT,
-                   reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) == static_cast<ssize_t>(packet.size()))
-            context->probeGeneration = state->generation;
-    } catch (...) {}
+        context->awaitingProbeReply = sendto(context->data.load(), packet.data(), packet.size(), MSG_DONTWAIT,
+                   reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) == static_cast<ssize_t>(packet.size());
+        return context->awaitingProbeReply ? JNI_TRUE : JNI_FALSE;
+    } catch (...) { return JNI_FALSE; }
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_encode(JNIEnv* env, jobject, jlong handle, jbyteArray input, jint port) {
     try {
@@ -154,11 +171,19 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
             }
             return nullptr;
         }
+        if (output.empty()) return nullptr;
         if ((output[0] >> 4) != 4) {
             Id token{};
-            if (context->probeGeneration != state->generation ||
+            context->UpdateProbePath(*state);
+            if (!context->awaitingProbeReply ||
                 !ReadDataProbe(state->keys.dataS2C, output, true, token) || token != context->probe) return nullptr;
-            context->probeGeneration = 0;
+            context->awaitingProbeReply = false;
+            if (!context->firstProbeReplyReceived) {
+                context->firstProbeReplyReceived = true;
+                __android_log_print(ANDROID_LOG_INFO, "MigaUdpBuffer",
+                                    "first_authenticated_data_probe_reply generation=%llu port=%d",
+                                    static_cast<unsigned long long>(state->generation), port);
+            }
             return env->NewByteArray(0);
         }
         if (output.size() < 20) return nullptr;
@@ -175,7 +200,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
-extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rebind(JNIEnv*, jobject, jlong handle, jint data, jint control) {
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rebind(JNIEnv*, jobject, jlong handle, jint data, jint control, jboolean mobile, jint warmupCount, jint warmupSize, jint warmupFill, jint warmupPause, jint warmupContent) {
     auto* context = Get(handle);
     if (!context || !context->session) return JNI_FALSE;
     const int dataCopy = dup(data);
@@ -188,7 +213,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_reb
     // RebindSockets may allocate while queuing the retired descriptors; an exception must not
     // cross the JNI boundary, so both copies are closed here on any failure.
     try {
-        if (!context->session->RebindSockets(dataCopy, controlCopy)) {
+        if (!context->session->RebindSockets(dataCopy, controlCopy, mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent)) {
             close(dataCopy);
             close(controlCopy);
             return JNI_FALSE;
