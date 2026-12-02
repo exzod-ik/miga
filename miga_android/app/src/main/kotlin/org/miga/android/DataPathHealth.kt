@@ -27,7 +27,7 @@ internal class DataPathHealth {
 
     fun noResponse(now: Long): Boolean = unansweredSince?.let { now - it > 15_000 } == true
 
-    fun check(now: Long, probe: () -> Unit): Boolean {
+    fun check(now: Long, probe: () -> Boolean): Boolean {
         // The server pins the client endpoint at BIND, so a carrier translation change stops the
         // downlink while the uplink keeps working. A few unanswered data probes are the only
         // reliable signal of that, and they must trigger a re-bind.
@@ -39,6 +39,7 @@ internal class DataPathHealth {
         if (generation == 0L || now - since < 15_000) return false
         deadline?.let {
             if (now < it) return false
+            deadline = null
             if (++failures >= 3) {
                 replied()
                 // Never cycle the transport more than once every 15 s: while the downlink is
@@ -48,8 +49,7 @@ internal class DataPathHealth {
                 return true
             }
         }
-        probe()
-        deadline = now + 5_000
+        if (probe()) deadline = now + 5_000
         return false
     }
 }

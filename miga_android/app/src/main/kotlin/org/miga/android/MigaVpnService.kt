@@ -419,10 +419,13 @@ class MigaVpnService : VpnService() {
         val authenticated = servers.count { (id, server) ->
             server.state == ConnectionState.RUNNING && transports[id]?.dataPathReady() == true
         }
+        val legacy = servers.count { (id, server) ->
+            server.state == ConnectionState.RUNNING && transports[id]?.legacyDataPathActive() == true
+        }
         val directState = VpnState.status.value.directState
         val directReady = captureMode != CaptureMode.PUBLIC_IPV4_RULES || directState == ConnectionState.RUNNING
         val phase = when {
-            !directReady && authenticated > 0 -> Phase.PARTIAL
+            !directReady && authenticated + legacy > 0 -> Phase.PARTIAL
             !directReady && directState == ConnectionState.RETRYING -> Phase.RETRYING
             !directReady -> Phase.WAITING
             states.isEmpty() -> Phase.RUNNING
@@ -430,7 +433,8 @@ class MigaVpnService : VpnService() {
             states.all { it == ConnectionState.RUNNING } && noReply == states.size -> Phase.NO_RESPONSE
             states.all { it == ConnectionState.RUNNING } && noReply > 0 -> Phase.PARTIAL
             authenticated == servers.size -> Phase.REPLIED
-            authenticated > 0 -> Phase.PARTIAL
+            authenticated + legacy == servers.size -> Phase.LEGACY_REPLY
+            authenticated + legacy > 0 -> Phase.PARTIAL
             states.all { it == ConnectionState.RUNNING } -> Phase.RUNNING
             states.any { it == ConnectionState.RUNNING } -> Phase.RUNNING
             states.any { it == ConnectionState.RETRYING } -> Phase.RETRYING
@@ -470,6 +474,11 @@ class MigaVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        if (Looper.myLooper() != main.looper) {
+            main.post { onRevoke() }
+            return
+        }
+        if (current !== this) return
         val cleanup = release()
         VpnState.update(Phase.REVOKED, "VPN permission revoked${cleanup?.let { "; $it" } ?: ""}")
         stopSelf()
@@ -534,7 +543,7 @@ class MigaVpnService : VpnService() {
         val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val status = VpnState.status.value
-        val active = status.phase in setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED,
+        val active = status.phase in setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED, Phase.LEGACY_REPLY,
             Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING)
         val running = status.servers.values.count { it.state == org.miga.core.ConnectionState.RUNNING }
         val summary = if (status.phase == Phase.PARTIAL || status.phase == Phase.NO_RESPONSE)

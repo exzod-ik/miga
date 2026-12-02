@@ -12,6 +12,7 @@ val releaseStorePassword = providers.environmentVariable("MIGA_RELEASE_STORE_PAS
 val releaseKeyAlias = providers.environmentVariable("MIGA_RELEASE_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("MIGA_RELEASE_KEY_PASSWORD").orNull
 val qaRelease = providers.gradleProperty("migaQaRelease").orNull == "true"
+val adminAssets = providers.gradleProperty("migaAdminAssets").map { file(it) }
 val releaseSigningValues = listOf(releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
 val releaseSigningEnabled = releaseSigningValues.all { !it.isNullOrBlank() }
 check(releaseSigningValues.none { !it.isNullOrBlank() } || releaseSigningEnabled) {
@@ -26,14 +27,14 @@ android {
         applicationId = "org.miga.android"
         minSdk = 29
         targetSdk = 37
-        versionCode = 16
-        versionName = "1.3.10"
+        versionCode = 17
+        versionName = "1.3.11"
         testInstrumentationRunner = if (providers.gradleProperty("routingScaleTest").orNull == "true")
             "org.miga.android.RoutingScaleInstrumentation" else "org.miga.android.NativeLoadInstrumentation"
     }
     sourceSets.getByName("androidTest").kotlin.directories.add(layout.buildDirectory.dir("generated/directTests").get().asFile.absolutePath)
-    providers.gradleProperty("migaAdminAssets").orNull?.let {
-        sourceSets.getByName("main").assets.srcDir(it)
+    adminAssets.orNull?.let {
+        sourceSets.getByName("main").assets.directories.add(it.absolutePath)
     }
     sourceSets.getByName("main").jniLibs.directories.apply {
         clear()
@@ -131,6 +132,22 @@ val verifyProtocolV2Libraries = tasks.register("verifyProtocolV2Libraries") {
     }
 }
 tasks.named("preBuild") { dependsOn(verifyProtocolV2Libraries) }
+
+val verifyAdminReleaseAssets = tasks.register("verifyAdminReleaseAssets") {
+    inputs.files(adminAssets.map { root -> listOf(root.resolve("admin-server/server-bundle.dat"), root.resolve("admin-server/SHA256SUMS")) }
+        .orElse(emptyList()))
+    doLast {
+        val directory = checkNotNull(adminAssets.orNull) { "Pass -PmigaAdminAssets with the reviewed Linux administration archive." }
+        val bundle = directory.resolve("admin-server/server-bundle.dat")
+        val checksum = directory.resolve("admin-server/SHA256SUMS")
+        check(bundle.isFile && checksum.isFile) { "Missing Linux administration archive or checksum." }
+        val expected = checksum.readLines().singleOrNull()?.substringBefore("  ")
+        check(expected != null && Regex("[0-9a-f]{64}").matches(expected) && nativeDigest(bundle) == expected) {
+            "Linux administration archive checksum mismatch."
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyAdminReleaseAssets) }
 
 val prepareDirectDeviceTests = tasks.register<Sync>("prepareDirectDeviceTests") {
     from("../core/src/test/kotlin") { include("**/LocalDirectSocks*Test.kt") }

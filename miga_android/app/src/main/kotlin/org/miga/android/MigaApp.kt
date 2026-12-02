@@ -46,7 +46,7 @@ import kotlinx.coroutines.withContext
 import org.miga.core.ConnectionState
 
 private const val githubUrl = "https://github.com/exzod-ik/miga"
-private val activePhases = setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED,
+private val activePhases = setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED, Phase.LEGACY_REPLY,
     Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING)
 internal fun editsLocked(phase: Phase) = phase in activePhases || phase in
     setOf(Phase.PREPARING, Phase.STARTING, Phase.STOPPING)
@@ -814,6 +814,7 @@ private fun pageIcon(page: Page) = when (page) {
     Phase.STARTING -> stringResource(R.string.state_connecting)
     Phase.RUNNING -> stringResource(R.string.state_running)
     Phase.REPLIED -> stringResource(R.string.server_replied)
+    Phase.LEGACY_REPLY -> stringResource(R.string.legacy_data_replied)
     Phase.PARTIAL -> stringResource(R.string.state_partial)
     Phase.NO_RESPONSE -> stringResource(R.string.no_server_reply)
     Phase.NETWORK_LOST, Phase.WAITING -> stringResource(R.string.state_network_wait)

@@ -14,6 +14,7 @@ import java.net.DatagramSocket
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,6 +51,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     private var receivedDatagrams = 0
     private var initialProbePath = 0L
     private var retiredPath = 0L
+    private var legacyReplyPath = 0L
     private var egressPath: PhysicalPath? = null
 
     private fun confirmedPort(): Int {
@@ -74,6 +76,11 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     fun dataPathReady(): Boolean = synchronized(lock) {
         val path = currentPath()
         path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = false)
+    }
+
+    fun legacyDataPathActive(): Boolean = synchronized(lock) {
+        val path = currentPath()
+        path != 0L && path == legacyReplyPath
     }
 
     fun dataPathNoResponse(now: Long): Boolean = synchronized(lock) {
@@ -178,10 +185,12 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> PhysicalEgress.CELLULAR
                     else -> PhysicalEgress.UNKNOWN
                 }
-                val addresses = manager.getLinkProperties(candidate)?.linkAddresses?.map { it.address }.orEmpty()
-                PhysicalCandidate(candidate.networkHandle, egress, addresses)
+                val link = manager.getLinkProperties(candidate)
+                val addresses = link?.linkAddresses?.map { it.address }.orEmpty()
+                PhysicalCandidate(candidate.networkHandle, egress, addresses, link?.interfaceName)
             }
-            observePhysicalPath(candidates, source)
+            val sourceInterface = source?.let { runCatching { NetworkInterface.getByInetAddress(it)?.name }.getOrNull() }
+            observePhysicalPath(candidates, source, sourceInterface)
         } catch (_: Exception) {
             null
         }
@@ -261,10 +270,15 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     override fun decode(datagram: ByteArray, port: Int): ByteArray? = synchronized(lock) {
         if (handle == 0L) return@synchronized null
         if (confirmedPort() == 0) return@synchronized null
+        val before = currentPath()
         val packet = ProtocolV2Native.decode(handle, datagram, port) ?: return@synchronized null
         val path = currentPath()
         health.usePath(path)
         if (path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = true)) health.replied()
+        else if (path != 0L && path == before && packet.isNotEmpty() && ProtocolV2Native.legacyPath(handle, path)) {
+            legacyReplyPath = path
+            health.replied()
+        }
         packet.takeUnless { it.isEmpty() }
     }
     override fun send(bytes: ByteArray, destinationPort: Int) {
@@ -303,7 +317,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
         if (path == 0L || path != initialProbePath) return@synchronized false
         health.check(now) {
-            if (ProtocolV2Native.sendProbe(handle, path, serverIp)) Log.i(TAG, "data probe sent path=$path")
+            ProtocolV2Native.sendProbe(handle, path, serverIp).also { if (it) Log.i(TAG, "data probe sent path=$path") }
         }
     }
     override fun receive(): ReceivedDatagram? = receiveUntil { false }

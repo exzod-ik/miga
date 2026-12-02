@@ -3,6 +3,7 @@ package org.miga.android
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,10 +19,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -39,6 +45,8 @@ internal class AdminProfiles(context: Context) {
         }.getOrNull()
     }.sortedBy { it.endpoint.host }
 
+    fun observe() = prefs.observeValues(::list)
+
     fun save(endpoint: AdminEndpoint, grant: String) {
         require(grant.matches(Regex("[0-9a-f]{32}")))
         check(prefs.edit().putString(endpoint.installation, endpoint.json().put("grant", grant).toString()).commit())
@@ -48,19 +56,36 @@ internal class AdminProfiles(context: Context) {
 @Composable
 internal fun AdminVpsList(onAdd: () -> Unit,
     onOpen: (AdminProfile) -> Unit, onResume: (PendingAdminRequest) -> Unit) {
-    val context = LocalContext.current
-    val profiles = remember {
-        val sshKeys = VpsAccess.confirmed(context).map { it.publicKey }.toSet()
-        AdminProfiles(context).list().filterNot { it.endpoint.installation in sshKeys }
-    }
-    val pending = remember { PendingAdminRequests(context).list() }
+    val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val profileStore = remember(context) { AdminProfiles(context) }
+    val requestStore = remember(context) { PendingAdminRequests(context) }
+    val profiles by remember(profileStore) { profileStore.observe() }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val pending by remember(requestStore) { requestStore.observe() }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val sshKeys = remember(context) { VpsAccess.confirmed(context).map { it.publicKey }.toSet() }
     Text("Админка MIGA", style = MaterialTheme.typography.titleLarge)
     VariantPrimaryButton("Добавить админку", onAdd)
     Text("По приглашению MIGA.", style = MaterialTheme.typography.bodyMedium)
     pending.forEach { request ->
+        LaunchedEffect(lifecycle, request) {
+            val client = AdminClient(context, request.endpoint)
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    try {
+                        val answer = client.checkEnrollment(request)
+                        if (answer !is AdminEnrollmentStatus.Waiting) {
+                            withContext(Dispatchers.IO) { requestStore.finish(answer, profileStore) }
+                            break
+                        }
+                    } catch (error: CancellationException) { throw error }
+                    catch (_: Exception) { /* A network failure leaves the request available to reopen. */ }
+                    delay(5000)
+                }
+            }
+        }
         VariantPanel { VariantRow(request.endpoint.host, "Ожидает подтверждения", onClick = { onResume(request) }) }
     }
-    profiles.forEach { profile ->
+    profiles.filterNot { it.endpoint.installation in sshKeys }.forEach { profile ->
         VariantPanel { VariantRow(profile.endpoint.host, "Доступ к управлению", onClick = { onOpen(profile) }) }
     }
 }
@@ -133,6 +158,7 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, ini
                                 name: String?, sshAddress: String? = null, onService: (Boolean?) -> Unit = {},
                                 onNavigate: () -> Unit = {}, onClose: () -> Unit) {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
     val client = remember(profile) { AdminClient(context, profile.endpoint) }
     val invitationFile = remember { ProtectedFiles(context, "miga-admin-issued", "miga_admin_issued_v1") }
@@ -154,6 +180,10 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, ini
         check(localOps.edit().putString(issueKey, it).commit())
     }
     var requests by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var requestsInvitationId by remember { mutableStateOf<String?>(null) }
+    var activeInvitations by remember(profile) { mutableStateOf<List<JSONObject>?>(null) }
+    var selectedInvitation by rememberSaveable(profile.grant) { mutableStateOf<String?>(null) }
+    var exportingInvitation by remember { mutableStateOf<AdminInvitation?>(null) }
     var administrators by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -198,7 +228,8 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, ini
         }
     }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val bytes = issued?.encode()?.encodeToByteArray()
+        val bytes = exportingInvitation?.encode()?.encodeToByteArray()
+        exportingInvitation = null
         if (uri != null && bytes != null) scope.launch {
             try { withContext(Dispatchers.IO) { checkNotNull(context.contentResolver.openOutputStream(uri)).use { it.write(bytes) } } }
             catch (error: CancellationException) { throw error }
@@ -235,6 +266,33 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, ini
         run(operation) { value ->
             val array = value as JSONArray
             apply(List(array.length()) { array.getJSONObject(it) })
+        }
+    }
+    LaunchedEffect(lifecycle, section, issued?.id, selectedInvitation, busy) {
+        if (section != AdminSection.ADMINS || busy) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                try {
+                    try {
+                        val active = client.call("invite_active", JSONObject().put("actor", profile.grant)) as JSONArray
+                        activeInvitations = List(active.length()) { active.getJSONObject(it) }
+                    } catch (error: AdminCommandFailure) {
+                        if (error.reason != "unsupported_operation") throw error
+                        activeInvitations = null
+                    }
+                    val available = activeInvitations
+                    val id = if (available == null) issued?.id else
+                        (available.firstOrNull { it.optString("id") == selectedInvitation } ?: available.firstOrNull())?.getString("id")
+                    requests = if (id == null) emptyList() else {
+                        val items = client.call("invite_pending", JSONObject().put("invitation", id)
+                            .put("actor", profile.grant)) as JSONArray
+                        List(items.length()) { items.getJSONObject(it) }
+                    }
+                    requestsInvitationId = id
+                } catch (error: CancellationException) { throw error }
+                catch (_: Exception) { /* Manual check displays the reason without clearing known requests. */ }
+                delay(5000)
+            }
         }
     }
     fun back() {
@@ -418,37 +476,67 @@ internal fun AdminProfileScreen(profile: AdminProfile, model: MigaViewModel, ini
                         val invitation = AdminInvitation(profile.endpoint, result.getString("id"), result.getString("token"), result.getLong("expires"))
                         invitationFile.put(invitationRef, invitationBinding, invitation.encode(), replace = true)
                         issued = invitation
+                        activeInvitations = null
+                        selectedInvitation = invitation.id
                         localOps.edit().remove(issueKey).commit()
                         requests = emptyList()
                     }
                 }) { Text("Пригласить администратора") }
-                issued?.let { invitation ->
+                val available = activeInvitations
+                val selected = available?.firstOrNull { it.optString("id") == selectedInvitation } ?: available?.firstOrNull()
+                val selectedId = if (available == null) issued?.id else selected?.getString("id")
+                if (available != null && available.size > 1) available.forEachIndexed { index, invitation ->
+                    val id = invitation.getString("id")
+                    FilterChip(selected = id == selectedId, onClick = {
+                        selectedInvitation = id; requests = emptyList(); qr = null
+                    }, label = { Text("Приглашение ${index + 1} · Запросов ${invitation.optInt("pending")}") })
+                }
+                val displayInvitation = if (available == null) issued else selected?.let { item ->
+                    if (item.isNull("token")) null else runCatching {
+                        AdminInvitation(profile.endpoint, item.getString("id"), item.getString("token"), item.getLong("expires"))
+                    }.getOrNull()
+                }
+                displayInvitation?.let { invitation ->
                     Text("Получатель сможет удалить MIGA и отозвать ваш доступ.")
-                    TextButton(onClick = { save.launch("miga-admin.miga") }) { Text("Сохранить файл") }
+                    TextButton(onClick = { exportingInvitation = invitation; save.launch("miga-admin.miga") }) { Text("Сохранить файл") }
                     TextButton(onClick = {
                         context.getSystemService(ClipboardManager::class.java)
                             .setPrimaryClip(ClipData.newPlainText("MIGA", invitation.encode()))
                     }) { Text("Копировать текст") }
+                    TextButton(onClick = {
+                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND)
+                            .setType("text/plain").putExtra(Intent.EXTRA_TEXT, invitation.encode()), "Поделиться приглашением MIGA"))
+                    }) { Text("Поделиться приглашением") }
                     TextButton(onClick = { qr = invitationQrBitmap(invitation.encode()) }) { Text("Показать QR-код") }
+                }
+                selectedId?.let { invitationId ->
+                    if (displayInvitation == null) Text("Приглашение выдано другим администратором.")
                     TextButton(enabled = !busy, onClick = {
-                        run("invite_pending", JSONObject().put("invitation", invitation.id)) { value ->
+                        run("invite_pending", JSONObject().put("invitation", invitationId)) { value ->
                             val items = value as JSONArray
                             requests = List(items.length()) { items.getJSONObject(it) }
+                            requestsInvitationId = invitationId
                             if (requests.isEmpty()) message = "Ожидающих запросов пока нет"
                         }
                     }) { Text("Проверить запросы") }
                     TextButton(enabled = !busy, onClick = {
                         confirm = "Отменить приглашение?" to {
-                            run("invite_cancel", JSONObject().put("invitation", invitation.id)) {
-                                invitationFile.delete(invitationRef)
-                                issued = null; requests = emptyList(); qr = null
+                            run("invite_cancel", JSONObject().put("invitation", invitationId)) {
+                                if (issued?.id == invitationId) {
+                                    invitationFile.delete(invitationRef)
+                                    issued = null
+                                }
+                                activeInvitations = activeInvitations?.filterNot { it.getString("id") == invitationId }
+                                requests = emptyList(); qr = null
                             }
                         }
                     }) { Text("Отменить приглашение") }
-                    requests.forEach { request ->
+                    requests.filter { requestsInvitationId == invitationId }.forEach { request ->
                         Text(request.getString("label") + " · Код " + request.getString("code"))
                         for (approve in listOf(true, false)) TextButton(enabled = !busy, onClick = {
-                            val label = if (approve) "Код устройства совпадает?" else "Отклонить запрос?"
+                            val code = request.getString("code")
+                            val label = if (approve) "Подтвердить полный доступ устройству с кодом $code?"
+                                else "Отклонить запрос устройства с кодом $code?"
                             confirm = label to {
                                 run("invite_decide", JSONObject().put("request", request.getString("id"))
                                     .put("device", request.getString("device")).put("approve", approve)) {

@@ -4,7 +4,7 @@ param(
     [switch] $SkipCoreTests,
     [string] $ServerBinary = $env:MIGA_SERVER_ELF,
     [ValidatePattern('^[a-fA-F0-9]{64}$')]
-    [string] $ServerSha256 = 'c72f42175d38af6ff3912de38fb167f8b57924afb0a33a1c37516087e46e7d3e'
+    [string] $ServerSha256 = '8e8168fe39374f6ffa4e3a3ef2da26ce48ebff7981ac4b21dfa9b2d2ddce237c'
 )
 
 $ErrorActionPreference = 'Stop'

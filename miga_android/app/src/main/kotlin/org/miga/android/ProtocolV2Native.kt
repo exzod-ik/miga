@@ -14,6 +14,7 @@ internal object ProtocolV2Native {
     external fun dataSent(handle: Long, port: Int)
     external fun probePath(handle: Long): Long
     external fun authenticatedPath(handle: Long, path: Long, latestDecode: Boolean): Boolean
+    external fun legacyPath(handle: Long, path: Long): Boolean
     external fun sendProbe(handle: Long, path: Long, ip: Int): Boolean
     external fun encode(handle: Long, packet: ByteArray, port: Int): ByteArray?
     external fun decode(handle: Long, packet: ByteArray, port: Int): ByteArray?

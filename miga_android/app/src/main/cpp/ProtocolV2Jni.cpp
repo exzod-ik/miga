@@ -110,6 +110,12 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_aut
     return state && context->UpdateProbePath(*state) == static_cast<uint64_t>(path) &&
         (latestDecode ? context->decodedAuthenticatedPath == static_cast<uint64_t>(path) : context->pathAuthenticated);
 }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_legacyPath(JNIEnv*, jobject, jlong handle, jlong path) {
+    auto* context = Get(handle);
+    const auto state = context ? context->session->Snapshot() : nullptr;
+    return state && !state->dataProbeSupported && !state->dataAuthSupported &&
+        context->UpdateProbePath(*state) == static_cast<uint64_t>(path);
+}
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong path, jint ip) {
     try {
         auto* context = Get(handle);

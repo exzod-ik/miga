@@ -10,7 +10,7 @@ class DataPathHealthTest {
         val health = DataPathHealth()
         var probes = 0
         health.usePath(1)
-        fun check(now: Long) = health.check(now) { probes++ }
+        fun check(now: Long) = health.check(now) { probes++; true }
         assertFalse(check(0))
         health.sent(0)
         assertFalse(check(14_999))
@@ -27,11 +27,11 @@ class DataPathHealthTest {
         var probes = 0
         health.usePath(1)
         health.sent(0)
-        for (now in listOf(15_000L, 20_000L, 25_000L)) assertFalse(health.check(now) { probes++ })
+        for (now in listOf(15_000L, 20_000L, 25_000L)) assertFalse(health.check(now) { probes++; true })
         health.usePath(2)
-        assertFalse(health.check(30_000) { probes++ })
+        assertFalse(health.check(30_000) { probes++; true })
         health.replied()
-        assertFalse(health.check(35_000) { probes++ })
+        assertFalse(health.check(35_000) { probes++; true })
         assertEquals(3, probes)
     }
 
@@ -56,5 +56,16 @@ class DataPathHealthTest {
         assertTrue(health.noResponse(33_000))
         health.replied()
         assertFalse(health.noResponse(33_000))
+    }
+
+    @Test fun failedLocalSendsDoNotCountAsMissingServerReplies() {
+        val health = DataPathHealth()
+        health.usePath(1)
+        health.sent(0)
+        for (now in 15_000L..40_000L step 5_000) assertFalse(health.check(now) { false })
+        for (now in 45_000L..55_000L step 5_000) assertFalse(health.check(now) { true })
+        assertFalse(health.check(59_999) { error("not yet due") })
+        health.sent(55_000)
+        assertTrue(health.check(60_000) { error("should escalate") })
     }
 }

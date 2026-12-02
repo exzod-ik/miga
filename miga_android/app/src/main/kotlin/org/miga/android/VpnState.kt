@@ -7,7 +7,7 @@ import org.miga.core.ConnectionState
 import org.miga.core.DirectCounters
 import org.miga.core.DnsCounters
 
-enum class Phase { IDLE, STOPPED, PREPARING, STARTING, RUNNING, PARTIAL, NO_RESPONSE, REPLIED, NETWORK_LOST, WAITING, RETRYING, STOPPING, UNAVAILABLE, REVOKED }
+enum class Phase { IDLE, STOPPED, PREPARING, STARTING, RUNNING, PARTIAL, NO_RESPONSE, REPLIED, LEGACY_REPLY, NETWORK_LOST, WAITING, RETRYING, STOPPING, UNAVAILABLE, REVOKED }
 
 data class ServerStatus(val state: ConnectionState, val stats: TunnelStats = TunnelStats(), val noResponse: Boolean = false)
 data class VpnStatus(val phase: Phase, val message: String, val stats: TunnelStats = TunnelStats(),

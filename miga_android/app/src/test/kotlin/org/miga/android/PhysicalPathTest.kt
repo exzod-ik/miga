@@ -35,4 +35,13 @@ class PhysicalPathTest {
         assertTrue(unknown.requiresRebind(observePhysicalPath(candidates, cellular.source)))
         assertTrue(cellular.copy(source = null).requiresRebind(cellular))
     }
+
+    @Test fun clatSourceIsMatchedToAnUnambiguousUnderlyingInterface() {
+        val candidates = listOf(
+            PhysicalCandidate(wifi.networkHandle, wifi.egress, emptyList(), "wlan0"),
+            PhysicalCandidate(cellular.networkHandle, cellular.egress, emptyList(), "rmnet0"))
+        val clat = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 0, 4))
+        assertEquals(cellular.copy(source = clat), observePhysicalPath(candidates, clat, "v4-rmnet0"))
+        assertEquals(null, observePhysicalPath(candidates, clat, "v4-unknown"))
+    }
 }

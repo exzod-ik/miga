@@ -1,6 +1,7 @@
 package org.miga.android
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -16,6 +17,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.json.JSONObject
 
 internal data class PendingAdminRequest(val endpoint: AdminEndpoint, val requestId: String) {
@@ -32,20 +36,51 @@ internal class PendingAdminRequests(context: Context) {
         }.getOrNull()
     }.sortedBy { it.endpoint.host }
 
-    fun save(request: PendingAdminRequest) {
+    fun observe() = prefs.observeValues(::list)
+
+    fun save(request: PendingAdminRequest) = synchronized(changes) {
         val data = request.endpoint.json().put("request", request.requestId)
         check(prefs.edit().putString(request.endpoint.installation, data.toString()).commit())
     }
 
-    fun remove(request: PendingAdminRequest) {
-        check(prefs.edit().remove(request.endpoint.installation).commit())
+    fun remove(request: PendingAdminRequest) = synchronized(changes) {
+        if (list().contains(request)) check(prefs.edit().remove(request.endpoint.installation).commit())
     }
+
+    fun finish(answer: AdminEnrollmentStatus, profiles: AdminProfiles, requirePending: Boolean = true): Boolean = synchronized(changes) {
+        if (requirePending && !list().contains(answer.request)) return@synchronized false
+        when (answer) {
+            is AdminEnrollmentStatus.Waiting -> return@synchronized false
+            is AdminEnrollmentStatus.Approved -> profiles.save(answer.request.endpoint, answer.grant)
+            is AdminEnrollmentStatus.Closed -> Unit
+        }
+        remove(answer.request)
+        true
+    }
+
+    private companion object { val changes = Any() }
 }
 
+internal fun <T> SharedPreferences.observeValues(read: () -> T) = callbackFlow {
+    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> trySend(read()) }
+    registerOnSharedPreferenceChangeListener(listener)
+    trySend(read())
+    awaitClose { unregisterOnSharedPreferenceChangeListener(listener) }
+}.distinctUntilChanged()
+
 internal sealed interface AdminEnrollmentStatus {
-    data class Waiting(val request: PendingAdminRequest, val code: String) : AdminEnrollmentStatus
-    data class Approved(val request: PendingAdminRequest, val grant: String) : AdminEnrollmentStatus
-    data class Closed(val request: PendingAdminRequest, val state: String) : AdminEnrollmentStatus
+    val request: PendingAdminRequest
+    data class Waiting(override val request: PendingAdminRequest, val code: String) : AdminEnrollmentStatus
+    data class Approved(override val request: PendingAdminRequest, val grant: String) : AdminEnrollmentStatus
+    data class Closed(override val request: PendingAdminRequest, val state: String) : AdminEnrollmentStatus
+}
+
+internal suspend fun AdminClient.checkEnrollment(request: PendingAdminRequest, operation: String = "invite_status"): AdminEnrollmentStatus = try {
+    val payload = call(operation, JSONObject().put("request", request.requestId)) as JSONObject
+    readEnrollmentStatus(request.endpoint, payload, request.requestId)
+} catch (error: AdminCommandFailure) {
+    if (error.reason in setOf("request_not_found", "installation_removed")) AdminEnrollmentStatus.Closed(request, error.reason)
+    else throw error
 }
 
 internal fun readEnrollmentStatus(endpoint: AdminEndpoint, body: JSONObject, expected: String? = null): AdminEnrollmentStatus {
@@ -83,29 +118,29 @@ internal fun AdminEnrollmentScreen(
     var busy by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
     var problem by remember { mutableStateOf("") }
+    var forget by remember { mutableStateOf(false) }
     val latestOnPending by rememberUpdatedState(onPending)
     val latestOnOpened by rememberUpdatedState(onOpened)
     BackHandler { if (!busy) onBack() }
 
-    suspend fun accept(answer: AdminEnrollmentStatus) {
+    suspend fun accept(answer: AdminEnrollmentStatus, submitted: Boolean = false) {
         when (answer) {
             is AdminEnrollmentStatus.Waiting -> {
-                if (pending != answer.request) {
+                val changed = pending != answer.request
+                if (changed) {
                     withContext(Dispatchers.IO) { requests.save(answer.request) }
-                    latestOnPending(answer.request)
                 }
                 state = answer
                 pending = answer.request
+                if (changed) latestOnPending(answer.request)
             }
             is AdminEnrollmentStatus.Approved -> {
-                withContext(Dispatchers.IO) {
-                    profiles.save(endpoint, answer.grant)
-                    requests.remove(answer.request)
-                }
+                val saved = withContext(Dispatchers.IO) { requests.finish(answer, profiles, requirePending = !submitted) }
+                if (!saved && withContext(Dispatchers.IO) { profiles.list().none { it.endpoint == endpoint && it.grant == answer.grant } }) return
                 latestOnOpened(AdminProfile(endpoint, answer.grant))
             }
             is AdminEnrollmentStatus.Closed -> {
-                withContext(Dispatchers.IO) { requests.remove(answer.request) }
+                withContext(Dispatchers.IO) { requests.finish(answer, profiles, requirePending = !submitted) }
                 state = answer
                 pending = null
             }
@@ -120,24 +155,35 @@ internal fun AdminEnrollmentScreen(
         else -> "Нет ответа от VPS. Проверьте соединение и повторите проверку."
     }
 
-    LaunchedEffect(lifecycle, pending?.requestId, retry) {
+    suspend fun submit(invite: AdminInvitation) {
+        busy = true
+        problem = ""
+        try {
+            val answer = client.call("invite_submit", JSONObject().put("invitation", invite.id)
+                .put("token", invite.token).put("label", "Мой телефон")) as JSONObject
+            accept(readEnrollmentStatus(endpoint, answer), submitted = true)
+        } catch (error: CancellationException) { throw error }
+        catch (error: Exception) { problem = failure(error) }
+        finally { busy = false }
+    }
+
+    LaunchedEffect(invitation?.id, resumed?.requestId) {
+        if (invitation != null && pending == null && state == null && !busy) submit(invitation)
+    }
+
+    LaunchedEffect(lifecycle, pending?.requestId, retry, busy, forget) {
         val request = pending ?: return@LaunchedEffect
+        if (busy || forget) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 try {
-                    val payload = client.call("invite_status", JSONObject().put("request", request.requestId)) as JSONObject
-                    val answer = readEnrollmentStatus(endpoint, payload, request.requestId)
+                    val answer = client.checkEnrollment(request)
                     accept(answer)
                     problem = ""
                     if (answer !is AdminEnrollmentStatus.Waiting) break
                     delay(2500)
                 } catch (error: CancellationException) { throw error }
                 catch (error: Exception) {
-                    val reason = (error as? AdminCommandFailure)?.reason
-                    if (reason == "request_not_found" || reason == "installation_removed") {
-                        accept(AdminEnrollmentStatus.Closed(request, reason))
-                        break
-                    }
                     problem = failure(error)
                     delay(5000)
                 }
@@ -162,10 +208,23 @@ internal fun AdminEnrollmentScreen(
                 Text(waiting.code, style = MaterialTheme.typography.headlineLarge)
             } else Text("Проверяем состояние запроса…")
             Text("Попросите администратора, который выдал приглашение, сверить этот код и подтвердить устройство в MIGA.")
-            Text("На Android администратор открывает выданное приглашение и нажимает «Проверить запросы». Управление откроется здесь автоматически.")
-            OutlinedButton(onClick = { retry++ }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text("Попросите администратора открыть своё приглашение. После подтверждения управление откроется здесь автоматически.")
+            OutlinedButton(onClick = { retry++ }, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text("Проверить сейчас")
             }
+            val request = pending
+            OutlinedButton(onClick = {
+                if (request == null) return@OutlinedButton
+                busy = true
+                scope.launch {
+                    try {
+                        accept(client.checkEnrollment(request, "invite_request_cancel"))
+                        problem = ""
+                    } catch (error: CancellationException) { throw error }
+                    catch (_: Exception) { forget = true }
+                    finally { busy = false }
+                }
+            }, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Отменить запрос") }
             Text("Можно закрыть экран и продолжить через «Серверы → Управление VPS».")
         }
         closed != null -> {
@@ -173,7 +232,8 @@ internal fun AdminEnrollmentScreen(
                 "expired" -> "Срок запроса истёк"
                 "revoked" -> "Административный доступ отозван"
                 "superseded" -> "Приглашение уже использовано на другом устройстве"
-                "cancelled" -> "Администратор отменил приглашение"
+                "cancelled" -> "Запрос отменён"
+                "rejected" -> "Администратор отклонил запрос"
                 "installation_removed", "request_not_found" -> "Запрос больше недоступен"
                 else -> "Запрос закрыт"
             }, style = MaterialTheme.typography.titleMedium)
@@ -182,22 +242,27 @@ internal fun AdminEnrollmentScreen(
         }
         invitation != null -> {
             Text("Добавить управление на этот телефон", style = MaterialTheme.typography.titleMedium)
-            Text("Отправьте запрос. Администратор сверит код, который появится здесь, и подтвердит устройство.")
+            Text("Администратор сверит код, который появится после отправки, и подтвердит устройство.")
             Button(enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = {
-                busy = true
-                problem = ""
-                scope.launch {
-                    try {
-                        val answer = client.call("invite_submit", JSONObject()
-                            .put("invitation", invitation.id).put("token", invitation.token)
-                            .put("label", "Мой телефон")) as JSONObject
-                        accept(readEnrollmentStatus(endpoint, answer))
-                    } catch (error: CancellationException) { throw error }
-                    catch (error: Exception) { problem = failure(error) }
-                    finally { busy = false }
-                }
-            }) { Text(if (busy) "Отправляем…" else "Отправить запрос с телефона") }
+                scope.launch { submit(invitation) }
+            }) { Text(if (busy) "Отправляем…" else "Повторить отправку") }
         }
     }
+    if (forget) AlertDialog(onDismissRequest = { forget = false },
+        title = { Text("Не удалось отменить запрос на VPS") },
+        text = { Text("Можно удалить запись с этого телефона. Запрос на сервере может остаться доступен администратору.") },
+        dismissButton = { TextButton(onClick = { forget = false }) { Text("Оставить запись") } },
+        confirmButton = { TextButton(onClick = {
+            val request = pending ?: return@TextButton
+            busy = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { requests.remove(request) }
+                    onBack()
+                } catch (error: CancellationException) { throw error }
+                catch (error: Exception) { problem = failure(error); forget = false }
+                finally { busy = false }
+            }
+        }, enabled = !busy) { Text("Удалить с телефона") } })
     if (problem.isNotEmpty()) Text(problem, color = MaterialTheme.colorScheme.error)
 }
