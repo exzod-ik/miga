@@ -25,12 +25,10 @@ constexpr size_t NtpHeader = 48;
 constexpr uint64_t NtpUnixEpoch = 2208988800;
 #ifdef _WIN32
 using SocketLength = int;
-int LastSocketError() { return WSAGetLastError(); }
 void shutdownSocket(SOCKET socket) { shutdown(socket, SD_BOTH); }
 #else
 using SocketLength = socklen_t;
 void closesocket(SOCKET socket) { close(socket); }
-int LastSocketError() { return errno; }
 void shutdownSocket(SOCKET socket) { shutdown(socket, SHUT_RDWR); }
 #endif
 uint16_t LocalPort(SOCKET socket) {
@@ -68,7 +66,7 @@ bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
         std::memcpy(target.sin6_addr.s6_addr + 12, &ip, sizeof(ip));
         const auto sent = sendto(socket, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
         if (sent != static_cast<ssize_t>(bytes.size())) {
-            MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), LastSocketError());
+            MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), errno);
             return false;
         }
         return true;
@@ -80,7 +78,7 @@ bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
     target.sin_port = htons(port);
     const auto sent = sendto(socket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
     if (sent != static_cast<int>(bytes.size())) {
-        MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), LastSocketError());
+        MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), errno);
         return false;
     }
     return true;

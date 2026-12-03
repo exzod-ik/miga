@@ -85,13 +85,12 @@ class PhysicalPathTest {
     @Test fun failedMeasurementAfterRebindDoesNotForgetTheConfirmedPath() {
         val gate = PhysicalPathRebindGate()
         gate.confirm(wifi)
-        // A rebind whose probe could not name the path must not clear the confirmed one: the
-        // next successful probe of the same network would otherwise look like a fresh network
-        // and force a redundant rebind every five seconds.
+        // The next known route must configure sockets opened while the route was unknown.
         gate.confirm(null)
         assertEquals(wifi, gate.path)
-        assertFalse(gate.requiresRebind(wifi, 1_000L))
-        // A real change is still detected right after the failed measurement.
+        assertTrue(gate.requiresRebind(wifi, 1_000L))
+        gate.confirm(wifi)
+        assertFalse(gate.requiresRebind(wifi, 1_001L))
         assertTrue(gate.requiresRebind(cellular, 1_100L))
     }
 
@@ -121,6 +120,16 @@ class PhysicalPathTest {
         assertFalse(gate.requiresRebind(first, 12_000L))
         assertFalse(gate.requiresRebind(first, 21_999L))
         assertTrue(gate.requiresRebind(first, 22_000L))
+    }
+
+    @Test fun unknownObservationInterruptsAddressSettling() {
+        val gate = PhysicalPathRebindGate()
+        gate.confirm(wifi)
+        val renewed = wifi.copy(source = address(17))
+        assertFalse(gate.requiresRebind(renewed, 1_000L))
+        assertFalse(gate.requiresRebind(null, 6_000L))
+        assertFalse(gate.requiresRebind(renewed, 11_000L))
+        assertTrue(gate.requiresRebind(renewed, 21_000L))
     }
 
     @Test fun shortUnknownRouteMeasurementIsRetriedInsteadOfBecomingNotMobile() {

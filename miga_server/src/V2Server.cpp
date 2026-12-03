@@ -868,48 +868,27 @@ class V2Server::Impl
             // and any stale DROP from a retired socket removed. Failing here means no session is
             // created, so a READY can never advertise a port the firewall still blocks. Without a
             // firewall both helpers are no-ops, so the check is skipped entirely.
-            if (firewall && !Allow(port, true))
+            const bool accepted = !firewall || Allow(port, true);
+            if (!accepted || (firewall && !Drop(port, false)))
             {
-                if (!store.ReleasePort(port))
-                    logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
-                        return "reserve_release_failed port=" + std::to_string(port);
-                    });
-                close(fd);
-                logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
-                    return "reserve_firewall_failed port=" + std::to_string(port) + " stage=accept";
-                });
-                return {};
-            }
-            if (firewall && !Drop(port, false))
-            {
-                // The ACCEPT is already installed, but the stale DROP could not be cleared. Roll
-                // the ACCEPT back so no rule outlives this attempt: an ownerless ACCEPT would let
-                // a later socket on the same port inherit an unexpected state.
-                if (!Allow(port, false))
+                // A timed-out firewall command can have changed the rules before exiting.
+                // Retain ownership until ACCEPT removal and reservation release are confirmed.
+                if (!Allow(port, false) || !store.ReleasePort(port))
                 {
-                    // The rollback failed too, so the port still carries an ACCEPT nobody owns.
-                    // Do not close the socket or release the SQLite reservation here: that would
-                    // hand the port out with an unknown filter state. Keep both and let the
-                    // quarantine pass retry Drop+Allow under its per-tick bound; the reservation
-                    // is released only after both rules are consistent, and a port held by a
-                    // live session is never released there.
                     auto socket = std::make_shared<Socket>();
                     socket->fd = fd;
                     socket->port = port;
                     quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
                     logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
                         return "reserve_firewall_failed port=" + std::to_string(port) +
-                               " stage=drop deferred=quarantine";
+                               (accepted ? " stage=drop" : " stage=accept") + " deferred=quarantine";
                     });
                     return {};
                 }
-                if (!store.ReleasePort(port))
-                    logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
-                        return "reserve_release_failed port=" + std::to_string(port);
-                    });
                 close(fd);
                 logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
-                    return "reserve_firewall_failed port=" + std::to_string(port) + " stage=drop";
+                    return "reserve_firewall_failed port=" + std::to_string(port) +
+                           (accepted ? " stage=drop" : " stage=accept");
                 });
                 return {};
             }

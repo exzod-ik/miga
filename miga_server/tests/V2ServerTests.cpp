@@ -653,9 +653,9 @@ exit 0
             impl.PollAdmin(false);
             std::array<char, 256> oversizedReply{};
             const auto oversizedLength = recv(oversized[0], oversizedReply.data(), oversizedReply.size(), 0);
-            assert(oversizedLength > 0 &&
+            assert((oversizedLength > 0 &&
                    Json::parse(oversizedReply.data(), oversizedReply.data() + oversizedLength) ==
-                       Json{{"error", "request_too_large"}});
+                       Json{{"error", "request_too_large"}}));
             close(oversized[0]);
             const auto configPath = path + "/test-config.json";
             std::ofstream(configPath) << Json{{"protocol", 2}, {"state_directory", path}};

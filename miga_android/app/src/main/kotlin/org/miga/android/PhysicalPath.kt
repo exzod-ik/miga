@@ -32,8 +32,7 @@ internal fun PhysicalPath?.requiresRebind(observed: PhysicalPath?): Boolean = ob
         (observed.source != null && source != observed.source))
 
 // The periodic physical-path check runs every 5 s. Requiring the new outbound address to
-// stay unchanged for 10 s (three consecutive checks) keeps DHCP-renew and IPv6-privacy
-// flaps from churning the authenticated session, while a real change rebinds within 10-15 s.
+// stay unchanged for 10 s keeps transient IPv4 changes from churning the session.
 internal const val PHYSICAL_ADDRESS_SETTLE_MILLIS = 10_000L
 
 /**
@@ -41,7 +40,7 @@ internal const val PHYSICAL_ADDRESS_SETTLE_MILLIS = 10_000L
  *
  * A different network handle or transport type is reported on the first observation:
  * the route has already changed, and waiting would only prolong a dead data path.
- * A change of the outbound source address alone (DHCP renew, IPv6 privacy) keeps the
+ * A change of the outbound IPv4 source address alone keeps the
  * same network, so it is reported only after [settleMillis] of a stable new address.
  * A missing observation (UNKNOWN) is not a decision at all: [path] is kept and the
  * caller measures again instead of treating the transient state as the new path.
@@ -52,20 +51,25 @@ internal class PhysicalPathRebindGate(private val settleMillis: Long = PHYSICAL_
     private var confirmed: PhysicalPath? = null
     private var pendingAddress: InetAddress? = null
     private var pendingSince = 0L
+    private var configuredPathUnknown = false
 
     val path: PhysicalPath? get() = confirmed
 
     fun confirm(path: PhysicalPath?) {
-        // A probe that could not name a path is not evidence that the confirmed path changed:
-        // forgetting it here would make the next successful probe look like a new network and
-        // trigger a redundant rebind. Only a real observation replaces the confirmed path.
+        // A replacement socket configured with UNKNOWN did not get cellular settings.
+        // Keep the last known route for comparison, but reconcile the socket once known.
+        configuredPathUnknown = path == null
+        clearPending()
         if (path == null) return
         confirmed = path
-        clearPending()
     }
 
     fun requiresRebind(observed: PhysicalPath?, now: Long): Boolean {
-        if (observed == null) return false
+        if (observed == null) {
+            clearPending()
+            return false
+        }
+        if (configuredPathUnknown) return true
         val current = confirmed ?: return true
         // The probe either could not name a source or named the confirmed one, so the
         // confirmed address did not change; do not start a settle window for it.
