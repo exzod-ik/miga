@@ -177,11 +177,11 @@ public partial class MainViewModel
         if (ids.Length == 0) return;
         bool firstPoll = _homeSessionState == null;
         var statuses = await Task.WhenAll(ids.Select(ReadStateAsync));
-        _homeBusyText = statuses.Where(status => status.State == "unavailable" && status.Reason is not null)
-            .Select(BusyStatusText).FirstOrDefault();
         if (sequence != _homeSequence || !ReferenceEquals(active, _effectiveConfig) ||
             _localState != ServiceControllerStatus.Running || _serviceTransitionInProgress ||
             HomePrimary?.ProfileId != id || HomeSelectionPending) return;
+        _homeBusyText = statuses.Where(status => status.State == "unavailable" && status.Reason is not null)
+            .Select(BusyStatusText).FirstOrDefault();
         var primaryIndex = Array.IndexOf(ids, id);
         _homeCompatibilityAction = primaryIndex >= 0 ? statuses[primaryIndex].CompatibilityAction : null;
         var states = statuses.Select(status => status.State).ToArray();

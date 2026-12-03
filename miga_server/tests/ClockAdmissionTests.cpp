@@ -267,13 +267,17 @@ struct V2ServerTests {
         second.resize(static_cast<size_t>(secondSize));
         assert(second == first);
         assert(server.sessions.empty());
-        // A cache hit must recheck the current limit. With the seat available again the stale
-        // entry is dropped; this FreshHello has no challenge left, so the normal path declines
-        // without resurrecting a session from a refusal.
+        // A retry of the same validated request can take a newly available seat
+        // within the original challenge's lifetime.
         server.maxSessions = oldLimit;
         server.HelloRequest(fd, peer, fresh);
         assert(server.busyReplies.count({record.id, fresh.request}) == 0);
-        assert(server.sessions.empty());
+        assert(server.sessions.size() == 1);
+        assert(server.firstReplies.count({record.id, fresh.request}) == 1);
+        auto opened = server.sessions.begin();
+        server.Close(*opened->second);
+        server.sessions.erase(opened);
+        server.firstReplies.erase({record.id, fresh.request});
 
         server.maxSessions = oldLimit;
         server.busyReplies.clear();

@@ -109,7 +109,7 @@ private:
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
     bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, uint16_t readyPort = 0);
-    bool Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None, bool acceptRefusal = false);
+    bool Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None, const Bytes* helloFingerprint = nullptr);
     bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0, PathStage stage = PathStage::None);
 #ifdef __ANDROID__
     bool PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,

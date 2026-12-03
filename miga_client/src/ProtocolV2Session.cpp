@@ -219,6 +219,7 @@ std::string ProtocolV2Session::Status() const {
 }
 Refusal ProtocolV2Session::LastRefusal() const {
     Refusal refusal;
+    if (state_.load() != State::Busy) return refusal;
     const auto reason = refusalReason_.load(std::memory_order_relaxed);
     if (!reason)
         return refusal;
@@ -486,7 +487,7 @@ bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, u
     return !cancelled() && Clock::now() < deadline;
 }
 #endif
-bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, bool acceptRefusal) {
+bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, const Bytes* helloFingerprint) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
     if (packet.empty()) return false;
     SOCKET control, socket;
@@ -555,10 +556,16 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& r
             }
             if (response.request != request) continue;
             if (response.operation == Operation::Error) {
-                // Only the HELLO path can accept a refusal; every other exchange keeps the
-                // historical meaning of ERROR as a failed operation.
-                if (acceptRefusal) return true;
-                return false;
+                if (!helloFingerprint) return false;
+                Busy busy;
+                if (DecodeBusy(response.body, busy) &&
+                    VerifyBusy(busy, invitation_.clientSecret, invitation_.serverKey,
+                               invitation_.clientId, request, *helloFingerprint)) {
+                    RecordRefusal(busy);
+                    return true;
+                }
+                // An unrelated or unverifiable refusal cannot end the HELLO exchange.
+                continue;
             }
             if (response.operation == expected) return true;
         }
@@ -740,27 +747,12 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     request.body.insert(request.body.end(), encoded.begin(), encoded.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
     const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
-    if (!Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, true)) {
+    const auto fingerprint = HelloFingerprint(envelope_, request.body);
+    if (!Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, &fingerprint)) {
         MIGA_TRACE("connect: hello reply missing local=%u remote=%u", unsigned(LocalPort(control_)), unsigned(port));
         return false;
     }
-    if (response.operation == Operation::Error) {
-        Busy busy;
-        if (!DecodeBusy(response.body, busy)) {
-            MIGA_TRACE("connect: unrecognized error reply, retrying");
-            return false;
-        }
-        const auto fingerprint = HelloFingerprint(envelope_, request.body);
-        if (!VerifyBusy(busy, invitation_.clientSecret, invitation_.serverKey, invitation_.clientId, request.request, fingerprint)) {
-            // An ERROR that does not prove this invitation and this exact HELLO is just a failed
-            // attempt. It must not surface as a server refusal or trigger the legacy fallback.
-            MIGA_TRACE("connect: refusal proof rejected");
-            return false;
-        }
-        MIGA_TRACE("connect: busy reason=%u retry_ms=%u", unsigned(busy.reason), unsigned(busy.retryAfterMs));
-        RecordRefusal(busy);
-        return false;
-    }
+    if (response.operation == Operation::Error) return false;
     MIGA_TRACE("connect: hello reply received");
     Bytes replyPayload;
     Key hash{};

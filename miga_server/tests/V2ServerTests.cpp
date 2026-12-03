@@ -199,6 +199,9 @@ struct V2ServerTests
             std::ofstream file(command);
             if (std::string(name) == "iptables")
                 file << R"FAKE(#!/bin/sh
+if [ "$MIGA_TEST_IPTABLES_FAIL" = hang ]; then
+    sleep 20
+fi
 previous=
 for argument in "$@"; do
     if [ -n "$MIGA_TEST_IPTABLES_PORT_FILE" ] && [ "$previous" = "--dport" ]; then
@@ -523,11 +526,6 @@ exit 0
             std::cout << "busy_attempts=" << busyLatency.size() << " p50_ms=" << percentile(50)
                       << " p95_ms=" << percentile(95) << " max_ms=" << busyLatency.back() << std::endl;
             assert(percentile(95) <= 2000);
-            size_t cachedForClient = 0;
-            for (const auto &entry : impl.busyReplies)
-                if (entry.first.first == invitation.clientId)
-                    ++cachedForClient;
-            assert(cachedForClient <= size_t{8});
             assert(other.SendData(virtualIp));
             assert(poll(&ready, 1, 150) == 0);
             assert(other.SendData(otherVirtual));
@@ -609,6 +607,11 @@ exit 0
             assert(poll(&ready, 1, 150) == 0);
             running = false;
             thread.join();
+            size_t cachedForClient = 0;
+            for (const auto &entry : impl.busyReplies)
+                if (entry.first.first == invitation.clientId)
+                    ++cachedForClient;
+            assert(cachedForClient <= size_t{8});
             assert(impl.AdminCommand(
                            Json{{"scope", "client"}, {"operation", "disconnect"}, {"id", Base64(record.id.data(), 16)}})
                        .value("ok", false));
@@ -771,19 +774,21 @@ exit 0
             assert(unlink(configPath.c_str()) == 0);
         }
         close(restartedTun[1]);
+        assert(setenv("MIGA_TEST_IPTABLES_FAIL", "hang", 1) == 0);
+        const auto commandStarted = Clock::now();
+        assert(!RunCommand({"iptables", "-w", "-L"}));
+        const auto elapsed = std::chrono::duration<double>(Clock::now() - commandStarted).count();
+        assert(elapsed >= 4.5 && elapsed < 7);
+        std::string blocked;
+        const auto retryStarted = Clock::now();
+        assert(!Capture({"iptables", "-w", "-S"}, blocked));
+        assert(Clock::now() - retryStarted < std::chrono::milliseconds(100));
+        assert(RunCommand({"conntrack", "-L"}));
         assert(setenv("PATH", original.c_str(), 1) == 0);
         assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0 && unsetenv("MIGA_TEST_IPTABLES_PORT_FILE") == 0);
         for (const auto *name : {"iptables", "conntrack", "iptables-port", "clients.sqlite3"})
             assert(unlink((path + "/" + name).c_str()) == 0);
         assert(rmdir(path.c_str()) == 0);
-        const auto commandStarted = Clock::now();
-        assert(!RunCommand({"sh", "-c", "sleep 20"}));
-        const auto elapsed = std::chrono::duration<double>(Clock::now() - commandStarted).count();
-        assert(elapsed >= 4.5 && elapsed < 7);
-        std::string blocked;
-        const auto retryStarted = Clock::now();
-        assert(!Capture({"sh", "-c", "printf unexpected"}, blocked));
-        assert(Clock::now() - retryStarted < std::chrono::milliseconds(100));
         std::cout << "v2_server_isolated_tests_passed" << std::endl;
     }
 };

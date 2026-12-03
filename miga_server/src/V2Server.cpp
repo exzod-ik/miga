@@ -66,8 +66,14 @@ std::string TextIp(uint32_t host)
 }
 int Command(std::vector<std::string> arguments, std::string *output)
 {
-    static Clock::time_point blockedUntil{};
-    if (arguments.empty() || Clock::now() < blockedUntil)
+    if (arguments.empty())
+        return -1;
+    // All iptables commands share the xtables lock. Back off as a group, independently
+    // of conntrack and interface commands, which do not wait on that lock.
+    static std::atomic<Clock::duration::rep> firewallRetry{}, conntrackRetry{}, interfaceRetry{}, otherRetry{};
+    auto &retry = arguments[0] == "iptables" ? firewallRetry : arguments[0] == "conntrack" ? conntrackRetry :
+                  arguments[0] == "ip" ? interfaceRetry : otherRetry;
+    if (Clock::now().time_since_epoch().count() < retry.load(std::memory_order_relaxed))
         return -1;
     if (arguments[0] == "iptables")
     {
@@ -123,7 +129,7 @@ int Command(std::vector<std::string> arguments, std::string *output)
     {
         if (output)
             close(descriptors[0]);
-        blockedUntil = Clock::now() + std::chrono::seconds(30);
+        retry.store((Clock::now() + std::chrono::seconds(30)).time_since_epoch().count(), std::memory_order_relaxed);
         return -1;
     }
     const auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -194,7 +200,7 @@ int Command(std::vector<std::string> arguments, std::string *output)
         close(descriptors[0]);
     if (failed)
     {
-        blockedUntil = Clock::now() + std::chrono::seconds(30);
+        retry.store((Clock::now() + std::chrono::seconds(30)).time_since_epoch().count(), std::memory_order_relaxed);
         return -1;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -918,7 +924,7 @@ class V2Server::Impl
     void Bootstrap(int fd, const sockaddr_in &peer, const Message &message);
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
     void SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
-                  const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason);
+                  const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until);
     void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
     Json AdminCommand(const Json &command);
@@ -1553,18 +1559,25 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         }
         return false;
     };
-    const auto refused = busyReplies.find({hello.client, message.request});
+    auto refused = busyReplies.find({hello.client, message.request});
+    if (refused != busyReplies.end() && refused->second.until <= now)
+    {
+        busyReplies.erase(refused);
+        refused = busyReplies.end();
+    }
+    bool validatedFreshRetry = false;
+    auto refusalUntil = now + std::chrono::minutes(10);
     if (refused != busyReplies.end())
     {
         if (refused->second.bootstrapPort != bootstrapPort || !SamePeer(refused->second.peer, peer) ||
             refused->second.fingerprint != fingerprint)
             return;
         BusyReason current = BusyReason::ServerLimit;
+        refusalUntil = refused->second.until;
         if (!limitReached(current))
         {
-            // The seat was released while the refusal was cached. Drop it and take the normal
-            // admission path instead of lying to a client that could now connect.
-            busyReplies.erase(refused);
+            // Keep the validated request until admission succeeds or the original challenge expires.
+            validatedFreshRetry = fresh;
         }
         else
         {
@@ -1573,13 +1586,13 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
             else
             {
                 busyReplies.erase(refused);
-                SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, current);
+                SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, current, refusalUntil);
             }
             return;
         }
     }
     auto challenge = challenges.end();
-    if (fresh)
+    if (fresh && !validatedFreshRetry)
     {
         challenge = challenges.find({hello.client, message.request});
         if (challenge == challenges.end() || challenge->second.port != bootstrapPort || challenge->second.until <= now ||
@@ -1591,6 +1604,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         // A refused FreshHello has already consumed its one-time challenge. The refusal is kept
         // in busyReplies, so a retransmission is answered from there and the challenge card
         // cannot accumulate refused clients up to 4 * maxSessions.
+        refusalUntil = challenge->second.until;
         challenges.erase(challenge);
     }
     if (clientBuckets.count(hello.client) == 0 && clientBuckets.size() >= 65536)
@@ -1601,7 +1615,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     BusyReason reason = BusyReason::ServerLimit;
     if (limitReached(reason))
     {
-        SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, reason);
+        SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, reason, refusalUntil);
         return;
     }
     if (!globalBucket.Take(std::min(maxSessions, 100u), std::min(maxSessions, 100u), now) ||
@@ -1656,11 +1670,12 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     firstReplies.emplace(std::make_pair(hello.client, message.request),
                          FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10), bootstrapPort, 0});
     sessions.emplace(session->id, std::move(session));
+    busyReplies.erase({hello.client, message.request});
     Send(fd, peer, output);
 }
 
 void V2Server::Impl::SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
-                              const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason)
+                              const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until)
 {
     Busy busy;
     busy.reason = reason;
@@ -1680,8 +1695,6 @@ void V2Server::Impl::SendBusy(int fd, const sockaddr_in &peer, const ClientRecor
     const auto output = Seal(envelope, EncodeMessage(response), 384, 384);
     if (output.empty())
         return;
-    const auto now = Clock::now();
-    const auto until = now + std::chrono::minutes(10);
     // Per-client cap: keep at most eight refusals, dropping the one that expires first. A lost
     // refusal must remain repeatable, but refused handshakes must never evict successful replies
     // from firstReplies.

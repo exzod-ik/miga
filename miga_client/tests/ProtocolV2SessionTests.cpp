@@ -572,6 +572,7 @@ void BusyFingerprintModes() {
     hello.proof.fill(9);
     const auto legacy = EncodeHello(hello);
     Bytes fresh(32);
+    fresh.reserve(fresh.size() + legacy.size());
     Random(fresh.data(), fresh.size());
     fresh.insert(fresh.end(), legacy.begin(), legacy.end());
     Id request{};
