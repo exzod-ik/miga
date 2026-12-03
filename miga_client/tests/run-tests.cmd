@@ -39,6 +39,10 @@ cl /nologo /MD /EHsc /std:c++20 /W4 /WX /DWINDIVERTEXPORT=extern /I miga_client\
 if not "%errorlevel%"=="0" exit /b 1
 Build\tests\tunnel-send-tests.exe
 if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /MD /EHsc /std:c++20 /W4 /WX /I miga_client\include miga_client\tests\ServiceRecoveryTests.cpp miga_client\src\ServiceRecovery.cpp /FoBuild\tests\ /FeBuild\tests\service-recovery-tests.exe /link advapi32.lib
+if not "%errorlevel%"=="0" exit /b 1
+Build\tests\service-recovery-tests.exe
+if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /MD /EHsc /std:c++20 /W4 /WX /I miga_client\include miga_client\tests\SyntheticDnsTests.cpp miga_client\src\runtime\SyntheticDnsStore.cpp miga_client\src\runtime\SyntheticDnsWire.cpp /FoBuild\tests\ /FeBuild\tests\synthetic-dns-tests.exe /link advapi32.lib
 if not "%errorlevel%"=="0" exit /b 1
 Build\tests\synthetic-dns-tests.exe

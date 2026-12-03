@@ -1,5 +1,6 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
+#include "ServiceRecovery.h"
 #include <mutex>
 
 #pragma comment(lib , "Advapi32.lib")
@@ -62,6 +63,9 @@ bool ServiceManager::Install() {
         SERVICE_DESCRIPTIONW desc;
         desc.lpDescription = (LPWSTR)DESCRIPTION;
         ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
+        if (!miga::service::ConfigureRecovery(service)) {
+            cerr << "service_recovery_config_failed win32_error=" << GetLastError() << endl;
+        }
 
         cout << "service_installed" << endl;
         CloseServiceHandle(service);
@@ -155,6 +159,24 @@ void ServiceManager::ReportStopping() {
     if (m_Status.dwCurrentState != SERVICE_STOP_PENDING) PublishStatus(SERVICE_STOP_PENDING);
 }
 
+bool ServiceManager::ConfigureRecovery() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE service = OpenServiceW(scm, SERVICE_NAME, SERVICE_CHANGE_CONFIG | SERVICE_START);
+    if (!service) {
+        const auto error = GetLastError();
+        CloseServiceHandle(scm);
+        SetLastError(error);
+        return false;
+    }
+    const bool configured = miga::service::ConfigureRecovery(service);
+    const auto error = configured ? ERROR_SUCCESS : GetLastError();
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+    SetLastError(error);
+    return configured;
+}
+
 void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
     if (!g_Client) return;
 
@@ -168,6 +190,12 @@ void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
     {
         std::lock_guard lock(serviceStatusMutex);
         if (!PublishStatus(SERVICE_START_PENDING)) return;
+    }
+    // Best effort, one attempt, deliberately outside serviceStatusMutex: repair recovery
+    // settings for installs created before recovery support or after a lost configuration.
+    if (!ConfigureRecovery()) {
+        if (g_Client) g_Client->GetLogger().log(LOGGER_LEVEL_WARNING,
+            "service_recovery_config_failed win32_error=" + std::to_string(GetLastError()));
     }
     DWORD result = ERROR_SUCCESS;
     WCHAR path[MAX_PATH]{};
@@ -188,7 +216,10 @@ void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
     }
     FlushDnsCache();
     std::lock_guard lock(serviceStatusMutex);
-    PublishStatus(SERVICE_STOPPED, result);
+    // Do not publish SERVICE_STOPPED for a fatal result. SCM treats a service process
+    // that exits without this status as failed and runs the bounded recovery actions.
+    // A normal STOP keeps result == ERROR_SUCCESS and stays stopped.
+    if (result == ERROR_SUCCESS) PublishStatus(SERVICE_STOPPED, result);
 }
 
 DWORD WINAPI ServiceManager::ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LPVOID) {

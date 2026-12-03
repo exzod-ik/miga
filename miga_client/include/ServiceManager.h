@@ -17,6 +17,7 @@ private:
     static void ReportStopping();
     // Caller serializes status publication with control callbacks.
     static bool PublishStatus(DWORD state, DWORD error = ERROR_SUCCESS);
+    static bool ConfigureRecovery();
 
     static void WINAPI ServiceMain(DWORD argc, LPWSTR* argv);
     static DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType,

@@ -218,6 +218,7 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClCompile Include="..\Shared\ProtocolV2Packets.cpp" />
     <ClCompile Include="src\MigaClient.cpp" />
     <ClCompile Include="src\ServiceManager.cpp" />
+    <ClCompile Include="src\ServiceRecovery.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\NetworkRuntime.h" />
@@ -249,6 +250,7 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClInclude Include="include\WindowsProcessIdentity.h" />
     <ClInclude Include="include\MigaClient.h" />
     <ClInclude Include="include\ServiceManager.h" />
+    <ClInclude Include="include\ServiceRecovery.h" />
     <ClInclude Include="include\windivert.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
