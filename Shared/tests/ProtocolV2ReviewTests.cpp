@@ -131,6 +131,33 @@ void Replay() {
     Require(window.Accept(std::numeric_limits<uint64_t>::max()), "control replay high counter");
     Require(!window.Accept(65) && !window.Accept(0), "control replay wrap");
 }
+void ReceiveReplay() {
+    const Id first{1}, second{2};
+    // The first value of a generation is accepted unconditionally: the wire counter is zero for
+    // compatibility with older servers and may restart anywhere after a key change.
+    ReceiveReplayWindow window;
+    Require(window.Accept(first, 1, 0), "receive window first zero");
+    Require(!window.Accept(first, 1, 0), "receive window replayed first zero");
+    Require(window.Accept(first, 1, 2) && window.Accept(first, 1, 1), "receive window bounded reordering");
+    Require(!window.Accept(first, 1, 2) && !window.Accept(first, 1, 1), "receive window reordered replay");
+    // A forward jump moves the 64-value bitmap: the oldest representable value is accepted once,
+    // the value just below the bitmap is never accepted.
+    window = {};
+    Require(window.Accept(first, 1, 100) && !window.Accept(first, 1, 36), "receive window below bitmap");
+    Require(window.Accept(first, 1, 37), "receive window oldest bitmap value");
+    Require(!window.Accept(first, 1, 37), "receive window oldest bitmap replay");
+    // The window belongs to one (session, generation) pair. A new pair resets it, so the first
+    // datagram of a new work port, key or session is accepted even if its counter went backwards.
+    window = {};
+    Require(window.Accept(first, 1, 7) && window.Accept(first, 1, 8), "receive window generation baseline");
+    Require(window.Accept(first, 2, 0), "receive window resets on generation");
+    Require(!window.Accept(first, 2, 0) && window.Accept(first, 2, 1), "receive window after generation reset");
+    Require(window.Accept(second, 2, 1), "receive window resets on session");
+    Require(!window.Accept(second, 2, 1), "receive window new session replay");
+    window = {};
+    Require(window.Accept(first, 1, std::numeric_limits<uint64_t>::max()), "receive window maximum counter");
+    Require(!window.Accept(first, 1, 0), "receive window value below maximum");
+}
 void Packets() {
     const auto original = Udp(); Key key{}; Prefix prefix{}; Bytes encrypted, plain;
     auto contradictory = original; contradictory.resize(36); Set16(contradictory, 2, 36); Set16(contradictory, 24, 16); Set16(contradictory, 6, 0x6000);
@@ -317,6 +344,6 @@ void Fragments() {
 
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataAuthentication(); TcpPackets(); Fragments(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); ReceiveReplay(); Packets(); DataAuthentication(); TcpPackets(); Fragments(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

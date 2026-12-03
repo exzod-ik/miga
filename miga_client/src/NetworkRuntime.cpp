@@ -938,7 +938,16 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         // and DecryptData verifies and strips the MAC when the key is supplied.
         const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr;
         bool tagged = false;
-        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2, &tagged, dataAuth)) {Drop("v2_invalid_payload"); return;}
+        uint64_t counter = 0;
+        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2, &tagged, dataAuth, &counter)) {Drop("v2_invalid_payload"); return;}
+        // Only a tagged datagram carries a counter covered by the MAC. An untagged one still has
+        // the random nonce in that field, so the replay window must never see it. The window is
+        // checked after the MAC and resets when the decrypted datagram belongs to a new
+        // session/generation (new work port or keys), so a rekey cannot false-drop the first reply.
+        if (tagged && !remote->transport->receiveWindow.Accept(state->session, state->generation, counter)) {
+            Drop("v2_replayed_payload");
+            return;
+        }
         // Symmetry with the Android path: once the server has tagged a datagram in this generation,
         // an untagged reply is an authentication downgrade and must not be accepted.
         if (tagged)

@@ -16,6 +16,9 @@ struct Transport {
     // Generation in which the server first proved that it tags its S2C datagrams. From then on an
     // untagged reply in the same generation is treated as an attempt to strip the authentication.
     std::atomic<uint64_t> taggedGeneration{0};
+    // Replay window over the numbered authenticated S2C datagrams. It is bound to the session
+    // snapshot that decrypted the datagram, so a new work port, key or session starts fresh.
+    miga::v2::ReceiveReplayWindow receiveWindow;
     ~Transport();
 };
 struct Server {

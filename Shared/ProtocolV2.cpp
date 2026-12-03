@@ -421,6 +421,29 @@ bool ReplayWindow::Accept(uint64_t counter) {
     bitmap |= uint64_t(1) << distance;
     return true;
 }
+bool ReceiveReplayWindow::Accept(const Id &session, uint64_t generation, uint64_t counter) {
+    // The first value of a generation has nothing to be compared with: it may be zero for an old
+    // server or any value after a key change, and rejecting it would break the whole direction.
+    if (!initialized || boundSession != session || boundGeneration != generation) {
+        initialized = true;
+        boundSession = session;
+        boundGeneration = generation;
+        highest = counter;
+        bitmap = 1;
+        return true;
+    }
+    if (counter > highest) {
+        const auto shift = counter - highest;
+        bitmap = shift >= 64 ? 1 : (bitmap << shift) | 1;
+        highest = counter;
+        return true;
+    }
+    const auto distance = highest - counter;
+    if (distance >= 64 || (bitmap & (uint64_t(1) << distance)))
+        return false;
+    bitmap |= uint64_t(1) << distance;
+    return true;
+}
 bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &keepalive) {
     keepalive = false;
     length = 0;

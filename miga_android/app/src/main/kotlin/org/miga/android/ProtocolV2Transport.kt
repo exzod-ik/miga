@@ -52,7 +52,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     private var initialProbePath = 0L
     private var retiredPath = 0L
     private var legacyReplyPath = 0L
-    private var egressPath: PhysicalPath? = null
+    private val pathGate = PhysicalPathRebindGate()
 
     private fun confirmedPort(): Int {
         val activePort = if (handle == 0L) 0 else ProtocolV2Native.port(handle)
@@ -89,8 +89,11 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     }
 
     fun physicalPathChanged(target: Network): Boolean {
+        // Runs from the periodic check on the main thread, so it must not wait for a retry: one
+        // probe keeps the loop responsive. A transient null leaves the confirmed path untouched
+        // and the next periodic check measures again, which is how a short UNKNOWN is retried.
         val observed = physicalEgress(target)
-        return synchronized(lock) { egressPath.requiresRebind(observed) }
+        return synchronized(lock) { pathGate.requiresRebind(observed, SystemClock.elapsedRealtime()) }
     }
 
     /**
@@ -125,7 +128,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                     }
                 }
             }
-            val path = physicalEgress(target)
+            val path = measuredPhysicalEgress(target)
             val egress = path?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
             val warmup = udpWarmupConfig(service)
@@ -148,7 +151,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                 data = freshData
                 control = freshControl
                 retiredPath = previousPath
-                egressPath = path
+                pathGate.confirm(path)
                 health.usePath(0L)
                 Log.i(TAG, "UDP sockets rebound to a new network local_port=${freshData.localPort} " +
                     "egress=${egress.label} egress_handle=${path?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
@@ -196,6 +199,13 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
     }
 
+    // Opening, rebinding and the periodic path check read the route from one probe.
+    // Right after a network switch that probe can return no source before the new
+    // interface is configured, so retry briefly instead of freezing UNKNOWN.
+    private fun measuredPhysicalEgress(target: Network): PhysicalPath? =
+        retryPhysicalMeasurement(PATH_PROBE_ATTEMPTS, PATH_PROBE_RETRY_MILLIS,
+            { SystemClock.sleep(it) }) { physicalEgress(target) }
+
     private fun protectedRouteSource(target: Network): InetAddress? {
         return try {
             val socket = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM, 0)
@@ -235,12 +245,13 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                     }
                 }
             }
-            egressPath = physicalEgress(initialNetwork)
-            val egress = egressPath?.egress ?: PhysicalEgress.UNKNOWN
+            val initialPath = measuredPhysicalEgress(initialNetwork)
+            pathGate.confirm(initialPath)
+            val egress = initialPath?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
             val warmup = udpWarmupConfig(service)
             Log.i(TAG, "sockets ready bindToNetwork=$BIND_TO_NETWORK network=$initialNetwork " +
-                "egress=${egress.label} egress_handle=${egressPath?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
+                "egress=${egress.label} egress_handle=${initialPath?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
             val effectiveBuffer = try { data.receiveBufferSize } catch (_: SocketException) { null }
             Log.i(TAG, "UDP data receive buffer requested=$DATA_RECEIVE_BUFFER_BYTES actual=$effectiveBuffer local_port=${data.localPort}")
             ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
@@ -373,6 +384,9 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
 private const val TAG = "MigaUdpBuffer"
 private const val DATA_RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
+// Bounded retry (3 x 100 ms) for a route probe that returns no source during a handover.
+private const val PATH_PROBE_ATTEMPTS = 3
+private const val PATH_PROBE_RETRY_MILLIS = 100L
 // Default for the mobile-path BIND warmup. One zero-filled 1000-byte datagram is the verified
 // working configuration; the dialog keeps 0/1/6 and the count can be raised to 6 for A/B via
 // vpn_diagnostics without a rebuild. Defaults: size 1000, fill 0x00, pause 150 ms.

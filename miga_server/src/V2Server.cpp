@@ -495,8 +495,11 @@ class V2Server::Impl
         // Set once a client datagram proved its tag; only then are S2C datagrams tagged back.
         std::atomic<bool> tagged{false};
         // Outgoing data counter: monotonic per socket and covered by the MAC, so the client can
-        // apply the same replay window to this direction. Reset together with the keys.
-        std::atomic<uint64_t> dataCounter{0};
+        // apply the same replay window to this direction. It starts at one, like the client's own
+        // counter, which keeps zero free to mean "no counter" and matches both directions; the
+        // client window accepts zero as its first value so an older server stays compatible, and
+        // a legacy client does not read the field at all.
+        std::atomic<uint64_t> dataCounter{1};
         // Replay window over the client's counters; only fed by datagrams that carried a valid tag.
         ReplayWindow dataReplay{};
         // Roaming a tagged peer is rate-limited so a burst cannot drag the endpoint around.
@@ -793,11 +796,19 @@ class V2Server::Impl
             close(fd);
             return false;
         }
-        Allow(port, false);
         auto socket = std::make_shared<Socket>();
         socket->fd = fd;
         socket->port = port;
-        quarantine.push_back({socket, until, true});
+        const bool cleaned = Allow(port, false);
+        if (!cleaned)
+            logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+                return "retired_port_cleanup_deferred port=" + std::to_string(port);
+            });
+        // Mark the record as dropped only after both halves of the filter cleanup succeeded. If
+        // removing the ACCEPT failed, an ownerless ACCEPT sits under the covering DROP; the
+        // quarantine pass retries Drop+Allow and the expiry path must not remove that DROP and
+        // release the reservation while the ACCEPT is still there.
+        quarantine.push_back({socket, until, cleaned});
         return true;
     }
     void Close(Session &session)
@@ -875,9 +886,23 @@ class V2Server::Impl
                 // the ACCEPT back so no rule outlives this attempt: an ownerless ACCEPT would let
                 // a later socket on the same port inherit an unexpected state.
                 if (!Allow(port, false))
+                {
+                    // The rollback failed too, so the port still carries an ACCEPT nobody owns.
+                    // Do not close the socket or release the SQLite reservation here: that would
+                    // hand the port out with an unknown filter state. Keep both and let the
+                    // quarantine pass retry Drop+Allow under its per-tick bound; the reservation
+                    // is released only after both rules are consistent, and a port held by a
+                    // live session is never released there.
+                    auto socket = std::make_shared<Socket>();
+                    socket->fd = fd;
+                    socket->port = port;
+                    quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
                     logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
-                        return "reserve_rollback_failed port=" + std::to_string(port);
+                        return "reserve_firewall_failed port=" + std::to_string(port) +
+                               " stage=drop deferred=quarantine";
                     });
+                    return {};
+                }
                 if (!store.ReleasePort(port))
                     logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
                         return "reserve_release_failed port=" + std::to_string(port);
@@ -1263,9 +1288,15 @@ void V2Server::Impl::Maintain()
         else
             ++it;
     }
-    // A quarantined socket blocks its port with a DROP rule when it is retired. Port numbers are
-    // reused while an old socket is still in quarantine, so that DROP could land on a port that a
-    // live session is using right now. Never touch a port that a session holds.
+    // Quarantine ownership: an entry keeps a handle to a socket whose descriptor stays open and
+    // bound, and its port stays reserved in SQLite until the entry is erased. RestoreRetiredPort
+    // rebinds a persisted reservation during Initialize (before any session exists); Retire()
+    // creates entries only after removing the socket from its session. BindPort never sets
+    // SO_REUSEADDR or SO_REUSEPORT, so Reserve() cannot bind a port held by an entry, and its
+    // INSERT also fails while the reservation row exists. Therefore a quarantined port can never
+    // be live, and the expiry path below cannot remove a DROP or a reservation that an active
+    // session depends on. portLive remains as a defensive guard for that impossible state: an
+    // active port is never released from quarantine.
     const auto portLive = [this](uint16_t port) {
         for (const auto &entry : sessions)
             if ((entry.second->active && entry.second->active->port == port) ||
@@ -1285,16 +1316,19 @@ void V2Server::Impl::Maintain()
         const bool live = portLive(port);
         if (!entry.dropped && live && now >= entry.until)
         {
-            // The port stayed in use past the quarantine deadline. Waiting for it to become free
-            // would pin the retired descriptor forever, so drop the record: the live session owns
-            // the port and this entry never installed a DROP rule on it. Its reservation belongs
-            // to that session now, so it must not be released here.
+            // Unreachable under the ownership invariant above. If it ever happened, drop the
+            // record instead of pinning it forever: the live session owns the port and its
+            // reservation, so neither may be released here and its rules must not be touched.
             continue;
         }
         if (!live && now >= entry.retryAt)
         {
             if (!entry.dropped)
             {
+                // Keep retrying both halves until the port has a DROP and no ACCEPT. The
+                // eight-operation/25 ms loop bound and retryAt limit how many retries one
+                // maintenance pass starts (a started command keeps its own timeout), but the
+                // port is never released just because cleanup failed.
                 ++portOperations;
                 entry.dropped = Drop(port, true) && Allow(port, false);
                 if (!entry.dropped)
@@ -1302,6 +1336,9 @@ void V2Server::Impl::Maintain()
             }
             else if (now >= entry.until && entry.socket.use_count() == 1)
             {
+                // dropped is only set once the DROP is installed and the ACCEPT is gone, and
+                // !live proves no session owns the port, so removing the DROP and releasing the
+                // reservation here cannot strip an active session. Failure is retried.
                 ++portOperations;
                 if (Drop(port, false) && store.ReleasePort(port))
                     continue;
@@ -2198,6 +2235,9 @@ void V2Server::Impl::PollAdmin(bool acceptReady)
             close(connection);
             continue;
         }
+        // The deadline covers the wait for the first datagram only: an accepted connection that
+        // never sends is dropped after 500 ms. It is not a per-command execution budget;
+        // AdminCommand runs synchronously to completion once a request arrives.
         adminPending.emplace(connection, now + std::chrono::milliseconds(500));
     }
     size_t handled = 0;
@@ -2213,16 +2253,26 @@ void V2Server::Impl::PollAdmin(bool acceptReady)
         }
         ++handled;
         it = adminPending.erase(it);
-        if (count > 0 && count <= 4096)
+        if (count > 0)
         {
             Json response;
-            try
+            if (count > 4096)
             {
-                response = AdminCommand(Json::parse(data.data(), data.data() + count));
+                // recv() with MSG_TRUNC reports the whole datagram. Answer an oversized request
+                // explicitly in the same shape as every other admin response instead of closing
+                // the connection without a reply.
+                response = Json{{"error", "request_too_large"}};
             }
-            catch (...)
+            else
             {
-                response = Json{{"error", "invalid_request"}};
+                try
+                {
+                    response = AdminCommand(Json::parse(data.data(), data.data() + count));
+                }
+                catch (...)
+                {
+                    response = Json{{"error", "invalid_request"}};
+                }
             }
             const auto text = response.dump();
             const auto sent = send(connection, text.data(), text.size(), MSG_NOSIGNAL);

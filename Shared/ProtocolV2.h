@@ -39,6 +39,19 @@ struct ReplayWindow {
     uint64_t highest = 0, bitmap = 0;
     bool Accept(uint64_t counter);
 };
+// Receive-side replay window for one authenticated data direction. Unlike ReplayWindow it accepts
+// the first value of a generation unconditionally: an older server numbers its first S2C datagram
+// with zero and a counter may restart anywhere after a key change, so a fixed initial value would
+// silently drop the whole direction. The window is bound to the session and generation that
+// produced the datagram; a different pair resets it, so a new work port, key or session never
+// inherits counters from the previous one.
+struct ReceiveReplayWindow {
+    uint64_t highest = 0, bitmap = 0;
+    Id boundSession{};
+    uint64_t boundGeneration = 0;
+    bool initialized = false;
+    bool Accept(const Id& session, uint64_t generation, uint64_t counter);
+};
 bool Initialize();
 void Random(uint8_t* output, size_t length);
 std::string Base64(const uint8_t* data, size_t length);
@@ -77,8 +90,9 @@ bool EncryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, si
 bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_t maximumPayload = 65507, const Key* auth = nullptr, uint64_t* counter = nullptr);
 bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output, const Key* auth = nullptr, uint64_t* counter = nullptr);
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token);
-// `counter`, when supplied, receives the value from the datagram field; it is only meaningful
-// when the function returns true.
+// `counter`, when supplied, receives the value from the datagram field. It is meaningful only when
+// the function returns true and `tagged` is true: without the MAC the field is the random nonce and
+// must not be used by a replay window.
 bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, bool* tagged = nullptr, const Key* auth = nullptr, uint64_t* counter = nullptr);
 bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool& keepalive);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);

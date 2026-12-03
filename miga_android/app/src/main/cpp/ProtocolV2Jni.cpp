@@ -37,6 +37,11 @@ struct Context {
     // untagged reply is treated as an attempt to strip the authentication.
     uint64_t serverTaggedPath = 0;
     uint32_t untaggedDrops = 0;
+    // Replay window over the server's authenticated counters. It is bound to the session snapshot
+    // that decrypted the datagram, so a new generation (new work port, key or session) starts a
+    // fresh window instead of comparing against counters of the previous one.
+    ReceiveReplayWindow receiveWindow;
+    uint32_t replayedDrops = 0;
     ~Context() { session.reset(); if (const int fd = data.load(); fd >= 0) close(fd); }
 };
 Context* Get(jlong handle) { return reinterpret_cast<Context*>(handle); }
@@ -174,8 +179,22 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         auto packet = Read(env, input);
         Bytes output;
         bool tagged = false;
+        uint64_t counter = 0;
         if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output, &tagged,
-                         state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr)) return nullptr;
+                         state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr, &counter)) return nullptr;
+        // Only a tagged datagram carries a counter covered by the MAC; an untagged one still has
+        // the random nonce in that field, so the replay window must never see it. The window is
+        // checked after the MAC and resets on a new session/generation, so a rekey cannot
+        // false-drop the first numbered reply.
+        if (tagged && !context->receiveWindow.Accept(state->session, state->generation, counter)) {
+            if (context->replayedDrops++ < 5) {
+                __android_log_print(ANDROID_LOG_WARN, "MigaUdpBuffer",
+                                    "dropped replayed S2C generation=%llu counter=%llu",
+                                    static_cast<unsigned long long>(state->generation),
+                                    static_cast<unsigned long long>(counter));
+            }
+            return nullptr;
+        }
         const auto path = context->UpdateProbePath(*state);
         if (tagged)
             context->serverTaggedPath = path;

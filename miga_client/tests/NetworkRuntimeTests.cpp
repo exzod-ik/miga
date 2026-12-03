@@ -13,6 +13,24 @@ struct ProtocolV2SessionTestAccess {
         Random(state->keys.dataS2C.data(), state->keys.dataS2C.size());
         session.Publish(state);
     }
+    // Publishes a numbered authenticated generation: dataAuthSupported is on, so the runtime must
+    // pass the S2C counter through DecryptData and into its replay window.
+    static void Tagged(ProtocolV2Session& session, uint16_t port, uint8_t seed, uint64_t generation, uint8_t identity) {
+        auto state = std::make_shared<SessionSnapshot>();
+        state->port = port;
+        state->generation = generation;
+        for (size_t i = 0; i < state->session.size(); ++i) state->session[i] = static_cast<uint8_t>(identity + i);
+        state->addresses.emplace(0xc0000201, 0x0a420001);
+        for (size_t i = 0; i < state->keys.dataC2S.size(); ++i) {
+            state->keys.dataC2S[i] = static_cast<uint8_t>((seed + i) & 0xff);
+            state->keys.dataS2C[i] = static_cast<uint8_t>((seed * 3 + i) & 0xff);
+            state->keys.dataAuthC2S[i] = static_cast<uint8_t>((seed * 5 + i) & 0xff);
+            state->keys.dataAuthS2C[i] = static_cast<uint8_t>((seed * 7 + i) & 0xff);
+        }
+        state->keys.prefixS2C = {seed, static_cast<uint8_t>(seed + 1), static_cast<uint8_t>(seed + 2), static_cast<uint8_t>(seed + 3)};
+        state->dataAuthSupported = true;
+        session.Publish(state);
+    }
     static void SetControl(ProtocolV2Session& session, uint16_t localPort, uint16_t remotePort) {
         session.controlLocal_.store(localPort);
         session.dailyCurrent_.store(remotePort);
@@ -490,6 +508,7 @@ struct NetworkRuntimeTests {
         Pump(*runtime);
         assert(runtime->dns.Select(*runtime->config, "unrelated.exe", 0xcb007160, Clock::now())->transport->id == 1);
         DelayedConnect(*runtime);
+        TaggedReplayTests(logger, source);
         UnicodeProcessRules();
         DnsTests();
         ReloadTests(logger, source);
@@ -543,6 +562,63 @@ struct NetworkRuntimeTests {
         for (auto& pending : runtime->sessionWaiting) pending.packet.received -= std::chrono::seconds(31);
         for (size_t i = 0; i < 8; ++i) runtime->DrainSessions();
         assert(runtime->sessionWaiting.empty() && runtime->sessionWaitingBytes == 0 && submissions.size() == before);
+    }
+    static void TaggedReplayTests(Logger& logger, ConfigManager& source) {
+        using Access = miga::v2::ProtocolV2SessionTestAccess;
+        auto runtime = Fixture(logger, source);
+        const auto* server = runtime->config->ById(2);
+        assert(server && server->transport->session);
+        auto& session = *server->transport->session;
+        Access::Tagged(session, 20002, 0x20, 1, 0x40);
+        const auto deliver = [&](uint64_t value) {
+            const auto state = session.Snapshot();
+            assert(state && state->dataAuthSupported);
+            auto reply = MakePacket(true, 443, 5002);
+            Write32(reply.bytes->data() + 12, 0xcb007150);
+            Write32(reply.bytes->data() + 16, 0x0a420001);
+            (*reply.bytes)[33] = 16;
+            WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
+            miga::v2::Bytes payload;
+            uint64_t counter = value;
+            assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(), reply.bytes->size(),
+                payload, 65507, &state->keys.dataAuthS2C, &counter));
+            TunnelDatagram wrapper;
+            std::vector<uint8_t> outer;
+            assert(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336402), htonl(0xc0000201),
+                20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+                    assert(count == 1);
+                    outer.assign(data, data + length);
+                    return true;
+                }));
+            WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+            runtime->PacketReceived(outer.data(), outer.size(), inbound);
+        };
+        const auto before = submissions.size();
+        // The first numbered reply of a generation is accepted even though its counter is zero.
+        deliver(0);
+        assert(submissions.size() == before + 1);
+        assert(submissions.back().size() == 40 && Read32(submissions.back().data() + 16) == 0xc0000201);
+        // A forward jump keeps the bitmap of the skipped values: reordering inside it is accepted,
+        // a retransmitted counter is not.
+        deliver(3);
+        deliver(2);
+        assert(submissions.size() == before + 3);
+        deliver(3);
+        deliver(2);
+        deliver(0);
+        assert(submissions.size() == before + 3);
+        // A new generation installs new keys and a new work port; its first counter is accepted
+        // even though it is lower than everything the previous generation saw.
+        Access::Tagged(session, 20002, 0x30, 2, 0x40);
+        deliver(0);
+        assert(submissions.size() == before + 4);
+        deliver(0);
+        assert(submissions.size() == before + 4);
+        // A new session also resets the window when the generation number happens to repeat.
+        Access::Tagged(session, 20002, 0x50, 2, 0x60);
+        deliver(0);
+        assert(submissions.size() == before + 5);
+        submissions.resize(before);
     }
     static void DiagnosticObservationTests() {
         DiagnosticSession diagnostics;

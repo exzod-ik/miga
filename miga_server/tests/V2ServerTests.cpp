@@ -169,15 +169,40 @@ struct V2ServerTests
         const std::string path = directory;
         const auto priorPath = std::getenv("PATH");
         const std::string original = priorPath ? priorPath : "";
+        const std::string iptablesPortFile = path + "/iptables-port";
         for (const auto *name : {"iptables", "conntrack"})
         {
             const auto command = path + "/" + name;
             std::ofstream file(command);
-            file << "#!/bin/sh\nexit 0\n";
+            if (std::string(name) == "iptables")
+                file << R"FAKE(#!/bin/sh
+previous=
+for argument in "$@"; do
+    if [ -n "$MIGA_TEST_IPTABLES_PORT_FILE" ] && [ "$previous" = "--dport" ]; then
+        printf '%s' "$argument" > "$MIGA_TEST_IPTABLES_PORT_FILE"
+    fi
+    previous="$argument"
+done
+case "$MIGA_TEST_IPTABLES_FAIL" in
+    accept)
+        case "$*" in *"-j ACCEPT"*) exit 1 ;; esac
+        ;;
+    rollback)
+        case "$*" in
+            *"-S MIGA_V2_UDP"*) exit 1 ;;
+            *"-D MIGA_V2_UDP"*) exit 1 ;;
+        esac
+        ;;
+esac
+exit 0
+)FAKE";
+            else
+                file << "#!/bin/sh\nexit 0\n";
             file.close();
             assert(chmod(command.c_str(), 0700) == 0);
         }
         assert(setenv("PATH", (path + ":" + original).c_str(), 1) == 0);
+        assert(setenv("MIGA_TEST_IPTABLES_PORT_FILE", iptablesPortFile.c_str(), 1) == 0);
         int tun[2];
         assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, tun) == 0);
         ClientRecord record;
@@ -208,6 +233,11 @@ struct V2ServerTests
             impl.subnet = 0x0a400000;
             impl.tun = tun[0];
             impl.maxSessions = 2;
+            {
+                // The S2C replay counter starts at one because ReplayWindow rejects zero.
+                const V2Server::Impl::Socket fresh;
+                assert(fresh.dataCounter.load() == 1);
+            }
             assert(impl.diagnostics.Configure({{"port", 0}}) && impl.diagnostics.Start());
             for (int i = 0; i < 100 && impl.diagnostics.Authorize(1).empty(); ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -247,6 +277,70 @@ struct V2ServerTests
             assert(impl.quarantine.front().retryAt == deferred);
             impl.quarantine.clear();
             impl.firewall = true;
+            // The reserve filter must not hand out a port whose firewall state is unknown. The
+            // fake backend fails each stage in turn: a rejected ACCEPT releases the reservation
+            // immediately, while a failed DROP whose ACCEPT rollback also fails keeps the socket
+            // and reservation in quarantine until the bounded maintenance retry cleans both.
+            const auto recordedPort = [&] {
+                std::ifstream file(iptablesPortFile);
+                unsigned value = 0;
+                assert(file >> value && value >= 1024 && value <= 65535);
+                return static_cast<uint16_t>(value);
+            };
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "accept", 1) == 0);
+            assert(!impl.Reserve());
+            assert(impl.quarantine.empty());
+            const auto rejectedPort = recordedPort();
+            {
+                std::vector<uint16_t> reserved;
+                assert(impl.store.ReservedPorts(reserved) &&
+                       std::find(reserved.begin(), reserved.end(), rejectedPort) == reserved.end());
+            }
+            const int released = BindPort(rejectedPort);
+            assert(released >= 0);
+            close(released);
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
+            assert(!impl.Reserve());
+            assert(impl.quarantine.size() == 1);
+            const auto deferredPort = impl.quarantine.front().socket->port;
+            assert(impl.quarantine.front().socket->fd >= 0 && !impl.quarantine.front().dropped);
+            assert(BindPort(deferredPort) < 0 && errno == EADDRINUSE);
+            assert(!impl.store.ReservePort(deferredPort));
+            assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0);
+            impl.Maintain();
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().dropped);
+            assert(BindPort(deferredPort) < 0 && errno == EADDRINUSE);
+            impl.quarantine.front().until = Clock::now();
+            impl.Maintain();
+            assert(impl.quarantine.empty());
+            const int cleaned = BindPort(deferredPort);
+            assert(cleaned >= 0);
+            close(cleaned);
+            assert(impl.store.ReservePort(deferredPort) && impl.store.ReleasePort(deferredPort));
+            // A restored reservation whose ACCEPT removal failed is also retried before the
+            // expiry path may remove its DROP and release the port.
+            const int restoredProbe = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
+            assert(restoredProbe >= 0);
+            sockaddr_in restoredAddress{};
+            socklen_t restoredLength = sizeof(restoredAddress);
+            assert(getsockname(restoredProbe, reinterpret_cast<sockaddr *>(&restoredAddress), &restoredLength) == 0);
+            const uint16_t restoredPort = ntohs(restoredAddress.sin_port);
+            close(restoredProbe);
+            assert(restoredPort > impl.portEnd);
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
+            assert(impl.store.ReservePort(restoredPort) && impl.RestoreRetiredPort(restoredPort));
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().socket->port == restoredPort &&
+                   !impl.quarantine.front().dropped);
+            assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0);
+            impl.Maintain();
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().dropped);
+            impl.quarantine.front().until = Clock::now();
+            impl.Maintain();
+            assert(impl.quarantine.empty());
+            const int restoredRelease = BindPort(restoredPort);
+            assert(restoredRelease >= 0);
+            close(restoredRelease);
+            assert(impl.store.ReservePort(restoredPort) && impl.store.ReleasePort(restoredPort));
             const int occupied = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
             assert(occupied >= 0);
             sockaddr_in owner{};
@@ -548,6 +642,21 @@ struct V2ServerTests
             std::strcpy(endpoint.sun_path, impl.adminPath.c_str());
             assert(bind(impl.admin, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
             assert(listen(impl.admin, 8) == 0);
+            // A request above the 4096-byte limit gets an explicit administrative error instead
+            // of a silent disconnect; the 500 ms deadline only covers the first datagram.
+            int oversized[2];
+            assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, oversized) == 0);
+            const Bytes oversizedRequest(4097, static_cast<uint8_t>('x'));
+            assert(send(oversized[0], oversizedRequest.data(), oversizedRequest.size(), MSG_NOSIGNAL) ==
+                   static_cast<ssize_t>(oversizedRequest.size()));
+            impl.adminPending.emplace(oversized[1], Clock::now());
+            impl.PollAdmin(false);
+            std::array<char, 256> oversizedReply{};
+            const auto oversizedLength = recv(oversized[0], oversizedReply.data(), oversizedReply.size(), 0);
+            assert(oversizedLength > 0 &&
+                   Json::parse(oversizedReply.data(), oversizedReply.data() + oversizedLength) ==
+                       Json{{"error", "request_too_large"}});
+            close(oversized[0]);
             const auto configPath = path + "/test-config.json";
             std::ofstream(configPath) << Json{{"protocol", 2}, {"state_directory", path}};
             impl.logger.setLevel(LOGGER_LEVEL_NONE);
@@ -586,7 +695,8 @@ struct V2ServerTests
         }
         close(restartedTun[1]);
         assert(setenv("PATH", original.c_str(), 1) == 0);
-        for (const auto *name : {"iptables", "conntrack", "clients.sqlite3"})
+        assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0 && unsetenv("MIGA_TEST_IPTABLES_PORT_FILE") == 0);
+        for (const auto *name : {"iptables", "conntrack", "iptables-port", "clients.sqlite3"})
             assert(unlink((path + "/" + name).c_str()) == 0);
         assert(rmdir(path.c_str()) == 0);
         const auto commandStarted = Clock::now();
