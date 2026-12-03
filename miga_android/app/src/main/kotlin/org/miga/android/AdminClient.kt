@@ -107,11 +107,16 @@ internal class AdminClient(context: Context, private val endpoint: AdminEndpoint
         }), null)
     }
 
+    suspend fun devicePublicKey(): String = withContext(Dispatchers.IO) { key.publicKey() }
+
     suspend fun call(operation: String, body: JSONObject, id: String = adminOperationId()): Any =
+        call(operation, body.toString().encodeToByteArray(), id)
+
+    suspend fun call(operation: String, bytes: ByteArray, id: String, expectedDevice: String? = null): Any =
         withContext(Dispatchers.IO) {
             require(operation.matches(Regex("[a-z_]{1,32}")) && id.matches(operationIdPattern))
             val device = key.publicKey()
-            val bytes = body.toString().encodeToByteArray()
+            check(expectedDevice == null || device == expectedDevice)
             require(bytes.size in 1..16384)
             val fields = JSONObject().put("installation", endpoint.installation).put("device", device)
                 .put("operation", operation).put("request_id", id).put("body", Base64.getEncoder().encodeToString(bytes))

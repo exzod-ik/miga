@@ -38,6 +38,8 @@ private data class Vps(val id: String, val name: String, val host: String, val p
     }
 }
 
+internal fun vpsPortDraft(saved: Int?): String = saved?.toString() ?: "22"
+
 @Composable
 private fun QuickDialog(title: String, subtitle: String, close: () -> Unit, body: @Composable ColumnScope.() -> Unit) {
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -527,7 +529,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val row = rows.find { it.id == id }
         var name by rememberSaveable { mutableStateOf(row?.name.orEmpty()) }
         var host by rememberSaveable { mutableStateOf(row?.host.orEmpty()) }
-        var port by rememberSaveable { mutableStateOf(row?.port?.toString() ?: "22") }
+        var port by rememberSaveable { mutableStateOf(vpsPortDraft(row?.port)) }
         var user by rememberSaveable { mutableStateOf(row?.user.orEmpty()) }
         var error by remember { mutableStateOf("") }
         AlertDialog(onDismissRequest = { edit = null }, title = { Text(if (row == null) "Добавить VPS" else "Изменить VPS") },

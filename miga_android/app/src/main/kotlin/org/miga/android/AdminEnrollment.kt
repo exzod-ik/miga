@@ -70,7 +70,7 @@ internal fun <T> SharedPreferences.observeValues(read: () -> T) = callbackFlow {
 
 internal sealed interface AdminEnrollmentStatus {
     val request: PendingAdminRequest
-    data class Waiting(override val request: PendingAdminRequest, val code: String) : AdminEnrollmentStatus
+    data class Waiting(override val request: PendingAdminRequest, val code: String, val expires: Long?) : AdminEnrollmentStatus
     data class Approved(override val request: PendingAdminRequest, val grant: String) : AdminEnrollmentStatus
     data class Closed(override val request: PendingAdminRequest, val state: String) : AdminEnrollmentStatus
 }
@@ -89,7 +89,7 @@ internal fun readEnrollmentStatus(endpoint: AdminEndpoint, body: JSONObject, exp
     return when (val state = body.getString("state")) {
         "pending" -> AdminEnrollmentStatus.Waiting(request, body.getString("code").also {
             require(it.matches(Regex("[0-9]{8}")))
-        })
+        }, body.optLong("expires", 0L).takeIf { it > 0 })
         "approved" -> AdminEnrollmentStatus.Approved(request, body.getString("grant_id").also {
             require(it.matches(Regex("[0-9a-f]{32}")))
         })
@@ -97,6 +97,10 @@ internal fun readEnrollmentStatus(endpoint: AdminEndpoint, body: JSONObject, exp
         else -> throw IllegalArgumentException("Неизвестное состояние запроса")
     }
 }
+
+internal fun adminEnrollmentCodeExpiry(expires: Long?, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): String =
+    if (expires == null) "Срок кода не указан"
+    else "Код действует до " + adminLocalDateTime(expires, zone) + " (не более 10 минут)"
 
 @Composable
 internal fun AdminEnrollmentScreen(
@@ -206,6 +210,7 @@ internal fun AdminEnrollmentScreen(
             if (waiting != null) {
                 Text("Код этого телефона", style = MaterialTheme.typography.labelLarge)
                 Text(waiting.code, style = MaterialTheme.typography.headlineLarge)
+                Text(adminEnrollmentCodeExpiry(waiting.expires), style = MaterialTheme.typography.bodySmall)
             } else Text("Проверяем состояние запроса…")
             Text("Попросите администратора, который выдал приглашение, сверить этот код и подтвердить устройство в MIGA.")
             Text("Попросите администратора открыть своё приглашение. После подтверждения управление откроется здесь автоматически.")
