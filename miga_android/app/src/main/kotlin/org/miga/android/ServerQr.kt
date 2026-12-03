@@ -18,7 +18,23 @@ internal fun readInvitationFile(input: InputStream): ServerQr {
     return parseServerQr(bytes.decodeToString(endIndex = length, throwOnInvalidSequence = true).removePrefix("\uFEFF").trim())
 }
 
+private val invitationHostLabel = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+internal fun invitationClientId(text: String): String {
+    val root = invitationFields(text)
+    val host = root.opt("host") as? String ?: error("Неверный адрес сервера")
+    require(host.length in 1..253 && host.split('.').all(invitationHostLabel::matches)) { "Неверный адрес сервера" }
+    return root.getString("client_id")
+}
+
 internal fun parseServerQr(text: String): ServerQr {
+    val root = invitationFields(text)
+    val ports = root.getJSONArray("ports")
+    val endpoint = SessionValidator.endpoint(root.getString("host"), ports.getInt(0).toString(), ports.getInt(1).toString())
+    return ServerQr(endpoint.first, endpoint.second, endpoint.third, text, root.getString("server_key"), root.getString("client_id"))
+}
+
+private fun invitationFields(text: String): JSONObject {
     require(text.length <= 4096 && text.startsWith("miga2:")) { "Требуется приглашение miga2:" }
     val encoded = text.substring(6)
     require(encoded.matches(Regex("[A-Za-z0-9_-]+"))) { "Неверное приглашение" }
@@ -32,7 +48,7 @@ internal fun parseServerQr(text: String): ServerQr {
         require(decoded.size == size && Base64.getUrlEncoder().withoutPadding().encodeToString(decoded) == value) { "Неверное приглашение" }
     }
     val ports = root.getJSONArray("ports")
-    require(ports.length() == 2 && ports.get(0) is Int && ports.get(1) is Int && ports.getInt(0) >= 1024) { "Неверный диапазон управления" }
-    val endpoint = SessionValidator.endpoint(root.getString("host"), ports.getInt(0).toString(), ports.getInt(1).toString())
-    return ServerQr(endpoint.first, endpoint.second, endpoint.third, text, root.getString("server_key"), root.getString("client_id"))
+    require(ports.length() == 2 && ports.get(0) is Int && ports.get(1) is Int &&
+        ports.getInt(0) in 1024..65535 && ports.getInt(1) in ports.getInt(0)..65535) { "Неверный диапазон управления" }
+    return root
 }

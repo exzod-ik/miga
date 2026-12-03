@@ -74,7 +74,7 @@ internal class ClientIssuanceReceipt(val state: ClientIssuanceState, val clientI
                 val reply = answer.getJSONObject("reply")
                 val id = reply.getString("id")
                 val secret = reply.getString("invitation")
-                require(id.matches(issuedClientId) && parseServerQr(secret).clientId == id)
+                require(id.matches(issuedClientId) && invitationClientId(secret) == id)
                 ClientIssuanceReceipt(ClientIssuanceState.SUCCEEDED, id, secret)
             }
             else -> error("Unrecognized client_add receipt")

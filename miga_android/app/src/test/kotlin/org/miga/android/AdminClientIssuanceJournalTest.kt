@@ -1,10 +1,12 @@
 package org.miga.android
 
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.util.Base64
 
 class AdminClientIssuanceJournalTest {
     private class MemoryIssuance : ClientIssuanceStorage {
@@ -68,6 +70,24 @@ class AdminClientIssuanceJournalTest {
         val journal = AdminClientIssuanceJournal(storage, actor)
         assertThrows(IOException::class.java) { journal.begin(null, signingDevice, "Phone", 1) }
         assertNull(journal.read())
+    }
+
+    @Test fun vpnReceiptValidatesTheClientIdWithoutRequiringALocalVpnRoute() {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val id = encoder.encodeToString(ByteArray(16) { 2 })
+        val secret = encoder.encodeToString(ByteArray(32) { 1 })
+        val body = JSONObject().put("v", 2).put("host", "10.0.2.2").put("ports", JSONArray(listOf(11000, 11100)))
+            .put("server_key", secret).put("server_secret", secret).put("client_id", id).put("client_secret", secret)
+        val invite = "miga2:" + encoder.encodeToString(body.toString().encodeToByteArray())
+        val reply = JSONObject().put("id", id).put("invitation", invite)
+        val answer = JSONObject().put("state", "succeeded").put("reply", reply)
+        assertEquals(id, ClientIssuanceReceipt.parse(answer).clientId)
+        assertThrows(IllegalArgumentException::class.java) { parseServerQr(invite) }
+        reply.put("id", encoder.encodeToString(ByteArray(16)))
+        assertThrows(IllegalArgumentException::class.java) { ClientIssuanceReceipt.parse(answer) }
+        val invalidHost = "miga2:" + encoder.encodeToString(body.put("host", "invalid/host").toString().encodeToByteArray())
+        reply.put("id", id).put("invitation", invalidHost)
+        assertThrows(IllegalArgumentException::class.java) { ClientIssuanceReceipt.parse(answer) }
     }
 
     @Test fun lookupUsesExactIdOnLaterPageWithoutAddingToTheFirstPage() = runBlocking {
