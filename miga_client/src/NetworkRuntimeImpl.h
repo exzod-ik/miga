@@ -20,6 +20,9 @@
 using namespace miga::runtime;
 
 struct NetworkRuntime::Impl {
+    // A run of corrupt batches means the receive path is unusable even though the driver
+    // still reports readiness. Escalate to the fatal path instead of forwarding nothing.
+    static constexpr size_t MaximumConsecutiveBatchErrors = 32;
     struct DriverApi {
         decltype(&WinDivertRecvEx) receive = &WinDivertRecvEx;
         decltype(&GetOverlappedResult) result = &GetOverlappedResult;

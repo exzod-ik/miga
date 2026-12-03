@@ -1,7 +1,9 @@
 #include "../src/NetworkRuntimeImpl.h"
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <filesystem>
+#include <stdexcept>
 
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
@@ -61,6 +63,7 @@ BOOL WINAPI CancelSend(HANDLE, OVERLAPPED* operation) {
 struct ReceiveState {
     void* bytes; UINT capacity; WINDIVERT_ADDRESS* addresses; UINT* addressLength;
     DWORD length = 0; bool complete = false, cancelled = false;
+    bool failResult = false; DWORD resultError = ERROR_INVALID_HANDLE;
 };
 std::mutex receiveMutex;
 std::condition_variable receiveChanged;
@@ -78,8 +81,10 @@ BOOL WINAPI ResultMock(HANDLE, OVERLAPPED* operation, DWORD* bytes, BOOL wait) {
     auto found = receiveStates.find(operation); assert(found != receiveStates.end());
     if (!found->second.complete && !found->second.cancelled) {SetLastError(ERROR_IO_INCOMPLETE); return FALSE;}
     *bytes = found->second.length; const bool cancelled = found->second.cancelled;
+    const bool failed = found->second.failResult; const auto failure = found->second.resultError;
     receiveStates.erase(found);
     if (cancelled) {SetLastError(ERROR_OPERATION_ABORTED); return FALSE;}
+    if (failed) {SetLastError(failure); return FALSE;}
     return TRUE;
 }
 BOOL WINAPI CancelMock(HANDLE, OVERLAPPED* operation) {
@@ -286,6 +291,49 @@ struct NetworkRuntimeTests {
             if (!progress) return;
         }
         assert(false);
+    }
+    static void Check(bool value, const char* message) {
+        if (!value) throw std::runtime_error(message);
+    }
+    template <class Predicate>
+    static void WaitFor(Predicate&& predicate, const char* message, int milliseconds = 3000) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
+        while (!predicate()) {
+            if (Clock::now() >= deadline) throw std::runtime_error(message);
+            Sleep(1);
+        }
+    }
+    static OVERLAPPED* WaitReceive(OVERLAPPED* exclude = nullptr) {
+        std::unique_lock lock(receiveMutex);
+        const auto ready = [&] {
+            for (const auto& item : receiveStates) if (item.first != exclude) return true;
+            return false;
+        };
+        if (!receiveChanged.wait_for(lock, std::chrono::seconds(3), ready))
+            throw std::runtime_error("network receive was not issued");
+        for (const auto& item : receiveStates) if (item.first != exclude) return item.first;
+        throw std::runtime_error("network receive is missing");
+    }
+    static void CompleteReceive(OVERLAPPED* operation, const std::vector<uint8_t>& bytes,
+        const std::vector<WINDIVERT_ADDRESS>& addresses, bool failResult = false,
+        DWORD resultError = ERROR_INVALID_HANDLE, DWORD declaredLength = 0,
+        UINT addressLengthOverride = 0) {
+        std::lock_guard lock(receiveMutex);
+        auto found = receiveStates.find(operation);
+        if (found == receiveStates.end()) throw std::runtime_error("receive operation is not pending");
+        Check(addresses.size() <= 64, "too many receive addresses");
+        auto& state = found->second;
+        Check(bytes.size() <= state.capacity, "receive batch exceeds the buffer");
+        if (!bytes.empty()) std::memcpy(state.bytes, bytes.data(), bytes.size());
+        if (!addresses.empty()) std::memcpy(state.addresses, addresses.data(),
+            addresses.size() * sizeof(WINDIVERT_ADDRESS));
+        *state.addressLength = addressLengthOverride ? addressLengthOverride :
+            static_cast<UINT>(addresses.size() * sizeof(WINDIVERT_ADDRESS));
+        state.length = declaredLength ? declaredLength : static_cast<DWORD>(bytes.size());
+        state.failResult = failResult;
+        state.resultError = resultError;
+        state.complete = true;
+        SetEvent(operation->hEvent);
     }
 #include "NetworkRuntimeBenchmark.inl"
     static void Receive(Impl& runtime, Packet packet) {
@@ -517,6 +565,8 @@ struct NetworkRuntimeTests {
         SyntheticDnsNetworkTests(logger, source);
         FullRoutingTests(logger, source);
         BootstrapDnsTests(logger, source);
+        BatchErrorTests(logger, source);
+        BatchUnusableTests(logger, source);
         LoopTests(logger, source);
         std::cout << "Network runtime routing and DNS tests passed\n";
     }
@@ -954,6 +1004,122 @@ struct NetworkRuntimeTests {
         assert(runtime->routeWaiting.empty());
         Receive(*runtime, packet); Pump(*runtime);
         assert(submissions.size() == before + 2 && Read32(submissions.back().data() + 16) == 0xc6336401);
+    }
+    static void BatchErrorTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
+        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
+        ResetEvent(runtime->stop); runtime->networkCommands.Reset();
+        runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
+        runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
+        Check(runtime->reinject.Reset() && runtime->tunnel.Reset(), "send queues reset");
+        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
+
+        auto packet = MakePacket(false); packet.address.Outbound = 0;
+        const std::vector<uint8_t> one(packet.bytes->begin(), packet.bytes->end());
+        const std::vector<WINDIVERT_ADDRESS> oneAddress{packet.address};
+        auto pending = WaitReceive();
+        const auto capturedAtStart = runtime->captured.load();
+
+        // The first packet is not parseable: it must be dropped and both send queues closed,
+        // but the network loop must remain alive for the next batch.
+        auto reinjectEnds = runtime->reinject.BatchEnds();
+        auto tunnelEnds = runtime->tunnel.BatchEnds();
+        CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "invalid first packet did not close both batches");
+        Check(runtime->captured.load() == capturedAtStart, "invalid first packet reached the runtime");
+        Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "send queues stayed in batch mode");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == capturedAtStart + 1;},
+            "correct batch after an invalid first packet was not processed");
+        Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "valid batch left batching mode");
+
+        // announced length beyond the received bytes must be rejected without an out-of-bounds read.
+        auto captured = runtime->captured.load();
+        reinjectEnds = runtime->reinject.BatchEnds();
+        tunnelEnds = runtime->tunnel.BatchEnds();
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, {}, oneAddress, false, ERROR_INVALID_HANDLE, 100);
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "overlong batch did not close both batches");
+        Check(runtime->captured.load() == captured, "overlong batch reached the runtime");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == captured + 1;},
+            "correct batch after an overlong batch was not processed");
+
+        // A non-multiple address length cannot be parsed at all.
+        captured = runtime->captured.load();
+        reinjectEnds = runtime->reinject.BatchEnds();
+        tunnelEnds = runtime->tunnel.BatchEnds();
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress, false, ERROR_INVALID_HANDLE, 0,
+            static_cast<UINT>(sizeof(WINDIVERT_ADDRESS) + 1));
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "misaligned batch did not close both batches");
+        Check(runtime->captured.load() == captured, "misaligned batch reached the runtime");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == captured + 1;},
+            "correct batch after a misaligned batch was not processed");
+
+        // A valid prefix before a corrupt packet is forwarded; only the unparseable suffix
+        // is dropped and the next batch still arrives.
+        captured = runtime->captured.load();
+        reinjectEnds = runtime->reinject.BatchEnds();
+        tunnelEnds = runtime->tunnel.BatchEnds();
+        auto partial = one;
+        partial.resize(partial.size() + 3, 0);
+        const std::vector<WINDIVERT_ADDRESS> twoAddresses{packet.address, packet.address};
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, partial, twoAddresses);
+        WaitFor([&] {
+            return runtime->captured.load() == captured + 1;
+        }, "valid prefix before a corrupt packet was not forwarded");
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "partially corrupt batch did not close both batches");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == captured + 2;},
+            "correct batch after a partially corrupt batch was not processed");
+
+        // A fatal receive failure must still end the loop instead of becoming a retry.
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, {}, {}, true, ERROR_INVALID_HANDLE);
+        WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},
+            "fatal receive failure did not halt the network loop");
+        runtime->networkThread.join();
+        runtime->Stop();
+        Check(receiveStates.empty(), "pending receives survived the fatal loop exit");
+    }
+    static void BatchUnusableTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
+        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
+        ResetEvent(runtime->stop); runtime->networkCommands.Reset();
+        runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
+        runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
+        Check(runtime->reinject.Reset() && runtime->tunnel.Reset(), "send queues reset");
+        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
+
+        auto packet = MakePacket(false); packet.address.Outbound = 0;
+        const std::vector<WINDIVERT_ADDRESS> oneAddress{packet.address};
+        auto pending = WaitReceive();
+        for (size_t i = 0; i < Impl::MaximumConsecutiveBatchErrors; ++i) {
+            CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
+            if (i + 1 < Impl::MaximumConsecutiveBatchErrors) pending = WaitReceive(pending);
+        }
+        WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},
+            "a run of corrupt batches did not stop the network loop");
+        runtime->networkThread.join();
+        runtime->Stop();
+        Check(receiveStates.empty(), "pending receives survived the unusable-batch stop");
     }
     static void LoopTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);

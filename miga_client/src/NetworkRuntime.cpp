@@ -54,6 +54,43 @@ struct BootstrapScope {
     }
     ~BootstrapScope() { active.store(0, std::memory_order_release); }
 };
+
+// A malformed batch is data loss, not a reason to stop capture. Close both send queues
+// before the loop continues; a repeated run of corrupt batches escalates to Halt so a
+// service that cannot receive is not reported as connected.
+class BatchScope {
+public:
+    BatchScope(AsyncTunnelSender& reinject, AsyncTunnelSender& tunnel, Logger* logger)
+        : reinject_(reinject), tunnel_(tunnel), logger_(logger) {
+        reinject_.BeginBatch();
+        tunnel_.BeginBatch();
+    }
+    ~BatchScope() noexcept { Finish(); }
+    BatchScope(const BatchScope&) = delete;
+    BatchScope& operator=(const BatchScope&) = delete;
+
+    // Called explicitly before Halt()/RequestStop(), and from the destructor on every
+    // other path. Each queue is closed even if the other EndBatch throws.
+    void Finish() noexcept {
+        if (closed_) return;
+        closed_ = true;
+        try { tunnel_.EndBatch(); } catch (...) { LogCloseFailure(); }
+        try { reinject_.EndBatch(); } catch (...) { LogCloseFailure(); }
+    }
+
+private:
+    void LogCloseFailure() noexcept {
+        try {
+            if (logger_) logger_->log(LOGGER_LEVEL_ERROR, "network_batch_end_failed");
+        } catch (...) {
+        }
+    }
+
+    AsyncTunnelSender& reinject_;
+    AsyncTunnelSender& tunnel_;
+    Logger* logger_ = nullptr;
+    bool closed_ = false;
+};
 }
 
 NetworkRuntime::NetworkRuntime(ConfigManager* config, Logger* logger) : impl_(std::make_unique<Impl>(config, logger)) {}
@@ -1264,6 +1301,8 @@ void NetworkRuntime::Impl::NetworkLoop() {
     std::array<Receive, 2> receive;
     size_t index = 0;
     if (!Issue(receive[index])) {Halt(); return;}
+    size_t consecutiveBatchErrors = 0;
+    uint64_t totalBatchErrors = 0;
     while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         tunnel.Reap(); reinject.Reap();
         std::function<void()> command;
@@ -1282,8 +1321,34 @@ void NetworkRuntime::Impl::NetworkLoop() {
         auto& current = receive[index];
         if (current.pending && WaitForSingleObject(current.operation.hEvent, 0) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
-            if (!api.result(network, &current.operation, &bytes, FALSE)) {ReceiveError("network_receive_failed"); break;}
-            current.length = bytes; current.pending = false; current.ready = true;
+            if (!api.result(network, &current.operation, &bytes, FALSE)) {
+                const auto error = GetLastError();
+                if (error == ERROR_IO_INCOMPLETE) {
+                    // The event was signalled but the operation is still incomplete.
+                    // Treat it as a spurious wake-up instead of tearing down the driver.
+                    ResetEvent(current.operation.hEvent);
+                } else {
+                    // The overlapped operation is finished with an error. Clear the
+                    // pending flag so Stop does not cancel and complete it a second time.
+                    current.pending = false;
+                    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT &&
+                        (error == ERROR_OPERATION_ABORTED || error == ERROR_NO_DATA)) {
+                        break;  // Shutdown cancelled the pending receive.
+                    } else if (error == ERROR_INSUFFICIENT_BUFFER) {
+                        // Receive buffers are fixed at 256 KiB / 64 addresses. A reply that
+                        // still does not fit cannot make progress, so retrying would spin.
+                        Error("network_receive_failed", error);
+                        break;
+                    } else {
+                        // ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_DATA
+                        // while running: the receive path is no longer usable.
+                        Error("network_receive_failed", error);
+                        break;
+                    }
+                }
+            } else {
+                current.length = bytes; current.pending = false; current.ready = true;
+            }
         }
         if (current.ready && !prepared) {
             const auto filled = index;
@@ -1291,19 +1356,62 @@ void NetworkRuntime::Impl::NetworkLoop() {
             if (!Issue(receive[index])) break;
             auto& batch = receive[filled];
             batch.ready = false;
-            const auto begin = Clock::now();
-            reinject.BeginBatch(); tunnel.BeginBatch();
+            const auto began = Clock::now();
+            BatchScope senders(reinject, tunnel, logger);
+
+            const auto addressBytes = size_t(batch.addressLength);
+            const auto dataBytes = size_t(batch.length);
+            const auto addressCount = addressBytes / sizeof(WINDIVERT_ADDRESS);
+            size_t parsed = 0;
+            const char* invalid = nullptr;
+            if (addressBytes > sizeof(batch.addresses)) invalid = "address_length";
+            else if (addressBytes % sizeof(WINDIVERT_ADDRESS)) invalid = "address_alignment";
+            else if (addressBytes == 0 && dataBytes != 0) invalid = "missing_addresses";
+            else if (addressBytes != 0 && dataBytes == 0) invalid = "empty_payload";
+            else if (dataBytes > batch.data.size()) invalid = "payload_overrun";
+            else {
+                size_t offset = 0;
+                while (parsed < addressCount) {
+                    const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
+                    if (!length) {invalid = "packet_length"; break;}
+                    offset += length;
+                    ++parsed;
+                }
+                if (!invalid && offset != dataBytes) invalid = "length_sum";
+            }
+
+            // Dispatch the valid prefix; the unparseable suffix is dropped. No resync:
+            // after a corrupt IPv4 length the next packet boundary is unknown.
             size_t offset = 0;
-            if (batch.addressLength > sizeof(batch.addresses) || batch.addressLength % sizeof(WINDIVERT_ADDRESS)) {
-                Error("network_batch_invalid", ERROR_INVALID_DATA); break;
+            for (size_t i = 0; i < parsed; ++i) {
+                const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
+                PacketReceived(batch.data.data() + offset, length, batch.addresses[i]);
+                offset += length;
             }
-            for (size_t i = 0; i < batch.addressLength / sizeof(WINDIVERT_ADDRESS); ++i) {
-                const auto length = Ipv4BatchPacketLength(batch.data.data(), batch.length, offset);
-                if (!length) {Error("network_batch_invalid", ERROR_INVALID_DATA); break;}
-                PacketReceived(batch.data.data() + offset, length, batch.addresses[i]); offset += length;
+
+            if (invalid) {
+                ++consecutiveBatchErrors;
+                ++totalBatchErrors;
+                if (consecutiveBatchErrors == 1) {
+                    logger->log(LOGGER_LEVEL_ERROR,
+                        "network_batch_invalid addresses=" + std::to_string(addressCount) +
+                        " parsed=" + std::to_string(parsed) +
+                        " dropped=" + std::to_string(addressCount - parsed) +
+                        " reason=" + invalid);
+                }
+                senders.Finish();
+                if (consecutiveBatchErrors >= MaximumConsecutiveBatchErrors) {
+                    logger->log(LOGGER_LEVEL_ERROR,
+                        "network_batch_unusable consecutive=" + std::to_string(consecutiveBatchErrors) +
+                        " total=" + std::to_string(totalBatchErrors));
+                    Halt();
+                    break;
+                }
+                continue;
             }
-            tunnel.EndBatch(); reinject.EndBatch();
-            logger->recordDelay(NetworkWarning::BatchProcessing, begin);
+            consecutiveBatchErrors = 0;
+            senders.Finish();
+            logger->recordDelay(NetworkWarning::BatchProcessing, began);
             continue;
         }
         const auto now = Clock::now();
@@ -1378,8 +1486,15 @@ bool NetworkRuntime::Impl::Start() {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers)
             if (server.rules.profileId == profile && server.transport->session)
-                return server.transport->session->Status();
-        return std::string();
+            {
+                const auto& session = server.transport->session;
+                const auto refusal = session->LastRefusal();
+                return ProtocolProfiles::ProfileStatus{
+                    session->Status(),
+                    refusal.present ? std::string(miga::v2::BusyReasonName(refusal.reason)) : std::string(),
+                    refusal.present ? refusal.nextRetryMs : 0};
+            }
+        return ProtocolProfiles::ProfileStatus{};
     }, [this](const std::string& profile) {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers) {
