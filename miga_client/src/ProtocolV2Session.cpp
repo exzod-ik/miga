@@ -752,6 +752,9 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
             // Retrying Status would only see the same generation again, so drop the published
             // session and let the state machine negotiate a brand new one.
             MIGA_TRACE("connect: resetting after split");
+            // Tell the server to release the seat now; otherwise it stays occupied until the
+            // idle timeout and a limit of one reports BUSY to this very client.
+            CloseSession(*pending);
             pending_.reset();
             pendingPort_.store(0);
             Publish({});
@@ -879,6 +882,8 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             if (pending_) return;
             if (resumeFailure == Clock::time_point{}) resumeFailure = Clock::now();
             if (Clock::now() - resumeFailure >= std::chrono::minutes(5)) {
+                // Abandoning the live session without CLOSE leaves a phantom seat on the server.
+                CloseSession(current);
                 Publish({});
                 state_.store(State::Unavailable);
                 resumeFailure = {};
@@ -928,6 +933,8 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                         // endpoint was never bound. Publishing it would split both sides; drop the
                         // published session and negotiate a fresh one instead.
                         MIGA_TRACE("resume: pending ready ignored stale generation=%llu", static_cast<unsigned long long>(pendingGeneration));
+                        // Release the unbound server-side session before forgetting it.
+                        CloseSession(*pending_);
                         pending_.reset();
                         pendingPort_.store(0);
                         Publish({});
