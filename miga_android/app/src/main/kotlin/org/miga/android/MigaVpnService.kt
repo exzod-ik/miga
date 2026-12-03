@@ -261,7 +261,8 @@ class MigaVpnService : VpnService() {
                     updateOverall()
                 } },
                 rebind = { network: Network, token: Long -> rebindTransport(id, network, token, force = false) },
-                recover = { network: Network, token: Long -> rebindTransport(id, network, token, force = true) })
+                recover = { network: Network, token: Long -> rebindTransport(id, network, token, force = true) },
+                networkLossGraceMillis = 3_000)
         }
         if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
             VpnState.updateDirectState(ConnectionState.WAITING_NETWORK)

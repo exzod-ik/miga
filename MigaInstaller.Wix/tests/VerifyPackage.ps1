@@ -186,6 +186,9 @@ foreach ($row in (Query 'SELECT `Action`,`Sequence`,`Condition` FROM `InstallExe
     $conditions[$row[0]] = [string]$row[2]
 }
 $remove = $sequence.RemoveExistingProducts
+if ($conditions.RemoveExistingProducts -ne 'WIX_UPGRADE_DETECTED AND NOT Installed') {
+    throw 'Old product removal must be skipped on clean installation.'
+}
 if (!($sequence.FindRelatedProducts -lt $sequence.SetREINSTALLMODE -and
       $sequence.SetREINSTALLMODE -lt $sequence.CostFinalize -and
       $sequence.FindRelatedProducts -lt $sequence.CaptureMigaServiceState -and

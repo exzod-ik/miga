@@ -28,7 +28,7 @@
       <!-- Flush the replacement files while the shared service is stopped. Old MSI removal
            participates in the same transaction and preserves referenced components. -->
       <InstallExecute Sequence="6500" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
-      <RemoveExistingProducts After="InstallExecute" />
+      <RemoveExistingProducts After="InstallExecute" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
       <!-- Restore service state only after the previous product's uninstall has completed. -->
       <Custom Action="StopReplacementMigaService" After="RemoveExistingProducts" Condition='MigaPriorServiceState = "running" AND WIX_UPGRADE_DETECTED AND NOT Installed' />
       <Custom Action="RestoreNewMigaService" After="StopReplacementMigaService" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
