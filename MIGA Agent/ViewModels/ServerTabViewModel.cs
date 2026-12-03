@@ -166,13 +166,15 @@ namespace MIGA_Agent.ViewModels
             }
             try
             {
-                var state = await new ProtocolV2ProfileService().GetStatusAsync(ProfileId ?? throw new InvalidOperationException());
-                ConnectionStatus = state switch
+                var state = await new ProtocolV2ProfileService().GetSessionStatusAsync(ProfileId ?? throw new InvalidOperationException());
+                ConnectionStatus = state.State switch
                 {
                     "ready" => "Подключено",
                     "connecting" => "Подключение выполняется",
                     "recovering" => "Восстановление подключения",
-                    _ => "Сервер недоступен, приглашение недействительно либо расходится время"
+                    _ => state.State == "unavailable" && state.Reason is not null
+                        ? BusyStatus(state)
+                        : "Сервер недоступен, приглашение недействительно либо расходится время"
                 };
             }
             catch (ProfileNotPublishedException)
@@ -183,6 +185,15 @@ namespace MIGA_Agent.ViewModels
             {
                 ConnectionStatus = "Не удалось проверить подключение. Проверьте службу и права администратора.";
             }
+        }
+
+        private static string BusyStatus(ProfileSessionStatus status)
+        {
+            string cause = status.Reason == "invitation_busy"
+                ? "Приглашение уже используется: достигнут лимит одновременных подключений."
+                : "Сервер занят: достигнут общий лимит сеансов.";
+            int seconds = status.RetryAfterMs > 0 ? Math.Max(1, (int)Math.Ceiling(status.RetryAfterMs / 1000.0)) : 0;
+            return seconds > 0 ? $"{cause} Повтор через {seconds} с." : $"{cause} Повторите подключение позже.";
         }
 
         /// <summary>Вкладка просит удалить сервер (вкладку).</summary>

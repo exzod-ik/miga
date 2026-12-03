@@ -34,6 +34,18 @@ struct SessionKeys {
     Prefix prefixC2S{}, prefixS2C{};
 };
 struct Hello { Id client{}; uint64_t time = 0; Bytes noise; Key proof{}; };
+// Admission refusal carried by Operation::Error before a session exists. It is deliberately not
+// a new operation: released clients reject unknown operation codes in DecodeMessage, while ERROR
+// is already accepted by every shipped client. The proof binds the refusal to this invitation,
+// this server, this request and this exact HELLO; the envelope alone is shared by the whole fleet
+// and cannot authenticate an answer to one client.
+enum class BusyReason : uint16_t { ServerLimit = 1, InvitationLimit = 2 };
+struct Busy {
+    uint16_t version = 1;
+    BusyReason reason = BusyReason::ServerLimit;
+    uint32_t retryAfterMs = 0;
+    Key proof{};
+};
 struct OpenReply { ~OpenReply(); Id session{}; Key secret{}, challenge{}; uint16_t port = 0; std::vector<std::pair<uint32_t, uint32_t>> addresses; };
 struct ReplayWindow {
     uint64_t highest = 0, bitmap = 0;
@@ -59,6 +71,9 @@ bool Unbase64(const std::string& value, Bytes& result);
 bool ParseInvitation(const std::string& text, Invitation& invitation);
 std::string FormatInvitation(const Invitation& invitation);
 Key Hmac(const Key& key, const uint8_t* data, size_t length);
+// Canonical binding of a refusal to the exact HELLO/FreshHello body. Both sides must use this
+// helper so the transcript cannot drift between the server and the client.
+Bytes HelloFingerprint(const Key& envelope, const Bytes& helloBody);
 Bytes Hkdf(const Key& secret, const std::string& label, const Bytes& context, size_t length);
 Key ScheduleKey(const Key& secret);
 Key EnvelopeKey(const Key& secret);
@@ -73,6 +88,12 @@ Bytes EncodeHello(const Hello& hello);
 bool DecodeHello(const Bytes& body, Hello& hello);
 Key BootstrapProof(const Key& secret, Operation operation, const Key& serverKey, const Id& client, const Id& request, const Bytes& payload);
 bool VerifyBootstrapProof(const Key& expected, const uint8_t* received);
+// ERROR body for a pre-session refusal. `helloFingerprint` is HMAC(envelope, exact HELLO body),
+// so the client cannot mistake a refusal for another request or for a replayed one.
+Bytes EncodeBusy(const Busy& busy, const Key& clientSecret, const Key& serverKey, const Id& client, const Id& request, const Bytes& helloFingerprint);
+bool DecodeBusy(const Bytes& body, Busy& busy);
+bool VerifyBusy(const Busy& busy, const Key& clientSecret, const Key& serverKey, const Id& client, const Id& request, const Bytes& helloFingerprint);
+const char* BusyReasonName(BusyReason reason);
 Key HelloProof(const Key& secret, const Id& client, uint64_t time, const Id& request, const Key& serverKey, const Bytes& noise);
 Bytes EncodeOpenReply(const OpenReply& reply);
 bool DecodeOpenReply(const Bytes& body, OpenReply& reply);

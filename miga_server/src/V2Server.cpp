@@ -48,6 +48,9 @@ namespace
 constexpr int ClientPageSize = 64;
 constexpr size_t AdminResponseLimit = 128 * 1024;
 constexpr int64_t ServicePeriodSeconds = 86400;
+// A refusal carries a retry hint; the client applies jitter and its own backoff. The server
+// cannot predict when a seat will be released, so this is a policy hint rather than a deadline.
+constexpr uint32_t BusyRetryHintMs = 5000;
 
 int64_t BootSeconds()
 {
@@ -555,6 +558,8 @@ class V2Server::Impl
         sockaddr_in peer{};
         Clock::time_point until;
         uint16_t bootstrapPort;
+        // Non-zero only for a cached refusal; lets a cache hit recheck the current reason.
+        uint16_t busyReason = 0;
     };
     Json settings;
     ClientStore store;
@@ -591,6 +596,9 @@ class V2Server::Impl
     std::map<uint16_t, Clock::time_point> occupiedRetiredPorts;
     std::deque<AddressQuarantine> retiredAddresses;
     std::map<std::pair<Id, Id>, FirstReply> firstReplies;
+    // Refusals have their own bounded cache so a flood of refused handshakes cannot displace the
+    // successful HELLO replies that keep idempotent retries working.
+    std::map<std::pair<Id, Id>, FirstReply> busyReplies;
     std::map<Id, Bucket> clientBuckets;
     std::unordered_map<uint32_t, Bucket> ipBuckets;
     Bucket globalBucket;
@@ -906,8 +914,11 @@ class V2Server::Impl
     bool StartServiceClock(const std::string &boot);
     uint64_t ServiceTime();
     uint16_t AdmissionPort(int fd) const;
+    size_t BusyReplyLimit() const;
     void Bootstrap(int fd, const sockaddr_in &peer, const Message &message);
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
+    void SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
+                  const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason);
     void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
     Json AdminCommand(const Json &command);
@@ -1371,6 +1382,13 @@ void V2Server::Impl::Maintain()
         else
             ++it;
     }
+    for (auto it = busyReplies.begin(); it != busyReplies.end();)
+    {
+        if (now >= it->second.until)
+            it = busyReplies.erase(it);
+        else
+            ++it;
+    }
     for (auto it = ipBuckets.begin(); it != ipBuckets.end();)
     {
         if (now - it->second.updated > std::chrono::minutes(10))
@@ -1431,6 +1449,11 @@ uint16_t V2Server::Impl::AdmissionPort(int fd) const
 {
     const auto listener = std::find_if(controls.begin(), controls.end(), [fd](const auto &entry) { return entry.second == fd; });
     return listener == controls.end() ? 0 : listener->first;
+}
+
+size_t V2Server::Impl::BusyReplyLimit() const
+{
+    return (std::min)(size_t{4096}, (std::max)(size_t{64}, size_t(maxSessions) * 64));
 }
 
 void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &message)
@@ -1499,8 +1522,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
             static_cast<int64_t>(hello.time) < utc - 120 || static_cast<int64_t>(hello.time) > utc + 120)
             return;
     }
-    const auto digest = Hmac(envelope, message.body.data(), message.body.size());
-    Bytes fingerprint(digest.begin(), digest.end());
+    const auto fingerprint = HelloFingerprint(envelope, message.body);
     const auto known = firstReplies.find({hello.client, message.request});
     if (known != firstReplies.end())
     {
@@ -1508,6 +1530,53 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
             known->second.fingerprint == fingerprint)
             Send(fd, peer, known->second.response);
         return;
+    }
+    const auto limitReached = [&](BusyReason &reason) {
+        size_t count = 0, occupied = 0;
+        for (const auto &session : sessions)
+            if (session.second->active || session.second->pending)
+            {
+                ++occupied;
+                if (session.second->client == hello.client)
+                    ++count;
+            }
+        // The per-invitation limit is the specific cause; the server-wide limit is the fallback.
+        if (client.maxConnections && count >= client.maxConnections)
+        {
+            reason = BusyReason::InvitationLimit;
+            return true;
+        }
+        if (occupied >= maxSessions)
+        {
+            reason = BusyReason::ServerLimit;
+            return true;
+        }
+        return false;
+    };
+    const auto refused = busyReplies.find({hello.client, message.request});
+    if (refused != busyReplies.end())
+    {
+        if (refused->second.bootstrapPort != bootstrapPort || !SamePeer(refused->second.peer, peer) ||
+            refused->second.fingerprint != fingerprint)
+            return;
+        BusyReason current = BusyReason::ServerLimit;
+        if (!limitReached(current))
+        {
+            // The seat was released while the refusal was cached. Drop it and take the normal
+            // admission path instead of lying to a client that could now connect.
+            busyReplies.erase(refused);
+        }
+        else
+        {
+            if (refused->second.busyReason == uint16_t(current))
+                Send(fd, peer, refused->second.response);
+            else
+            {
+                busyReplies.erase(refused);
+                SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, current);
+            }
+            return;
+        }
     }
     auto challenge = challenges.end();
     if (fresh)
@@ -1519,22 +1588,27 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
                                            : !SamePeer(challenge->second.peer, peer)) ||
             !VerifyBootstrapProof(challenge->second.token, message.body.data()))
             return;
+        // A refused FreshHello has already consumed its one-time challenge. The refusal is kept
+        // in busyReplies, so a retransmission is answered from there and the challenge card
+        // cannot accumulate refused clients up to 4 * maxSessions.
+        challenges.erase(challenge);
     }
     if (clientBuckets.count(hello.client) == 0 && clientBuckets.size() >= 65536)
         return;
+    // Refusals are cheap and must not consume the admission token or the replay-history row:
+    // otherwise a full server would throttle its own BUSY answers and record requests it never
+    // serves. The pre-authentication IP bucket in Control still bounds the flood.
+    BusyReason reason = BusyReason::ServerLimit;
+    if (limitReached(reason))
+    {
+        SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, reason);
+        return;
+    }
     if (!globalBucket.Take(std::min(maxSessions, 100u), std::min(maxSessions, 100u), now) ||
         !clientBuckets[hello.client].Take(1, 4, now))
         return;
-    if (fresh)
-        challenges.erase(challenge);
-    else if (store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
+    if (!fresh && store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
                     static_cast<int64_t>(hello.time), utc, maxSessions) != Admission::Accepted)
-        return;
-    size_t count = 0;
-    for (const auto &session : sessions)
-        if (session.second->client == hello.client)
-            ++count;
-    if (sessions.size() >= maxSessions || (client.maxConnections && count >= client.maxConnections))
         return;
     NoiseHandshake noise;
     Bytes payload;
@@ -1580,8 +1654,60 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         return;
     }
     firstReplies.emplace(std::make_pair(hello.client, message.request),
-                         FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10), bootstrapPort});
+                         FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10), bootstrapPort, 0});
     sessions.emplace(session->id, std::move(session));
+    Send(fd, peer, output);
+}
+
+void V2Server::Impl::SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
+                              const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason)
+{
+    Busy busy;
+    busy.reason = reason;
+    // Only a per-invitation refusal has a meaningful wait estimate. The server-wide seat is
+    // released by another client, so a fabricated delay would be misleading.
+    if (reason == BusyReason::InvitationLimit)
+    {
+        constexpr uint32_t granularity = 30000, maximum = 300000;
+        busy.retryAfterMs = (std::min)(maximum, ((BusyRetryHintMs + granularity - 1) / granularity) * granularity);
+    }
+    const auto body = EncodeBusy(busy, client.secret, publicKey, client.id, request.request, fingerprint);
+    if (body.empty())
+        return;
+    const Message response{Operation::Error, request.request, body};
+    // The fixed minimum matches the smallest HELLO envelope, so an authenticated refusal is not
+    // larger than the request that caused it.
+    const auto output = Seal(envelope, EncodeMessage(response), 384, 384);
+    if (output.empty())
+        return;
+    const auto now = Clock::now();
+    const auto until = now + std::chrono::minutes(10);
+    // Per-client cap: keep at most eight refusals, dropping the one that expires first. A lost
+    // refusal must remain repeatable, but refused handshakes must never evict successful replies
+    // from firstReplies.
+    auto oldest = busyReplies.end();
+    size_t owned = 0;
+    for (auto it = busyReplies.begin(); it != busyReplies.end(); ++it)
+    {
+        if (it->first.first != client.id)
+            continue;
+        ++owned;
+        if (oldest == busyReplies.end() || it->second.until < oldest->second.until)
+            oldest = it;
+    }
+    if (owned >= size_t{8} && oldest != busyReplies.end())
+        busyReplies.erase(oldest);
+    if (busyReplies.size() >= BusyReplyLimit())
+    {
+        auto globalOldest = busyReplies.end();
+        for (auto it = busyReplies.begin(); it != busyReplies.end(); ++it)
+            if (globalOldest == busyReplies.end() || it->second.until < globalOldest->second.until)
+                globalOldest = it;
+        if (globalOldest != busyReplies.end())
+            busyReplies.erase(globalOldest);
+    }
+    busyReplies.emplace(std::make_pair(client.id, request.request),
+                        FirstReply{fingerprint, output, peer, until, bootstrapPort, uint16_t(reason)});
     Send(fd, peer, output);
 }
 

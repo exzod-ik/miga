@@ -22,8 +22,9 @@ import org.miga.core.DatagramTransport
 import org.miga.core.ReceivedDatagram
 import org.miga.core.SessionCodec
 
-internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {
-    // Swapped by rebind while the reader is inside receive(), so the reference must be visible
+internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
+
+internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {    // Swapped by rebind while the reader is inside receive(), so the reference must be visible
     // across threads; the swap itself happens under the same lock as close().
     @Volatile private var data = DatagramSocket(null)
     @Volatile private var control = DatagramSocket(null)
@@ -68,6 +69,14 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
     fun sessionReady(): Boolean = synchronized(lock) {
         confirmedPort() != 0 && ProtocolV2Native.ready(handle)
+    }
+
+    /** Authenticated pre-session refusal; null means there is nothing to report. */
+    fun refusal(): SessionRefusal? = synchronized(lock) {
+        if (handle == 0L) return@synchronized null
+        val reason = ProtocolV2Native.refusalReason(handle)
+        if (reason == 0) return@synchronized null
+        SessionRefusal(reason, ProtocolV2Native.refusalRetryAfterMs(handle))
     }
 
     private fun currentPath(): Long = if (handle == 0L || !ProtocolV2Native.ready(handle)) 0L

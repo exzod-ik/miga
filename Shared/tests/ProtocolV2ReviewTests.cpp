@@ -342,8 +342,42 @@ void Fragments() {
     Require(assembler.Add(fragments[1].data(), fragments[1].size(), complete) == Ipv4Reassembler::Result::Complete && complete == packet, "option fragment roundtrip");
 }
 
+void BusyRefusal() {
+    static_assert(uint16_t(Operation::Error) == 12, "ERROR ordinal is a released-client contract");
+    static_assert(uint16_t(Operation::ServiceBootstrapReply) == 19, "released clients reject newer operations");
+    const auto clientSecret = KeyFrom(11), serverKey = KeyFrom(41), envelope = KeyFrom(71);
+    Id client{}, request{};
+    for (size_t i = 0; i < client.size(); ++i) client[i] = uint8_t(i + 3);
+    for (size_t i = 0; i < request.size(); ++i) request[i] = uint8_t(i + 19);
+    Hello hello; hello.client = client; hello.time = 7; hello.noise.assign(24, 5); hello.proof.fill(8);
+    const auto legacy = EncodeHello(hello);
+    Bytes fresh(32); for (size_t i = 0; i < fresh.size(); ++i) fresh[i] = uint8_t(i + 90);
+    fresh.insert(fresh.end(), legacy.begin(), legacy.end());
+    for (const auto &body : {legacy, fresh}) {
+        Busy busy; busy.reason = BusyReason::InvitationLimit; busy.retryAfterMs = 30000;
+        const auto fingerprint = HelloFingerprint(envelope, body);
+        const auto encoded = EncodeBusy(busy, clientSecret, serverKey, client, request, fingerprint);
+        Require(encoded.size() == 40, "busy body length");
+        Busy parsed;
+        Require(DecodeBusy(encoded, parsed) && parsed.reason == BusyReason::InvitationLimit &&
+                parsed.retryAfterMs == 30000, "busy roundtrip");
+        Require(VerifyBusy(parsed, clientSecret, serverKey, client, request, fingerprint), "busy proof");
+        auto changed = parsed; changed.reason = BusyReason::ServerLimit;
+        Require(!VerifyBusy(changed, clientSecret, serverKey, client, request, fingerprint), "busy reason tamper");
+        auto other = parsed; other.retryAfterMs = 30001;
+        Require(!VerifyBusy(other, clientSecret, serverKey, client, request, fingerprint), "busy retry tamper");
+        Require(!VerifyBusy(parsed, clientSecret, serverKey, client, request, HelloFingerprint(envelope, {1, 2})),
+                "busy fingerprint mismatch");
+        Require(!VerifyBusy(parsed, KeyFrom(12), serverKey, client, request, fingerprint), "busy client secret mismatch");
+        auto badBody = encoded; badBody.back() ^= 1;
+        Busy tampered; Require(DecodeBusy(badBody, tampered) &&
+            !VerifyBusy(tampered, clientSecret, serverKey, client, request, fingerprint), "busy proof tamper");
+    }
+    Require(std::string(BusyReasonName(BusyReason::ServerLimit)) == "server_busy" &&
+            std::string(BusyReasonName(BusyReason::InvitationLimit)) == "invitation_busy", "busy reason names");
+}
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); ReceiveReplay(); Packets(); DataAuthentication(); TcpPackets(); Fragments(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); ReceiveReplay(); Packets(); DataAuthentication(); TcpPackets(); Fragments(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

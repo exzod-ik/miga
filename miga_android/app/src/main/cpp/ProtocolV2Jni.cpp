@@ -96,6 +96,18 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rea
     const auto* context = Get(handle);
     return context && context->session->Status() == "ready";
 }
+extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_refusalReason(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    if (!context || !context->session) return 0;
+    const auto refusal = context->session->LastRefusal();
+    return refusal.present ? static_cast<jint>(static_cast<uint16_t>(refusal.reason)) : 0;
+}
+extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_refusalRetryAfterMs(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    if (!context || !context->session) return 0;
+    const auto refusal = context->session->LastRefusal();
+    return refusal.present ? static_cast<jint>(refusal.nextRetryMs) : 0;
+}
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendStale(JNIEnv*, jobject, jlong handle) {
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;

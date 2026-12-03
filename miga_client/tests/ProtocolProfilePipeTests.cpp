@@ -60,7 +60,7 @@ int main() {
     assert(miga::v2::Initialize());
     ProtocolProfiles profiles;
     std::atomic<int> attempts{0};
-    profiles.Start([](const std::string&) { return "ready"; }, {}, [&](const std::string& profile, const std::string& action) {
+    profiles.Start([](const std::string&) { return ProtocolProfiles::ProfileStatus{"ready", {}, 0}; }, {}, [&](const std::string& profile, const std::string& action) {
         assert(profile == std::string(32, '0'));
         if (action.empty()) return std::string("try_legacy");
         if (action == "try_legacy") {

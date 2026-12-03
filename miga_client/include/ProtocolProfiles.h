@@ -1,15 +1,22 @@
 #pragma once
 #include "ProtocolV2.h"
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <functional>
+#include <string>
 
 namespace miga::v2 { enum class LoginConfirmation; }
 
 class ProtocolProfiles {
 public:
     ~ProtocolProfiles();
-    using Status = std::function<std::string(const std::string&)>;
+    struct ProfileStatus {
+        std::string state;
+        std::string reason;
+        uint32_t retryAfterMs = 0;
+    };
+    using Status = std::function<ProfileStatus(const std::string&)>;
     using Diagnostic = std::function<std::string(const std::string&)>;
     using Compatibility = std::function<std::string(const std::string&, const std::string&)>;
     using LoginConfirmation = miga::v2::LoginConfirmation;

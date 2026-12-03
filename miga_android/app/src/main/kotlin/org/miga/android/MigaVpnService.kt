@@ -311,6 +311,8 @@ class MigaVpnService : VpnService() {
                             controller.failed(controller.token)
                         }
                         VpnState.updateServerResponse(id, transports[id]?.dataPathNoResponse(now) == true)
+                        val refusal = transport.refusal()
+                        VpnState.updateServerRefusal(id, refusal?.reason ?: 0, refusal?.retryAfterMs ?: 0)
                     }
                 }
                 if (generation != session) return
@@ -366,7 +368,9 @@ class MigaVpnService : VpnService() {
         // Refuse it so the controller closes the transport and starts a fresh reader instead.
         if (engine?.readerAlive(id, token) != true) return false
         if (!force && !transport.physicalPathChanged(network)) return true
-        if (!transport.sessionReady()) return false
+        // A busy transport has no session yet but is still a live retry loop; tearing it down
+        // here would restart HELLO on every path change and bypass the refusal backoff.
+        if (!transport.sessionReady() && transport.refusal() == null) return false
         return try {
             transport.rebind(network)
             true
@@ -416,6 +420,7 @@ class MigaVpnService : VpnService() {
         val servers = VpnState.status.value.servers
         val states = servers.values.map { it.state }
         val noReply = servers.values.count { it.noResponse }
+        val busy = servers.values.count { it.refusalReason != 0 }
         val authenticated = servers.count { (id, server) ->
             server.state == ConnectionState.RUNNING && transports[id]?.dataPathReady() == true
         }
@@ -430,6 +435,7 @@ class MigaVpnService : VpnService() {
             !directReady -> Phase.WAITING
             states.isEmpty() -> Phase.RUNNING
             states.all { it == ConnectionState.WAITING_NETWORK } -> Phase.WAITING
+            servers.isNotEmpty() && busy == servers.size && authenticated + legacy == 0 -> Phase.BUSY
             states.all { it == ConnectionState.RUNNING } && noReply == states.size -> Phase.NO_RESPONSE
             states.all { it == ConnectionState.RUNNING } && noReply > 0 -> Phase.PARTIAL
             authenticated == servers.size -> Phase.REPLIED
@@ -441,7 +447,7 @@ class MigaVpnService : VpnService() {
             else -> Phase.STARTING
         }
         val running = states.count { it == ConnectionState.RUNNING }
-        val message = "$running/${states.size} local transports running; $authenticated authenticated; $noReply without valid replies" +
+        val message = "$running/${states.size} local transports running; $authenticated authenticated; $noReply without valid replies; $busy busy" +
             if (captureMode == CaptureMode.PUBLIC_IPV4_RULES) "; DIRECT ${directState ?: "waiting"}" else ""
         if (VpnState.status.value.phase != phase || VpnState.status.value.message != message) show(phase, message)
     }
@@ -544,10 +550,11 @@ class MigaVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val status = VpnState.status.value
         val active = status.phase in setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED, Phase.LEGACY_REPLY,
-            Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING)
+            Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING, Phase.BUSY)
         val running = status.servers.values.count { it.state == org.miga.core.ConnectionState.RUNNING }
         val summary = if (status.phase == Phase.PARTIAL || status.phase == Phase.NO_RESPONSE)
             getString(R.string.notification_problem, running, status.servers.size)
+            else if (status.phase == Phase.BUSY) getString(R.string.server_busy)
             else if (active) getString(R.string.notification_servers, running, status.servers.size)
             else if (status.phase == Phase.UNAVAILABLE) getString(R.string.state_unavailable)
             else getString(R.string.state_connecting)

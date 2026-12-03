@@ -14,7 +14,7 @@ import kotlinx.coroutines.CompletableDeferred
 class MigaViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = SettingsRepository(DataStoreSettings(application), KeystoreSecretStore(application)) {
         VpnState.status.value.phase in setOf(Phase.PREPARING, Phase.STARTING, Phase.RUNNING, Phase.PARTIAL,
-            Phase.NO_RESPONSE, Phase.REPLIED, Phase.LEGACY_REPLY, Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING, Phase.STOPPING)
+            Phase.NO_RESPONSE, Phase.REPLIED, Phase.LEGACY_REPLY, Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING, Phase.BUSY, Phase.STOPPING)
     }
     private val mutableSettings = MutableStateFlow<SavedSettings?>(null)
     val settings = mutableSettings.asStateFlow()

@@ -62,7 +62,14 @@ public sealed partial class ProtocolV2ProfileService
         if (state is not ("ready" or "connecting" or "unavailable" or "recovering"))
             throw new IOException("Неизвестное состояние подключения.");
         string? action = reply.RootElement.TryGetProperty("login_action", out var value) ? value.GetString() : null;
-        return new(state, action is "try_legacy" or "reset_challenge" ? action : null);
+        string? reason = reply.RootElement.TryGetProperty("reason", out var reasonValue) ? reasonValue.GetString() : null;
+        if (reason is not ("server_busy" or "invitation_busy")) reason = null;
+        uint retryAfterMs = 0;
+        if (reason is not null && reply.RootElement.TryGetProperty("retry_after_ms", out var retryValue) &&
+            retryValue.ValueKind == JsonValueKind.Number && retryValue.TryGetUInt32(out var parsedRetry) &&
+            parsedRetry <= 300_000)
+            retryAfterMs = parsedRetry;
+        return new(state, action is "try_legacy" or "reset_challenge" ? action : null, reason, retryAfterMs);
     }
 
     public async Task<bool> RequestCompatibilityAsync(string profileId, string action, CancellationToken cancellationToken = default)

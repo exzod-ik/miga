@@ -14,6 +14,9 @@
     <string name="stop_to_edit">Чтобы изменить настройки, остановите туннель.</string><string name="no_servers">Серверов пока нет.</string>
     <string name="server_usage">Назначений: %1$d · правил: %2$d</string><string name="primary_dns">Основной DNS</string>
     <string name="no_server_reply">Нет ответа на отправленный трафик</string><string name="not_used">Не используется</string>
+    <string name="server_busy">Сервер занят: достигнут лимит сеансов</string>
+    <string name="server_busy_limit">Сервер занят: достигнут лимит сеансов. Повтор через %1$d с.</string>
+    <string name="invitation_busy_limit">Приглашение уже используется: достигнут лимит подключений. Повтор через %1$d с.</string>
     <string name="edit">Изменить</string><string name="delete">Удалить</string><string name="cancel">Отмена</string><string name="add_server">Добавить сервер</string>
     <string name="add_server_manual">+ Вручную</string><string name="add_server_qr">QR-код</string>
     <string name="scan_server_prompt">Наведите камеру на QR-код сервера</string>

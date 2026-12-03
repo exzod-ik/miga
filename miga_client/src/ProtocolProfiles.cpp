@@ -293,10 +293,17 @@ void ProtocolProfiles::Serve() {
                     response = result.empty() ? nlohmann::json{{"ok", false}, {"error", "diagnostics_unavailable"}} : nlohmann::json::parse(result);
                 } else if (operation == "status") {
                     const auto profile = request.value("profile_id", "");
-                    const auto state = ValidId(profile) && status_ ? status_(profile) : std::string();
-                    if (!state.empty())
-                        response = {{"ok", true}, {"state", state},
+                    const auto detail = ValidId(profile) && status_ ? status_(profile) : ProfileStatus{};
+                    if (!detail.state.empty())
+                    {
+                        response = {{"ok", true}, {"state", detail.state},
                             {"login_action", compatibility_ ? compatibility_(profile, "") : std::string()}};
+                        if (!detail.reason.empty())
+                        {
+                            response["reason"] = detail.reason;
+                            response["retry_after_ms"] = detail.retryAfterMs;
+                        }
+                    }
                     else
                         response = {{"ok", false}, {"error", "profile_not_configured"}};
                 } else if (operation == "try_legacy" || operation == "reset_challenge") {

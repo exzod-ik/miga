@@ -10,6 +10,8 @@ internal object ProtocolV2Native {
                         warmupPause: Int, warmupContent: Int): Boolean
     external fun port(handle: Long): Int
     external fun ready(handle: Long): Boolean
+    external fun refusalReason(handle: Long): Int
+    external fun refusalRetryAfterMs(handle: Long): Int
     external fun sendStale(handle: Long): Boolean
     external fun dataSent(handle: Long, port: Int)
     external fun probePath(handle: Long): Long

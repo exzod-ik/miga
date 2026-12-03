@@ -173,6 +173,10 @@ Key Hmac(const Key &key, const uint8_t *data, size_t length) {
     crypto_auth_hmacsha256(out.data(), data, length, key.data());
     return out;
 }
+Bytes HelloFingerprint(const Key &envelope, const Bytes &helloBody) {
+    const auto digest = Hmac(envelope, helloBody.data(), helloBody.size());
+    return Bytes(digest.begin(), digest.end());
+}
 std::array<uint8_t, DataTagSize> DataTag(const Key &key, const uint8_t *data, size_t length) {
     const auto full = Hmac(key, data, length);
     std::array<uint8_t, DataTagSize> out{};
@@ -329,6 +333,64 @@ Key BootstrapProof(const Key& secret, Operation operation, const Key& serverKey,
 }
 bool VerifyBootstrapProof(const Key& expected, const uint8_t* received) {
     return sodium_memcmp(expected.data(), received, expected.size()) == 0;
+}
+namespace {
+constexpr char BusyDomain[] = "MIGA-BUSY-1";
+Key BusyProof(const Key& secret, const Key& serverKey, const Id& client, const Id& request,
+              const Bytes& fingerprint, const Bytes& body) {
+    Bytes bytes(BusyDomain, BusyDomain + sizeof(BusyDomain) - 1);
+    Put16(bytes, uint16_t(Operation::Error));
+    Append(bytes, serverKey);
+    Append(bytes, client);
+    Append(bytes, request);
+    bytes.insert(bytes.end(), fingerprint.begin(), fingerprint.end());
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return Hmac(secret, bytes.data(), bytes.size());
+}
+Bytes EncodeBusyBody(const Busy& busy) {
+    Bytes body;
+    Put16(body, busy.version);
+    Put16(body, uint16_t(busy.reason));
+    Put32(body, busy.retryAfterMs);
+    return body;
+}
+}
+Bytes EncodeBusy(const Busy& busy, const Key& clientSecret, const Key& serverKey, const Id& client, const Id& request,
+                 const Bytes& helloFingerprint) {
+    if (busy.version != 1 || helloFingerprint.size() != 32 ||
+        (busy.reason != BusyReason::ServerLimit && busy.reason != BusyReason::InvitationLimit))
+        return {};
+    Bytes body = EncodeBusyBody(busy);
+    const auto proof = BusyProof(clientSecret, serverKey, client, request, helloFingerprint, body);
+    body.insert(body.end(), proof.begin(), proof.end());
+    return body;
+}
+bool DecodeBusy(const Bytes& body, Busy& busy) {
+    if (body.size() != 40 || Get16(body.data()) != 1)
+        return false;
+    const auto reason = Get16(body.data() + 2);
+    if (reason != uint16_t(BusyReason::ServerLimit) && reason != uint16_t(BusyReason::InvitationLimit))
+        return false;
+    busy.version = 1;
+    busy.reason = BusyReason(reason);
+    busy.retryAfterMs = Get32(body.data() + 4);
+    std::copy_n(body.data() + 8, busy.proof.size(), busy.proof.begin());
+    return true;
+}
+bool VerifyBusy(const Busy& busy, const Key& clientSecret, const Key& serverKey, const Id& client, const Id& request,
+                const Bytes& helloFingerprint) {
+    if (busy.version != 1 || helloFingerprint.size() != 32 ||
+        (busy.reason != BusyReason::ServerLimit && busy.reason != BusyReason::InvitationLimit))
+        return false;
+    const auto expected = BusyProof(clientSecret, serverKey, client, request, helloFingerprint, EncodeBusyBody(busy));
+    return sodium_memcmp(expected.data(), busy.proof.data(), expected.size()) == 0;
+}
+const char* BusyReasonName(BusyReason reason) {
+    switch (reason) {
+    case BusyReason::ServerLimit: return "server_busy";
+    case BusyReason::InvitationLimit: return "invitation_busy";
+    }
+    return "busy";
 }
 Key HelloProof(const Key &key, const Id &client, uint64_t time, const Id &request, const Key &server, const Bytes &noise) {
     Bytes b;

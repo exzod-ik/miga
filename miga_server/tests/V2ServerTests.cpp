@@ -17,14 +17,16 @@ struct V2ServerTests
         SessionKeys keys;
         uint64_t counter = 0;
         Bytes hello;
+        Message helloMessage;
         NoiseHandshake noise;
-        Client(const Invitation &value, uint16_t port) : invitation(value)
+        std::chrono::steady_clock::time_point sentAt{}, receivedAt{};
+        Client(const Invitation &value, uint16_t port, uint32_t source = INADDR_LOOPBACK) : invitation(value)
         {
             control = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             data = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             sockaddr_in local{};
             local.sin_family = AF_INET;
-            local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            local.sin_addr.s_addr = htonl(source);
             assert(control >= 0 && data >= 0 &&
                    bind(control, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0 &&
                    bind(data, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0);
@@ -47,6 +49,7 @@ struct V2ServerTests
             if (count <= 0)
                 return false;
             response.resize(static_cast<size_t>(count));
+            receivedAt = std::chrono::steady_clock::now();
             return true;
         }
         bool Start(bool validSecret = true)
@@ -67,8 +70,28 @@ struct V2ServerTests
             message.operation = Operation::Hello;
             message.request = request;
             message.body = EncodeHello(value);
+            helloMessage = message;
             hello = Seal(EnvelopeKey(invitation.serverSecret), EncodeMessage(message));
+            sentAt = std::chrono::steady_clock::now();
             return Send(control, server, hello);
+        }
+        bool ReceiveBusy(Busy &busy, Bytes *raw = nullptr)
+        {
+            Bytes response, plaintext;
+            Message message;
+            if (!Receive(response) ||
+                !Unseal(EnvelopeKey(invitation.serverSecret), response.data(), response.size(), plaintext) ||
+                !DecodeMessage(plaintext, message) || message.operation != Operation::Error ||
+                message.request != request)
+                return false;
+            const auto fingerprint = HelloFingerprint(EnvelopeKey(invitation.serverSecret), helloMessage.body);
+            if (!DecodeBusy(message.body, busy) ||
+                !VerifyBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId, request,
+                            fingerprint))
+                return false;
+            if (raw)
+                *raw = std::move(response);
+            return true;
         }
         bool Complete()
         {
@@ -431,7 +454,23 @@ exit 0
             assert(client.Receive(response));
             Client limited(invitation, controlPort);
             assert(limited.Start());
-            assert(!limited.Receive(response, 150));
+            Busy limitedBusy;
+            Bytes limitedReply, limitedRetry;
+            assert(limited.ReceiveBusy(limitedBusy, &limitedReply));
+            assert(limitedBusy.reason == BusyReason::InvitationLimit && limitedBusy.retryAfterMs == 30000);
+            assert(limitedReply.size() == 384 && limitedReply.size() <= limited.hello.size());
+            // The one-time request is gone from the server's point of view only once a session is
+            // created; a retransmission must come from the bounded refusal cache.
+            assert(Send(limited.control, limited.server, limited.hello));
+            Busy repeatedBusy;
+            assert(limited.ReceiveBusy(repeatedBusy, &limitedRetry));
+            assert(repeatedBusy.reason == limitedBusy.reason && repeatedBusy.retryAfterMs == limitedBusy.retryAfterMs &&
+                   limitedRetry == limitedReply);
+            // A refusal is only an oracle for an authenticated invitation: a wrong personal proof
+            // must stay silent even though the server is already at its limit.
+            Client unauthorized(invitation, controlPort);
+            assert(unauthorized.Start(false));
+            assert(!unauthorized.Receive(response, 150));
             const uint32_t virtualIp = client.parameters.addresses[0].second;
             {
                 std::lock_guard lock(impl.diagnostics.mutex_);
@@ -459,7 +498,36 @@ exit 0
             assert(otherVirtual != virtualIp);
             std::this_thread::sleep_for(std::chrono::seconds(1));
             Client full(secondInvitation, controlPort);
-            assert(full.Start() && !full.Receive(response, 150));
+            assert(full.Start());
+            Busy serverBusy;
+            assert(full.ReceiveBusy(serverBusy) && serverBusy.reason == BusyReason::ServerLimit &&
+                   serverBusy.retryAfterMs == 0);
+            // Controlled refusal measurement (N >= 200). Samples use twenty loopback source
+            // addresses (ten requests each) so every per-IP bucket keeps its normal burst; the
+            // real SQLite lookup, HMAC, sealing and control loop are included.
+            std::vector<int64_t> busyLatency;
+            for (int attempt = 0; attempt < 200; ++attempt)
+            {
+                Client probe(invitation, controlPort, INADDR_LOOPBACK + 1 + uint32_t(attempt % 20));
+                assert(probe.Start());
+                Busy probeBusy;
+                assert(probe.ReceiveBusy(probeBusy) && probeBusy.reason == BusyReason::InvitationLimit);
+                busyLatency.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    probe.receivedAt - probe.sentAt).count());
+            }
+            std::sort(busyLatency.begin(), busyLatency.end());
+            const auto percentile = [&](size_t percent) {
+                const auto rank = (busyLatency.size() * percent + 99) / 100;
+                return busyLatency[(std::max)(size_t{0}, rank - 1)];
+            };
+            std::cout << "busy_attempts=" << busyLatency.size() << " p50_ms=" << percentile(50)
+                      << " p95_ms=" << percentile(95) << " max_ms=" << busyLatency.back() << std::endl;
+            assert(percentile(95) <= 2000);
+            size_t cachedForClient = 0;
+            for (const auto &entry : impl.busyReplies)
+                if (entry.first.first == invitation.clientId)
+                    ++cachedForClient;
+            assert(cachedForClient <= size_t{8});
             assert(other.SendData(virtualIp));
             assert(poll(&ready, 1, 150) == 0);
             assert(other.SendData(otherVirtual));
@@ -485,7 +553,11 @@ exit 0
                 packet[25] = 8;
                 return send(tun[1], packet.data(), packet.size(), 0) == static_cast<ssize_t>(packet.size());
             };
+            const auto firstReplyStarted = Clock::now();
             assert(respond(virtualIp) && client.ReceiveData(virtualIp));
+            std::cout << "first_data_reply_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - firstReplyStarted).count()
+                      << std::endl;
             {
                 const auto watched = impl.diagnostics.Command({{"command", "stats"}})["watches"][0];
                 assert(watched["received"] == 1 && watched["tun_written"] == 1 && watched["tun_response"] == 1);
@@ -523,7 +595,12 @@ exit 0
             client.parameters = replacement;
             client.keys = DeriveSession(replacement.secret, client.hash, invitation.clientId, replacement.session);
             client.counter = 0;
-            assert(client.Bind() && client.SendData(virtualIp));
+            const auto readyStarted = Clock::now();
+            assert(client.Bind());
+            std::cout << "ready_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyStarted).count()
+                      << std::endl;
+            assert(client.SendData(virtualIp));
             assert(poll(&ready, 1, 1000) > 0);
             assert(recv(tun[1], inner.data(), inner.size(), 0) == 28);
             sockaddr_in old = client.server;

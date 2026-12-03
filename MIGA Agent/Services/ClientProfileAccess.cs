@@ -7,7 +7,8 @@ namespace MIGA_Agent.Services;
 
 public sealed class ProfileNotPublishedException() : IOException("Профиль ещё не появился в работающей конфигурации службы.");
 
-public sealed record ProfileSessionStatus(string State, string? CompatibilityAction = null);
+public sealed record ProfileSessionStatus(string State, string? CompatibilityAction = null,
+    string? Reason = null, uint RetryAfterMs = 0);
 
 public interface IClientProfileAccess
 {

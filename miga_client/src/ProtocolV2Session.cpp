@@ -140,6 +140,7 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     compatibilityRequest_.store(0);
 #endif
     state_.store(State::Connecting);
+    ClearRefusal();
     UpdatePorts();
     thread_ = std::thread(&ProtocolV2Session::Run, this, localAddress);
     return true;
@@ -184,6 +185,7 @@ void ProtocolV2Session::Stop() {
     entryPort_.store(0);
     binding_.store(false);
     Publish({});
+    ClearRefusal();
     state_.store(State::Unavailable);
     std::lock_guard lock(mutex_);
     addresses_.clear();
@@ -207,10 +209,50 @@ void ProtocolV2Session::Publish(std::shared_ptr<const SessionSnapshot> state) {
 std::string ProtocolV2Session::Status() const {
     switch (state_.load()) {
     case State::Connecting: return "connecting";
+    // The Windows Agent validates the status dictionary and must keep seeing a known value.
+    // The authenticated cause is exposed separately through LastRefusal().
+    case State::Busy: return "unavailable";
     case State::Ready: return Snapshot() ? "ready" : "unavailable";
     case State::Recovering: return "recovering";
     default: return "unavailable";
     }
+}
+Refusal ProtocolV2Session::LastRefusal() const {
+    Refusal refusal;
+    const auto reason = refusalReason_.load(std::memory_order_relaxed);
+    if (!reason)
+        return refusal;
+    refusal.present = true;
+    refusal.reason = BusyReason(reason);
+    refusal.retryAfterMs = refusalRetryMs_.load(std::memory_order_relaxed);
+    refusal.nextRetryMs = refusalNextRetryMs_.load(std::memory_order_relaxed);
+    refusal.observedAtMs = refusalObservedAt_.load(std::memory_order_relaxed);
+    return refusal;
+}
+void ProtocolV2Session::RecordRefusal(const Busy &busy) {
+    const auto now = NowMillis();
+    const auto streak = busyStreak_.fetch_add(1, std::memory_order_relaxed) + 1;
+    static constexpr uint32_t steps[] = {2000, 4000, 8000, 16000, 30000, 60000};
+    const auto step = steps[(std::min)(size_t(streak - 1), sizeof(steps) / sizeof(steps[0]) - 1)];
+    // The server hint can be zero (server-wide limit). The exponential step still keeps a
+    // repeated refusal from becoming a busy loop; jitter is applied after the clamp.
+    auto wait = (std::max)(uint64_t(step), uint64_t(busy.retryAfterMs));
+    wait = std::clamp<uint64_t>(wait, 2000, 120000);
+    wait = std::clamp<uint64_t>(wait * (800 + Uniform(401)) / 1000, 2000, 120000);
+    refusalReason_.store(uint16_t(busy.reason), std::memory_order_relaxed);
+    refusalRetryMs_.store(busy.retryAfterMs, std::memory_order_relaxed);
+    refusalNextRetryMs_.store(uint32_t(wait), std::memory_order_relaxed);
+    refusalObservedAt_.store(now, std::memory_order_relaxed);
+    busyUntil_.store(now + int64_t(wait), std::memory_order_relaxed);
+    state_.store(State::Busy);
+}
+void ProtocolV2Session::ClearRefusal() {
+    busyStreak_.store(0, std::memory_order_relaxed);
+    busyUntil_.store(0, std::memory_order_relaxed);
+    refusalReason_.store(0, std::memory_order_relaxed);
+    refusalRetryMs_.store(0, std::memory_order_relaxed);
+    refusalNextRetryMs_.store(0, std::memory_order_relaxed);
+    refusalObservedAt_.store(0, std::memory_order_relaxed);
 }
 bool ProtocolV2Session::RequestAddress(uint32_t address) {
     if (!address || stopping_.load()) return false;
@@ -444,7 +486,7 @@ bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, u
     return !cancelled() && Clock::now() < deadline;
 }
 #endif
-bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage) {
+bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, bool acceptRefusal) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
     if (packet.empty()) return false;
     SOCKET control, socket;
@@ -512,7 +554,12 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& r
                 }
             }
             if (response.request != request) continue;
-            if (response.operation == Operation::Error) return false;
+            if (response.operation == Operation::Error) {
+                // Only the HELLO path can accept a refusal; every other exchange keeps the
+                // historical meaning of ERROR as a failed operation.
+                if (acceptRefusal) return true;
+                return false;
+            }
             if (response.operation == expected) return true;
         }
     }
@@ -548,6 +595,7 @@ bool ProtocolV2Session::RequestCompatibility(bool legacy) {
         return false;
     }
     state_.store(State::Connecting);
+    ClearRefusal();
     wake_.notify_one();
     return true;
 }
@@ -692,8 +740,25 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     request.body.insert(request.body.end(), encoded.begin(), encoded.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
     const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
-    if (!Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello)) {
+    if (!Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, true)) {
         MIGA_TRACE("connect: hello reply missing local=%u remote=%u", unsigned(LocalPort(control_)), unsigned(port));
+        return false;
+    }
+    if (response.operation == Operation::Error) {
+        Busy busy;
+        if (!DecodeBusy(response.body, busy)) {
+            MIGA_TRACE("connect: unrecognized error reply, retrying");
+            return false;
+        }
+        const auto fingerprint = HelloFingerprint(envelope_, request.body);
+        if (!VerifyBusy(busy, invitation_.clientSecret, invitation_.serverKey, invitation_.clientId, request.request, fingerprint)) {
+            // An ERROR that does not prove this invitation and this exact HELLO is just a failed
+            // attempt. It must not surface as a server refusal or trigger the legacy fallback.
+            MIGA_TRACE("connect: refusal proof rejected");
+            return false;
+        }
+        MIGA_TRACE("connect: busy reason=%u retry_ms=%u", unsigned(busy.reason), unsigned(busy.retryAfterMs));
+        RecordRefusal(busy);
         return false;
     }
     MIGA_TRACE("connect: hello reply received");
@@ -799,6 +864,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     Publish(pending);
     entryPort_.store(0);
     state_.store(State::Ready);
+    ClearRefusal();
     lastActivity_.store(NowMillis(), std::memory_order_relaxed);
     return true;
 }
@@ -970,6 +1036,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 Publish(pending_);
                 entryPort_.store(0);
                 state_.store(State::Ready);
+                ClearRefusal();
                 pending_.reset();
                 healthObservedAt = 0;
                 // Completing this attempt must not consume a rebind that arrived during it.
@@ -1019,7 +1086,26 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 localAddress = addresses_.front();
                 addresses_.pop_front();
             }
+            state_.store(State::Connecting);
             if (!Connect(localAddress)) {
+                const auto busyUntil = busyUntil_.exchange(0);
+                const auto now = NowMillis();
+                if (busyUntil > now) {
+                    // This branch is exclusive with the generic 5-second failure sleep below:
+                    // the server's refusal already dictates the next attempt.
+                    MIGA_TRACE("connect: busy, waiting %lldms", static_cast<long long>(busyUntil - now));
+                    state_.store(State::Busy);
+                    std::unique_lock lock(mutex_);
+                    wake_.wait_for(lock, std::chrono::milliseconds(busyUntil - now), [this] {
+#ifdef _WIN32
+                        if (compatibilityRequest_.load()) return true;
+#endif
+                        return stopping_.load();
+                    });
+                    if (stopping_.load()) break;
+                    state_.store(State::Connecting);
+                    continue;
+                }
                 MIGA_TRACE("connect: attempt failed, retrying in 5s");
                 if (!pending_) entryPort_.store(0);
                 state_.store(State::Unavailable);

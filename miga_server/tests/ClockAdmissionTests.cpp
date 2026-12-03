@@ -193,6 +193,94 @@ struct V2ServerTests {
         }
         frozenUtc = 0;
     }
+    static void CheckFreshBusy(V2Server::Impl& server, const Invitation& invite) {
+        ClientRecord record;
+        assert(server.store.Get(invite.clientId, record));
+
+        int receiver = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        assert(receiver >= 0);
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(bind(receiver, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) == 0);
+        socklen_t length = sizeof(peer);
+        assert(getsockname(receiver, reinterpret_cast<sockaddr*>(&peer), &length) == 0);
+
+        Message bootstrap{Operation::Bootstrap, {}, Bytes(record.id.begin(), record.id.end())};
+        Random(bootstrap.request.data(), bootstrap.request.size());
+        const auto proof = BootstrapProof(record.secret, bootstrap.operation, invite.serverKey, record.id,
+                                          bootstrap.request, {});
+        bootstrap.body.insert(bootstrap.body.end(), proof.begin(), proof.end());
+        assert(bootstrap.body.size() == 48);
+        const auto fd = server.controls.at(server.portStart);
+        server.Bootstrap(fd, peer, bootstrap);
+        assert(server.challenges.count({record.id, bootstrap.request}) == 1);
+        // Drain the bootstrap reply; only the refusal matters here.
+        pollfd bootstrapReady{receiver, POLLIN, 0};
+        assert(poll(&bootstrapReady, 1, 1000) == 1);
+        std::array<uint8_t, MaxControl> discarded{};
+        assert(recv(receiver, discarded.data(), discarded.size(), 0) > 0);
+
+        const auto challenge = server.challenges.at({record.id, bootstrap.request});
+        Hello hello;
+        hello.client = record.id;
+        NoiseHandshake noise;
+        assert(noise.Start(true, invite.serverKey));
+        Bytes addresses{1};
+        Put32(addresses, 0xc0a8010a);
+        assert(noise.Write(addresses, hello.noise));
+        Message fresh{Operation::FreshHello, bootstrap.request, Bytes(challenge.token.begin(), challenge.token.end())};
+        Bytes transcript = fresh.body;
+        transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
+        hello.proof = BootstrapProof(record.secret, fresh.operation, invite.serverKey, record.id, fresh.request, transcript);
+        const auto encoded = EncodeHello(hello);
+        fresh.body.insert(fresh.body.end(), encoded.begin(), encoded.end());
+
+        const auto oldLimit = server.maxSessions;
+        server.maxSessions = 0;
+        server.HelloRequest(fd, peer, fresh);
+        pollfd firstReady{receiver, POLLIN, 0};
+        assert(poll(&firstReady, 1, 1000) == 1);
+        Bytes first(65536);
+        auto firstSize = recv(receiver, first.data(), first.size(), 0);
+        assert(firstSize > 0);
+        first.resize(static_cast<size_t>(firstSize));
+        Bytes plaintext;
+        Message message;
+        Busy busy;
+        assert(first.size() == 384);
+        assert(Unseal(server.envelope, first.data(), first.size(), plaintext));
+        assert(DecodeMessage(plaintext, message) && message.operation == Operation::Error &&
+               message.request == fresh.request);
+        const auto fingerprint = HelloFingerprint(server.envelope, fresh.body);
+        assert(DecodeBusy(message.body, busy) && busy.reason == BusyReason::ServerLimit && busy.retryAfterMs == 0 &&
+               VerifyBusy(busy, record.secret, invite.serverKey, record.id, fresh.request, fingerprint));
+        // The challenge was consumed before the refusal. A retransmission must be served from
+        // busyReplies even though no challenge exists anymore.
+        assert(server.challenges.count({record.id, fresh.request}) == 0);
+        server.HelloRequest(fd, peer, fresh);
+        pollfd secondReady{receiver, POLLIN, 0};
+        assert(poll(&secondReady, 1, 1000) == 1);
+        Bytes second(65536);
+        auto secondSize = recv(receiver, second.data(), second.size(), 0);
+        assert(secondSize > 0);
+        second.resize(static_cast<size_t>(secondSize));
+        assert(second == first);
+        assert(server.sessions.empty());
+        // A cache hit must recheck the current limit. With the seat available again the stale
+        // entry is dropped; this FreshHello has no challenge left, so the normal path declines
+        // without resurrecting a session from a refusal.
+        server.maxSessions = oldLimit;
+        server.HelloRequest(fd, peer, fresh);
+        assert(server.busyReplies.count({record.id, fresh.request}) == 0);
+        assert(server.sessions.empty());
+
+        server.maxSessions = oldLimit;
+        server.busyReplies.clear();
+        server.challenges.clear();
+        close(receiver);
+        puts("fresh_hello_busy_cache_and_fingerprint_passed");
+    }
     static void Run(const std::string& deviceDirectory = {}) {
         const auto realTick = BootSeconds();
         assert(realTick >= 0);
@@ -252,6 +340,7 @@ struct V2ServerTests {
             assert(impl.store.ReservedAddresses(reserved));
             impl.allocated.insert(reserved.begin(), reserved.end());
             impl.Maintain();
+            if (!boot) CheckFreshBusy(impl, invite);
             if (!boot) CheckChallenges(impl, invite);
             if (!boot && deviceDirectory.empty()) {
                 CheckDailyEntry(impl, invite);

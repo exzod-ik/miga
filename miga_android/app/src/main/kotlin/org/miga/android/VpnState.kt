@@ -7,9 +7,10 @@ import org.miga.core.ConnectionState
 import org.miga.core.DirectCounters
 import org.miga.core.DnsCounters
 
-enum class Phase { IDLE, STOPPED, PREPARING, STARTING, RUNNING, PARTIAL, NO_RESPONSE, REPLIED, LEGACY_REPLY, NETWORK_LOST, WAITING, RETRYING, STOPPING, UNAVAILABLE, REVOKED }
+enum class Phase { IDLE, STOPPED, PREPARING, STARTING, RUNNING, PARTIAL, NO_RESPONSE, REPLIED, LEGACY_REPLY, NETWORK_LOST, WAITING, RETRYING, BUSY, STOPPING, UNAVAILABLE, REVOKED }
 
-data class ServerStatus(val state: ConnectionState, val stats: TunnelStats = TunnelStats(), val noResponse: Boolean = false)
+data class ServerStatus(val state: ConnectionState, val stats: TunnelStats = TunnelStats(), val noResponse: Boolean = false,
+                        val refusalReason: Int = 0, val retryAfterMs: Int = 0)
 data class VpnStatus(val phase: Phase, val message: String, val stats: TunnelStats = TunnelStats(),
                      val servers: Map<String, ServerStatus> = emptyMap(), val unknownOwnerDrops: Long = 0,
                      val directState: ConnectionState? = null, val direct: DirectCounters = DirectCounters(),
@@ -96,5 +97,13 @@ object VpnState {
         val server = current.servers[id] ?: return
         if (server.noResponse == noResponse) return
         mutable.value = current.copy(servers = current.servers + (id to server.copy(noResponse = noResponse)))
+    }
+
+    internal fun updateServerRefusal(id: String, reason: Int, retryAfterMs: Int) {
+        val current = mutable.value
+        val server = current.servers[id] ?: return
+        if (server.refusalReason == reason && server.retryAfterMs == retryAfterMs) return
+        mutable.value = current.copy(servers = current.servers + (id to server.copy(
+            refusalReason = reason, retryAfterMs = retryAfterMs)))
     }
 }

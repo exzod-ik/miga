@@ -24,6 +24,7 @@ public partial class MainViewModel
     private long _homeSequence;
     private string? _homeSessionState;
     private string? _homeCompatibilityAction;
+    private string? _homeBusyText;
 
     public string HomeCompatibilityText => _homeCompatibilityAction == "reset_challenge"
         ? "Попробовать защищённый вход" : "Попробовать совместимый вход";
@@ -93,6 +94,7 @@ public partial class MainViewModel
         _exchangeNeedsReload ? "Настройки сохранены. Примените их к текущему подключению." :
         HomeSelectionPending ? "Настройки туннелирования ожидают применения" :
         HomePrimary is null ? "Нет включённых профилей" :
+        _homeBusyText is not null ? _homeBusyText :
         _homeSessionState switch
         {
             "ready" => "Сессия подтверждена сервером",
@@ -121,6 +123,7 @@ public partial class MainViewModel
     {
         ++_homeSequence;
         _homeSessionState = null;
+        _homeBusyText = null;
         _homeCompatibilityAction = null;
         _unpublishedSessionPolls = 0;
         OnPropertyChanged(nameof(HomePrimary));
@@ -174,6 +177,8 @@ public partial class MainViewModel
         if (ids.Length == 0) return;
         bool firstPoll = _homeSessionState == null;
         var statuses = await Task.WhenAll(ids.Select(ReadStateAsync));
+        _homeBusyText = statuses.Where(status => status.State == "unavailable" && status.Reason is not null)
+            .Select(BusyStatusText).FirstOrDefault();
         if (sequence != _homeSequence || !ReferenceEquals(active, _effectiveConfig) ||
             _localState != ServiceControllerStatus.Running || _serviceTransitionInProgress ||
             HomePrimary?.ProfileId != id || HomeSelectionPending) return;
@@ -440,5 +445,14 @@ public partial class MainViewModel
             _importingNewProfile = false;
             NotifyHomeStatus();
         }
+    }
+
+    private static string BusyStatusText(ProfileSessionStatus status)
+    {
+        string cause = status.Reason == "invitation_busy"
+            ? "Приглашение уже используется: достигнут лимит одновременных подключений."
+            : "Сервер занят: достигнут общий лимит сеансов.";
+        int seconds = status.RetryAfterMs > 0 ? Math.Max(1, (int)Math.Ceiling(status.RetryAfterMs / 1000.0)) : 0;
+        return seconds > 0 ? $"{cause} Повтор через {seconds} с." : $"{cause} Повторите подключение позже.";
     }
 }

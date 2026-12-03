@@ -47,7 +47,7 @@ import org.miga.core.ConnectionState
 
 private const val githubUrl = "https://github.com/exzod-ik/miga"
 private val activePhases = setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE, Phase.REPLIED, Phase.LEGACY_REPLY,
-    Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING)
+    Phase.NETWORK_LOST, Phase.WAITING, Phase.RETRYING, Phase.BUSY)
 internal fun editsLocked(phase: Phase) = phase in activePhases || phase in
     setOf(Phase.PREPARING, Phase.STARTING, Phase.STOPPING)
 internal fun tunnelOn(phase: Phase) = phase in activePhases
@@ -584,6 +584,8 @@ private fun pageIcon(page: Page) = when (page) {
                 val server = status.servers[profile.id]
                 val secondary = when {
                     profile.requiresInvitation -> stringResource(R.string.invitation_required)
+                    server != null && locked && server.refusalReason != 0 ->
+                        busyDescription(server.refusalReason, server.retryAfterMs)
                     server != null && locked -> if (server.noResponse) stringResource(R.string.no_server_reply) else connectionLabel(server.state)
                     else -> null
                 }
@@ -787,6 +789,7 @@ private fun pageIcon(page: Page) = when (page) {
     status.servers.forEach { (id, server) ->
         val name = saved?.profiles?.firstOrNull { it.id == id }?.name ?: id
         Text("$name · ${connectionLabel(server.state)}", style = MaterialTheme.typography.titleMedium)
+        if (server.refusalReason != 0) Text(busyDescription(server.refusalReason, server.retryAfterMs))
         Text(stringResource(R.string.packet_counts, server.stats.sent, server.stats.received))
         if (server.noResponse) Text(stringResource(R.string.no_server_reply))
     }
@@ -808,6 +811,15 @@ private fun pageIcon(page: Page) = when (page) {
     ConnectionState.RUNNING -> stringResource(R.string.state_running)
 }
 
+@Composable private fun busyDescription(reason: Int, retryAfterMs: Int): String {
+    val seconds = (retryAfterMs + 999) / 1000
+    return when {
+        reason == 2 && seconds > 0 -> stringResource(R.string.invitation_busy_limit, seconds)
+        reason == 1 && seconds > 0 -> stringResource(R.string.server_busy_limit, seconds)
+        else -> stringResource(R.string.server_busy)
+    }
+}
+
 @Composable internal fun phaseLabel(phase: Phase) = when (phase) {
     Phase.IDLE, Phase.STOPPED -> stringResource(R.string.tunnel_state_off)
     Phase.PREPARING -> stringResource(R.string.state_preparing)
@@ -817,6 +829,7 @@ private fun pageIcon(page: Page) = when (page) {
     Phase.LEGACY_REPLY -> stringResource(R.string.legacy_data_replied)
     Phase.PARTIAL -> stringResource(R.string.state_partial)
     Phase.NO_RESPONSE -> stringResource(R.string.no_server_reply)
+    Phase.BUSY -> stringResource(R.string.server_busy)
     Phase.NETWORK_LOST, Phase.WAITING -> stringResource(R.string.state_network_wait)
     Phase.RETRYING -> stringResource(R.string.state_retrying)
     Phase.STOPPING -> stringResource(R.string.stopping)

@@ -43,12 +43,15 @@ SOCKET DualSocket() {
 #endif
 void Require(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
 SOCKET BoundSocket(uint16_t port = 0) {
-    SOCKET socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    Require(socket != INVALID_SOCKET, "socket");
-    sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    local.sin_port = htons(port);
-    if (bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) { closesocket(socket); throw std::runtime_error("bind loopback"); }
-    return socket;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        SOCKET socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        Require(socket != INVALID_SOCKET, "socket");
+        sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        local.sin_port = htons(port);
+        if (bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0) return socket;
+        closesocket(socket);
+    }
+    throw std::runtime_error("bind loopback");
 }
 uint16_t Port(SOCKET socket) {
     sockaddr_in local{}; SocketLength size = sizeof(local);
@@ -68,6 +71,7 @@ struct Responder {
     sockaddr_in controlPeer{};
     uint64_t counter = 0, generation = 0;
     bool tamper, dropBindReady;
+    bool busyReply = false, tamperBusy = false;
     std::chrono::seconds dropAllDuration;
     Clock::time_point dropAllUntil{};
     Id firstSession{};
@@ -79,7 +83,9 @@ struct Responder {
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
     std::thread thread;
     explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0),
-                       bool dailyAdmission = false) : tamper(tamperReply), dropBindReady(loseReady), dropAllDuration(loseAll) {
+                       bool dailyAdmission = false, bool busy = false, bool tamperRefusal = false)
+        : tamper(tamperReply), dropBindReady(loseReady), busyReply(busy), tamperBusy(tamperRefusal),
+          dropAllDuration(loseAll) {
         Require(NoiseHandshake::GenerateKeypair(privateKey, invitation.serverKey), "server keypair");
         Random(invitation.serverSecret.data(), invitation.serverSecret.size());
         Random(invitation.clientSecret.data(), invitation.clientSecret.size());
@@ -169,6 +175,20 @@ struct Responder {
             Random(offer.session.data(), offer.session.size());
             if (helloCount.load() == 0) firstSession = offer.session;
             helloCount.fetch_add(1);
+            if (busyReply) {
+                Busy busy;
+                busy.reason = BusyReason::InvitationLimit;
+                busy.retryAfterMs = 30000;
+                const auto fingerprint = HelloFingerprint(envelope, request.body);
+                auto body = EncodeBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId,
+                                       request.request, fingerprint);
+                Require(!body.empty(), "busy body");
+                if (tamperBusy) body.back() ^= 1;
+                const Message reply{Operation::Error, request.request, body};
+                Send(control, peer, Seal(envelope, EncodeMessage(reply), 384, 384));
+                sawHello.store(true);
+                return;
+            }
             Random(offer.secret.data(), offer.secret.size()); Random(offer.challenge.data(), offer.challenge.size());
             offer.port = Port(data); offer.addresses = {{Get32(payload.data() + 1), 0x0a4d0002}};
             Message reply{Operation::HelloReply, request.request, {}};
@@ -538,6 +558,75 @@ void MobileBindRecovery(BindLoss loss) {
 }
 }
 
+void BusyFingerprintModes() {
+    Invitation invitation;
+    Random(invitation.serverKey.data(), invitation.serverKey.size());
+    Random(invitation.serverSecret.data(), invitation.serverSecret.size());
+    Random(invitation.clientSecret.data(), invitation.clientSecret.size());
+    Random(invitation.clientId.data(), invitation.clientId.size());
+    const auto envelope = EnvelopeKey(invitation.serverSecret);
+    Hello hello;
+    hello.client = invitation.clientId;
+    hello.time = 1;
+    hello.noise.assign(32, 7);
+    hello.proof.fill(9);
+    const auto legacy = EncodeHello(hello);
+    Bytes fresh(32);
+    Random(fresh.data(), fresh.size());
+    fresh.insert(fresh.end(), legacy.begin(), legacy.end());
+    Id request{};
+    Random(request.data(), request.size());
+    for (const auto& body : {legacy, fresh}) {
+        Busy busy;
+        busy.reason = BusyReason::InvitationLimit;
+        busy.retryAfterMs = 30000;
+        const auto fingerprint = HelloFingerprint(envelope, body);
+        const auto encoded = EncodeBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId,
+                                        request, fingerprint);
+        Require(encoded.size() == 40, "busy body size");
+        Busy decoded;
+        Require(DecodeBusy(encoded, decoded) && VerifyBusy(decoded, invitation.clientSecret, invitation.serverKey,
+            invitation.clientId, request, fingerprint), "busy proof");
+        auto wrong = body;
+        wrong[0] ^= 1;
+        Require(!VerifyBusy(decoded, invitation.clientSecret, invitation.serverKey, invitation.clientId, request,
+            HelloFingerprint(envelope, wrong)), "busy fingerprint binding");
+    }
+}
+
+void BusyRefusal() {
+    Responder server(false, false, std::chrono::seconds(0), false, true, false);
+    SOCKET reservation = BoundSocket();
+    {
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation,
+                                 ProtocolV2Session::LoginMode::LegacyUtc);
+        Require(client.Start(0xc0a80102), "busy start");
+        Await([&] { return client.LastRefusal().present; }, server, "busy refusal");
+        const auto refusal = client.LastRefusal();
+        Require(refusal.reason == BusyReason::InvitationLimit && refusal.retryAfterMs == 30000 &&
+                refusal.nextRetryMs >= 2000 && refusal.nextRetryMs <= 120000, "busy fields");
+        Require(client.Status() == "unavailable" && !client.Snapshot(), "busy is not a session");
+        Require(server.helloCount.load() == 1, "busy answered once");
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        Require(server.helloCount.load() == 1, "busy must not be retried immediately");
+        client.Stop();
+    }
+    closesocket(reservation);
+
+    Responder tampered(false, false, std::chrono::seconds(0), false, true, true);
+    reservation = BoundSocket();
+    {
+        ProtocolV2Session client(tampered.invitation, htonl(INADDR_LOOPBACK), reservation,
+                                 ProtocolV2Session::LoginMode::LegacyUtc);
+        Require(client.Start(0xc0a80102), "tampered busy start");
+        Await([&] { return tampered.helloCount.load() > 0; }, tampered, "tampered busy hello");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(!client.LastRefusal().present && !client.Snapshot(), "tampered busy must not be accepted");
+        client.Stop();
+    }
+    closesocket(reservation);
+}
+
 int main() {
 #ifdef _WIN32
     WSADATA winsock{};
@@ -556,6 +645,9 @@ int main() {
         MobileBindRecovery(BindLoss::FirstReady);
         MobileBindRecovery(BindLoss::StaleStatus);
         std::puts("Mobile BIND: lost BIND, lost READY, and stale STATUS passed");
+        BusyFingerprintModes();
+        BusyRefusal();
+        std::puts("BUSY: authenticated refusal, backoff, fingerprint modes and tamper rejection passed");
         ConnectedLifecycle();
 #ifndef _WIN32
         ConnectedLifecycle(true);

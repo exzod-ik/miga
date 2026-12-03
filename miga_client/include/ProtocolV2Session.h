@@ -52,6 +52,15 @@ struct SessionSnapshot {
 #endif
     std::unordered_map<uint32_t, uint32_t> addresses;
 };
+// Authenticated pre-session refusal. `nextRetryMs` is the delay this client will actually use
+// after jitter and backoff; `retryAfterMs` is the server hint.
+struct Refusal {
+    bool present = false;
+    BusyReason reason = BusyReason::ServerLimit;
+    uint32_t retryAfterMs = 0;
+    uint32_t nextRetryMs = 0;
+    int64_t observedAtMs = 0;
+};
 class ProtocolV2Session {
     friend struct ProtocolV2SessionTestAccess;
 public:
@@ -68,6 +77,7 @@ public:
     void Stop();
     std::shared_ptr<const SessionSnapshot> Snapshot() const;
     std::string Status() const;
+    Refusal LastRefusal() const;
     bool RequestAddress(uint32_t localAddress);
     Bytes OpenDiagnostics();
     void MarkActivity();
@@ -99,7 +109,7 @@ private:
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
     bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, uint16_t readyPort = 0);
-    bool Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None);
+    bool Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None, bool acceptRefusal = false);
     bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0, PathStage stage = PathStage::None);
 #ifdef __ANDROID__
     bool PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
@@ -107,6 +117,8 @@ private:
 #endif
     bool Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort, bool preciseWait = false);
     int ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until, bool preciseWait = false);
+    void RecordRefusal(const Busy& busy);
+    void ClearRefusal();
     bool Resume(const SessionSnapshot& session);
     void CloseSession(const SessionSnapshot& session);
     bool Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline);
@@ -121,7 +133,7 @@ private:
     static int64_t SuspendedMillis();
     int64_t (*suspendedMillis_)() = SuspendedMillis;
 #endif
-    enum class State { Connecting, Unavailable, Ready, Recovering };
+    enum class State { Connecting, Busy, Unavailable, Ready, Recovering };
     std::atomic<State> state_{State::Connecting};
     Invitation invitation_;
     std::atomic<LoginMode> loginMode_;
@@ -175,6 +187,14 @@ private:
 #endif
     std::atomic<int64_t> lastActivity_{0};
     std::atomic<uint64_t> sent_{0};
+    // Written by the session worker, read by the UI/JNI. A refusal is never exposed until its
+    // clientSecret proof has been verified in Connect().
+    std::atomic<uint16_t> refusalReason_{0};
+    std::atomic<uint32_t> refusalRetryMs_{0};
+    std::atomic<uint32_t> refusalNextRetryMs_{0};
+    std::atomic<int64_t> refusalObservedAt_{0};
+    std::atomic<int64_t> busyUntil_{0};
+    std::atomic<uint32_t> busyStreak_{0};
     std::atomic<size_t> maximumPayload_{65507};
 #if defined(__cpp_lib_atomic_shared_ptr)
     std::atomic<std::shared_ptr<const SessionSnapshot>> snapshot_;
