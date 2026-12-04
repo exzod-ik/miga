@@ -39,6 +39,12 @@ test("runtime", ["miga_server/tests/V2ServerTests.cpp", "miga_server/src/ClientS
                  "miga_server/src/DiagnosticLoadSocket.cpp", "miga_server/src/DiagnosticControl.cpp", "miga_server/src/DiagnosticNetworkStats.cpp",
                  "miga_server/src/InterfaceIpCache.cpp", *shared,
                  "Shared/Logger.cpp", "Shared/LogFormat.cpp", "Shared/LogTime.cpp"], crypto + sqlite + tls)
+test("clock-admission", ["miga_server/tests/ClockAdmissionTests.cpp", "miga_client/src/ProtocolV2Session.cpp",
+                         "miga_server/src/ClientStore.cpp", "miga_server/src/DiagnosticLoadSocket.cpp",
+                         "miga_server/src/DiagnosticControl.cpp", "miga_server/src/DiagnosticNetworkStats.cpp",
+                         "miga_server/src/InterfaceIpCache.cpp", *shared,
+                         "Shared/Logger.cpp", "Shared/LogFormat.cpp", "Shared/LogTime.cpp"],
+     crypto + sqlite + tls + ["-Wl,--wrap=time"])
 test("diagnostic-control", ["miga_server/tests/DiagnosticControlTests.cpp", "miga_server/src/DiagnosticLoadSocket.cpp", "miga_server/src/DiagnosticControl.cpp",
                            "miga_server/src/DiagnosticNetworkStats.cpp", *shared], crypto + tls)
 test("diagnostic-load", ["miga_server/tests/DiagnosticLoadTests.cpp", "miga_server/src/DiagnosticLoadSocket.cpp", "Shared/DiagnosticLoad.cpp"], [])

@@ -153,6 +153,9 @@ static void BatchTests() {
     Check(pending.begin()->second.expectedAddresses.size() == 64 &&
         pending.begin()->second.expectedAddresses[63].Timestamp == 63, "batch address order retained");
     Check(sender.EndBatch() && pending.size() == 2, "partial batch flushes at boundary");
+    Check(sender.EndBatch(), "second end batch is a no-op");
+    Check(sender.EndBatch(), "end batch is idempotent");
+    Check(pending.size() == 2, "end batch does not resubmit a completed batch");
     data.assign(200000, 17);
     sender.BeginBatch();
     Check(sender.Send(handle, data.data(), data.size(), &address, 1), "large batched packet");
@@ -174,6 +177,29 @@ static void BatchTests() {
     sender.RequestStop();
     sender.Drain();
     Check(pending.empty(), "stop cancels submitted batch before releasing memory");
+}
+
+static void BatchExceptionTests() {
+    AsyncTunnelSender sender;
+    sender.SetApi({&WinDivertSendEx, &Result, &Cancel});
+    sender.SetErrorHandler([](DWORD) { throw std::runtime_error("send failure"); });
+    Check(sender.Reset(), "exception sender reset");
+    const HANDLE handle = reinterpret_cast<HANDLE>(1);
+    const std::vector<uint8_t> data(100, 42);
+    WINDIVERT_ADDRESS address{}; address.Outbound = 1;
+    sender.BeginBatch();
+    Check(sender.Send(handle, data.data(), data.size(), &address, 1), "batched packet accepted before failure");
+    mode = 2;
+    bool thrown = false;
+    try { sender.EndBatch(); } catch (const std::exception&) { thrown = true; }
+    Check(thrown, "end batch reports a throwing failure handler");
+    Check(!sender.Batching(), "batch flag is cleared before flushing");
+    sender.SetErrorHandler({});
+    mode = 0;
+    Check(sender.EndBatch(), "closed batch is reusable after an exception");
+    Check(pending.empty(), "failed flush left no submission");
+    sender.RequestStop();
+    sender.Drain();
 }
 
 static void AsyncTests() {
@@ -247,6 +273,7 @@ int main() {
         DatagramTests();
         AsyncTests();
         BatchTests();
+        BatchExceptionTests();
         TunnelRouteCache routes;
         Check(routes.Start() == NO_ERROR, "route notifications subscribe");
         TunnelRouteCache::Route route;

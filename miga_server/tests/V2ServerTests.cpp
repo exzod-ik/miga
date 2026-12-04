@@ -17,14 +17,16 @@ struct V2ServerTests
         SessionKeys keys;
         uint64_t counter = 0;
         Bytes hello;
+        Message helloMessage;
         NoiseHandshake noise;
-        Client(const Invitation &value, uint16_t port) : invitation(value)
+        std::chrono::steady_clock::time_point sentAt{}, receivedAt{};
+        Client(const Invitation &value, uint16_t port, uint32_t source = INADDR_LOOPBACK) : invitation(value)
         {
             control = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             data = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             sockaddr_in local{};
             local.sin_family = AF_INET;
-            local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            local.sin_addr.s_addr = htonl(source);
             assert(control >= 0 && data >= 0 &&
                    bind(control, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0 &&
                    bind(data, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0);
@@ -47,6 +49,7 @@ struct V2ServerTests
             if (count <= 0)
                 return false;
             response.resize(static_cast<size_t>(count));
+            receivedAt = std::chrono::steady_clock::now();
             return true;
         }
         bool Start(bool validSecret = true)
@@ -67,8 +70,28 @@ struct V2ServerTests
             message.operation = Operation::Hello;
             message.request = request;
             message.body = EncodeHello(value);
+            helloMessage = message;
             hello = Seal(EnvelopeKey(invitation.serverSecret), EncodeMessage(message));
+            sentAt = std::chrono::steady_clock::now();
             return Send(control, server, hello);
+        }
+        bool ReceiveBusy(Busy &busy, Bytes *raw = nullptr)
+        {
+            Bytes response, plaintext;
+            Message message;
+            if (!Receive(response) ||
+                !Unseal(EnvelopeKey(invitation.serverSecret), response.data(), response.size(), plaintext) ||
+                !DecodeMessage(plaintext, message) || message.operation != Operation::Error ||
+                message.request != request)
+                return false;
+            const auto fingerprint = HelloFingerprint(EnvelopeKey(invitation.serverSecret), helloMessage.body);
+            if (!DecodeBusy(message.body, busy) ||
+                !VerifyBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId, request,
+                            fingerprint))
+                return false;
+            if (raw)
+                *raw = std::move(response);
+            return true;
         }
         bool Complete()
         {
@@ -169,15 +192,43 @@ struct V2ServerTests
         const std::string path = directory;
         const auto priorPath = std::getenv("PATH");
         const std::string original = priorPath ? priorPath : "";
+        const std::string iptablesPortFile = path + "/iptables-port";
         for (const auto *name : {"iptables", "conntrack"})
         {
             const auto command = path + "/" + name;
             std::ofstream file(command);
-            file << "#!/bin/sh\nexit 0\n";
+            if (std::string(name) == "iptables")
+                file << R"FAKE(#!/bin/sh
+if [ "$MIGA_TEST_IPTABLES_FAIL" = hang ]; then
+    sleep 20
+fi
+previous=
+for argument in "$@"; do
+    if [ -n "$MIGA_TEST_IPTABLES_PORT_FILE" ] && [ "$previous" = "--dport" ]; then
+        printf '%s' "$argument" > "$MIGA_TEST_IPTABLES_PORT_FILE"
+    fi
+    previous="$argument"
+done
+case "$MIGA_TEST_IPTABLES_FAIL" in
+    accept)
+        case "$*" in *"-j ACCEPT"*) exit 1 ;; esac
+        ;;
+    rollback)
+        case "$*" in
+            *"-S MIGA_V2_UDP"*) exit 1 ;;
+            *"-D MIGA_V2_UDP"*) exit 1 ;;
+        esac
+        ;;
+esac
+exit 0
+)FAKE";
+            else
+                file << "#!/bin/sh\nexit 0\n";
             file.close();
             assert(chmod(command.c_str(), 0700) == 0);
         }
         assert(setenv("PATH", (path + ":" + original).c_str(), 1) == 0);
+        assert(setenv("MIGA_TEST_IPTABLES_PORT_FILE", iptablesPortFile.c_str(), 1) == 0);
         int tun[2];
         assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, tun) == 0);
         ClientRecord record;
@@ -208,6 +259,11 @@ struct V2ServerTests
             impl.subnet = 0x0a400000;
             impl.tun = tun[0];
             impl.maxSessions = 2;
+            {
+                // The S2C replay counter starts at one because ReplayWindow rejects zero.
+                const V2Server::Impl::Socket fresh;
+                assert(fresh.dataCounter.load() == 1);
+            }
             assert(impl.diagnostics.Configure({{"port", 0}}) && impl.diagnostics.Start());
             for (int i = 0; i < 100 && impl.diagnostics.Authorize(1).empty(); ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -225,6 +281,109 @@ struct V2ServerTests
             impl.controls[controlPort] = listener;
             impl.Maintain();
             assert(impl.controls.count(impl.portStart) == 1);
+            // A bounded sweep rotates failed cleanup and backs off before trying it again.
+            impl.firewall = false;
+            for (uint16_t port = 16001; port <= 16012; ++port)
+            {
+                auto retired = std::make_shared<V2Server::Impl::Socket>();
+                retired->port = port;
+                impl.quarantine.push_back({retired, Clock::now() + std::chrono::minutes(2)});
+            }
+            impl.Maintain();
+            const auto attempted = [&] {
+                return std::count_if(impl.quarantine.begin(), impl.quarantine.end(), [](const auto &entry) {
+                    return entry.retryAt != Clock::time_point{};
+                });
+            };
+            assert(attempted() == 8 && impl.quarantine.front().socket->port == 16009);
+            impl.Maintain();
+            assert(attempted() == 12 && impl.quarantine.front().socket->port == 16009);
+            const auto deferred = impl.quarantine.front().retryAt;
+            impl.Maintain();
+            assert(impl.quarantine.front().retryAt == deferred);
+            impl.quarantine.clear();
+            impl.firewall = true;
+            // The reserve filter must not hand out a port whose firewall state is unknown. The
+            // fake backend fails each stage in turn: a rejected ACCEPT releases the reservation
+            // immediately, while a failed DROP whose ACCEPT rollback also fails keeps the socket
+            // and reservation in quarantine until the bounded maintenance retry cleans both.
+            const auto recordedPort = [&] {
+                std::ifstream file(iptablesPortFile);
+                unsigned value = 0;
+                assert(file >> value && value >= 1024 && value <= 65535);
+                return static_cast<uint16_t>(value);
+            };
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "accept", 1) == 0);
+            assert(!impl.Reserve());
+            assert(impl.quarantine.empty());
+            const auto rejectedPort = recordedPort();
+            {
+                std::vector<uint16_t> reserved;
+                assert(impl.store.ReservedPorts(reserved) &&
+                       std::find(reserved.begin(), reserved.end(), rejectedPort) == reserved.end());
+            }
+            const int released = BindPort(rejectedPort);
+            assert(released >= 0);
+            close(released);
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
+            assert(!impl.Reserve());
+            assert(impl.quarantine.size() == 1);
+            const auto deferredPort = impl.quarantine.front().socket->port;
+            assert(impl.quarantine.front().socket->fd >= 0 && !impl.quarantine.front().dropped);
+            assert(BindPort(deferredPort) < 0 && errno == EADDRINUSE);
+            assert(!impl.store.ReservePort(deferredPort));
+            assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0);
+            impl.Maintain();
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().dropped);
+            assert(BindPort(deferredPort) < 0 && errno == EADDRINUSE);
+            impl.quarantine.front().until = Clock::now();
+            impl.Maintain();
+            assert(impl.quarantine.empty());
+            const int cleaned = BindPort(deferredPort);
+            assert(cleaned >= 0);
+            close(cleaned);
+            assert(impl.store.ReservePort(deferredPort) && impl.store.ReleasePort(deferredPort));
+            // A restored reservation whose ACCEPT removal failed is also retried before the
+            // expiry path may remove its DROP and release the port.
+            const int restoredProbe = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
+            assert(restoredProbe >= 0);
+            sockaddr_in restoredAddress{};
+            socklen_t restoredLength = sizeof(restoredAddress);
+            assert(getsockname(restoredProbe, reinterpret_cast<sockaddr *>(&restoredAddress), &restoredLength) == 0);
+            const uint16_t restoredPort = ntohs(restoredAddress.sin_port);
+            close(restoredProbe);
+            assert(restoredPort > impl.portEnd);
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
+            assert(impl.store.ReservePort(restoredPort) && impl.RestoreRetiredPort(restoredPort));
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().socket->port == restoredPort &&
+                   !impl.quarantine.front().dropped);
+            assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0);
+            impl.Maintain();
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().dropped);
+            impl.quarantine.front().until = Clock::now();
+            impl.Maintain();
+            assert(impl.quarantine.empty());
+            const int restoredRelease = BindPort(restoredPort);
+            assert(restoredRelease >= 0);
+            close(restoredRelease);
+            assert(impl.store.ReservePort(restoredPort) && impl.store.ReleasePort(restoredPort));
+            const int occupied = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
+            assert(occupied >= 0);
+            sockaddr_in owner{};
+            socklen_t ownerLength = sizeof(owner);
+            assert(getsockname(occupied, reinterpret_cast<sockaddr *>(&owner), &ownerLength) == 0);
+            const uint16_t occupiedPort = ntohs(owner.sin_port);
+            assert(occupiedPort > impl.portEnd);
+            assert(impl.store.ReservePort(occupiedPort) && impl.RestoreRetiredPort(occupiedPort));
+            assert(impl.quarantine.empty() && impl.occupiedRetiredPorts.count(occupiedPort) == 1);
+            assert(!impl.store.ReservePort(occupiedPort));
+            impl.occupiedRetiredPorts.at(occupiedPort) = Clock::now();
+            impl.Maintain();
+            assert(impl.occupiedRetiredPorts.empty());
+            assert(impl.store.ReservePort(occupiedPort) && impl.store.ReleasePort(occupiedPort));
+            // Expiry releases the database reservation while the original socket stays bound.
+            assert(BindPort(occupiedPort) < 0 && errno == EADDRINUSE);
+            close(occupied);
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
 
@@ -298,7 +457,23 @@ struct V2ServerTests
             assert(client.Receive(response));
             Client limited(invitation, controlPort);
             assert(limited.Start());
-            assert(!limited.Receive(response, 150));
+            Busy limitedBusy;
+            Bytes limitedReply, limitedRetry;
+            assert(limited.ReceiveBusy(limitedBusy, &limitedReply));
+            assert(limitedBusy.reason == BusyReason::InvitationLimit && limitedBusy.retryAfterMs == 30000);
+            assert(limitedReply.size() == 384 && limitedReply.size() <= limited.hello.size());
+            // The one-time request is gone from the server's point of view only once a session is
+            // created; a retransmission must come from the bounded refusal cache.
+            assert(Send(limited.control, limited.server, limited.hello));
+            Busy repeatedBusy;
+            assert(limited.ReceiveBusy(repeatedBusy, &limitedRetry));
+            assert(repeatedBusy.reason == limitedBusy.reason && repeatedBusy.retryAfterMs == limitedBusy.retryAfterMs &&
+                   limitedRetry == limitedReply);
+            // A refusal is only an oracle for an authenticated invitation: a wrong personal proof
+            // must stay silent even though the server is already at its limit.
+            Client unauthorized(invitation, controlPort);
+            assert(unauthorized.Start(false));
+            assert(!unauthorized.Receive(response, 150));
             const uint32_t virtualIp = client.parameters.addresses[0].second;
             {
                 std::lock_guard lock(impl.diagnostics.mutex_);
@@ -326,7 +501,31 @@ struct V2ServerTests
             assert(otherVirtual != virtualIp);
             std::this_thread::sleep_for(std::chrono::seconds(1));
             Client full(secondInvitation, controlPort);
-            assert(full.Start() && !full.Receive(response, 150));
+            assert(full.Start());
+            Busy serverBusy;
+            assert(full.ReceiveBusy(serverBusy) && serverBusy.reason == BusyReason::ServerLimit &&
+                   serverBusy.retryAfterMs == 0);
+            // Controlled refusal measurement (N >= 200). Samples use twenty loopback source
+            // addresses (ten requests each) so every per-IP bucket keeps its normal burst; the
+            // real SQLite lookup, HMAC, sealing and control loop are included.
+            std::vector<int64_t> busyLatency;
+            for (int attempt = 0; attempt < 200; ++attempt)
+            {
+                Client probe(invitation, controlPort, INADDR_LOOPBACK + 1 + uint32_t(attempt % 20));
+                assert(probe.Start());
+                Busy probeBusy;
+                assert(probe.ReceiveBusy(probeBusy) && probeBusy.reason == BusyReason::InvitationLimit);
+                busyLatency.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    probe.receivedAt - probe.sentAt).count());
+            }
+            std::sort(busyLatency.begin(), busyLatency.end());
+            const auto percentile = [&](size_t percent) {
+                const auto rank = (busyLatency.size() * percent + 99) / 100;
+                return busyLatency[(std::max)(size_t{0}, rank - 1)];
+            };
+            std::cout << "busy_attempts=" << busyLatency.size() << " p50_ms=" << percentile(50)
+                      << " p95_ms=" << percentile(95) << " max_ms=" << busyLatency.back() << std::endl;
+            assert(percentile(95) <= 2000);
             assert(other.SendData(virtualIp));
             assert(poll(&ready, 1, 150) == 0);
             assert(other.SendData(otherVirtual));
@@ -352,7 +551,11 @@ struct V2ServerTests
                 packet[25] = 8;
                 return send(tun[1], packet.data(), packet.size(), 0) == static_cast<ssize_t>(packet.size());
             };
+            const auto firstReplyStarted = Clock::now();
             assert(respond(virtualIp) && client.ReceiveData(virtualIp));
+            std::cout << "first_data_reply_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - firstReplyStarted).count()
+                      << std::endl;
             {
                 const auto watched = impl.diagnostics.Command({{"command", "stats"}})["watches"][0];
                 assert(watched["received"] == 1 && watched["tun_written"] == 1 && watched["tun_response"] == 1);
@@ -390,7 +593,12 @@ struct V2ServerTests
             client.parameters = replacement;
             client.keys = DeriveSession(replacement.secret, client.hash, invitation.clientId, replacement.session);
             client.counter = 0;
-            assert(client.Bind() && client.SendData(virtualIp));
+            const auto readyStarted = Clock::now();
+            assert(client.Bind());
+            std::cout << "ready_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyStarted).count()
+                      << std::endl;
+            assert(client.SendData(virtualIp));
             assert(poll(&ready, 1, 1000) > 0);
             assert(recv(tun[1], inner.data(), inner.size(), 0) == 28);
             sockaddr_in old = client.server;
@@ -399,6 +607,11 @@ struct V2ServerTests
             assert(poll(&ready, 1, 150) == 0);
             running = false;
             thread.join();
+            size_t cachedForClient = 0;
+            for (const auto &entry : impl.busyReplies)
+                if (entry.first.first == invitation.clientId)
+                    ++cachedForClient;
+            assert(cachedForClient <= size_t{8});
             assert(impl.AdminCommand(
                            Json{{"scope", "client"}, {"operation", "disconnect"}, {"id", Base64(record.id.data(), 16)}})
                        .value("ok", false));
@@ -509,6 +722,21 @@ struct V2ServerTests
             std::strcpy(endpoint.sun_path, impl.adminPath.c_str());
             assert(bind(impl.admin, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
             assert(listen(impl.admin, 8) == 0);
+            // A request above the 4096-byte limit gets an explicit administrative error instead
+            // of a silent disconnect; the 500 ms deadline only covers the first datagram.
+            int oversized[2];
+            assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, oversized) == 0);
+            const Bytes oversizedRequest(4097, static_cast<uint8_t>('x'));
+            assert(send(oversized[0], oversizedRequest.data(), oversizedRequest.size(), MSG_NOSIGNAL) ==
+                   static_cast<ssize_t>(oversizedRequest.size()));
+            impl.adminPending.emplace(oversized[1], Clock::now());
+            impl.PollAdmin(false);
+            std::array<char, 256> oversizedReply{};
+            const auto oversizedLength = recv(oversized[0], oversizedReply.data(), oversizedReply.size(), 0);
+            assert((oversizedLength > 0 &&
+                   Json::parse(oversizedReply.data(), oversizedReply.data() + oversizedLength) ==
+                       Json{{"error", "request_too_large"}}));
+            close(oversized[0]);
             const auto configPath = path + "/test-config.json";
             std::ofstream(configPath) << Json{{"protocol", 2}, {"state_directory", path}};
             impl.logger.setLevel(LOGGER_LEVEL_NONE);
@@ -526,7 +754,18 @@ struct V2ServerTests
                 assert(status == 0);
                 return Json::parse(response.str());
             };
+            std::array<int, 4> idleAdminConnections{};
+            for (auto &connection : idleAdminConnections)
+            {
+                connection = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+                assert(connection >= 0);
+                assert(connect(connection, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
+            }
+            const auto adminStarted = Clock::now();
             const auto all = listCommand(false);
+            assert(Clock::now() - adminStarted < std::chrono::seconds(1));
+            for (const int connection : idleAdminConnections)
+                close(connection);
             assert(all.is_array() && all.size() == listed.size() && all.dump().size() > 200 * 1024);
             const auto first = listCommand(true);
             assert(first.at("clients").size() == ClientPageSize && first.at("next").is_string());
@@ -535,18 +774,21 @@ struct V2ServerTests
             assert(unlink(configPath.c_str()) == 0);
         }
         close(restartedTun[1]);
-        assert(setenv("PATH", original.c_str(), 1) == 0);
-        for (const auto *name : {"iptables", "conntrack", "clients.sqlite3"})
-            assert(unlink((path + "/" + name).c_str()) == 0);
-        assert(rmdir(path.c_str()) == 0);
+        assert(setenv("MIGA_TEST_IPTABLES_FAIL", "hang", 1) == 0);
         const auto commandStarted = Clock::now();
-        assert(!RunCommand({"sh", "-c", "sleep 20"}));
+        assert(!RunCommand({"iptables", "-w", "-L"}));
         const auto elapsed = std::chrono::duration<double>(Clock::now() - commandStarted).count();
         assert(elapsed >= 4.5 && elapsed < 7);
         std::string blocked;
         const auto retryStarted = Clock::now();
-        assert(!Capture({"sh", "-c", "printf unexpected"}, blocked));
+        assert(!Capture({"iptables", "-w", "-S"}, blocked));
         assert(Clock::now() - retryStarted < std::chrono::milliseconds(100));
+        assert(RunCommand({"conntrack", "-L"}));
+        assert(setenv("PATH", original.c_str(), 1) == 0);
+        assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0 && unsetenv("MIGA_TEST_IPTABLES_PORT_FILE") == 0);
+        for (const auto *name : {"iptables", "conntrack", "iptables-port", "clients.sqlite3"})
+            assert(unlink((path + "/" + name).c_str()) == 0);
+        assert(rmdir(path.c_str()) == 0);
         std::cout << "v2_server_isolated_tests_passed" << std::endl;
     }
 };

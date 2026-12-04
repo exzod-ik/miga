@@ -129,6 +129,8 @@ int main() {
     Require(!config.Load(path) && config.GetDnsResolverEnabled(), "invalid resolver option preserves previous configuration");
     { std::ofstream file(path); file << R"({"protocol":2,"dns_resolver_enabled":false,"servers":[{"protocol":2,"profile_id":"first"}]})"; }
     Require(config.Load(path) && !config.GetDnsResolverEnabled(), "disable resolver");
+    { std::ofstream file(path); file << R"({"protocol":2,"servers":[{"protocol":2,"profile_id":"first","legacy_utc_login":true},{"protocol":2,"profile_id":"second"}]})"; }
+    Require(config.Load(path) && config.GetServers().size() == 2, "old unverified login preference is compatible");
     std::filesystem::remove(path);
     std::cout << "Routing index tests passed\n";
 }

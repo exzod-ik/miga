@@ -29,6 +29,8 @@ public:
     bool SendObserved(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count, Completion completion);
     void BeginBatch();
     bool EndBatch();
+    bool Batching() const;
+    uint64_t BatchEnds() const;
     uint64_t TakeOverflows();
     void Reap();
     bool Busy() const;
@@ -37,7 +39,8 @@ private:
     bool Submit(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses,
         size_t count, std::vector<uint8_t>* owned, Completion* completion = nullptr);
     bool Flush();
-    bool batching_ = false;
+    std::atomic<bool> batching_{false};
+    std::atomic<uint64_t> batchEnds_{0};
     std::vector<uint8_t> batchData_;
     std::array<WINDIVERT_ADDRESS, 64> batchAddresses_{};
     size_t batchCount_ = 0;

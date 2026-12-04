@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <AssemblyName>MIGA Client</AssemblyName>
+    <AssemblyName>MIGA</AssemblyName>
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>MIGA_Agent</RootNamespace>
     <Nullable>enable</Nullable>
@@ -10,9 +10,9 @@
     <UseWPF>true</UseWPF>
     <ApplicationIcon>Icon.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <AssemblyVersion>1.3.0.0</AssemblyVersion>
-    <Version>1.3.0</Version>
-    <FileVersion>1.3.0.0</FileVersion>
+    <AssemblyVersion>1.3.5.0</AssemblyVersion>
+    <Version>1.3.5</Version>
+    <FileVersion>1.3.5.0</FileVersion>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
@@ -22,13 +22,18 @@
   <ItemGroup>
     <None Remove="Icon.ico" />
     <Compile Remove="tests\**\*.cs" />
-    <Compile Remove="Services\SshManager.cs;Services\ISshManager.cs;Helpers\ServerConfigUpdate.cs;Helpers\PasswordBoxAssistant.cs;Views\Dialogs\ProtocolV2ClientsWindow.cs" />
+    <InternalsVisibleTo Include="ClientUiTests" />
+    <Compile Include="..\MIGA Admin\*.cs" Exclude="..\MIGA Admin\App.xaml.cs" Link="Administration\%(Filename)%(Extension)" />
+    <Page Include="..\MIGA Admin\AdminWindow.xaml" Link="Administration\AdminPanel.xaml" />
+    <EmbeddedResource Include="..\MIGA Admin\control-ports.py" LogicalName="MIGA.Admin.ControlPorts" />
+    <EmbeddedResource Include="..\MIGA Admin\server-lifecycle.py" LogicalName="MIGA.Admin.ServerLifecycle" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.11" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.11" />
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <PackageReference Include="QRCoder" Version="1.8.0" />
     <PackageReference Include="Ookii.Dialogs.Wpf" Version="5.0.1" />
 

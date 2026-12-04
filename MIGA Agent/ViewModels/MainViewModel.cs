@@ -10,6 +10,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Linq;
 using System.IO;
+using System.ServiceProcess;
 using System.Threading.Tasks;
 using System.Windows;
 
@@ -53,23 +54,32 @@ namespace MIGA_Agent.ViewModels
         private string FullRoutingProfileId => IsFullRouting ? FullRoutingServer?.ProfileId ?? "" : "";
 
         public bool IsDirty => LogLevel != _savedLogLevel || TunnelMaxMss != _savedTunnelMaxMss ||
-            DnsResolverEnabled != _savedDnsResolverEnabled || RoutingMode != _savedRoutingMode || FullRoutingProfileId != _savedFullRoutingProfileId;
+            DnsResolverEnabled != _savedDnsResolverEnabled || RoutingMode != _savedRoutingMode || FullRoutingProfileId != _savedFullRoutingProfileId || PrimaryProfileId != _savedPrimaryProfileId;
 
-        partial void OnDnsResolverEnabledChanged(bool value) => NotifyClientSettingsChanged();
+        partial void OnDnsResolverEnabledChanged(bool value) => NotifyDraftSettingsChanged();
         partial void OnRoutingModeChanged(string value) => NotifyClientSettingsChanged();
         partial void OnFullRoutingServerChanged(ServerTabViewModel? value) => NotifyClientSettingsChanged();
 
-        partial void OnLogLevelChanged(string value) => NotifyClientSettingsChanged();
-        partial void OnTunnelMaxMssChanged(string value) => NotifyClientSettingsChanged();
+        partial void OnLogLevelChanged(string value) => NotifyDraftSettingsChanged();
+        partial void OnTunnelMaxMssChanged(string value) => NotifyDraftSettingsChanged();
 
         private void NotifyClientSettingsChanged()
         {
+            HomeSelectionChanged();
             OnPropertyChanged(nameof(IsDirty));
             OnPropertyChanged(nameof(HasUnsavedChanges));
             OnPropertyChanged(nameof(WindowTitle));
         }
 
-        private const string BaseWindowTitle = "MIGA Client";
+        private void NotifyDraftSettingsChanged()
+        {
+            PersistPreparedDraft();
+            OnPropertyChanged(nameof(IsDirty));
+            OnPropertyChanged(nameof(HasUnsavedChanges));
+            OnPropertyChanged(nameof(WindowTitle));
+        }
+
+        private const string BaseWindowTitle = "MIGA";
 
         private readonly ILocalServiceManager _localService;
         private readonly IClientConfigService _configService;
@@ -78,11 +88,12 @@ namespace MIGA_Agent.ViewModels
         public MainViewModel(
             ILocalServiceManager localService,
             IClientConfigService configService,
-            IDialogService dialogService)
+            IDialogService dialogService, IClientProfileAccess? profileAccess = null)
         {
             _localService = localService;
             _configService = configService;
             _dialogService = dialogService;
+            _profileAccess = profileAccess ?? new ClientProfileAccess(configService);
 
             Servers = new ObservableCollection<ServerTabViewModel>();
 
@@ -143,17 +154,6 @@ namespace MIGA_Agent.ViewModels
             tab.IsDirty = true;
         }
 
-        public async Task AddInvitationAsync(string value)
-        {
-            var invitation = ProtocolV2Invitation.Parse(value);
-            if (!_dialogService.ShowYesNo($"Добавить новое подключение к {invitation.Host}? Существующие подключения и правила сохранятся.", "MIGA Client")) return;
-            var tab = CreateServerTab();
-            Servers.Add(tab);
-            SelectedServer = tab;
-            try { await tab.ApplyInvitationAsync(value); }
-            catch { UnhookTabHandlers(tab); Servers.Remove(tab); SelectedServer = Servers.FirstOrDefault(); throw; }
-        }
-
         // ========== Инициализация ==========
 
         private async Task LoadInitialDataAsync()
@@ -179,7 +179,16 @@ namespace MIGA_Agent.ViewModels
 
         private async Task LoadClientConfigAsync()
         {
-            var config = await _configService.LoadAsync();
+            ShowClientConfig(await _configService.LoadAsync());
+            RestorePreparedDraft();
+        }
+
+        private void ShowClientConfig(ClientConfig config)
+        {
+            _effectiveConfig = null;
+            foreach (var tab in Servers) UnhookTabHandlers(tab);
+            Servers.Clear();
+            _pendingPackageRouting = config.PendingPackageRouting;
             LogLevel = config.LogLevel;
             TunnelMaxMss = config.TunnelMaxMss.ToString();
             _savedLogLevel = LogLevel;
@@ -187,6 +196,7 @@ namespace MIGA_Agent.ViewModels
             _savedDnsResolverEnabled = config.DnsResolverEnabled;
             _savedRoutingMode = config.RoutingMode;
             _savedFullRoutingProfileId = config.FullRoutingProfileId;
+            _savedPrimaryProfileId = config.PrimaryProfileId;
 
             foreach (var entry in config.Servers)
             {
@@ -203,7 +213,11 @@ namespace MIGA_Agent.ViewModels
             DnsResolverEnabled = config.DnsResolverEnabled;
             RoutingMode = config.RoutingMode;
             FullRoutingServer = Servers.FirstOrDefault(tab => tab.CanUseForFullRouting && tab.ProfileId == config.FullRoutingProfileId);
+            SplitPrimaryServer = Servers.FirstOrDefault(tab => tab.CanUseForFullRouting && tab.ProfileId == config.PrimaryProfileId);
             NotifyClientSettingsChanged();
+
+            _effectiveConfig = config;
+            BindSavedProfileRows(config);
 
             // Подсветка пересечений, сохранённых в конфиге ранее
             RecalculateConflicts();
@@ -216,16 +230,20 @@ namespace MIGA_Agent.ViewModels
             var tab = new ServerTabViewModel(
                 _localService,
                 _dialogService,
-                ReloadLocalServiceAsync,
+                () => ReloadLocalServiceAsync(),
                 PersistInvitationConfigAsync);
 
+            HookTabHandlers(tab);
+            return tab;
+        }
+
+        private void HookTabHandlers(ServerTabViewModel tab)
+        {
             tab.RemoveRequested += OnTabRemoveRequested;
             tab.PropertyChanged += OnTabPropertyChanged;
             tab.RedirectProcesses.CollectionChanged += OnTabItemsChanged;
             tab.RedirectIps.CollectionChanged += OnTabItemsChanged;
             tab.RedirectDomains.CollectionChanged += OnTabItemsChanged;
-
-            return tab;
         }
 
         private void UnhookTabHandlers(ServerTabViewModel tab)
@@ -241,25 +259,35 @@ namespace MIGA_Agent.ViewModels
         {
             if (FullRoutingServer != null && !Servers.Contains(FullRoutingServer))
                 FullRoutingServer = null;
+            if (SplitPrimaryServer != null && !Servers.Contains(SplitPrimaryServer)) SplitPrimaryServer = null;
+            HomeProfilesChanged();
             OnPropertyChanged(nameof(WindowTitle));
         }
 
         private void OnTabPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
+            if (e.PropertyName == nameof(ServerTabViewModel.CanUseForFullRouting)) HomeProfilesChanged();
+            if (e.PropertyName == nameof(ServerTabViewModel.IsBusy)) NotifyHomeStatus();
             if (e.PropertyName == nameof(ServerTabViewModel.IsDirty))
             {
                 OnPropertyChanged(nameof(HasUnsavedChanges));
                 OnPropertyChanged(nameof(WindowTitle));
             }
+            if (e.PropertyName is nameof(ServerTabViewModel.Enabled) or nameof(ServerTabViewModel.ConnectionName) or nameof(ServerTabViewModel.ProfileId))
+                NotifyHomeStatus();
             if (e.PropertyName == nameof(ServerTabViewModel.Enabled))
                 RecalculateConflicts();
             if (ReferenceEquals(sender, FullRoutingServer) && e.PropertyName == nameof(ServerTabViewModel.ProfileId))
                 NotifyClientSettingsChanged();
         }
 
+        private bool _editingRoutingBatch;
+
         private void OnTabItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
         {
+            if (_editingRoutingBatch || _restoringDraft) return;
             RecalculateConflicts();
+            PersistPreparedDraft();
         }
 
         /// <summary>Кнопка "Удалить сервер" на вкладке.</summary>
@@ -292,6 +320,7 @@ namespace MIGA_Agent.ViewModels
             // Удаление сервера меняет состав конфигурации — помечаем как несохранённое
             foreach (var t in Servers.ToList())
                 t.IsDirty = true;
+            NotifyHomeStatus();
         }
 
         // ========== Конфигурация ==========
@@ -300,44 +329,61 @@ namespace MIGA_Agent.ViewModels
         {
             if (FullRoutingValidationError() != null)
                 return false;
-            await SaveClientConfigAsync();
+            await SaveClientConfigAsync(SelectedServer);
             return true;
         }
 
-        private async Task SaveClientConfigAsync()
+        private void EnsureProfilesCanBeSaved()
         {
-            ValidateAllProperties();
-            if (HasErrors)
-                throw new InvalidOperationException("MSS должен быть целым числом от 1 до 65535.");
-            var draft = Servers.FirstOrDefault(tab => !tab.RequiresInvitation && string.IsNullOrWhiteSpace(tab.ProfileId) &&
+            var draft = Servers.FirstOrDefault(tab => !tab.CanShareProfile &&
                 (!string.IsNullOrWhiteSpace(tab.ConnectionName) || tab.RedirectProcesses.Count > 0 ||
                     tab.RedirectIps.Count > 0 || tab.RedirectDomains.Count > 0));
-            if (draft != null)
+            if (draft == null) return;
+            SelectedServer = draft;
+            throw new InvalidOperationException($"Для сохранения вкладки «{draft.DisplayName}» добавьте приглашение.");
+        }
+
+        private async Task SaveClientConfigAsync(ServerTabViewModel? importedProfile = null)
+        {
+            EnsureProfilesCanBeSaved();
+            var previous = await _configService.ReadSnapshotAsync();
+            var intended = CaptureClientConfig(validateMss: false);
+            KeepEffectiveRulesAndOptions(intended, previous.Config);
+            if (intended.Servers.Count == 0)
+                intended.KeepSplitAfterLastProfile = previous.Config.KeepSplitAfterLastProfile;
+            bool useFirstProfile = importedProfile != null && intended.Servers.Count == 1 &&
+                intended.Servers[0].ProfileId == importedProfile.ProfileId &&
+                UserPackageExchange.SelectFirstVpnProfile(previous.Config, intended, intended.Servers[0]);
+            if (!await _configService.TrySaveAsync(intended, previous))
+                throw new IOException("Конфигурация изменилась. Повторите сохранение.");
+            if (useFirstProfile)
             {
-                SelectedServer = draft;
-                throw new InvalidOperationException($"Для сохранения вкладки «{draft.DisplayName}» добавьте приглашение.");
+                RoutingMode = intended.RoutingMode;
+                FullRoutingServer = importedProfile;
+                SplitPrimaryServer = importedProfile;
             }
-            string savedMssText = TunnelMaxMss;
+            BindSavedProfileRows(intended);
+            AcceptActiveConfig(intended);
+            foreach (var tab in Servers) tab.MarkClean();
+            PersistPreparedDraft();
+        }
+
+        private ClientConfig CaptureClientConfig(bool validateMss = true)
+        {
             var config = new ClientConfig
             {
                 LogLevel = LogLevel,
-                TunnelMaxMss = int.Parse(TunnelMaxMss),
+                TunnelMaxMss = validateMss ? int.Parse(TunnelMaxMss) : _effectiveConfig?.TunnelMaxMss ?? 1400,
                 DnsResolverEnabled = DnsResolverEnabled,
                 RoutingMode = RoutingMode,
+                KeepSplitAfterLastProfile = _effectiveConfig?.KeepSplitAfterLastProfile == true,
                 FullRoutingProfileId = FullRoutingProfileId,
+                PrimaryProfileId = PrimaryProfileId,
                 Servers = Servers.Where(t => t.RequiresInvitation || !string.IsNullOrWhiteSpace(t.ProfileId)).Select(t => t.ToServerEntry()).ToList()
             };
-            await _configService.SaveAsync(config);
-            _savedLogLevel = config.LogLevel;
-            _savedTunnelMaxMss = savedMssText;
-            _savedDnsResolverEnabled = config.DnsResolverEnabled;
-            _savedRoutingMode = config.RoutingMode;
-            _savedFullRoutingProfileId = config.FullRoutingProfileId;
-            NotifyClientSettingsChanged();
-
-            // Всё записано в файл — сбрасываем признак несохранённых изменений
-            foreach (var tab in Servers.ToList())
-                tab.MarkClean();
+            if (_pendingPackageRouting is { } pending && config.Servers.Any(tab => tab.SharedId == pending.Primary))
+                config.PendingPackageRouting = pending;
+            return config;
         }
 
         /// <summary>
@@ -387,10 +433,33 @@ namespace MIGA_Agent.ViewModels
         /// Применение всей конфигурации: проверка пересечений, сохранение,
         /// перезапуск службы.
         /// </summary>
-        private async Task ApplyConfigurationAsync()
+        private async Task ApplyConfigurationAsync() => await SaveAndApplyConfigurationAsync();
+
+        internal async Task<bool> SaveAndApplyConfigurationAsync()
+        {
+            if (!CanInteractWithConfiguration || _serviceTransitionInProgress || Servers.Any(server => server.IsBusy)) return false;
+            _applyingConfiguration = true;
+            ApplyPreparedError = "";
+            NotifyHomeStatus();
+            try { return await CommitPreparedConfigurationAsync(starting: false); }
+            catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or InvalidDataException)
+            {
+                ApplyPreparedError = error.Message;
+                _dialogService.ShowError(error.Message, "Применение изменений");
+                return false;
+            }
+            finally
+            {
+                _applyingConfiguration = false;
+                NotifyHomeStatus();
+                await RefreshHomeAsync();
+            }
+        }
+
+        private async Task<bool> SaveValidatedConfigAsync(ServerTabViewModel importedProfile)
         {
             if (!ValidateClientSettings())
-                return;
+                return false;
 
             var issues = GetConflictIssues();
             if (issues.Count > 0)
@@ -401,20 +470,20 @@ namespace MIGA_Agent.ViewModels
                     issues);
 
                 if (!applyAnyway)
-                    return;
+                    return false;
             }
 
             try
             {
-                await SaveClientConfigAsync();
+                await SaveClientConfigAsync(importedProfile);
             }
             catch (Exception error)
             {
                 _dialogService.ShowError($"Не удалось сохранить конфигурацию: {error.Message}");
-                return;
+                return false;
             }
 
-            await ReloadLocalServiceAsync();
+            return true;
         }
 
         private bool ValidateClientSettings()
@@ -444,13 +513,6 @@ namespace MIGA_Agent.ViewModels
         }
 
         // ========== Проверка пересечений ==========
-
-        private enum RedirectKind
-        {
-            Process,
-            Ip,
-            Domain
-        }
 
         private static string KindName(RedirectKind kind) => kind switch
         {
@@ -561,13 +623,15 @@ namespace MIGA_Agent.ViewModels
 
         private long _serviceStatusRequest;
 
-        private async Task UpdateServiceStatusAsync()
+        private async Task UpdateServiceStatusAsync(bool reportError = true)
         {
             var request = ++_serviceStatusRequest;
             try
             {
                 var status = await Task.Run(_localService.GetStatus);
                 if (request != _serviceStatusRequest) return;
+                _localState = status;
+                if (_localState != System.ServiceProcess.ServiceControllerStatus.Running) { ++_homeSequence; _homeSessionState = null; _unpublishedSessionPolls = 0; }
                 ServiceStatus = status switch
                 {
                     System.ServiceProcess.ServiceControllerStatus.Running => "Работает",
@@ -584,35 +648,50 @@ namespace MIGA_Agent.ViewModels
             catch (Exception ex)
             {
                 if (request != _serviceStatusRequest) return;
+                _localState = null;
                 ServiceStatus = "Ошибка";
-                _dialogService.ShowError($"Не удалось получить статус службы: {ex.Message}");
+                if (reportError) _dialogService.ShowError($"Не удалось получить статус службы: {ex.Message}");
             }
 
+            NotifyHomeStatus();
             // Обновляем состояние кнопок "Запустить"/"Остановить"
             (StartLocalServiceCommand as IAsyncRelayCommand)?.NotifyCanExecuteChanged();
             (StopLocalServiceCommand as IAsyncRelayCommand)?.NotifyCanExecuteChanged();
         }
 
-        private Task StartLocalServiceAsync() => ChangeServiceStateAsync(
-            _localService.Start, "Запускается…", "Служба запущена", "Ошибка запуска службы");
+        private Task<bool> StartLocalServiceAsync(string? revision = null) => ChangeServiceStateAsync(
+            _localService.Start, System.ServiceProcess.ServiceControllerStatus.Running,
+            "Запускается…", "Служба запущена", "Ошибка запуска службы", revision);
 
-        private Task StopLocalServiceAsync() => ChangeServiceStateAsync(
-            _localService.Stop, "Останавливается…", "Служба остановлена", "Ошибка остановки службы");
+        private Task<bool> StopLocalServiceAsync() => ChangeServiceStateAsync(
+            _localService.Stop, System.ServiceProcess.ServiceControllerStatus.Stopped,
+            "Останавливается…", "Служба остановлена", "Ошибка остановки службы");
 
-        private async Task ChangeServiceStateAsync(Action operation, string pending, string success, string failure)
+        private async Task<bool> ChangeServiceStateAsync(Action operation,
+            System.ServiceProcess.ServiceControllerStatus expectedState, string pending, string success, string failure,
+            string? revision = null)
         {
-            if (_serviceTransitionInProgress) return;
+            if (_serviceTransitionInProgress) return false;
             _serviceTransitionInProgress = true;
             ++_serviceStatusRequest;
+            ++_homeSequence;
+            _homeSessionState = null;
+            _unpublishedSessionPolls = 0;
             ServiceStatus = pending;
             RefreshServiceStatusCommand.NotifyCanExecuteChanged();
             StartLocalServiceCommand.NotifyCanExecuteChanged();
             StopLocalServiceCommand.NotifyCanExecuteChanged();
 
             string? error = null;
+            bool revisionUnconfirmed = false;
             try
             {
                 await Task.Run(operation);
+                if (revision != null && !await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision))
+                {
+                    revisionUnconfirmed = true;
+                    throw new InvalidOperationException("Служба не подтвердила загруженную конфигурацию.");
+                }
             }
             catch (Exception ex)
             {
@@ -621,32 +700,52 @@ namespace MIGA_Agent.ViewModels
             finally
             {
                 await UpdateServiceStatusAsync();
+                if (revisionUnconfirmed && _localState == System.ServiceProcess.ServiceControllerStatus.Running)
+                    _exchangeNeedsReload = true;
                 _serviceTransitionInProgress = false;
+                NotifyHomeStatus();
                 RefreshServiceStatusCommand.NotifyCanExecuteChanged();
                 StartLocalServiceCommand.NotifyCanExecuteChanged();
                 StopLocalServiceCommand.NotifyCanExecuteChanged();
             }
+            if (error == null && _localState != expectedState)
+                error = "Служба не осталась в ожидаемом состоянии.";
             if (error == null) _dialogService.ShowInfo(success);
             else _dialogService.ShowError(error, failure);
+            return error == null;
         }
 
-        private async Task<bool> ReloadLocalServiceAsync()
+        private async Task<bool> ReloadLocalServiceAsync(bool quietWhenStopped = false, string? expectedRevision = null, bool reportOutcome = true)
         {
             try
             {
                 if (await Task.Run(() => _localService.GetStatus()) != System.ServiceProcess.ServiceControllerStatus.Running)
                 {
-                    _dialogService.ShowInfo("Конфигурация сохранена и будет прочитана при запуске службы.");
+                    if (!quietWhenStopped && reportOutcome) _dialogService.ShowInfo("Конфигурация сохранена и будет прочитана при запуске службы.");
                     return false;
                 }
 
-                await Task.Run(() => _localService.ReloadConfig());
-                _dialogService.ShowInfo("Службе отправлен запрос на применение конфигурации без перезапуска. Результат применения записывается в журнал клиента.");
+                if (expectedRevision != null)
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    await _localService.ReloadAndWaitForAppliedConfigurationAsync(_configService.ConfigFilePath, expectedRevision, timeout.Token);
+                    if (reportOutcome) _dialogService.ShowInfo("Служба применила конфигурацию.");
+                }
+                else
+                {
+                    await Task.Run(() => _localService.ReloadConfig());
+                    if (reportOutcome) _dialogService.ShowInfo("Службе отправлен запрос на применение конфигурации.");
+                }
                 return true;
+            }
+            catch (OperationCanceledException)
+            {
+                if (reportOutcome) _dialogService.ShowWarning("Настройки сохранены. Служба пока не подтвердила их применение. Можно повторить применение.");
+                return false;
             }
             catch (Exception ex)
             {
-                _dialogService.ShowError($"Не удалось отправить запрос на применение конфигурации: {ex.Message}");
+                if (reportOutcome) _dialogService.ShowError($"Не удалось применить конфигурацию: {ex.Message}");
                 return false;
             }
         }

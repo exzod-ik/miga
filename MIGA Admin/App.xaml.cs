@@ -6,34 +6,31 @@ namespace MIGA_Agent;
 
 public partial class AdminApp : Application
 {
-    private FileStream? instanceLock;
-
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        try
-        {
-            instanceLock = new AdminConfigService().AcquireEditorLock();
-        }
-        catch (IOException error) when ((error.HResult & 0xffff) == 32)
-        {
-            MessageBox.Show("MIGA Admin уже открыт для этой учётной записи.", "MIGA Admin", MessageBoxButton.OK, MessageBoxImage.Information);
-            Shutdown();
-            return;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            MessageBox.Show(error.Message, "MIGA Admin — ошибка блокировки списка VPS", MessageBoxButton.OK, MessageBoxImage.Error);
-            Shutdown(1);
-            return;
-        }
         var notifications = new NotificationCenter();
-        new AdminWindow(new DialogService(notifications), notifications).Show();
-    }
-
-    protected override void OnExit(ExitEventArgs e)
-    {
-        base.OnExit(e);
-        instanceLock?.Dispose();
+        var dialogs = new DialogService(notifications);
+        var panel = new AdminPanel(dialogs, notifications, async invitation =>
+        {
+            await InvitationHandoff.SendAsync(invitation);
+            return true;
+        });
+        var window = new Window { Title = "MIGA Admin", Width = 980, Height = 540, MinWidth = 770, MinHeight = 490, Content = panel };
+        bool closing = false;
+        window.Loaded += async (_, _) => await panel.ActivateAsync();
+        window.Closing += async (_, args) =>
+        {
+            if (panel.IsBusy || closing) { args.Cancel = true; return; }
+            if (!panel.HasPendingChanges) return;
+            args.Cancel = true;
+            closing = true;
+            panel.IsEnabled = false;
+            try { await panel.SaveAsync(); _ = window.Dispatcher.BeginInvoke(new Action(window.Close)); }
+            catch { dialogs.ShowError("Не удалось сохранить список VPS."); }
+            finally { closing = false; panel.IsEnabled = true; }
+        };
+        window.Closed += (_, _) => panel.Dispose();
+        window.Show();
     }
 }

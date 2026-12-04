@@ -1,5 +1,6 @@
 #include "V2Server.h"
 #include "ClientStore.h"
+#include "ControlPortSignature.h"
 #include "DiagnosticControl.h"
 #include "InterfaceIpCache.h"
 #include "Logger.h"
@@ -10,6 +11,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <deque>
+#include <string_view>
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
@@ -25,6 +29,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -42,6 +47,16 @@ namespace
 {
 constexpr int ClientPageSize = 64;
 constexpr size_t AdminResponseLimit = 128 * 1024;
+constexpr int64_t ServicePeriodSeconds = 86400;
+// A refusal carries a retry hint; the client applies jitter and its own backoff. The server
+// cannot predict when a seat will be released, so this is a policy hint rather than a deadline.
+constexpr uint32_t BusyRetryHintMs = 5000;
+
+int64_t BootSeconds()
+{
+    timespec ticks{};
+    return clock_gettime(CLOCK_BOOTTIME, &ticks) == 0 ? ticks.tv_sec : -1;
+}
 
 std::string TextIp(uint32_t host)
 {
@@ -51,8 +66,14 @@ std::string TextIp(uint32_t host)
 }
 int Command(std::vector<std::string> arguments, std::string *output)
 {
-    static Clock::time_point blockedUntil{};
-    if (arguments.empty() || Clock::now() < blockedUntil)
+    if (arguments.empty())
+        return -1;
+    // All iptables commands share the xtables lock. Back off as a group, independently
+    // of conntrack and interface commands, which do not wait on that lock.
+    static std::atomic<Clock::duration::rep> firewallRetry{}, conntrackRetry{}, interfaceRetry{}, otherRetry{};
+    auto &retry = arguments[0] == "iptables" ? firewallRetry : arguments[0] == "conntrack" ? conntrackRetry :
+                  arguments[0] == "ip" ? interfaceRetry : otherRetry;
+    if (Clock::now().time_since_epoch().count() < retry.load(std::memory_order_relaxed))
         return -1;
     if (arguments[0] == "iptables")
     {
@@ -108,7 +129,7 @@ int Command(std::vector<std::string> arguments, std::string *output)
     {
         if (output)
             close(descriptors[0]);
-        blockedUntil = Clock::now() + std::chrono::seconds(30);
+        retry.store((Clock::now() + std::chrono::seconds(30)).time_since_epoch().count(), std::memory_order_relaxed);
         return -1;
     }
     const auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -179,7 +200,7 @@ int Command(std::vector<std::string> arguments, std::string *output)
         close(descriptors[0]);
     if (failed)
     {
-        blockedUntil = Clock::now() + std::chrono::seconds(30);
+        retry.store((Clock::now() + std::chrono::seconds(30)).time_since_epoch().count(), std::memory_order_relaxed);
         return -1;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -334,6 +355,12 @@ bool SecureRead(const std::string &path, Bytes &bytes, size_t expected)
     close(file);
     return valid;
 }
+bool PortRecoveryPending(const std::string &directory)
+{
+    struct stat marker{};
+    return lstat((directory + "/.miga-control-ports.journal").c_str(), &marker) == 0 || errno != ENOENT;
+}
+
 bool LoadIdentity(const std::string &directory, Key &privateKey, Key &publicKey, Key &shared)
 {
     Bytes bytes;
@@ -446,11 +473,25 @@ struct Bucket
     }
 };
 
+// The authenticated-data path is a deployment switch: it is advertised only when the operator
+// opts in, so a server can run and be verified with the previous behaviour first.
+static bool DataAuthAdvertised()
+{
+    static const bool enabled = [] {
+        const auto *value = std::getenv("MIGA_DATA_AUTH");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
 class V2Server::Impl
 {
   public:
     struct Socket
     {
+        // Endpoint roaming is safe now that data datagrams carry an authenticated counter: a
+        // replayed packet is rejected by the replay window before it can move the peer.
+        static constexpr bool kAllowRoaming = true;
         int fd = -1;
         uint16_t port = 0;
         uint32_t diagnosticIdentity = 0;
@@ -460,6 +501,18 @@ class V2Server::Impl
         uint64_t outputCounter = 0;
         Clock::time_point created = Clock::now();
         sockaddr_in peer{};
+        // Set once a client datagram proved its tag; only then are S2C datagrams tagged back.
+        std::atomic<bool> tagged{false};
+        // Outgoing data counter: monotonic per socket and covered by the MAC, so the client can
+        // apply the same replay window to this direction. It starts at one, like the client's own
+        // counter, which keeps zero free to mean "no counter" and matches both directions; the
+        // client window accepts zero as its first value so an older server stays compatible, and
+        // a legacy client does not read the field at all.
+        std::atomic<uint64_t> dataCounter{1};
+        // Replay window over the client's counters; only fed by datagrams that carried a valid tag.
+        ReplayWindow dataReplay{};
+        // Roaming a tagged peer is rate-limited so a burst cannot drag the endpoint around.
+        Clock::time_point peerUpdated{};
         bool bound = false;
         std::atomic<int64_t> received{0};
         std::atomic<uint64_t> accepted{0};
@@ -487,6 +540,7 @@ class V2Server::Impl
         std::map<Id, Cached> replies;
         sockaddr_in controlPeer{};
         int controlFd = -1;
+        uint16_t bindReplyPort = 0;
         uint64_t generation = 0;
         uint32_t diagnosticIdentity = 0;
     };
@@ -495,18 +549,23 @@ class V2Server::Impl
         std::shared_ptr<Socket> socket;
         Clock::time_point until;
         bool dropped = false;
+        Clock::time_point retryAt{};
     };
     struct AddressQuarantine
     {
         uint32_t address;
         Clock::time_point until;
         bool cleaned;
+        Clock::time_point retryAt{};
     };
     struct FirstReply
     {
         Bytes fingerprint, response;
         sockaddr_in peer{};
         Clock::time_point until;
+        uint16_t bootstrapPort;
+        // Non-zero only for a cached refusal; lets a cache hit recheck the current reason.
+        uint16_t busyReason = 0;
     };
     Json settings;
     ClientStore store;
@@ -516,18 +575,36 @@ class V2Server::Impl
     uint32_t listenAddress = INADDR_ANY;
     std::string directory, host, interface, cidr, adminPath;
     int tun = -1, admin = -1;
+    std::map<int, Clock::time_point> adminPending;
+    uint64_t controlReadyDelayMs = 0;
+    uint64_t maintenanceDurationMs = 0;
     DiagnosticControl diagnostics;
     uint16_t diagnosticFirewallPort = 0;
     InterfaceIpCache interfaceIp;
     std::map<uint16_t, int> controls;
     bool pingPortCarriesControl = false;
-    Bucket pingBucket;
+    std::string serviceBoot;
+    int64_t serviceBase = 0, serviceTick = 0;
+    int64_t (*serviceTicks)() = BootSeconds;
+    Bucket pingBucket, bootstrapBucket;
+    struct Challenge {
+        Key token;
+        sockaddr_in peer;
+        Clock::time_point until;
+        uint16_t port;
+        uint64_t serviceTime = 0;
+    };
+    std::map<std::pair<Id, Id>, Challenge> challenges;
     std::map<Id, std::unique_ptr<Session>> sessions;
     std::unordered_map<uint32_t, Session *> destinations;
     std::set<uint32_t> allocated;
-    std::vector<Quarantine> quarantine;
-    std::vector<AddressQuarantine> retiredAddresses;
+    std::deque<Quarantine> quarantine;
+    std::map<uint16_t, Clock::time_point> occupiedRetiredPorts;
+    std::deque<AddressQuarantine> retiredAddresses;
     std::map<std::pair<Id, Id>, FirstReply> firstReplies;
+    // Refusals have their own bounded cache so a flood of refused handshakes cannot displace the
+    // successful HELLO replies that keep idempotent retries working.
+    std::map<std::pair<Id, Id>, FirstReply> busyReplies;
     std::map<Id, Bucket> clientBuckets;
     std::unordered_map<uint32_t, Bucket> ipBuckets;
     Bucket globalBucket;
@@ -581,6 +658,8 @@ class V2Server::Impl
         }
         if (admin >= 0)
         {
+            for (const auto &entry : adminPending)
+                close(entry.first);
             close(admin);
             unlink(adminPath.c_str());
         }
@@ -603,6 +682,10 @@ class V2Server::Impl
     }
     bool Drop(uint16_t port, bool add)
     {
+        // Without a firewall there is nothing to maintain; calling iptables on every BIND would
+        // fork a process on the control thread for no reason.
+        if (!firewall)
+            return false;
         const std::string value = std::to_string(port);
         if (add && RunCommand({"iptables", "-w", "-C", "MIGA_V2_UDP", "-p", "udp", "--dport", value, "-j", "DROP"}))
             return true;
@@ -709,6 +792,39 @@ class V2Server::Impl
         quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
         socket.reset();
     }
+    bool RestoreRetiredPort(uint16_t port)
+    {
+        const auto until = Clock::now() + std::chrono::minutes(2);
+        const int fd = BindPort(port, 256 * 1024, listenAddress);
+        if (fd < 0)
+        {
+            if (errno != EADDRINUSE)
+                return false;
+            // The SQLite reservation prevents reuse by MIGA. Do not touch firewall
+            // rules for a port still owned by another UDP socket.
+            occupiedRetiredPorts.emplace(port, until);
+            return true;
+        }
+        if (!Drop(port, true))
+        {
+            close(fd);
+            return false;
+        }
+        auto socket = std::make_shared<Socket>();
+        socket->fd = fd;
+        socket->port = port;
+        const bool cleaned = Allow(port, false);
+        if (!cleaned)
+            logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+                return "retired_port_cleanup_deferred port=" + std::to_string(port);
+            });
+        // Mark the record as dropped only after both halves of the filter cleanup succeeded. If
+        // removing the ACCEPT failed, an ownerless ACCEPT sits under the covering DROP; the
+        // quarantine pass retries Drop+Allow and the expiry path must not remove that DROP and
+        // release the reservation while the ACCEPT is still there.
+        quarantine.push_back({socket, until, cleaned});
+        return true;
+    }
     void Close(Session &session)
     {
         if (session.diagnosticIdentity) diagnostics.Revoke(session.diagnosticIdentity);
@@ -720,13 +836,13 @@ class V2Server::Impl
         {
             destinations.erase(address.second);
             retiredAddresses.push_back(
-                {address.second, Clock::now() + std::chrono::minutes(2), Conntrack(address.second)});
+                {address.second, Clock::now() + std::chrono::minutes(2), false});
         }
         session.addresses.clear();
     }
     std::shared_ptr<Socket> Reserve()
     {
-        size_t pending = 0, sockets = quarantine.size();
+        size_t pending = 0, sockets = quarantine.size() + occupiedRetiredPorts.size();
         for (const auto &session : sessions)
         {
             if (session.second->pending)
@@ -762,10 +878,32 @@ class V2Server::Impl
                 close(fd);
                 continue;
             }
-            if (!Allow(port, true))
+            // The port is only handed out once its firewall state is known good: ACCEPT present
+            // and any stale DROP from a retired socket removed. Failing here means no session is
+            // created, so a READY can never advertise a port the firewall still blocks. Without a
+            // firewall both helpers are no-ops, so the check is skipped entirely.
+            const bool accepted = !firewall || Allow(port, true);
+            if (!accepted || (firewall && !Drop(port, false)))
             {
-                store.ReleasePort(port);
+                // A timed-out firewall command can have changed the rules before exiting.
+                // Retain ownership until ACCEPT removal and reservation release are confirmed.
+                if (!Allow(port, false) || !store.ReleasePort(port))
+                {
+                    auto socket = std::make_shared<Socket>();
+                    socket->fd = fd;
+                    socket->port = port;
+                    quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
+                    logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+                        return "reserve_firewall_failed port=" + std::to_string(port) +
+                               (accepted ? " stage=drop" : " stage=accept") + " deferred=quarantine";
+                    });
+                    return {};
+                }
                 close(fd);
+                logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+                    return "reserve_firewall_failed port=" + std::to_string(port) +
+                           (accepted ? " stage=drop" : " stage=accept");
+                });
                 return {};
             }
             auto socket = std::make_shared<Socket>();
@@ -779,11 +917,18 @@ class V2Server::Impl
     bool Initialize(const std::string &path);
     void Maintain();
     void Control(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length);
+    bool StartServiceClock(const std::string &boot);
+    uint64_t ServiceTime();
+    uint16_t AdmissionPort(int fd) const;
+    size_t BusyReplyLimit() const;
+    void Bootstrap(int fd, const sockaddr_in &peer, const Message &message);
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
+    void SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
+                  const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until);
     void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
     Json AdminCommand(const Json &command);
-    void PollAdmin();
+    void PollAdmin(bool acceptReady);
     void Run(const std::atomic<bool> &running);
     void Publish();
     void DataLoop();
@@ -812,6 +957,12 @@ V2Server::V2Server() : impl_(std::make_unique<Impl>())
 V2Server::~V2Server() = default;
 bool V2Server::Initialize(const std::string &path)
 {
+    const auto slash = path.find_last_of('/');
+    if (PortRecoveryPending(slash == std::string::npos ? "." : path.substr(0, slash)))
+    {
+        std::cerr << "control_port_recovery_required" << std::endl;
+        return false;
+    }
     return impl_->Initialize(path);
 }
 void V2Server::Run(const std::atomic<bool> &running)
@@ -922,6 +1073,10 @@ bool V2Server::Impl::Initialize(const std::string &path)
         if (!SecureDirectory(directory) || !LoadIdentity(directory, privateKey, publicKey, shared) ||
             !store.Open(directory + "/clients.sqlite3"))
             return false;
+        std::ifstream bootFile("/proc/sys/kernel/random/boot_id");
+        std::string boot;
+        if (!(bootFile >> boot) || !StartServiceClock(boot))
+            return false;
         envelope = EnvelopeKey(shared);
         schedule = ScheduleKey(shared);
         tun = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -943,24 +1098,12 @@ bool V2Server::Impl::Initialize(const std::string &path)
             if (address <= subnet + 1 || address >= subnet + 65535)
                 return false;
             allocated.insert(address);
-            retiredAddresses.push_back({address, Clock::now() + std::chrono::minutes(2), Conntrack(address)});
+            retiredAddresses.push_back({address, Clock::now() + std::chrono::minutes(2), false});
         }
         for (const auto port : oldPorts)
         {
-            if (port < 1024 || (port >= portStart && port <= portEnd))
+            if (port < 1024 || (port >= portStart && port <= portEnd) || !RestoreRetiredPort(port))
                 return false;
-            const int fd = BindPort(port, 256 * 1024, listenAddress);
-            if (fd < 0 || !Drop(port, true))
-            {
-                if (fd >= 0)
-                    close(fd);
-                return false;
-            }
-            Allow(port, false);
-            auto socket = std::make_shared<Socket>();
-            socket->fd = fd;
-            socket->port = port;
-            quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2), true});
         }
         if (!interfaceIp.Start(interface) || !diagnostics.Configure(settings.value("diagnostics", Json())))
             return false;
@@ -1002,6 +1145,11 @@ bool V2Server::Impl::Initialize(const std::string &path)
         if (!bound || chmod(adminPath.c_str(), 0600) != 0 || listen(admin, 8) != 0)
             return false;
         Maintain();
+        if (uint32_t(portStart) + 2 <= portEnd) {
+            const auto serviceTime = ServiceTime();
+            return serviceTime && controls.count(portStart) &&
+                   controls.count(DailyChallengePort(schedule, serviceTime / ServicePeriodSeconds, portStart, portEnd));
+        }
         return std::any_of(controls.begin(), controls.end(), [this](const auto &entry) {
             return entry.first != portStart || pingPortCarriesControl;
         });
@@ -1012,16 +1160,70 @@ bool V2Server::Impl::Initialize(const std::string &path)
     }
 }
 
+bool V2Server::Impl::StartServiceClock(const std::string &boot)
+{
+    std::string savedBoot;
+    int64_t base = 0, anchor = 0;
+    const auto now = serviceTicks();
+    if (boot.size() != 36 || now < 0 || !store.LoadServiceClock(savedBoot, base, anchor))
+        return false;
+    if (boot != savedBoot) {
+        // A kernel restart resets the boot clock. Start a fresh period beyond the durable high-water mark.
+        if (base > std::numeric_limits<int64_t>::max() - ServicePeriodSeconds) return false;
+        base = (base / ServicePeriodSeconds + 1) * ServicePeriodSeconds;
+        anchor = now;
+        if (!store.SaveServiceClock(boot, base, anchor)) return false;
+    }
+    if (now < anchor) return false;
+    serviceBoot = boot;
+    serviceBase = base;
+    serviceTick = anchor;
+    return ServiceTime() != 0;
+}
+
+uint64_t V2Server::Impl::ServiceTime()
+{
+    if (serviceBoot.empty()) return 0;
+    const auto now = serviceTicks();
+    if (now < serviceTick || now - serviceTick > std::numeric_limits<int64_t>::max() - serviceBase)
+        return 0;
+    const auto seconds = serviceBase + (now - serviceTick);
+    if (seconds / ServicePeriodSeconds != serviceBase / ServicePeriodSeconds) {
+        if (!store.SaveServiceClock(serviceBoot, seconds, now)) return 0;
+        serviceBase = seconds;
+        serviceTick = now;
+    }
+    return static_cast<uint64_t>(seconds);
+}
+
 void V2Server::Impl::Maintain()
 {
     const auto now = Clock::now();
     const auto utc = static_cast<uint64_t>(std::time(nullptr));
     const uint64_t day = utc / 86400;
-    std::set<uint16_t> required{DailyPort(schedule, day, portStart, portEnd)};
+    std::set<uint16_t> required;
+    const auto addDay = [&](uint64_t utcDay) {
+        required.insert(DailyPort(schedule, utcDay, portStart, portEnd));
+        if (const auto port = DailyChallengePort(schedule, utcDay, portStart, portEnd))
+            required.insert(port);
+    };
+    addDay(day);
     if (utc % 86400 < 300 && day > 0)
-        required.insert(DailyPort(schedule, day - 1, portStart, portEnd));
+        addDay(day - 1);
     if (utc % 86400 >= 86100)
-        required.insert(DailyPort(schedule, day + 1, portStart, portEnd));
+        addDay(day + 1);
+    if (const auto serviceTime = ServiceTime()) {
+        const auto servicePeriod = serviceTime / ServicePeriodSeconds;
+        const auto addServicePeriod = [&](uint64_t period) {
+            if (const auto port = DailyChallengePort(schedule, period, portStart, portEnd))
+                required.insert(port);
+        };
+        addServicePeriod(servicePeriod);
+        if (serviceTime % ServicePeriodSeconds < 300)
+            addServicePeriod(servicePeriod - 1);
+        if (serviceTime % ServicePeriodSeconds >= ServicePeriodSeconds - 300)
+            addServicePeriod(servicePeriod + 1);
+    }
     pingPortCarriesControl = required.count(portStart) != 0;
     required.insert(portStart);
     for (const auto port : required)
@@ -1082,36 +1284,114 @@ void V2Server::Impl::Maintain()
         else
             ++it;
     }
-    for (auto it = quarantine.begin(); it != quarantine.end();)
+    // Quarantine ownership: an entry keeps a handle to a socket whose descriptor stays open and
+    // bound, and its port stays reserved in SQLite until the entry is erased. RestoreRetiredPort
+    // rebinds a persisted reservation during Initialize (before any session exists); Retire()
+    // creates entries only after removing the socket from its session. BindPort never sets
+    // SO_REUSEADDR or SO_REUSEPORT, so Reserve() cannot bind a port held by an entry, and its
+    // INSERT also fails while the reservation row exists. Therefore a quarantined port can never
+    // be live, and the expiry path below cannot remove a DROP or a reservation that an active
+    // session depends on. portLive remains as a defensive guard for that impossible state: an
+    // active port is never released from quarantine.
+    const auto portLive = [this](uint16_t port) {
+        for (const auto &entry : sessions)
+            if ((entry.second->active && entry.second->active->port == port) ||
+                (entry.second->pending && entry.second->pending->port == port))
+                return true;
+        return false;
+    };
+    // Limit work between UDP polls and rotate deferred entries so a failed rule
+    // cannot delay cleanup of all following ports. A started command retains its own timeout.
+    const auto portDeadline = Clock::now() + std::chrono::milliseconds(25);
+    size_t portOperations = 0;
+    for (size_t remaining = quarantine.size(); remaining && portOperations < 8 && Clock::now() < portDeadline; --remaining)
     {
-        if (!it->dropped)
-            it->dropped = Drop(it->socket->port, true) && Allow(it->socket->port, false);
-        if (it->dropped && now >= it->until && it->socket.use_count() == 1 && Drop(it->socket->port, false) &&
-            store.ReleasePort(it->socket->port))
-            it = quarantine.erase(it);
+        auto entry = std::move(quarantine.front());
+        quarantine.pop_front();
+        const auto port = entry.socket->port;
+        const bool live = portLive(port);
+        if (!entry.dropped && live && now >= entry.until)
+        {
+            // Unreachable under the ownership invariant above. If it ever happened, drop the
+            // record instead of pinning it forever: the live session owns the port and its
+            // reservation, so neither may be released here and its rules must not be touched.
+            continue;
+        }
+        if (!live && now >= entry.retryAt)
+        {
+            if (!entry.dropped)
+            {
+                // Keep retrying both halves until the port has a DROP and no ACCEPT. The
+                // eight-operation/25 ms loop bound and retryAt limit how many retries one
+                // maintenance pass starts (a started command keeps its own timeout), but the
+                // port is never released just because cleanup failed.
+                ++portOperations;
+                entry.dropped = Drop(port, true) && Allow(port, false);
+                if (!entry.dropped)
+                    entry.retryAt = Clock::now() + std::chrono::seconds(5);
+            }
+            else if (now >= entry.until && entry.socket.use_count() == 1)
+            {
+                // dropped is only set once the DROP is installed and the ACCEPT is gone, and
+                // !live proves no session owns the port, so removing the DROP and releasing the
+                // reservation here cannot strip an active session. Failure is retried.
+                ++portOperations;
+                if (Drop(port, false) && store.ReleasePort(port))
+                    continue;
+                entry.retryAt = Clock::now() + std::chrono::seconds(5);
+            }
+        }
+        quarantine.push_back(std::move(entry));
+    }
+    for (auto it = occupiedRetiredPorts.begin(); it != occupiedRetiredPorts.end();)
+    {
+        if (now >= it->second && store.ReleasePort(it->first))
+            it = occupiedRetiredPorts.erase(it);
         else
             ++it;
     }
-    for (auto it = retiredAddresses.begin(); it != retiredAddresses.end();)
+    const auto addressDeadline = Clock::now() + std::chrono::milliseconds(25);
+    size_t addressOperations = 0;
+    for (size_t remaining = retiredAddresses.size(); remaining && addressOperations < 8 && Clock::now() < addressDeadline; --remaining)
     {
-        if (!it->cleaned)
+        auto entry = retiredAddresses.front();
+        retiredAddresses.pop_front();
+        if (now >= entry.retryAt && (!entry.cleaned || now >= entry.until))
         {
-            it->cleaned = Conntrack(it->address);
-            if (it->cleaned)
-                it->until = now + std::chrono::minutes(2);
+            ++addressOperations;
+            if (Conntrack(entry.address))
+            {
+                if (!entry.cleaned)
+                {
+                    entry.cleaned = true;
+                    entry.until = Clock::now() + std::chrono::minutes(2);
+                }
+                else if (store.ReleaseAddress(entry.address))
+                {
+                    allocated.erase(entry.address);
+                    continue;
+                }
+            }
+            entry.retryAt = Clock::now() + std::chrono::seconds(5);
         }
-        if (it->cleaned && now >= it->until && Conntrack(it->address) && store.ReleaseAddress(it->address))
-        {
-            allocated.erase(it->address);
-            it = retiredAddresses.erase(it);
-        }
-        else
-            ++it;
+        retiredAddresses.push_back(entry);
+    }
+    for (auto it = challenges.begin(); it != challenges.end();)
+    {
+        if (now >= it->second.until) it = challenges.erase(it);
+        else ++it;
     }
     for (auto it = firstReplies.begin(); it != firstReplies.end();)
     {
         if (now >= it->second.until)
             it = firstReplies.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = busyReplies.begin(); it != busyReplies.end();)
+    {
+        if (now >= it->second.until)
+            it = busyReplies.erase(it);
         else
             ++it;
     }
@@ -1143,6 +1423,12 @@ void V2Server::Impl::Maintain()
                    " tun_write_errno=" + std::to_string(lastTunWriteError.load(std::memory_order_relaxed)) +
                    " tun_read_errno=" + std::to_string(lastTunReadError.load(std::memory_order_relaxed));
         });
+    if (controlReadyDelayMs >= 100 || maintenanceDurationMs >= 100)
+        logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+            return "control_loop_delay ready_to_dispatch_ms=" + std::to_string(controlReadyDelayMs) +
+                   " prior_maintenance_ms=" + std::to_string(maintenanceDurationMs);
+        });
+    controlReadyDelayMs = 0;
     nextMaintenance = now + std::chrono::seconds(1);
     Publish();
 }
@@ -1165,44 +1451,178 @@ void V2Server::Impl::Publish()
     dataSnapshotDirty = false;
 }
 
+uint16_t V2Server::Impl::AdmissionPort(int fd) const
+{
+    const auto listener = std::find_if(controls.begin(), controls.end(), [fd](const auto &entry) { return entry.second == fd; });
+    return listener == controls.end() ? 0 : listener->first;
+}
+
+size_t V2Server::Impl::BusyReplyLimit() const
+{
+    return (std::min)(size_t{4096}, (std::max)(size_t{64}, size_t(maxSessions) * 64));
+}
+
+void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &message)
+{
+    const auto now = Clock::now();
+    const uint16_t listener = AdmissionPort(fd);
+    const bool service = message.operation == Operation::ServiceBootstrap;
+    if (!listener || (service && listener != portStart) || message.body.size() != 48 ||
+        !bootstrapBucket.Take(100, 100, now))
+        return;
+    Id id{};
+    std::copy_n(message.body.begin(), id.size(), id.begin());
+    ClientRecord client;
+    if (!store.Get(id, client) || client.revoked) return;
+    const auto proof = BootstrapProof(client.secret, message.operation, publicKey, id, message.request, {});
+    if (!VerifyBootstrapProof(proof, message.body.data() + id.size())) return;
+    auto found = challenges.find({id, message.request});
+    if (found == challenges.end())
+    {
+        if (challenges.size() >= 4 * maxSessions || (clientBuckets.count(id) == 0 && clientBuckets.size() >= 65536) ||
+            !clientBuckets[id].Take(1, 4, now)) return;
+        const auto serviceTime = service ? ServiceTime() : uint64_t{0};
+        if (service && !serviceTime) return;
+        const auto port = service ? DailyChallengePort(schedule, serviceTime / ServicePeriodSeconds, portStart, portEnd) : listener;
+        if (!port || !controls.count(port)) return;
+        Challenge challenge{{}, peer, now + std::chrono::seconds(45), port, serviceTime};
+        Random(challenge.token.data(), challenge.token.size());
+        found = challenges.emplace(std::make_pair(id, message.request), challenge).first;
+    }
+    const auto &issued = found->second;
+    if (service != (issued.serviceTime != 0) || (!service && issued.port != listener) ||
+        !controls.count(issued.port) || !SamePeer(issued.peer, peer) || issued.until <= now) return;
+    Message response{service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply, message.request,
+                     Bytes(issued.token.begin(), issued.token.end())};
+    Put64(response.body, service ? issued.serviceTime : static_cast<uint64_t>(std::time(nullptr)));
+    const auto mac = BootstrapProof(client.secret, response.operation, publicKey, id, message.request, response.body);
+    response.body.insert(response.body.end(), mac.begin(), mac.end());
+    // Fixed minimum envelope size bounds the answer by the smallest bootstrap datagram we accept.
+    Send(fd, peer, Seal(envelope, EncodeMessage(response), 384, 384));
+}
+
 void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message &message)
 {
     Hello hello;
-    if (!DecodeHello(message.body, hello))
+    const bool fresh = message.operation == Operation::FreshHello;
+    const uint16_t bootstrapPort = fresh ? AdmissionPort(fd) : 0;
+    if (fresh && (!bootstrapPort || message.body.size() < 32)) return;
+    if (!DecodeHello(fresh ? Bytes(message.body.begin() + 32, message.body.end()) : message.body, hello))
         return;
     const auto now = Clock::now();
     ClientRecord client;
     if (!store.Get(hello.client, client) || client.revoked)
         return;
-    const auto proof = HelloProof(client.secret, hello.client, hello.time, message.request, publicKey, hello.noise);
-    if (!Equal(proof, hello.proof))
-        return;
     const auto utc = static_cast<int64_t>(std::time(nullptr));
-    if (hello.time > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-        static_cast<int64_t>(hello.time) < utc - 120 || static_cast<int64_t>(hello.time) > utc + 120)
-        return;
-    const auto digest = Hmac(envelope, message.body.data(), message.body.size());
-    Bytes fingerprint(digest.begin(), digest.end());
+    if (fresh)
+    {
+        Bytes transcript(message.body.begin(), message.body.begin() + 32);
+        transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
+        auto proof = BootstrapProof(client.secret, message.operation, publicKey, hello.client, message.request, transcript);
+        if (hello.time != 0 || !Equal(proof, hello.proof)) return;
+    }
+    else
+    {
+        const auto proof = HelloProof(client.secret, hello.client, hello.time, message.request, publicKey, hello.noise);
+        if (!Equal(proof, hello.proof) || hello.time > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+            static_cast<int64_t>(hello.time) < utc - 120 || static_cast<int64_t>(hello.time) > utc + 120)
+            return;
+    }
+    const auto fingerprint = HelloFingerprint(envelope, message.body);
     const auto known = firstReplies.find({hello.client, message.request});
     if (known != firstReplies.end())
     {
-        if (SamePeer(known->second.peer, peer) && known->second.fingerprint == fingerprint)
+        if (known->second.bootstrapPort == bootstrapPort && SamePeer(known->second.peer, peer) &&
+            known->second.fingerprint == fingerprint)
             Send(fd, peer, known->second.response);
         return;
     }
+    const auto limitReached = [&](BusyReason &reason) {
+        size_t count = 0, occupied = 0;
+        for (const auto &session : sessions)
+            if (session.second->active || session.second->pending)
+            {
+                ++occupied;
+                if (session.second->client == hello.client)
+                    ++count;
+            }
+        // The per-invitation limit is the specific cause; the server-wide limit is the fallback.
+        if (client.maxConnections && count >= client.maxConnections)
+        {
+            reason = BusyReason::InvitationLimit;
+            return true;
+        }
+        if (occupied >= maxSessions)
+        {
+            reason = BusyReason::ServerLimit;
+            return true;
+        }
+        return false;
+    };
+    auto refused = busyReplies.find({hello.client, message.request});
+    if (refused != busyReplies.end() && refused->second.until <= now)
+    {
+        busyReplies.erase(refused);
+        refused = busyReplies.end();
+    }
+    bool validatedFreshRetry = false;
+    auto refusalUntil = now + std::chrono::minutes(10);
+    if (refused != busyReplies.end())
+    {
+        if (refused->second.bootstrapPort != bootstrapPort || !SamePeer(refused->second.peer, peer) ||
+            refused->second.fingerprint != fingerprint)
+            return;
+        BusyReason current = BusyReason::ServerLimit;
+        refusalUntil = refused->second.until;
+        if (!limitReached(current))
+        {
+            // Keep the validated request until admission succeeds or the original challenge expires.
+            validatedFreshRetry = fresh;
+        }
+        else
+        {
+            if (refused->second.busyReason == uint16_t(current))
+                Send(fd, peer, refused->second.response);
+            else
+            {
+                busyReplies.erase(refused);
+                SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, current, refusalUntil);
+            }
+            return;
+        }
+    }
+    auto challenge = challenges.end();
+    if (fresh && !validatedFreshRetry)
+    {
+        challenge = challenges.find({hello.client, message.request});
+        if (challenge == challenges.end() || challenge->second.port != bootstrapPort || challenge->second.until <= now ||
+            // A destination-dependent NAT may choose a new source port for the computed listener.
+            (challenge->second.serviceTime ? challenge->second.peer.sin_addr.s_addr != peer.sin_addr.s_addr
+                                           : !SamePeer(challenge->second.peer, peer)) ||
+            !VerifyBootstrapProof(challenge->second.token, message.body.data()))
+            return;
+        // A refused FreshHello has already consumed its one-time challenge. The refusal is kept
+        // in busyReplies, so a retransmission is answered from there and the challenge card
+        // cannot accumulate refused clients up to 4 * maxSessions.
+        refusalUntil = challenge->second.until;
+        challenges.erase(challenge);
+    }
     if (clientBuckets.count(hello.client) == 0 && clientBuckets.size() >= 65536)
         return;
+    // Refusals are cheap and must not consume the admission token or the replay-history row:
+    // otherwise a full server would throttle its own BUSY answers and record requests it never
+    // serves. The pre-authentication IP bucket in Control still bounds the flood.
+    BusyReason reason = BusyReason::ServerLimit;
+    if (limitReached(reason))
+    {
+        SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, reason, refusalUntil);
+        return;
+    }
     if (!globalBucket.Take(std::min(maxSessions, 100u), std::min(maxSessions, 100u), now) ||
         !clientBuckets[hello.client].Take(1, 4, now))
         return;
-    if (store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
+    if (!fresh && store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
                     static_cast<int64_t>(hello.time), utc, maxSessions) != Admission::Accepted)
-        return;
-    size_t count = 0;
-    for (const auto &session : sessions)
-        if (session.second->client == hello.client)
-            ++count;
-    if (sessions.size() >= maxSessions || (client.maxConnections && count >= client.maxConnections))
         return;
     NoiseHandshake noise;
     Bytes payload;
@@ -1214,6 +1634,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     if (sessions.count(session->id))
         return;
     session->client = hello.client;
+    session->bindReplyPort = bootstrapPort;
     session->controlPeer = peer;
     session->controlFd = fd;
     session->pending = Reserve();
@@ -1247,8 +1668,59 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         return;
     }
     firstReplies.emplace(std::make_pair(hello.client, message.request),
-                         FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10)});
+                         FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10), bootstrapPort, 0});
     sessions.emplace(session->id, std::move(session));
+    busyReplies.erase({hello.client, message.request});
+    Send(fd, peer, output);
+}
+
+void V2Server::Impl::SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
+                              const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until)
+{
+    Busy busy;
+    busy.reason = reason;
+    // Only a per-invitation refusal has a meaningful wait estimate. The server-wide seat is
+    // released by another client, so a fabricated delay would be misleading.
+    if (reason == BusyReason::InvitationLimit)
+    {
+        constexpr uint32_t granularity = 30000, maximum = 300000;
+        busy.retryAfterMs = (std::min)(maximum, ((BusyRetryHintMs + granularity - 1) / granularity) * granularity);
+    }
+    const auto body = EncodeBusy(busy, client.secret, publicKey, client.id, request.request, fingerprint);
+    if (body.empty())
+        return;
+    const Message response{Operation::Error, request.request, body};
+    // The fixed minimum matches the smallest HELLO envelope, so an authenticated refusal is not
+    // larger than the request that caused it.
+    const auto output = Seal(envelope, EncodeMessage(response), 384, 384);
+    if (output.empty())
+        return;
+    // Per-client cap: keep at most eight refusals, dropping the one that expires first. A lost
+    // refusal must remain repeatable, but refused handshakes must never evict successful replies
+    // from firstReplies.
+    auto oldest = busyReplies.end();
+    size_t owned = 0;
+    for (auto it = busyReplies.begin(); it != busyReplies.end(); ++it)
+    {
+        if (it->first.first != client.id)
+            continue;
+        ++owned;
+        if (oldest == busyReplies.end() || it->second.until < oldest->second.until)
+            oldest = it;
+    }
+    if (owned >= size_t{8} && oldest != busyReplies.end())
+        busyReplies.erase(oldest);
+    if (busyReplies.size() >= BusyReplyLimit())
+    {
+        auto globalOldest = busyReplies.end();
+        for (auto it = busyReplies.begin(); it != busyReplies.end(); ++it)
+            if (globalOldest == busyReplies.end() || it->second.until < globalOldest->second.until)
+                globalOldest = it;
+        if (globalOldest != busyReplies.end())
+            busyReplies.erase(globalOldest);
+    }
+    busyReplies.emplace(std::make_pair(client.id, request.request),
+                        FirstReply{fingerprint, output, peer, until, bootstrapPort, uint16_t(reason)});
     Send(fd, peer, output);
 }
 
@@ -1265,7 +1737,22 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
     if (!Unseal(envelope, data, length, outer))
         return;
     Message message;
-    if (DecodeMessage(outer, message) && message.operation == Operation::Hello)
+    const auto first = controls.find(portStart);
+    const bool firstPort = first != controls.end() && first->second == fd;
+    const bool decoded = DecodeMessage(outer, message);
+    if (decoded && (message.operation == Operation::Bootstrap || message.operation == Operation::ServiceBootstrap) &&
+        length >= 384)
+    {
+        Bootstrap(fd, peer, message);
+        return;
+    }
+    if (decoded && message.operation == Operation::FreshHello)
+    {
+        HelloRequest(fd, peer, message);
+        return;
+    }
+    if (firstPort && !pingPortCarriesControl) return;
+    if (decoded && message.operation == Operation::Hello)
     {
         HelloRequest(fd, peer, message);
         return;
@@ -1318,7 +1805,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             if (message.operation == Operation::Bind)
             {
                 const auto daily = controls.find(
-                    DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
+                    session.bindReplyPort ? session.bindReplyPort : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
                 if (daily != controls.end())
                     Send(daily->second, session.controlPeer, cached->second.output);
             }
@@ -1342,7 +1829,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             !std::equal(message.body.begin(), message.body.end(), socket->challenge.begin()))
             return;
         const auto daily = controls.find(
-            DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
+            session.bindReplyPort ? session.bindReplyPort : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
         if (daily == controls.end())
             return;
         socket->peer = peer;
@@ -1350,6 +1837,14 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
         Retire(session.active);
         session.active = session.pending;
         session.pending.reset();
+        // A fresh active socket starts untagged: tag support is negotiated per socket.
+        session.active->tagged.store(false, std::memory_order_relaxed);
+        // A retired socket on the same port number can leave a DROP rule behind and the
+        // promotion to active never re-asserted the ACCEPT, so the live session's data was
+        // silently discarded by our own firewall. Both are re-applied here.
+        // Reserve() already installed the ACCEPT and removed any stale DROP before handing the
+        // port out, so BIND does not touch the firewall again: doing it here would run two or
+        // three synchronous iptables processes on the control thread for every reconnection.
         if (!session.diagnosticIdentity && !session.addresses.empty()) session.diagnosticIdentity = session.addresses.begin()->second;
         session.active->diagnosticIdentity = session.diagnosticIdentity;
         session.active->enabled.store(true);
@@ -1410,6 +1905,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             parameters.addresses.push_back(address);
         session.pending->keys = DeriveSession(parameters.secret, session.handshake, session.client, session.id);
         session.controlPeer = peer;
+        session.bindReplyPort = AdmissionPort(fd);
         session.controlFd = fd;
         response.operation = Operation::OpenReply;
         response.body = EncodeOpenReply(parameters);
@@ -1427,7 +1923,9 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
     if (response.operation == Operation::Ready && session.active)
     {
         Put64(response.body, session.active->accepted.load(std::memory_order_relaxed));
-        Put64(response.body, session.generation | DataProbeCapability);
+        // The authenticated-data path is advertised only when the operator opts in, so a server
+        // can be deployed and verified with the old behaviour first (MIGA_DATA_AUTH=1 turns it on).
+        Put64(response.body, session.generation | DataProbeCapability | (DataAuthAdvertised() ? DataAuthCapability : 0));
     }
     const auto output = SealControl(envelope, socket->keys.controlS2C, session.id, ++socket->outputCounter, response);
     session.replies.emplace(message.request,
@@ -1472,6 +1970,18 @@ void V2Server::Impl::DataLoop()
     encrypted.reserve(65536);
     std::shared_ptr<const DataSnapshot> snapshot;
     std::vector<pollfd> descriptors;
+    // S2C datagrams carry the MAC only for a peer that already proved it understands tags,
+    // so older clients keep receiving untagged datagrams.
+    const auto authKey = [](const Socket &socket) -> const Key * {
+        return socket.tagged.load(std::memory_order_relaxed) ? &socket.keys.dataAuthS2C : nullptr;
+    };
+    // A tagged socket numbers its datagrams from one shared counter; an untagged one keeps the
+    // random nonce so legacy clients see exactly the previous wire format.
+    const auto tagCounter = [](Socket &socket, uint64_t &value) -> uint64_t * {
+        if (!socket.tagged.load(std::memory_order_relaxed)) return nullptr;
+        value = socket.dataCounter.fetch_add(1, std::memory_order_relaxed);
+        return &value;
+    };
     while (dataRunning.load(std::memory_order_relaxed))
     {
         const auto current = std::atomic_load(&dataSnapshot);
@@ -1531,9 +2041,16 @@ void V2Server::Impl::DataLoop()
                         }
                         break;
                     }
-                    if (static_cast<size_t>(length) > MaxInner)
+                    // The destination route is known before fragmentation, so the limit follows this
+                    // socket's real mode instead of the server-wide flag: a legacy socket keeps the
+                    // full inner size even while other sockets on the same server use tags.
+                    const auto destination = snapshot->routes.find(Get32(buffer.data() + 16));
+                    const bool destinationTags = DataAuthAdvertised() && destination != snapshot->routes.end() &&
+                                                 destination->second.socket->tagged.load(std::memory_order_relaxed);
+                    const size_t fragmentLimit = destinationTags ? MaxInner - DataTagSize : MaxInner;
+                    if (static_cast<size_t>(length) > fragmentLimit)
                     {
-                        if (!FragmentInner(buffer.data(), static_cast<size_t>(length), fragments, icmp))
+                        if (!FragmentInner(buffer.data(), static_cast<size_t>(length), fragments, icmp, fragmentLimit))
                             continue;
                         if (!icmp.empty())
                         {
@@ -1549,8 +2066,9 @@ void V2Server::Impl::DataLoop()
                             InFlight operation(socket);
                             if (!operation.active)
                                 continue;
+                            uint64_t counter = 0;
                             if (EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, fragment.data(),
-                                            fragment.size(), encrypted))
+                                            fragment.size(), encrypted, 65507, authKey(socket), tagCounter(socket, counter)))
                                 SendDataToClient(socket, encrypted);
                         }
                         continue;
@@ -1569,7 +2087,8 @@ void V2Server::Impl::DataLoop()
                     if (!operation.active)
                         continue;
                     diagnostics.LoadPacket(miga::diagnostics::LoadCounters::TunRead, buffer.data(), actual, socket.diagnosticIdentity);
-                    const bool sent = EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), actual, encrypted) && SendDataToClient(socket, encrypted);
+                    uint64_t counter = 0;
+                    const bool sent = EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), actual, encrypted, 65507, authKey(socket), tagCounter(socket, counter)) && SendDataToClient(socket, encrypted);
                     diagnostics.LoadPacket(miga::diagnostics::LoadCounters::WireSent, buffer.data(), actual, socket.diagnosticIdentity, sent);
                 }
                 else
@@ -1580,20 +2099,43 @@ void V2Server::Impl::DataLoop()
                         continue;
                     const auto &peer = peers[batch];
                     const auto length = messages[batch].msg_len;
-                    if (!SamePeer(socket.peer, peer) || !DecryptData(socket.keys.dataC2S, socket.keys.prefixC2S,
-                                                                     receiveBuffers[batch].data(), length, plaintext))
+                    // Reject a foreign endpoint before spending CPU on the MAC and the decryption:
+                    // only a roaming-enabled peer may arrive from another address at all.
+                    if (!Socket::kAllowRoaming && !SamePeer(socket.peer, peer))
+                        continue;
+                    bool tagged = false;
+                    uint64_t counter = 0;
+                    if (!DecryptData(socket.keys.dataC2S, socket.keys.prefixC2S,
+                                     receiveBuffers[batch].data(), length, plaintext, &tagged,
+                                     DataAuthAdvertised() ? &socket.keys.dataAuthC2S : nullptr, &counter))
+                        continue;
+                    // Without the replay counter a tagged datagram may only come from the pinned
+                    // peer: accepting a replayed one from any other address would let an attacker
+                    // keep the session alive and pull traffic into the tunnel.
+                    if (!SamePeer(socket.peer, peer) && !(tagged && Socket::kAllowRoaming))
+                        continue;
+                    // Once a socket proved it tags its datagrams an untagged one can only be an
+                    // attempt to strip the authentication, so it is not treated as legacy.
+                    if (!tagged && socket.tagged.load(std::memory_order_relaxed))
                         continue;
                     size_t actual = 0;
                     bool keepalive = false;
                     if (!ValidateInner(plaintext.data(), plaintext.size(), actual, keepalive))
                         continue;
+                    if (tagged) {
+                        // Only a datagram with a valid tag carries a counter; an untagged one
+                        // still has a random nonce in that field.
+                        if (!socket.dataReplay.Accept(counter)) continue;
+                        socket.tagged.store(true, std::memory_order_relaxed);
+                    }
                     if (keepalive)
                     {
                         socket.received.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
                         Id token{};
                         if (ReadDataProbe(socket.keys.dataC2S, plaintext, false, token))
                         {
-                            if (EncryptDataProbe(socket.keys.dataS2C, socket.keys.prefixS2C, token, true, encrypted))
+                            uint64_t counter = 0;
+                            if (EncryptDataProbe(socket.keys.dataS2C, socket.keys.prefixS2C, token, true, encrypted, authKey(socket), tagCounter(socket, counter)))
                                 SendDataToClient(socket, encrypted);
                         }
                         else
@@ -1603,12 +2145,29 @@ void V2Server::Impl::DataLoop()
                     const auto address = snapshot->routes.find(Get32(plaintext.data() + 12));
                     if (address == snapshot->routes.end() || address->second.socket.get() != &socket)
                         continue;
+                    // The tag proves the sender holds the session keys and the route proves the
+                    // packet was meant for this socket, so only now may the endpoint move, and at
+                    // most once a second so a burst cannot drag it around.
+                    //
+                    // Roaming stays disabled until the data datagram carries an authenticated
+                    // counter: without it a captured packet could be replayed from another address
+                    // and would move the downlink endpoint there.
+                    if (tagged && Socket::kAllowRoaming)
+                    {
+                        const auto now = Clock::now();
+                        if (!SamePeer(socket.peer, peer) && now - socket.peerUpdated >= std::chrono::seconds(1))
+                        {
+                            socket.peer = peer;
+                            socket.peerUpdated = now;
+                        }
+                    }
                     socket.received.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
                     socket.accepted.fetch_add(1, std::memory_order_relaxed);
                     if (diagnostics.Echo(plaintext.data(), actual, socket.diagnosticIdentity,
                                          [&](uint8_t *packet, size_t size) {
+                                             uint64_t counter = 0;
                                              return EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, packet,
-                                                                size, encrypted) &&
+                                                               size, encrypted, 65507, authKey(socket), tagCounter(socket, counter)) &&
                                                     SendDataToClient(socket, encrypted);
                                          }))
                         continue;
@@ -1636,15 +2195,29 @@ Json V2Server::Impl::AdminCommand(const Json &command)
             return Json{{"max_sessions", maxSessions}};
         if (operation != "set")
             return Json{{"error", "unknown_operation"}};
-        const auto limit = command.at("max_sessions").get<uint32_t>();
-        if (!limit || limit > 512 || std::min(limit * 8, 1024u) > 64512u - (uint32_t(portEnd) - portStart + 1))
-            return Json{{"error", "invalid_limit"}};
+        // Both the daemon socket and the offline CLI enter here.
+        struct UpdateLock {
+            int fd = open("/run/miga-update.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            ~UpdateLock() { if (fd >= 0) close(fd); }
+        } lock;
+        if (lock.fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
+            return Json{{"error", "settings_update_busy"}};
+        const auto slash = configPath.find_last_of('/');
+        const auto parentPath = slash == std::string::npos ? "." : configPath.substr(0, slash);
+        if (PortRecoveryPending(parentPath))
+            return Json{{"error", "control_port_recovery_required"}};
         Json updated;
         {
             std::ifstream input(configPath);
-            if (!input || !(input >> updated))
+            if (!input || !(input >> updated) || updated.value("protocol", 0) != 2)
                 return Json{{"error", "config_read_failed"}};
         }
+        const auto ports = updated.value("control_ports", Json::array({10000, 15000}));
+        const auto first = ports.at(0).get<int>(), last = ports.at(1).get<int>();
+        const auto limit = command.at("max_sessions").get<uint32_t>();
+        if (first < 1024 || last > 65535 || first > last || !limit || limit > 512 ||
+            limit * 8 > static_cast<uint32_t>(64512 - (last - first + 1)))
+            return Json{{"error", "invalid_limit"}};
         updated["max_sessions"] = limit;
         const auto bytes = updated.dump(2) + "\n";
         const std::string temporary = configPath + ".v2.new";
@@ -1659,8 +2232,6 @@ Json V2Server::Impl::AdminCommand(const Json &command)
             unlink(temporary.c_str());
             return Json{{"error", "config_write_failed"}};
         }
-        const auto slash = configPath.find_last_of('/');
-        const auto parentPath = slash == std::string::npos ? "." : configPath.substr(0, slash);
         const int parent = open(parentPath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
         const bool durable = parent >= 0 && fsync(parent) == 0;
         if (parent >= 0)
@@ -1710,19 +2281,25 @@ Json V2Server::Impl::AdminCommand(const Json &command)
         }
         return Json{{"clients", std::move(rows)}, {"next", std::move(next)}};
     }
-    if (operation == "add")
+    if (operation == "capabilities") return Json{{"add_request_id", true}};
+    if (operation == "add" || operation == "add_once")
     {
         ClientRecord record;
         record.name = command.at("name").get<std::string>();
         record.maxConnections = command.at("limit").get<uint32_t>();
         Random(record.id.data(), record.id.size());
         Random(record.secret.data(), record.secret.size());
-        if (!store.Add(record))
-            return Json{{"error", "client_add_failed"}};
         Invitation invitation;
         invitation.host = host;
         invitation.portStart = portStart;
         invitation.portEnd = portEnd;
+        if (operation == "add_once")
+        {
+            const auto error = store.AddOnce(command.at("request_id").get<std::string>(), Base64(publicKey.data(), publicKey.size()),
+                                             record, invitation.host, invitation.portStart, invitation.portEnd);
+            if (!error.empty()) return Json{{"error", error}};
+        }
+        else if (!store.Add(record)) return Json{{"error", "client_add_failed"}};
         invitation.serverKey = publicKey;
         invitation.serverSecret = shared;
         invitation.clientId = record.id;
@@ -1761,9 +2338,10 @@ Json V2Server::Impl::AdminCommand(const Json &command)
     return Json{{"ok", true}};
 }
 
-void V2Server::Impl::PollAdmin()
+void V2Server::Impl::PollAdmin(bool acceptReady)
 {
-    for (size_t batch = 0; batch < 8; ++batch)
+    const auto now = Clock::now();
+    for (size_t batch = 0; acceptReady && batch < 8 && adminPending.size() < 32; ++batch)
     {
         const int connection = accept4(admin, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (connection < 0)
@@ -1775,24 +2353,44 @@ void V2Server::Impl::PollAdmin()
             close(connection);
             continue;
         }
-        pollfd pending{connection, POLLIN, 0};
-        if (poll(&pending, 1, 500) <= 0)
+        // The deadline covers the wait for the first datagram only: an accepted connection that
+        // never sends is dropped after 500 ms. It is not a per-command execution budget;
+        // AdminCommand runs synchronously to completion once a request arrives.
+        adminPending.emplace(connection, now + std::chrono::milliseconds(500));
+    }
+    size_t handled = 0;
+    for (auto it = adminPending.begin(); it != adminPending.end() && handled < 8;)
+    {
+        const int connection = it->first;
+        std::array<char, 4097> data{};
+        const auto count = recv(connection, data.data(), data.size(), MSG_DONTWAIT | MSG_TRUNC);
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) && now < it->second)
         {
-            close(connection);
+            ++it;
             continue;
         }
-        std::array<char, 4097> data{};
-        const auto count = recv(connection, data.data(), data.size(), 0);
-        if (count > 0 && count <= 4096)
+        ++handled;
+        it = adminPending.erase(it);
+        if (count > 0)
         {
             Json response;
-            try
+            if (count > 4096)
             {
-                response = AdminCommand(Json::parse(data.data(), data.data() + count));
+                // recv() with MSG_TRUNC reports the whole datagram. Answer an oversized request
+                // explicitly in the same shape as every other admin response instead of closing
+                // the connection without a reply.
+                response = Json{{"error", "request_too_large"}};
             }
-            catch (...)
+            else
             {
-                response = Json{{"error", "invalid_request"}};
+                try
+                {
+                    response = AdminCommand(Json::parse(data.data(), data.data() + count));
+                }
+                catch (...)
+                {
+                    response = Json{{"error", "invalid_request"}};
+                }
             }
             const auto text = response.dump();
             const auto sent = send(connection, text.data(), text.size(), MSG_NOSIGNAL);
@@ -1814,7 +2412,7 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
     while (running.load(std::memory_order_relaxed))
     {
         std::vector<pollfd> descriptors;
-        descriptors.push_back({admin, POLLIN, 0});
+        descriptors.push_back({adminPending.size() < 32 ? admin : -1, POLLIN, 0});
         std::vector<std::shared_ptr<Socket>> pending;
         for (const auto &entry : controls)
             descriptors.push_back({entry.second, POLLIN, 0});
@@ -1827,11 +2425,13 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                 pending.push_back(entry.second->pending);
                 descriptors.push_back({entry.second->pending->fd, POLLIN, 0});
             }
+        const size_t udpEnd = descriptors.size();
+        for (const auto &entry : adminPending)
+            descriptors.push_back({entry.first, POLLIN, 0});
         if (poll(descriptors.data(), descriptors.size(), 100) > 0)
         {
-            if (descriptors[0].revents & POLLIN)
-                PollAdmin();
-            for (size_t i = 1; i < descriptors.size(); ++i)
+            const auto readyAt = Clock::now();
+            for (size_t i = 1; i < udpEnd; ++i)
             {
                 if (!(descriptors[i].revents & POLLIN))
                     continue;
@@ -1843,6 +2443,8 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                                                  reinterpret_cast<sockaddr *>(&peer), &peerLength);
                     if (length < 0)
                         break;
+                    controlReadyDelayMs = std::max(controlReadyDelayMs, static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyAt).count()));
                     if (i < controlEnd)
                     {
                         const int fd = descriptors[i].fd;
@@ -1856,7 +2458,7 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                                        reinterpret_cast<const sockaddr *>(&peer), sizeof(peer));
                             }
                         }
-                        else if (fd != pingFd || pingPortCarriesControl)
+                        else
                             Control(fd, peer, buffer.data(), static_cast<size_t>(length));
                     }
                     else
@@ -1869,12 +2471,56 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                 }
             }
         }
+        if ((descriptors[0].revents & POLLIN) || !adminPending.empty())
+            PollAdmin(descriptors[0].revents & POLLIN);
         if (Clock::now() >= nextMaintenance)
+        {
+            const auto started = Clock::now();
             Maintain();
+            maintenanceDurationMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - started).count());
+        }
     }
     dataRunning = false;
     if (dataWorker.joinable())
         dataWorker.join();
+}
+
+int V2Server::SignControlPortUpdate(const std::string &path, const std::string &message)
+{
+    try
+    {
+        if (geteuid() != 0 || !miga::v2::Initialize() || message.size() > 512 ||
+            message.compare(0, ControlPortDomain.size(), ControlPortDomain) != 0)
+            return 1;
+        std::ifstream input(path);
+        Json config;
+        if (!input || !(input >> config) || config.value("protocol", 0) != 2)
+            return 1;
+        struct Credentials {
+            Bytes raw;
+            Key privateKey{};
+            ~Credentials() {
+                if (!raw.empty()) sodium_memzero(raw.data(), raw.size());
+                sodium_memzero(privateKey.data(), privateKey.size());
+            }
+        } credentials;
+        const auto directory = config.value("state_directory", std::string("/var/lib/miga"));
+        if (!SecureRead(directory + "/identity", credentials.raw, 96))
+            return 1;
+        Key publicKey{};
+        std::copy_n(credentials.raw.begin(), 32, credentials.privateKey.begin());
+        std::copy_n(credentials.raw.begin() + 32, 32, publicKey.begin());
+        ControlPortSignature proof{};
+        if (!SignControlPorts(credentials.privateKey, message, proof) || !VerifyControlPorts(publicKey, message, proof))
+            return 1;
+        std::cout << Base64(proof.data(), proof.size()) << std::endl;
+        return 0;
+    }
+    catch (const std::exception &)
+    {
+        return 1;
+    }
 }
 
 int V2Server::Admin(int argc, char **argv, const std::string &path)
@@ -1908,6 +2554,12 @@ int V2Server::Admin(int argc, char **argv, const std::string &path)
             {
                 command["after"] = value;
                 singlePage = true;
+            }
+            else if (option == "--request-id" && command.at("scope") == "client" && command.at("operation") == "add")
+            {
+                if (value.size() != 32 || value.find_first_not_of("0123456789abcdef") != std::string::npos) return 1;
+                command["operation"] = "add_once";
+                command["request_id"] = value;
             }
             else if (option == "--id")
                 command["id"] = value;

@@ -1,6 +1,7 @@
 <resources>
+    <string name="legacy_data_replied">Есть ответ от старого сервера без подтверждения подлинности</string>
     <string name="app_name">M.I.G.A.</string>
-    <string name="tunnel">Туннель</string><string name="servers">Серверы</string><string name="routes">Маршруты</string>
+    <string name="tunnel">Туннель</string><string name="servers">Серверы</string><string name="routes">Маршрутизация</string>
     <string name="settings">Настройки</string><string name="diagnostics">Диагностика</string><string name="back">Назад</string>
     <string name="turn_on">Включить</string><string name="turn_off">выключить</string><string name="cancel_start">Отменить</string><string name="stopping">Останавливаем</string>
     <string name="need_server">Добавьте сервер для запуска туннеля</string><string name="need_routes">Назначьте хотя бы одно приложение</string><string name="need_public_rules">Назначьте приложение или добавьте правило IP или домена</string>
@@ -13,6 +14,9 @@
     <string name="stop_to_edit">Чтобы изменить настройки, остановите туннель.</string><string name="no_servers">Серверов пока нет.</string>
     <string name="server_usage">Назначений: %1$d · правил: %2$d</string><string name="primary_dns">Основной DNS</string>
     <string name="no_server_reply">Нет ответа на отправленный трафик</string><string name="not_used">Не используется</string>
+    <string name="server_busy">Сервер занят: достигнут лимит сеансов</string>
+    <string name="server_busy_limit">Сервер занят: достигнут лимит сеансов. Повтор через %1$d с.</string>
+    <string name="invitation_busy_limit">Приглашение уже используется: достигнут лимит подключений. Повтор через %1$d с.</string>
     <string name="edit">Изменить</string><string name="delete">Удалить</string><string name="cancel">Отмена</string><string name="add_server">Добавить сервер</string>
     <string name="add_server_manual">+ Вручную</string><string name="add_server_qr">QR-код</string>
     <string name="scan_server_prompt">Наведите камеру на QR-код сервера</string>
@@ -47,15 +51,27 @@
     <string name="notification_title">M.I.G.A. · Туннель запущен</string><string name="notification_stop">Остановить</string>
     <string name="notification_starting">M.I.G.A. · Запуск туннеля</string><string name="notification_servers">Работают серверы: %1$d из %2$d</string>
     <string name="notification_problem">Проверьте серверы · работают %1$d из %2$d</string>
-    <string name="tunnel_state_off">Туннель выключен</string><string name="state_preparing">Подготовка подключения</string>
+    <string name="tunnel_state_off">VPN выключен</string><string name="state_preparing">Подготовка подключения</string>
     <string name="state_connecting">Запуск подключения</string><string name="state_running">Локальный VPN запущен</string>
     <string name="state_partial">Частичный отказ</string><string name="state_network_wait">Нет сети · ожидание подключения</string>
     <string name="state_retrying">Восстановление подключения</string><string name="state_unavailable">Не удалось запустить туннель</string>
     <string name="state_revoked">Разрешение VPN отозвано</string>
-    <string name="migration_rules_kept">Правила приложений, IP и доменов сохранены. Откройте перенесённый сервер и введите новое приглашение miga2 от администратора.</string>
+    <string name="migration_rules_kept">Правила приложений, IP и доменов сохранены. Для подключения к профилю без доступа добавьте действующее приглашение miga2.</string>
     <string name="invitation_required">Требуется приглашение miga2</string>
     <string name="enter_invitation">Ввести приглашение</string>
-    <string name="open_invitation_file">Загрузить файл .miga</string>
+    <string name="open_invitation_file">Загрузить одиночное приглашение .miga</string>
     <string name="error_invitation_file">Не удалось прочитать приглашение. Выберите действительный файл .miga.</string>
     <string name="replace_migrated_invitation">Приглашение будет добавлено в сервер «%1$s». Его правила сохранятся.</string>
+    <string name="full_mode">Весь публичный IPv4 через сервер</string>
+    <string name="split_mode">По правилам</string>
+    <string name="select_full_server">Выберите сервер для полного режима</string>
+    <string name="full_strict">Блокировать IPv6 и локальные сети</string>
+    <string name="full_scope">Публичный IPv4 TCP/UDP и системный DNS идут через сервер. IPv6 и локальная сеть идут напрямую. Запрос приложения к локальному DNS также может идти напрямую. При обрыве туннельный трафик блокируется.</string>
+    <string name="full_scope_strict">Публичный IPv4 TCP/UDP и системный DNS идут через сервер. IPv6 и локальная сеть заблокированы. При обрыве туннельный трафик блокируется.</string>
+    <string name="await_server_reply">Ожидаем подтверждённый ответ сервера</string>
+    <string name="split_traffic">Разделение трафика</string>
+    <string name="disable_split">Выключить разделение трафика?</string>
+    <string name="rules_paused">В полном режиме правила сохранены и приостановлены.</string>
+    <string name="full_server">Основной сервер</string>
+    <string name="server_replied">Ответ сервера подтверждён</string>
 </resources>

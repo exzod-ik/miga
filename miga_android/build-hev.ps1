@@ -28,13 +28,13 @@ try {
     foreach ($repo in @($source, (Join-Path $source 'src\core'),
                         (Join-Path $source 'third-part\hev-task-system'),
                         (Join-Path $source 'third-part\yaml'))) {
-        $repoRoot = [IO.Path]::GetFullPath($repo).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        $sourceRepoRoot = [IO.Path]::GetFullPath($repo).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
         foreach ($entry in (& git -C $repo ls-files --stage)) {
             if ($entry -notmatch '^120000 [0-9a-f]+ 0\t(.+)$') { continue }
             $link = Join-Path $repo $Matches[1]
             if ((Get-Item -LiteralPath $link).LinkType -eq 'SymbolicLink') { continue }
             $target = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $link) (Get-Content -LiteralPath $link -Raw).Trim()))
-            if (-not $target.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            if (-not $target.StartsWith($sourceRepoRoot, [StringComparison]::OrdinalIgnoreCase) -or
                 -not (Test-Path -LiteralPath $target -PathType Leaf)) {
                 throw "Invalid source symlink target: $link"
             }

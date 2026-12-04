@@ -132,7 +132,7 @@ class IntegratedEnvironment(migration.Environment):
     def install(self, arguments):
         stage = self.root / 'stage'
         stage.mkdir()
-        for directory in ('proc/net', 'proc/1', 'sys/class/net', 'etc/sysctl.d', 'usr/local/bin'):
+        for directory in ('proc/net', 'proc/1', 'sys/class/net', 'etc/sysctl.d', 'usr/local/bin', 'run'):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
         (self.root / 'proc/1/comm').write_text('systemd\n')
         for table in ('udp', 'udp6'):
@@ -140,7 +140,7 @@ class IntegratedEnvironment(migration.Environment):
             (self.root / 'proc/net' / table).write_text('header\n' + row)
         for name in ('install.sh', 'install-v2.sh', 'prepare-dependencies.sh'):
             text = (SOURCE / name).read_text()
-            text = re.sub(r'/(?:usr/local|etc|var/lib|proc|sys)(?=/)', lambda match: self.root.as_posix() + match.group(), text)
+            text = re.sub(r'/(?:usr/local|etc|var/lib|proc|sys|run)(?=/)', lambda match: self.root.as_posix() + match.group(), text)
             text = text.replace('[ "$EUID" -eq 0 ]', 'true').replace('[ "$EUID" -ne 0 ]', 'false')
             (stage / name).write_bytes(text.encode('utf-8'))
         (stage / 'update-v2.py').write_bytes((SOURCE / 'update-v2.py').read_bytes())
@@ -156,7 +156,7 @@ class IntegratedEnvironment(migration.Environment):
         fixture_root = shlex.quote(self.root.as_posix())
         conversion = 'local values=() value; for value in "$@"; do if [[ "$value" = /* ]]; then value=$(cygpath -m "$value"); fi; values+=("$value"); done;' if os.name == 'nt' else 'local values=("$@");'
         functions = '\n'.join(f'{name}() {{ {conversion} {invocation} --adapter {fixture_root} {name} "${{values[@]}}"; }}\nexport -f {name}' for name in ('ip', 'iptables', 'conntrack', 'sysctl', 'ethtool', 'systemctl', 'install'))
-        guards = '\napt-get() { return 99; }; dnf() { return 99; }; yum() { return 99; }; timeout() { return 99; }; export -f apt-get dnf yum timeout\n'
+        guards = '\napt-get() { return 99; }; dnf() { return 99; }; yum() { return 99; }; timeout() { return 99; }; flock() { return 0; }; export -f apt-get dnf yum timeout flock\n'
         harness = functions + guards + f'\npython3() {{ {conversion} {invocation} --python {fixture_root} "${{values[@]}}"; }}\nexport -f python3\nbash ' + shlex.join([str(stage / 'install-v2.sh').replace('\\', '/'), *arguments[2:]]) + '\n'
         harness_path = self.root / 'harness.sh'
         harness_path.write_bytes(harness.encode('utf-8'))

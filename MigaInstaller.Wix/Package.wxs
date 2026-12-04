@@ -1,13 +1,47 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <?define MigaUpgradeCode = "2654C1FC-1389-4A26-8E91-7BC1FEF638DC" ?>
   <Package Name="M.I.G.A." Manufacturer="Exzod" Version="$(var.ProductVersion)"
-           UpgradeCode="2654C1FC-1389-4A26-8E91-7BC1FEF638DC" Language="1049" Codepage="1251"
+           UpgradeCode="$(var.MigaUpgradeCode)" Language="1049" Codepage="1251"
            Scope="perMachine">
-    <!-- Remove the legacy MSI before installing the replacement service. -->
-    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
-                  DowngradeErrorMessage="Уже установлена более новая версия M.I.G.A." />
+    <Upgrade Id="$(var.MigaUpgradeCode)">
+      <UpgradeVersion Maximum="$(var.ProductVersion)" IncludeMaximum="yes" Property="WIX_UPGRADE_DETECTED" />
+      <UpgradeVersion Minimum="$(var.ProductVersion)" IncludeMinimum="no" OnlyDetect="yes" Property="WIX_DOWNGRADE_DETECTED" />
+    </Upgrade>
+    <Launch Condition="NOT WIX_DOWNGRADE_DETECTED" Message="Уже установлена более новая версия M.I.G.A." />
+    <Binary Id="MigaServiceState" SourceFile="$(var.ServiceStateDll)" />
+    <CustomAction Id="CaptureMigaServiceState" BinaryRef="MigaServiceState" DllEntry="CaptureServiceState" />
+    <CustomAction Id="RestoreOldMigaService" BinaryRef="MigaServiceState" DllEntry="RestoreServiceState"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="StopReplacementMigaService" BinaryRef="MigaServiceState" DllEntry="StopReplacementService"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RestoreNewMigaService" BinaryRef="MigaServiceState" DllEntry="RestoreServiceState"
+                  Execute="deferred" Impersonate="no" />
+    <!-- The service executable's file version is independent of the MSI version. -->
+    <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostFinalize" Sequence="execute"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+    <InstallExecuteSequence>
+      <!-- Restart Manager can stop the old process during InstallValidate. -->
+      <Custom Action="CaptureMigaServiceState" Before="InstallValidate" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <!-- On rollback, this runs last, after MSI has put the old service and its files back. -->
+      <Custom Action="RestoreOldMigaService" After="InstallInitialize" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <!-- Flush the replacement files while the shared service is stopped. Old MSI removal
+           participates in the same transaction and preserves referenced components. -->
+      <InstallExecute Sequence="6500" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <RemoveExistingProducts After="InstallExecute" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <!-- Restore service state only after the previous product's uninstall has completed. -->
+      <Custom Action="StopReplacementMigaService" After="RemoveExistingProducts" Condition='MigaPriorServiceState = "running" AND WIX_UPGRADE_DETECTED AND NOT Installed' />
+      <Custom Action="RestoreNewMigaService" After="StopReplacementMigaService" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
+    </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" />
     <Property Id="INSTALLLEVEL" Value="1" />
+    <!-- Keep file-in-use detection, but stop the service only inside the transaction. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <!-- The service reads config.json and client credentials beside its executable.
+         Reuse the installed service directory even when 1.3.1 used a custom path. -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <ComponentSearch Id="InstalledMigaServiceDirectory" Guid="{E4C5364D-39C7-591B-8569-B3624AA4F584}" Type="file" />
+    </Property>
     <!-- MSI WindowsBuild can report a compatibility version; read the actual OS build. -->
     <Property Id="WINDOWSBUILDNUMBER" Secure="yes">
       <RegistrySearch Id="WindowsBuildNumberSearch" Root="HKLM"
@@ -17,15 +51,16 @@
     <Launch Condition="Installed OR (VersionNT64 AND WINDOWSBUILDNUMBER &gt;= 19041)"
             Message="Требуется Windows 10 x64 версии 2004 или новее." />
     <Icon Id="MigaIcon.exe" SourceFile="..\MIGA Agent\Icon.ico" />
-    <Icon Id="MigaAdminIcon.exe" SourceFile="..\MIGA Admin\Icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="MigaIcon.exe" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="M.I.G.A.">
         <Directory Id="RUNTIMEFOLDER" Name="Runtime" />
+        <?ifdef HasServerAdminPackage ?>
+          <Directory Id="SERVERADMINFOLDER" Name="ServerAdmin" />
+        <?endif?>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
-    <StandardDirectory Id="DesktopFolder" />
     <ui:WixUI Id="WixUI_FeatureTree" />
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
     <WixVariable Id="WixUIBannerBmp" Value="TopBanner.png" />
@@ -33,11 +68,9 @@
     <Feature Id="Common" Title="Общие компоненты" Level="1" Display="hidden" AllowAbsent="no">
       <ComponentGroupRef Id="CommonPayload" />
     </Feature>
-    <Feature Id="Client" Title="MIGA Client" Description="Подключения, правила приложений и служба туннеля." Level="1">
+    <Feature Id="Client" Title="MIGA" Description="Туннель VPN, правила перенаправления и управление VPS по SSH." Level="1" AllowAbsent="no">
       <ComponentGroupRef Id="ClientPayload" />
-    </Feature>
-    <Feature Id="Admin" Title="MIGA Admin" Description="Управление серверами по SSH, приглашения и лимиты." Level="2">
-      <ComponentGroupRef Id="AdminPayload" />
+      <ComponentGroupRef Id="ServerPayload" />
     </Feature>
   </Package>
   <Fragment>
@@ -64,20 +97,21 @@
         <File Id="DiagnosticsExe" Source="$(var.PayloadDir)\Diagnostics\miga_diagnostics.exe" KeyPath="yes" />
       </Component>
       <Component Id="ClientGui" Guid="*" Bitness="always64">
-        <File Id="ClientGuiExe" Source="$(var.ClientPublishDir)\MIGA Client.exe" KeyPath="yes">
-          <Shortcut Id="ClientStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA Client" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
-          <Shortcut Id="ClientDesktopShortcut" Directory="DesktopFolder" Name="MIGA Client" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
+        <File Id="ClientGuiExe" Source="$(var.ClientPublishDir)\MIGA.exe" KeyPath="yes">
+          <Shortcut Id="MigaStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
         </File>
+        <ProgId Id="MIGA.Client.Invitation.2" Description="Приглашение MIGA" Icon="ClientGuiExe" Advertise="no">
+          <Extension Id="miga" ContentType="application/vnd.miga.invitation" Advertise="no">
+            <Verb Id="open" Command="Открыть в MIGA" TargetFile="ClientGuiExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
       </Component>
     </ComponentGroup>
-    <ComponentGroup Id="AdminPayload" Directory="INSTALLFOLDER">
+    <ComponentGroup Id="ServerPayload" Directory="INSTALLFOLDER">
+      <?ifdef HasServerAdminPackage ?>
+        <Files Directory="SERVERADMINFOLDER" Include="$(var.PayloadDir)\ServerAdmin\*" />
+      <?endif?>
       <Files Include="$(var.PayloadDir)\miga_server;$(var.PayloadDir)\install.sh;$(var.PayloadDir)\install-v2.sh;$(var.PayloadDir)\update-v2.py;$(var.PayloadDir)\ServerVersion.inc;$(var.PayloadDir)\prepare-dependencies.sh" />
-      <Component Id="AdminGui" Guid="*" Bitness="always64">
-        <File Id="AdminGuiExe" Source="$(var.AdminPublishDir)\MIGA Admin.exe" KeyPath="yes">
-          <Shortcut Id="AdminStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA Admin" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaAdminIcon.exe" />
-          <Shortcut Id="AdminDesktopShortcut" Directory="DesktopFolder" Name="MIGA Admin" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaAdminIcon.exe" />
-        </File>
-      </Component>
     </ComponentGroup>
   </Fragment>
 </Wix>

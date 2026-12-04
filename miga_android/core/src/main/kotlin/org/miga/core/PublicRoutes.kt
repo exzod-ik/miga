@@ -19,6 +19,8 @@ object PublicRoutes {
         return (address and mask) == (cidr.address and mask)
     }
 
+    fun fullCaptureCidrs(strict: Boolean) = if (strict) listOf(Ipv4Cidr(0, 0)) else publicCidrs()
+
     fun publicCidrs(): List<Ipv4Cidr> {
         var routes = listOf(Ipv4Cidr(0, 0))
         for (excludedRoute in excluded) routes = routes.flatMap { subtract(it, excludedRoute) }

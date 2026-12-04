@@ -26,7 +26,7 @@ public sealed class InvitationWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         var instructions = new TextBlock { Text = sharing
-            ? "Это приглашение даёт сетевой доступ своему владельцу, без административных прав. Для другого устройства создайте отдельное приглашение в MIGA Admin. Правила перенаправления в приглашение не входят. Передавайте его только получателю."
+            ? "Это приглашение даёт сетевой доступ своему владельцу, без административных прав. Для другого устройства создайте отдельное приглашение в разделе «Серверы» при наличии доступа к VPS. Правила перенаправления в приглашение не входят. Передавайте его только получателю."
             : "Вставьте приглашение для текущего подключения. Правила перенаправления сохранятся.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) };
         invitation.Text = value;
         invitation.IsReadOnly = sharing && value.Length > 0;
@@ -94,17 +94,17 @@ public sealed class InvitationWindow : Window
                 try { await action(); }
                 catch (Exception error)
                 {
-                    SetStatus(error is InvalidDataException or FileNotFoundException || openInClient && error is IOException
+                    SetStatus(error is InvalidDataException or FileNotFoundException or OperationCanceledException || openInClient && error is IOException
                         ? error.Message : "Не удалось выполнить действие. Проверьте файл, службу и права администратора.");
                 }
                 finally { panel.IsEnabled = true; }
             };
             actions.Children.Add(button);
         }
-        if (apply != null) Add(openInClient ? "Открыть в MIGA Client" : "Применить", async () =>
+        if (apply != null) Add(openInClient ? "Добавить профиль VPN" : "Применить", async () =>
         {
             await apply(Validated());
-            SetStatus(openInClient ? "Приглашение открыто в MIGA Client. Подтвердите добавление в его окне." : "Приглашение сохранено, правила сохранены. Результат подключения показан в главном окне.");
+            SetStatus(openInClient ? "Действие выполнено. Результат показан в MIGA." : "Приглашение сохранено, правила сохранены. Результат подключения показан в главном окне.");
         });
         if (sharing)
         {
@@ -125,23 +125,28 @@ public sealed class InvitationWindow : Window
                     SetStatus("Приглашение сохранено. Получатель может загрузить файл или отсканировать QR.");
                 }
             });
-            void RenderQr()
-            {
-                using var generator = new QRCodeGenerator();
-                using var data = generator.CreateQrCode(Validated(), QRCodeGenerator.ECCLevel.M);
-                using var qr = new PngByteQRCode(data);
-                var bitmap = new BitmapImage();
-                using var stream = new MemoryStream(qr.GetGraphic(6));
-                bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.StreamSource = stream; bitmap.EndInit(); bitmap.Freeze();
-                image.Source = bitmap;
-            }
-            RenderQr();
+            image.Source = CreateQrBitmap(invitation.Text.Trim());
             RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.NearestNeighbor);
             panel.Children.Add(image);
         }
         invitation.TextChanged += (_, _) => { image.Source = null; SetStatus(""); };
         Closed += (_, _) => { invitation.Clear(); image.Source = null; };
+    }
+
+    internal static BitmapImage CreateQrBitmap(string value)
+    {
+        ProtocolV2Invitation.Parse(value);
+        using var generator = new QRCodeGenerator();
+        using var data = generator.CreateQrCode(value, QRCodeGenerator.ECCLevel.M);
+        using var qr = new PngByteQRCode(data);
+        using var stream = new MemoryStream(qr.GetGraphic(8));
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.StreamSource = stream;
+        bitmap.EndInit();
+        bitmap.Freeze();
+        return bitmap;
     }
 
     private string Validated()

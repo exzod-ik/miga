@@ -7,6 +7,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectionControllerTest {
+    @Test fun preferenceChangeAndDataPathRecoveryUseDistinctActions() {
+        val moves = mutableListOf<String>()
+        val controller = ConnectionController(Scheduler(), { 0 }, { it: String -> it.hashCode().toLong() },
+            { _: String, _: Long -> Closeable {} }, { _: ConnectionState, _: String? -> },
+            rebind = { network, _ -> moves.add("preferred:$network") },
+            recover = { network, _ -> moves.add("recover:$network") })
+        controller.available("cell", 2)
+        controller.available("wifi", 0)
+        controller.failed(controller.token)
+        assertEquals(listOf("preferred:wifi", "recover:wifi"), moves)
+        controller.close()
+    }
+
+    @Test fun briefGapKeepsTheSessionForRebindAndSustainedLossClosesIt() {
+        val scheduler = Scheduler()
+        val moved = mutableListOf<String>()
+        var opened = 0
+        var closed = 0
+        val controller = ConnectionController(scheduler, { 0 }, { it: String -> it.hashCode().toLong() },
+            { _, _ -> opened++; Closeable { closed++ } }, { _, _ -> },
+            rebind = { network, _ -> moved.add(network) }, networkLossGraceMillis = 3_000)
+        controller.available("wifi", 0)
+        val token = controller.token
+        controller.lost("wifi")
+        assertEquals(null, controller.activeNetwork)
+        assertEquals(3_000L, scheduler.jobs.single().delay)
+        controller.failed(token)
+        controller.lost("wifi")
+        assertEquals(0, closed)
+        assertEquals(1, scheduler.jobs.size)
+
+        controller.available("cell", 2)
+        scheduler.jobs.single().run()
+        assertEquals(listOf("cell"), moved)
+        assertEquals(token, controller.token)
+        assertEquals(1, opened)
+        assertEquals(0, closed)
+
+        controller.lost("cell")
+        scheduler.fire()
+        assertEquals(1, closed)
+        controller.available("wifi", 0)
+        assertEquals(2, opened)
+        controller.close()
+    }
     private class Scheduler : RetryScheduler {
         data class Job(val delay: Long, val run: () -> Unit, var cancelled: Boolean = false)
         val jobs = mutableListOf<Job>()

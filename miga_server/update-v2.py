@@ -454,6 +454,9 @@ def main():
         signal.signal(signum, interrupted)
     with open('/run/miga-update.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal = Path('/etc/miga/.miga-control-ports.journal')
+        if journal.exists() or journal.is_symlink():
+            raise ValueError('control_port_recovery_required')
         update(Path(__file__).resolve().parent, sys.argv[1])
 
 

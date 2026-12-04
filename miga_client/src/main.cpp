@@ -1,5 +1,7 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
+#include "ProtocolProfiles.h"
+#include <string_view>
 
 using namespace std;
 
@@ -18,7 +20,43 @@ void PrintHelp() {
         << "  --help              Show this help\n";
 }
 
+int ReadQrCamera() noexcept;
+
 int main(int argc, char* argv[]) {
+    if (argc == 2 && std::string_view(argv[1]) == "--qr-camera")
+        return ReadQrCamera();
+
+    if (argc == 3 && std::string_view(argv[1]) == "--export-profile") {
+        miga::v2::Invitation invitation;
+        if (!ProtocolProfiles::Load(argv[2], invitation)) return 1;
+        auto text = miga::v2::FormatInvitation(invitation);
+        std::cout << text << '\n';
+        SecureZeroMemory(text.data(), text.size());
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--remove-unreferenced-profile")
+        return ProtocolProfiles::RemoveUnreferenced(argv[2]) ? 0 : 1;
+
+    if (argc == 2 && std::string_view(argv[1]) == "--import-profile") {
+        char input[4098]{};
+        if (!std::cin.getline(input, sizeof(input))) return 1;
+        std::string invitation(input);
+        miga::v2::Invitation requested;
+        if (!miga::v2::ParseInvitation(invitation, requested)) return 1;
+
+        char profile[34]{};
+        std::string id;
+        for (int count = 0; count < 1000 && std::cin.getline(profile, sizeof(profile)); ++count) {
+            miga::v2::Invitation existing;
+            if (id.empty() && ProtocolProfiles::Load(profile, existing) && existing.clientId == requested.clientId &&
+                existing.serverKey == requested.serverKey) id = profile;
+        }
+        if (id.empty() && !ProtocolProfiles::Save(invitation, id)) return 1;
+        std::cout << id << '\n';
+        return 0;
+    }
+
+
     bool serviceMode = false;
     string configPath = CONFIG_FILE_NAME;
 

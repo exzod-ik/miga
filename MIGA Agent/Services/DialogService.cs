@@ -1,4 +1,4 @@
-﻿using MIGA_Agent.Services;
+using MIGA_Agent.Services;
 using MIGA_Agent.Views.Dialogs;
 using Ookii.Dialogs.Wpf;
 using System.Collections.Generic;
@@ -163,7 +163,7 @@ namespace MIGA_Agent.Services
             return result;
         }
 
-        public string? ShowMultiLineInputDialog(string prompt, string title, string defaultValue = "")
+        public string? ShowMultiLineInputDialog(string prompt, string title, string defaultValue = "", string acceptLabel = "OK")
         {
             var dialog = new Window
             {
@@ -213,7 +213,7 @@ namespace MIGA_Agent.Services
                 Orientation = System.Windows.Controls.Orientation.Horizontal,
                 HorizontalAlignment = System.Windows.HorizontalAlignment.Right
             };
-            var okButton = new System.Windows.Controls.Button { Content = "OK", MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 10, 0), IsDefault = true };
+            var okButton = new System.Windows.Controls.Button { Content = acceptLabel, MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 10, 0), IsDefault = true };
             var cancelButton = new System.Windows.Controls.Button { Content = "Отмена", MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), IsCancel = true };
             buttonPanel.Children.Add(okButton);
             buttonPanel.Children.Add(cancelButton);

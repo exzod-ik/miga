@@ -103,8 +103,8 @@ public sealed class SshCommandFailure : IOException
                         "invalid_id" or "client_not_found" => "Клиент не найден. Обновите список клиентов и выберите клиента повторно.",
                         "client_add_failed" or "client_update_failed" or "client_revoke_failed" or "database_unavailable" => "Сервер не смог записать данные клиентов. Проверьте доступность базы и свободное место на сервере.",
                         "config_read_failed" or "config_write_failed" or "config_sync_failed" => "Сервер не смог сохранить настройки. Проверьте права и свободное место на сервере.",
-                        "invalid_request" or "unknown_operation" or "unknown_scope" => "Сервер не поддерживает запрос. Обновите MIGA Admin и сервер до совместимой версии.",
-                        "unsupported_time_service" => "Для активной службы NTP запуск синхронизации из MIGA Admin недоступен.",
+                        "invalid_request" or "unknown_operation" or "unknown_scope" => "Сервер не поддерживает запрос. Обновите MIGA и сервер до совместимой версии.",
+                        "unsupported_time_service" => "Для активной службы NTP запуск синхронизации из MIGA недоступен.",
                         _ => null
                     };
                     if (message != null) return message + " reason=" + error.GetString();
@@ -122,8 +122,8 @@ public static class SshCommandErrors
     {
         SshCommandFailure failure => failure.Message,
         SshOperationTimeoutException or TimeoutException or OperationCanceledException => "Истекло время ожидания сервера. Отключитесь и подключитесь к серверу повторно перед следующей командой.",
-        InvalidDataException => "Проверьте имя клиента и лимиты. Если значения корректны, обновите MIGA Admin и сервер до совместимой версии.",
-        JsonException or FormatException or OverflowException or KeyNotFoundException => "Получен неподдерживаемый ответ сервера. Обновите MIGA Admin и сервер до совместимой версии.",
+        InvalidDataException => "Проверьте имя клиента и лимиты. Если значения корректны, обновите MIGA и сервер до совместимой версии.",
+        JsonException or FormatException or OverflowException or KeyNotFoundException => "Получен неподдерживаемый ответ сервера. Обновите MIGA и сервер до совместимой версии.",
         SshException or SocketException or IOException or ObjectDisposedException or InvalidOperationException => "SSH-соединение недоступно. Отключитесь и подключитесь к серверу повторно перед следующей командой.",
         _ => "Команда не выполнена. Проверьте SSH, версию сервера и права администратора."
     };

@@ -1,11 +1,14 @@
-<Window x:Class="MIGA_Agent.AdminWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:helpers="clr-namespace:MIGA_Agent.Helpers" Title="MIGA Admin" Width="980" Height="540" MinWidth="770" MinHeight="490" Icon="/Icon.ico" WindowStartupLocation="CenterScreen">
+<UserControl x:Class="MIGA_Agent.AdminPanel" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:helpers="clr-namespace:MIGA_Agent.Helpers">
+  <UserControl.Resources>
+    <BooleanToVisibilityConverter x:Key="ShowWhenAuthorized"/>
+  </UserControl.Resources>
   <DockPanel Margin="16">
-    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,12">
-      <Button Content="Добавить сервер" Click="Add_Click" Padding="12,6" Margin="0,0,8,0"/>
-      <Button Content="Сохранить сейчас" Click="Save_Click" Padding="12,6" Margin="0,0,8,0"/>
-      <Button Content="Удалить сервер из списка" Click="Remove_Click" Padding="12,6"/>
+    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+      <Button x:Name="AddVps" Content="Добавить VPS по SSH" Click="Add_Click" Padding="12,6" Margin="0,0,8,0"/>
+      <Button x:Name="RetrySave" Content="Повторить сохранение" Click="Save_Click" Padding="12,6" Margin="0,0,8,0" Visibility="Collapsed"/>
+      <Button x:Name="BackToVps" Content="← К списку VPS" Click="BackToVps_Click" Padding="12,6" Visibility="Collapsed"/>
 
-    </StackPanel>
+    </WrapPanel>
     <TextBlock DockPanel.Dock="Bottom" TextAlignment="Right" Margin="0,8,0,0">
       <Hyperlink NavigateUri="https://github.com/exzod-ik/miga" RequestNavigate="ProjectLink_RequestNavigate">GitHub</Hyperlink>
     </TextBlock>
@@ -33,55 +36,131 @@
       </ListBox.ItemTemplate>
     </ListBox>
     <Grid>
-      <TabControl x:Name="Tabs" SelectionChanged="Tabs_SelectionChanged">
-        <TabControl.Template>
-          <ControlTemplate TargetType="TabControl">
-            <Grid KeyboardNavigation.TabNavigation="Local">
-              <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="*"/>
-              </Grid.RowDefinitions>
-              <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
-                            Focusable="False" PanningMode="HorizontalOnly">
-                <TabPanel IsItemsHost="True"/>
-              </ScrollViewer>
-              <Border Grid.Row="1" Style="{StaticResource TabPageFrame}">
-                <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"/>
-              </Border>
-            </Grid>
-          </ControlTemplate>
-        </TabControl.Template>
-        <TabControl.ItemTemplate>
-          <DataTemplate>
-            <TextBlock Text="{Binding DisplayName}" MaxWidth="196" TextTrimming="CharacterEllipsis" Margin="8,4">
-              <TextBlock.ToolTip>
-                <TextBlock Text="{Binding DisplayName}" MaxWidth="360" TextWrapping="Wrap"/>
-              </TextBlock.ToolTip>
-            </TextBlock>
-          </DataTemplate>
-        </TabControl.ItemTemplate>
-        <TabControl.ContentTemplate><DataTemplate>
+      <ListView x:Name="VpsTable" AutomationProperties.Name="Управляемые VPS" SizeChanged="VpsTable_SizeChanged"
+                ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+        <ListView.View>
+          <GridView AllowsColumnReorder="False">
+            <GridView.ColumnHeaderContainerStyle>
+              <Style TargetType="GridViewColumnHeader" BasedOn="{StaticResource {x:Type GridViewColumnHeader}}">
+                <Setter Property="IsHitTestVisible" Value="False"/>
+                <Setter Property="Focusable" Value="False"/>
+              </Style>
+            </GridView.ColumnHeaderContainerStyle>
+            <GridView.ColumnHeaderTemplate>
+              <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate>
+            </GridView.ColumnHeaderTemplate>
+            <GridViewColumn x:Name="VpsServerColumn" Header="Сервер и адрес" Width="145">
+              <GridViewColumn.CellTemplate><DataTemplate>
+                <StackPanel Margin="0,5">
+                  <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding DisplayName}"/>
+                  <TextBlock Text="{Binding ServerIp}" TextTrimming="CharacterEllipsis" FontSize="12" ToolTip="{Binding ServerIp}"/>
+                </StackPanel>
+              </DataTemplate></GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn x:Name="VpsUserColumn" Header="Пользователь" Width="108">
+              <GridViewColumn.CellTemplate><DataTemplate>
+                <TextBlock Text="{Binding ServerSshUser}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ServerSshUser}"/>
+              </DataTemplate></GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn x:Name="VpsSshColumn" Header="SSH" Width="127">
+              <GridViewColumn.CellTemplate><DataTemplate>
+                <StackPanel>
+                  <TextBlock Text="{Binding SshRowStatus}" TextWrapping="Wrap"/>
+                  <TextBlock Text="Пароль сохранён" FontSize="12" TextWrapping="Wrap"
+                             Visibility="{Binding HasSavedSshPassword, Converter={StaticResource ShowWhenAuthorized}}"/>
+                </StackPanel>
+              </DataTemplate></GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn x:Name="VpsManagementColumn" Header="Управление MIGA" Width="156">
+              <GridViewColumn.CellTemplate><DataTemplate>
+                <TextBlock Text="{Binding ManagementCheckStatus}" TextWrapping="Wrap" ToolTip="{Binding ServerDemoStatus}"/>
+              </DataTemplate></GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn x:Name="VpsActionsColumn" Header="Действия" Width="200">
+              <GridViewColumn.CellTemplate><DataTemplate>
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="40"/>
+                  </Grid.ColumnDefinitions>
+                  <Button Click="VpsRowSsh_Click" IsEnabled="{Binding IsNotBusy}" MinWidth="0" MinHeight="32"
+                          Padding="6,5" Margin="0,0,4,0" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}">
+                    <Button.ContentTemplate>
+                      <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center"/></DataTemplate>
+                    </Button.ContentTemplate>
+                    <Button.Style><Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                      <Setter Property="Content" Value="Подключиться по SSH"/>
+                      <Style.Triggers><DataTrigger Binding="{Binding IsSshConnected}" Value="True">
+                        <Setter Property="Content" Value="Открыть управление"/>
+                      </DataTrigger><DataTrigger Binding="{Binding CanInstallFromSsh}" Value="True">
+                        <Setter Property="Content" Value="Установить MIGA"/>
+                      </DataTrigger></Style.Triggers>
+                    </Style></Button.Style>
+                  </Button>
+                  <Button Grid.Column="1" Content="⋯" Click="VpsRowMenu_Click" Width="36" MinHeight="32" Padding="0"
+                          HorizontalAlignment="Right" VerticalAlignment="Center" ToolTip="Действия VPS"
+                          AutomationProperties.Name="Действия VPS"/>
+                </Grid>
+              </DataTemplate></GridViewColumn.CellTemplate>
+            </GridViewColumn>
+          </GridView>
+        </ListView.View>
+      </ListView>
+      <Border x:Name="VpsDetailsFrame" Style="{StaticResource TabPageFrame}" Visibility="Collapsed">
+        <ContentControl x:Name="VpsDetails" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+          <ContentControl.ContentTemplate><DataTemplate>
           <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly">
-            <StackPanel Margin="8,12,8,0" IsEnabled="{Binding IsNotBusy}"
-                        TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+            <StackPanel Margin="12" TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+              <TextBlock Text="{Binding DisplayName}" AutomationProperties.Name="{Binding DisplayName}"
+                         FontSize="22" FontWeight="SemiBold" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding SshEndpointLabel}" FontSize="13" TextWrapping="Wrap" Margin="0,2,0,14"/>
+              <StackPanel IsEnabled="{Binding IsNotBusy}">
               <Grid Margin="0,0,0,10">
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
                 <StackPanel Margin="0,0,10,0"><TextBlock Text="Название сервера"/><TextBox Text="{Binding ConnectionName, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,0,0"/></StackPanel>
                 <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="Адрес сервера"/><TextBox Text="{Binding ServerIp, UpdateSourceTrigger=PropertyChanged}" IsReadOnly="{Binding IsSshConnected}" Margin="0,4,0,0"/></StackPanel>
                 <StackPanel Grid.Column="2" Margin="0,0,10,0"><TextBlock Text="Пользователь SSH"/><TextBox Text="{Binding ServerSshUser, UpdateSourceTrigger=PropertyChanged}" IsReadOnly="{Binding IsSshConnected}" Margin="0,4,0,0"/></StackPanel>
-                <StackPanel Grid.Column="3"><TextBlock Text="Пароль SSH" ToolTip="Не сохраняется"/><PasswordBox helpers:PasswordBoxAssistant.BindPassword="true" helpers:PasswordBoxAssistant.BoundPassword="{Binding ServerSshPassword, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,0,0"/></StackPanel>
+                <StackPanel Grid.Column="3">
+                  <TextBlock Text="Пароль SSH"/>
+                  <PasswordBox x:Name="VpsSshPassword" helpers:PasswordBoxAssistant.BindPassword="true"
+                               helpers:PasswordBoxAssistant.BoundPassword="{Binding ServerSshPassword, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                               Visibility="{Binding ShowSshPasswordInput, Converter={StaticResource ShowWhenAuthorized}}" Margin="0,4,0,0"/>
+                  <StackPanel Visibility="{Binding ShowSavedSshPassword, Converter={StaticResource ShowWhenAuthorized}}" Margin="0,4,0,0">
+                    <TextBlock Text="••••••••" AutomationProperties.Name="Пароль SSH сохранён"/>
+                    <Button Content="Изменить" Command="{Binding EditSshPasswordCommand}" HorizontalAlignment="Left"
+                            IsEnabled="{Binding CanEditSavedSshPassword}" Margin="0,4,0,0"
+                            ToolTip="Для замены пароля завершите текущий сеанс SSH" ToolTipService.ShowOnDisabled="True"/>
+                  </StackPanel>
+                </StackPanel>
               </Grid>
+              <CheckBox IsChecked="{Binding SaveSshPassword}" Visibility="{Binding CanOptInToSshPasswordSave, Converter={StaticResource ShowWhenAuthorized}}"
+                        Content="Сохранить пароль SSH на этом устройстве" Margin="0,0,0,8"/>
+              <StackPanel Visibility="{Binding IsEditingSshPassword, Converter={StaticResource ShowWhenAuthorized}}" Margin="0,0,0,8">
+                <TextBlock Text="Новый пароль сохранится после успешного входа по SSH." TextWrapping="Wrap"/>
+                <Button Content="Отменить замену" Command="{Binding CancelSshPasswordEditCommand}" HorizontalAlignment="Left" Margin="0,4,0,0"/>
+              </StackPanel>
+              <TextBlock Text="{Binding SshRowStatus}" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,0,0,4"/>
+              <TextBlock Text="{Binding ManagementCheckStatus}" TextWrapping="Wrap" Margin="0,0,0,4"/>
               <TextBlock Text="{Binding ServerDemoStatus}" TextWrapping="Wrap" Margin="0,0,0,6"/>
               <WrapPanel Margin="0,0,0,8">
-                <Button Content="{Binding SshButtonText}" Command="{Binding ToggleSshCommand}" Padding="12,6" Margin="0,0,8,0"/>
-                <Button Content="Обновить статус" Command="{Binding RefreshServerDemoStatusCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6" Margin="0,0,8,0"/>
-                <Button Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6"/>
+                <Button Content="{Binding SshButtonText}" Command="{Binding ToggleSshCommand}" Visibility="{Binding ShowCardSshButton, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="Проверить состояние" Command="{Binding CheckCardStatusCommand}" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}" Visibility="{Binding ShowServerLifecycleAction, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6"/>
+                <Button Content="Переустановить MIGA…" Command="{Binding ReinstallFoundCommand}" Visibility="{Binding CanReinstallFound, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="8,0,0,0"/>
               </WrapPanel>
               <WrapPanel Margin="0,0,0,8">
-                <Button Content="Клиенты, приглашения и лимиты" Command="{Binding ManageClientsCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6" Margin="0,0,8,0"/>
-                <Button Content="Диагностика сервера" Command="{Binding OpenDiagnosticsCommand}" IsEnabled="{Binding IsSshConnected}" Padding="12,6"/>
+                <Button Content="{Binding QuickDeviceActionText}" Command="{Binding ConnectThisDeviceCommand}" Visibility="{Binding ShowConnectThisDevice, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="Приглашения MIGA" Command="{Binding ManageClientsCommand}" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="Диагностика VPS" Command="{Binding OpenDiagnosticsCommand}" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6"/>
               </WrapPanel>
-              <GroupBox Header="Настройки сервера" IsEnabled="{Binding IsSshConnected}">
+              <WrapPanel Margin="0,0,0,8" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}">
+                <Button Content="Поделиться админкой" Command="{Binding ShareAdminAccessCommand}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="Администраторы" Command="{Binding ListAdministratorsCommand}" Padding="12,6"/>
+              </WrapPanel>
+              <Expander Header="Технические настройки" Margin="0,0,0,8" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}">
+                <Button Content="Порты MIGA…" Command="{Binding OpenControlPortsCommand}" HorizontalAlignment="Left" Padding="12,6" Margin="0,6,0,6"/>
+              </Expander>
+              <GroupBox Header="Настройки сервера" Visibility="{Binding CanManageInstalled, Converter={StaticResource ShowWhenAuthorized}}">
                 <StackPanel Margin="10">
                   <StackPanel.Style>
                     <Style TargetType="StackPanel">
@@ -107,19 +186,26 @@
                       <TextBox Text="{Binding DnsServer, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,0,0" MaxWidth="280" HorizontalAlignment="Left" MinWidth="180"/>
                     </StackPanel>
                   </Grid>
+
                   <Button Content="Применить настройки к серверу" Command="{Binding ApplyServerSettingsCommand}" HorizontalAlignment="Left" Padding="12,6"/>
                 </StackPanel>
               </GroupBox>
+              <GroupBox Header="Удаление с VPS" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}" Margin="0,12,0,0">
+                <Button Content="Удалить MIGA с VPS…" Command="{Binding RemoveFromVpsCommand}"
+                        HorizontalAlignment="Left" Margin="10" Padding="12,6"/>
+              </GroupBox>
+              </StackPanel>
             </StackPanel>
           </ScrollViewer>
-        </DataTemplate></TabControl.ContentTemplate>
-      </TabControl>
-      <TextBlock Text="Добавьте сервер для подключения по SSH." Margin="0,4,0,0" TextWrapping="Wrap">
+          </DataTemplate></ContentControl.ContentTemplate>
+        </ContentControl>
+      </Border>
+      <TextBlock Text="Добавьте сервер для подключения по SSH." Margin="10,42,0,0" IsHitTestVisible="False" TextWrapping="Wrap">
         <TextBlock.Style>
           <Style TargetType="TextBlock">
             <Setter Property="Visibility" Value="Collapsed"/>
             <Style.Triggers>
-              <DataTrigger Binding="{Binding HasItems, ElementName=Tabs}" Value="False">
+              <DataTrigger Binding="{Binding HasItems, ElementName=VpsTable}" Value="False">
                 <Setter Property="Visibility" Value="Visible"/>
               </DataTrigger>
             </Style.Triggers>
@@ -128,4 +214,4 @@
       </TextBlock>
     </Grid>
   </DockPanel>
-</Window>
+</UserControl>

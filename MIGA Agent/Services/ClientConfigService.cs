@@ -2,7 +2,9 @@ using Microsoft.Win32;
 using MIGA_Agent.Models;
 using System;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text.Encodings.Web;
+using System.Threading;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -10,6 +12,13 @@ namespace MIGA_Agent.Services
 {
     public class ClientConfigService : IClientConfigService
     {
+        private static readonly SemaphoreSlim WriteGate = new(1, 1);
+        private static readonly JsonSerializerOptions SerializerOptions = new()
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
         private string _configFilePath;
 
         public string ConfigFilePath
@@ -88,48 +97,107 @@ namespace MIGA_Agent.Services
 
         public async Task<ClientConfig> LoadAsync()
         {
-            if (!File.Exists(ConfigFilePath))
+            var path = Path.GetFullPath(ConfigFilePath);
+            var snapshot = await ReadSnapshotAsync(path);
+            if (snapshot.Revision == null || snapshot.RequiresMigration)
             {
-                var defaultConfig = new ClientConfig();
-                await SaveAsync(defaultConfig);
-                return defaultConfig;
+                if (await SaveAsync(path, snapshot.Config, expected: snapshot) == null)
+                    throw new IOException("Конфигурация изменилась при чтении. Откройте её повторно.");
             }
-
-            string json = await File.ReadAllTextAsync(ConfigFilePath);
-            var config = ClientConfigCodec.Decode(json, out bool migrated);
-            if (migrated)
-            {
-                if (await File.ReadAllTextAsync(ConfigFilePath) != json)
-                    throw new IOException("Конфигурация изменилась во время миграции. Откройте её повторно.");
-                await SaveAsync(config);
-            }
-            return config;
+            return snapshot.Config;
         }
 
-        public async Task SaveAsync(ClientConfig config)
-        {
-            ClientConfigCodec.Validate(config);
-            string? directory = Path.GetDirectoryName(ConfigFilePath);
-            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                Directory.CreateDirectory(directory);
+        public Task<ClientConfigSnapshot> ReadSnapshotAsync() => ReadSnapshotAsync(Path.GetFullPath(ConfigFilePath));
 
-            var options = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            };
-            string json = JsonSerializer.Serialize(config, options);
-            string temporary = ConfigFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        private static async Task<ClientConfigSnapshot> ReadSnapshotAsync(string path)
+        {
+            var data = await ReadConfigBytesAsync(path);
+            if (data == null) return new(new ClientConfig(), null, false);
+
+            using var reader = new StreamReader(new MemoryStream(data, writable: false));
             try
             {
-                await File.WriteAllTextAsync(temporary, json);
-                if (File.Exists(ConfigFilePath)) File.Replace(temporary, ConfigFilePath, null);
-                else File.Move(temporary, ConfigFilePath);
+                var config = ClientConfigCodec.Decode(reader.ReadToEnd(), out bool migrated);
+                return new(config, Revision(data), migrated);
             }
-            finally
+            catch (JsonException ex)
             {
-                if (File.Exists(temporary)) File.Delete(temporary);
+                throw new InvalidDataException("Файл конфигурации MIGA содержит некорректный JSON.", ex);
             }
         }
+
+        public async Task SaveAsync(ClientConfig config) =>
+            await SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected: null);
+
+        public async Task<bool> TrySaveAsync(ClientConfig config, ClientConfigSnapshot expected) =>
+            await TrySaveWithRevisionAsync(config, expected) != null;
+
+        public Task<string?> TrySaveWithRevisionAsync(ClientConfig config, ClientConfigSnapshot expected) =>
+            SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected);
+
+        private static async Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
+        {
+            ClientConfigCodec.Validate(config);
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(config, SerializerOptions);
+
+            await WriteGate.WaitAsync();
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    await File.WriteAllBytesAsync(temporary, data);
+                    return await CommitTemporaryAsync(temporary, path, expected) ? Revision(data) : null;
+                }
+                finally
+                {
+                    if (File.Exists(temporary)) File.Delete(temporary);
+                }
+            }
+            finally { WriteGate.Release(); }
+        }
+
+        private static async Task<bool> CommitTemporaryAsync(string temporary, string path, ClientConfigSnapshot? expected)
+        {
+            const int maxRetries = 5;
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    string? revision = expected == null ? null : Revision(await ReadConfigBytesAsync(path));
+                    if (expected != null && revision != expected.Revision) return false;
+                    bool exists = expected == null ? File.Exists(path) : revision != null;
+                    if (exists) File.Replace(temporary, path, destinationBackupFileName: null, ignoreMetadataErrors: false);
+                    else File.Move(temporary, path);
+                    return true;
+                }
+                catch (IOException error) when (error.HResult is unchecked((int)0x80070020)  // ERROR_SHARING_VIOLATION
+                    or unchecked((int)0x80070021)  // ERROR_LOCK_VIOLATION
+                    or unchecked((int)0x80070497)) // ERROR_UNABLE_TO_REMOVE_REPLACED
+                {
+                    if (attempt == maxRetries)
+                        throw new IOException("Не удалось заменить файл конфигурации. Закройте программы, которые используют этот файл, и повторите действие.", error);
+                    await Task.Delay(50 * (attempt + 1));
+                }
+            }
+        }
+
+        private static async Task<byte[]?> ReadConfigBytesAsync(string path)
+        {
+            try
+            {
+                await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, useAsync: true);
+                using var output = new MemoryStream();
+                await input.CopyToAsync(output);
+                return output.ToArray();
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private static string? Revision(byte[]? data) =>
+            data == null ? null : Convert.ToHexString(SHA256.HashData(data));
+
     }
 }

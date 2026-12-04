@@ -12,7 +12,7 @@ public:
     ~NetworkRuntime();
     bool Start();
     void Stop();
-    bool ReloadConfig(const std::string& path);
+    bool ReloadConfig(const std::string& path, std::string* revision = nullptr);
     bool IsRunning() const;
 private:
     friend struct NetworkRuntimeTests;

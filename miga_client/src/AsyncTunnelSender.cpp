@@ -14,7 +14,7 @@ void AsyncTunnelSender::SetApi(Api api) { api_ = api; }
 void AsyncTunnelSender::SetErrorHandler(ErrorHandler handler) { error_ = std::move(handler); }
 
 bool AsyncTunnelSender::Reset() {
-    batching_ = false;
+    batching_.store(false, std::memory_order_relaxed);
     batchData_.clear();
     batchCount_ = 0;
     batchData_.reserve(256 * 1024);
@@ -27,7 +27,7 @@ void AsyncTunnelSender::RequestStop() { if (stop_) SetEvent(stop_); }
 bool AsyncTunnelSender::Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count) {
     if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return false;
     if (size == 0 || size > 256 * 1024 || count == 0 || count > 64) return Fail(ERROR_INVALID_PARAMETER);
-    if (batching_) {
+    if (batching_.load(std::memory_order_relaxed)) {
         if (batchCount_ && (batchHandle_ != handle || batchCount_ + count > 64 ||
             batchData_.size() + size > 256 * 1024)) Flush();
         batchHandle_ = handle;
@@ -47,9 +47,19 @@ bool AsyncTunnelSender::SendObserved(HANDLE handle, const uint8_t* data, size_t 
     return success;
 }
 
-void AsyncTunnelSender::BeginBatch() { batching_ = true; }
+void AsyncTunnelSender::BeginBatch() { batching_.store(true, std::memory_order_relaxed); }
 
-bool AsyncTunnelSender::EndBatch() { batching_ = false; return Flush(); }
+bool AsyncTunnelSender::EndBatch() {
+    // Clear the flag before flushing so an exception from Submit/Fail cannot leave the
+    // sender stuck in batching mode. The batch itself is detached by Flush first.
+    const bool wasBatching = batching_.exchange(false, std::memory_order_relaxed);
+    if (wasBatching) batchEnds_.fetch_add(1, std::memory_order_relaxed);
+    return Flush();
+}
+
+bool AsyncTunnelSender::Batching() const { return batching_.load(std::memory_order_relaxed); }
+
+uint64_t AsyncTunnelSender::BatchEnds() const { return batchEnds_.load(std::memory_order_relaxed); }
 
 uint64_t AsyncTunnelSender::TakeOverflows() { return overflows_.exchange(0); }
 
@@ -103,11 +113,16 @@ bool AsyncTunnelSender::Submit(HANDLE handle, const uint8_t* data, size_t size, 
 
 bool AsyncTunnelSender::Flush() {
     if (batchCount_ == 0) return true;
-    const auto result = Submit(batchHandle_, batchData_.data(), batchData_.size(),
-        batchAddresses_.data(), batchCount_, &batchData_);
+    // Detach the batch before Submit so a throw from a completion/error handler cannot
+    // leave a partially consumed tail for the next batch. Submit owns the local buffer.
+    std::vector<uint8_t> data;
+    data.swap(batchData_);
+    std::array<WINDIVERT_ADDRESS, 64> addresses{};
+    addresses.swap(batchAddresses_);
+    const auto count = batchCount_;
+    const auto handle = batchHandle_;
     batchCount_ = 0;
-    batchData_.clear();
-    return result;
+    return Submit(handle, data.data(), data.size(), addresses.data(), count, &data);
 }
 
 bool AsyncTunnelSender::Fail(DWORD code) { if (error_) error_(code); return false; }

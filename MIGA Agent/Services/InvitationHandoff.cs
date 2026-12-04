@@ -98,6 +98,14 @@ public static class InvitationHandoff
         throw new InvalidDataException("Приглашение слишком большое.");
     }
 
+    internal static void VerifyActivationPeer(SafePipeHandle pipe, bool server)
+    {
+        uint peer;
+        bool verified = server ? GetNamedPipeServerProcessId(pipe, out peer) : GetNamedPipeClientProcessId(pipe, out peer);
+        if (!verified) throw new IOException("Не удалось проверить процесс MIGA.");
+        VerifyPeer(peer, Environment.ProcessPath ?? throw new IOException("Не удалось найти MIGA."));
+    }
+
     internal static void VerifyPeer(uint processId, string executable)
     {
         using var process = OpenProcess(ProcessQueryLimitedInformation, false, processId);

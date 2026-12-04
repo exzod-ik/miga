@@ -14,6 +14,7 @@ internal static class ConfigMigrationTests
         int rejected = 0;
         try
         {
+            await CheckSnapshotsAsync(directory, legacy);
             Check((await service.LoadAsync()).DnsResolverEnabled, "new configuration enables resolver");
             await File.WriteAllTextAsync(path, """{"protocol":2,"servers":[]}""");
             Check((await service.LoadAsync()).DnsResolverEnabled, "v2 configuration with missing option enables resolver");
@@ -132,6 +133,44 @@ internal static class ConfigMigrationTests
         }
         finally { Directory.Delete(directory, true); }
     }
+
+    private static async Task CheckSnapshotsAsync(string directory, string legacy)
+    {
+        string path = Path.Combine(directory, "preview", "config.json");
+        var first = new ClientConfigService(path);
+        var second = new ClientConfigService(path);
+        var missing = await first.ReadSnapshotAsync();
+        Check(missing.Revision == null && !missing.RequiresMigration && !Directory.Exists(Path.GetDirectoryName(path)),
+            "previewing a missing config does not write a file or create a directory");
+
+        missing.Config.LogLevel = "warning";
+        var otherMissing = await second.ReadSnapshotAsync();
+        otherMissing.Config.LogLevel = "info";
+        var results = await Task.WhenAll(first.TrySaveAsync(missing.Config, missing),
+            second.TrySaveAsync(otherMissing.Config, otherMissing));
+        Check(results.Count(value => value) == 1, "only one writer can apply a preview of the empty config");
+        Check((await first.LoadAsync()).LogLevel == (results[0] ? "warning" : "info"), "winning configuration persists");
+
+        await File.WriteAllTextAsync(path, legacy);
+        var preview = await first.ReadSnapshotAsync();
+        Check(preview.RequiresMigration && preview.Config.Servers.All(entry => entry.RequiresInvitation) &&
+            await File.ReadAllTextAsync(path) == legacy, "preview decodes legacy config without migrating it on disk");
+
+        var newer = await second.LoadAsync();
+        newer.LogLevel = "debug";
+        await second.SaveAsync(newer);
+        string current = await File.ReadAllTextAsync(path);
+        Check(!await first.TrySaveAsync(preview.Config, preview) && await File.ReadAllTextAsync(path) == current,
+            "stale preview leaves newer settings intact");
+        Check(Directory.GetFiles(Path.GetDirectoryName(path)!).Length == 1, "stale preview leaves no temporary files");
+
+        var latest = await first.ReadSnapshotAsync();
+        latest.Config.TunnelMaxMss = 1320;
+        Check(!latest.RequiresMigration && latest.Revision != preview.Revision &&
+            await first.TrySaveAsync(latest.Config, latest) &&
+            (await first.ReadSnapshotAsync()).Config.TunnelMaxMss == 1320, "current preview can atomically apply its config");
+    }
+
 
     private static void Check(bool condition, string message)
     {

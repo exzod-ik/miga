@@ -7,6 +7,9 @@ namespace MIGA_Agent.Models;
 
 public sealed record ProtocolV2Invitation(string Host, int FirstPort, int LastPort)
 {
+    public string? ServerKeyFingerprint { get; init; }
+    internal string? ClientId { get; init; }
+
     public static ProtocolV2Invitation Parse(string value)
     {
         if (value.Length > 4096 || !value.StartsWith("miga2:", StringComparison.Ordinal))
@@ -35,15 +38,26 @@ public sealed record ProtocolV2Invitation(string Host, int FirstPort, int LastPo
                 throw new InvalidDataException();
             int first = ports[0].GetInt32(), last = ports[1].GetInt32();
             if (first < 1024 || last > 65535 || first > last) throw new InvalidDataException();
-            foreach (var name in expected.Skip(3))
-                if (Decode(root.GetProperty(name).GetString() ?? "").Length != (name == "client_id" ? 16 : 32))
+            foreach (var name in new[] { "server_key", "server_secret", "client_secret" })
+                if (Decode(root.GetProperty(name).GetString() ?? "").Length != 32)
                     throw new InvalidDataException();
-            return new(host, first, last);
+            return new(host, first, last)
+            {
+                ClientId = ParseClientId(root.GetProperty("client_id").GetString() ?? ""),
+                ServerKeyFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Decode(root.GetProperty("server_key").GetString()!)))
+            };
         }
         catch (Exception error) when (error is JsonException or FormatException or InvalidOperationException or KeyNotFoundException or InvalidDataException or OverflowException)
         {
             throw new InvalidDataException("Приглашение MIGA повреждено или имеет неподдерживаемый формат.");
         }
+    }
+
+    internal static string ParseClientId(string value)
+    {
+        var bytes = Decode(value);
+        if (bytes.Length != 16) throw new InvalidDataException();
+        return Convert.ToHexString(bytes);
     }
 
     private static byte[] Decode(string value)

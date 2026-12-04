@@ -54,6 +54,43 @@ struct BootstrapScope {
     }
     ~BootstrapScope() { active.store(0, std::memory_order_release); }
 };
+
+// A malformed batch is data loss, not a reason to stop capture. Close both send queues
+// before the loop continues; a repeated run of corrupt batches escalates to Halt so a
+// service that cannot receive is not reported as connected.
+class BatchScope {
+public:
+    BatchScope(AsyncTunnelSender& reinject, AsyncTunnelSender& tunnel, Logger* logger)
+        : reinject_(reinject), tunnel_(tunnel), logger_(logger) {
+        reinject_.BeginBatch();
+        tunnel_.BeginBatch();
+    }
+    ~BatchScope() noexcept { Finish(); }
+    BatchScope(const BatchScope&) = delete;
+    BatchScope& operator=(const BatchScope&) = delete;
+
+    // Called explicitly before Halt()/RequestStop(), and from the destructor on every
+    // other path. Each queue is closed even if the other EndBatch throws.
+    void Finish() noexcept {
+        if (closed_) return;
+        closed_ = true;
+        try { tunnel_.EndBatch(); } catch (...) { LogCloseFailure(); }
+        try { reinject_.EndBatch(); } catch (...) { LogCloseFailure(); }
+    }
+
+private:
+    void LogCloseFailure() noexcept {
+        try {
+            if (logger_) logger_->log(LOGGER_LEVEL_ERROR, "network_batch_end_failed");
+        } catch (...) {
+        }
+    }
+
+    AsyncTunnelSender& reinject_;
+    AsyncTunnelSender& tunnel_;
+    Logger* logger_ = nullptr;
+    bool closed_ = false;
+};
 }
 
 NetworkRuntime::NetworkRuntime(ConfigManager* config, Logger* logger) : impl_(std::make_unique<Impl>(config, logger)) {}
@@ -63,7 +100,7 @@ bool NetworkRuntime::Start() {
     impl_->Stop(); return false;
 }
 void NetworkRuntime::Stop() { impl_->Stop(); }
-bool NetworkRuntime::ReloadConfig(const std::string& path) { return impl_->Reload(path); }
+bool NetworkRuntime::ReloadConfig(const std::string& path, std::string* revision) { return impl_->Reload(path, revision); }
 bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitForSingleObject(impl_->stop, 0) == WAIT_TIMEOUT; }
 
 NetworkRuntime::Impl::Receive::Receive() { operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
@@ -323,7 +360,17 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
         if (!transport->session) {
             miga::v2::Invitation invitation;
             if (!ProtocolProfiles::Load(rules.profileId, invitation)) return {};
-            transport->session = std::make_shared<miga::v2::ProtocolV2Session>(invitation, transport->destination, transport->reservation);
+            using Session = miga::v2::ProtocolV2Session;
+            const auto confirmation = ProtocolProfiles::LoadLoginConfirmation(rules.profileId, invitation);
+            const auto loginMode = confirmation == Session::LoginConfirmation::LegacyUtc ? Session::LoginMode::LegacyUtc : Session::LoginMode::Challenge;
+            transport->session = std::make_shared<Session>(invitation, transport->destination, transport->reservation, loginMode);
+            transport->session->ConfigureLoginConfirmation(confirmation,
+                [profile = rules.profileId, serverKey = invitation.serverKey, clientId = invitation.clientId](auto mode) {
+                    miga::v2::Invitation identity;
+                    identity.serverKey = serverKey;
+                    identity.clientId = clientId;
+                    return ProtocolProfiles::SaveLoginConfirmation(profile, identity, mode);
+                });
             transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
             newTransports.push_back(transport);
             newSessions->push_back(transport->session);
@@ -785,8 +832,14 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
     if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(view.tuple))
         options = diagnostics.Options(view.tuple, server.transport->id, work, view.length);
     if (!options.preserveMss) dirty |= ClampMss(work, view, config->mss);
+    const auto& transport = server.transport;
+    auto state = transport->session->Snapshot();
+    // A tagged datagram carries an 8-byte MAC after the ciphertext, so it costs the path MTU
+    // exactly like the 8-byte v2 header does.
+    const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr;
+    const auto tagSize = dataAuth ? miga::v2::DataTagSize : size_t{0};
     if (options.dontFragment) {
-        if (view.length + 36 > ready.mtu) {
+        if (view.length + 36 + tagSize > ready.mtu) {
             diagnostics.RejectBeforeSend(options.session);
             return;
         }
@@ -794,11 +847,9 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         dirty = true;
     }
     if (!options.preserveMss && view.tuple.protocol == 6 && view.syn) {
-        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4);
+        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4 + tagSize);
         if (ready.mtu > overhead) dirty |= ClampMss(work, view, static_cast<uint16_t>((std::min)(uint32_t(config->mss), ready.mtu - overhead)));
     }
-    const auto& transport = server.transport;
-    auto state = transport->session->Snapshot();
     if (!state || !state->addresses.count(view.tuple.localIp)) {
         transport->session->RequestAddress(view.tuple.localIp);
         if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
@@ -826,17 +877,23 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
     if (state) {
         const auto transmit = [&](uint8_t* packet, size_t length) {
             if (!miga::v2::TranslateAddress(packet, length, view.tuple.localIp, state->addresses.at(view.tuple.localIp), true)) return false;
-            const size_t maximumPayload = ready.mtu > 28 ? ready.mtu - 28 : 0;
-            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload));
+            const size_t maximumPayload = ready.mtu > 28 + tagSize ? ready.mtu - 28 - tagSize : 0;
+            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload)) + tagSize;
             return datagram.BuildGenerated(capacity, [&](uint8_t* output, size_t available) {
+                uint64_t counter = 0;
+                uint64_t* number = nullptr;
+                if (state->dataCounter) {
+                    counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
+                    number = &counter;
+                }
                 return miga::v2::EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
-                    packet, length, output, available, maximumPayload);
+                    packet, length, output, available, maximumPayload, dataAuth, number);
             }, ready.path.source, transport->destination, transport->localPort, state->port, ++packetId,
                 ready.mtu, sendBatch, options.dontFragment);
         };
-        if (view.length > miga::v2::MaxInner) {
+        if (view.length > miga::v2::MaxInner - tagSize) {
             std::vector<miga::v2::Bytes> fragments; miga::v2::Bytes icmp;
-            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp)) {Drop("v2_fragment_invalid"); return;}
+            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp, miga::v2::MaxInner - tagSize)) {Drop("v2_fragment_invalid"); return;}
             if (!icmp.empty()) {
                 auto reply = address; reply.Outbound = 0; reply.IPChecksum = 1;
                 reinject.Send(network, icmp.data(), icmp.size(), &reply, 1); return;
@@ -914,7 +971,28 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     const auto decodedState = remote->transport->session->Snapshot();
     {
         const auto& state = decodedState;
-        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2)) {Drop("v2_invalid_payload"); return;}
+        // The server tags its data datagrams only after this session negotiated the capability,
+        // and DecryptData verifies and strips the MAC when the key is supplied.
+        const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr;
+        bool tagged = false;
+        uint64_t counter = 0;
+        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2, &tagged, dataAuth, &counter)) {Drop("v2_invalid_payload"); return;}
+        // Only a tagged datagram carries a counter covered by the MAC. An untagged one still has
+        // the random nonce in that field, so the replay window must never see it. The window is
+        // checked after the MAC and resets when the decrypted datagram belongs to a new
+        // session/generation (new work port or keys), so a rekey cannot false-drop the first reply.
+        if (tagged && !remote->transport->receiveWindow.Accept(state->session, state->generation, counter)) {
+            Drop("v2_replayed_payload");
+            return;
+        }
+        // Symmetry with the Android path: once the server has tagged a datagram in this generation,
+        // an untagged reply is an authentication downgrade and must not be accepted.
+        if (tagged)
+            remote->transport->taggedGeneration.store(state->generation, std::memory_order_relaxed);
+        else if (state->dataAuthSupported && remote->transport->taggedGeneration.load(std::memory_order_relaxed) == state->generation) {
+            Drop("v2_unauthenticated_payload");
+            return;
+        }
         inner = decryptedV2.data();
         if (decryptedV2.size() < 20 || (inner[0] >> 4) != 4) {Drop("v2_invalid_response"); return;}
         const auto virtualIp = miga::v2::Get32(inner + 16);
@@ -953,7 +1031,8 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         uint16_t maximum = config->mss;
         if (decodedState && decoded.tuple.protocol == 6 && decoded.syn) {
             const auto route = routes.find(remote->transport->id);
-            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4);
+            const auto tagSize = decodedState->dataAuthSupported ? miga::v2::DataTagSize : size_t{0};
+            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4 + tagSize);
             if (route != routes.end() && route->second.mtu > overhead)
                 maximum = static_cast<uint16_t>((std::min)(uint32_t(maximum), route->second.mtu - overhead));
         }
@@ -1222,6 +1301,8 @@ void NetworkRuntime::Impl::NetworkLoop() {
     std::array<Receive, 2> receive;
     size_t index = 0;
     if (!Issue(receive[index])) {Halt(); return;}
+    size_t consecutiveBatchErrors = 0;
+    uint64_t totalBatchErrors = 0;
     while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         tunnel.Reap(); reinject.Reap();
         std::function<void()> command;
@@ -1240,8 +1321,34 @@ void NetworkRuntime::Impl::NetworkLoop() {
         auto& current = receive[index];
         if (current.pending && WaitForSingleObject(current.operation.hEvent, 0) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
-            if (!api.result(network, &current.operation, &bytes, FALSE)) {ReceiveError("network_receive_failed"); break;}
-            current.length = bytes; current.pending = false; current.ready = true;
+            if (!api.result(network, &current.operation, &bytes, FALSE)) {
+                const auto error = GetLastError();
+                if (error == ERROR_IO_INCOMPLETE) {
+                    // The event was signalled but the operation is still incomplete.
+                    // Treat it as a spurious wake-up instead of tearing down the driver.
+                    ResetEvent(current.operation.hEvent);
+                } else {
+                    // The overlapped operation is finished with an error. Clear the
+                    // pending flag so Stop does not cancel and complete it a second time.
+                    current.pending = false;
+                    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT &&
+                        (error == ERROR_OPERATION_ABORTED || error == ERROR_NO_DATA)) {
+                        break;  // Shutdown cancelled the pending receive.
+                    } else if (error == ERROR_INSUFFICIENT_BUFFER) {
+                        // Receive buffers are fixed at 256 KiB / 64 addresses. A reply that
+                        // still does not fit cannot make progress, so retrying would spin.
+                        Error("network_receive_failed", error);
+                        break;
+                    } else {
+                        // ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_DATA
+                        // while running: the receive path is no longer usable.
+                        Error("network_receive_failed", error);
+                        break;
+                    }
+                }
+            } else {
+                current.length = bytes; current.pending = false; current.ready = true;
+            }
         }
         if (current.ready && !prepared) {
             const auto filled = index;
@@ -1249,19 +1356,62 @@ void NetworkRuntime::Impl::NetworkLoop() {
             if (!Issue(receive[index])) break;
             auto& batch = receive[filled];
             batch.ready = false;
-            const auto begin = Clock::now();
-            reinject.BeginBatch(); tunnel.BeginBatch();
+            const auto began = Clock::now();
+            BatchScope senders(reinject, tunnel, logger);
+
+            const auto addressBytes = size_t(batch.addressLength);
+            const auto dataBytes = size_t(batch.length);
+            const auto addressCount = addressBytes / sizeof(WINDIVERT_ADDRESS);
+            size_t parsed = 0;
+            const char* invalid = nullptr;
+            if (addressBytes > sizeof(batch.addresses)) invalid = "address_length";
+            else if (addressBytes % sizeof(WINDIVERT_ADDRESS)) invalid = "address_alignment";
+            else if (addressBytes == 0 && dataBytes != 0) invalid = "missing_addresses";
+            else if (addressBytes != 0 && dataBytes == 0) invalid = "empty_payload";
+            else if (dataBytes > batch.data.size()) invalid = "payload_overrun";
+            else {
+                size_t offset = 0;
+                while (parsed < addressCount) {
+                    const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
+                    if (!length) {invalid = "packet_length"; break;}
+                    offset += length;
+                    ++parsed;
+                }
+                if (!invalid && offset != dataBytes) invalid = "length_sum";
+            }
+
+            // Dispatch the valid prefix; the unparseable suffix is dropped. No resync:
+            // after a corrupt IPv4 length the next packet boundary is unknown.
             size_t offset = 0;
-            if (batch.addressLength > sizeof(batch.addresses) || batch.addressLength % sizeof(WINDIVERT_ADDRESS)) {
-                Error("network_batch_invalid", ERROR_INVALID_DATA); break;
+            for (size_t i = 0; i < parsed; ++i) {
+                const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
+                PacketReceived(batch.data.data() + offset, length, batch.addresses[i]);
+                offset += length;
             }
-            for (size_t i = 0; i < batch.addressLength / sizeof(WINDIVERT_ADDRESS); ++i) {
-                const auto length = Ipv4BatchPacketLength(batch.data.data(), batch.length, offset);
-                if (!length) {Error("network_batch_invalid", ERROR_INVALID_DATA); break;}
-                PacketReceived(batch.data.data() + offset, length, batch.addresses[i]); offset += length;
+
+            if (invalid) {
+                ++consecutiveBatchErrors;
+                ++totalBatchErrors;
+                if (consecutiveBatchErrors == 1) {
+                    logger->log(LOGGER_LEVEL_ERROR,
+                        "network_batch_invalid addresses=" + std::to_string(addressCount) +
+                        " parsed=" + std::to_string(parsed) +
+                        " dropped=" + std::to_string(addressCount - parsed) +
+                        " reason=" + invalid);
+                }
+                senders.Finish();
+                if (consecutiveBatchErrors >= MaximumConsecutiveBatchErrors) {
+                    logger->log(LOGGER_LEVEL_ERROR,
+                        "network_batch_unusable consecutive=" + std::to_string(consecutiveBatchErrors) +
+                        " total=" + std::to_string(totalBatchErrors));
+                    Halt();
+                    break;
+                }
+                continue;
             }
-            tunnel.EndBatch(); reinject.EndBatch();
-            logger->recordDelay(NetworkWarning::BatchProcessing, begin);
+            consecutiveBatchErrors = 0;
+            senders.Finish();
+            logger->recordDelay(NetworkWarning::BatchProcessing, began);
             continue;
         }
         const auto now = Clock::now();
@@ -1336,8 +1486,15 @@ bool NetworkRuntime::Impl::Start() {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers)
             if (server.rules.profileId == profile && server.transport->session)
-                return server.transport->session->Status();
-        return std::string();
+            {
+                const auto& session = server.transport->session;
+                const auto refusal = session->LastRefusal();
+                return ProtocolProfiles::ProfileStatus{
+                    session->Status(),
+                    refusal.present ? std::string(miga::v2::BusyReasonName(refusal.reason)) : std::string(),
+                    refusal.present ? refusal.nextRetryMs : 0};
+            }
+        return ProtocolProfiles::ProfileStatus{};
     }, [this](const std::string& profile) {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers) {
@@ -1351,6 +1508,15 @@ bool NetworkRuntime::Impl::Start() {
                 {"port", miga::v2::Get16(bytes.data())},
                 {"fingerprint", miga::v2::Base64(bytes.data() + 2, 32)},
                 {"ticket", miga::v2::Base64(bytes.data() + 34, 32)}}.dump();
+        }
+        return std::string();
+    }, [this](const std::string& profile, const std::string& action) {
+        const auto active = published.load();
+        if (active) for (const auto& server : active->servers) {
+            const auto& session = server.transport->session;
+            if (server.rules.profileId != profile || !session) continue;
+            if (action.empty()) return session->CompatibilityAction();
+            if (session->RequestCompatibility(action == "try_legacy")) return std::string("accepted");
         }
         return std::string();
     });
@@ -1412,13 +1578,15 @@ void NetworkRuntime::Impl::Stop() {
     if (active) logger->log(LOGGER_LEVEL_INFO, "network_runtime_stopped");
 }
 
-bool NetworkRuntime::Impl::Reload(const std::string& path) {
+bool NetworkRuntime::Impl::Reload(const std::string& path, std::string* revision) {
     if (!running.load()) return false;
     auto completion = std::make_shared<std::promise<bool>>();
     auto future = completion->get_future();
-    if (!classifierCommands.TryPush([this, path, completion] {
+    auto loadedRevision = std::make_shared<std::string>();
+    if (!classifierCommands.TryPush([this, path, completion, loadedRevision] {
         ConfigManager next(logger);
         if (!next.Load(path)) {completion->set_value(false); return;}
+        *loadedRevision = next.GetRevision();
         auto servers = next.GetServers(); const auto mss = next.GetTunnelMaxMss(); const auto level = next.GetLogLevel();
         auto previous = published.load();
         auto fullProfileId = next.GetFullRoutingProfileId();
@@ -1440,5 +1608,9 @@ bool NetworkRuntime::Impl::Reload(const std::string& path) {
         })) completion->set_value(false);
     })) return false;
     completion.reset();
-    try {return future.get();} catch (...) {return false;}
+    try {
+        if (!future.get()) return false;
+        if (revision) *revision = std::move(*loadedRevision);
+        return true;
+    } catch (...) { return false; }
 }

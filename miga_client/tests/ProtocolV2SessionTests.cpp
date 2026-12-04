@@ -7,15 +7,24 @@
 
 using namespace miga::v2;
 using Clock = std::chrono::steady_clock;
-#ifdef _WIN32
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
+#ifdef _WIN32
     static void SetSuspendedMillis(ProtocolV2Session& session, int64_t (*clock)()) {
         session.suspendedMillis_ = clock;
     }
+#endif
+    static bool Bind(ProtocolV2Session& client, const SessionSnapshot& pending, uint16_t port, SOCKET control,
+                     Message& response, uint64_t previousGeneration) {
+        client.control_ = control;
+        if (previousGeneration) client.boundSession_ = pending.session;
+        client.boundGeneration_ = previousGeneration;
+        return client.Control(pending, Operation::Bind, Bytes(32, 42), Operation::Ready, response,
+                              pending.port, Clock::now() + std::chrono::milliseconds(900),
+                              port, ProtocolV2Session::PathStage::MobileBind);
+    }
 };
 }
-#endif
 namespace {
 #ifdef _WIN32
 using SocketLength = int;
@@ -33,12 +42,16 @@ SOCKET DualSocket() {
 }
 #endif
 void Require(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
-SOCKET BoundSocket() {
-    SOCKET socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    Require(socket != INVALID_SOCKET, "socket");
-    sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) { closesocket(socket); throw std::runtime_error("bind loopback"); }
-    return socket;
+SOCKET BoundSocket(uint16_t port = 0) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        SOCKET socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        Require(socket != INVALID_SOCKET, "socket");
+        sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        local.sin_port = htons(port);
+        if (bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0) return socket;
+        closesocket(socket);
+    }
+    throw std::runtime_error("bind loopback");
 }
 uint16_t Port(SOCKET socket) {
     sockaddr_in local{}; SocketLength size = sizeof(local);
@@ -58,21 +71,39 @@ struct Responder {
     sockaddr_in controlPeer{};
     uint64_t counter = 0, generation = 0;
     bool tamper, dropBindReady;
+    bool busyReply = false, tamperBusy = false;
     std::chrono::seconds dropAllDuration;
     Clock::time_point dropAllUntil{};
     Id firstSession{};
     std::atomic<unsigned> helloCount{0}, resumeCount{0}, rejectedStatusCount{0}, droppedReadyCount{0}, droppedStatusCount{0};
     std::atomic<ResumeMode> resumeMode{ResumeMode::Accept};
+    std::atomic<bool> answerChallenge{false};
+    Bytes bootstrapChallenge;
     uint16_t lastBoundPort = 0;
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
     std::thread thread;
-    explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0)) : tamper(tamperReply), dropBindReady(loseReady), dropAllDuration(loseAll) {
+    explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0),
+                       bool dailyAdmission = false, bool busy = false, bool tamperRefusal = false)
+        : tamper(tamperReply), dropBindReady(loseReady), busyReply(busy), tamperBusy(tamperRefusal),
+          dropAllDuration(loseAll) {
         Require(NoiseHandshake::GenerateKeypair(privateKey, invitation.serverKey), "server keypair");
         Random(invitation.serverSecret.data(), invitation.serverSecret.size());
         Random(invitation.clientSecret.data(), invitation.clientSecret.size());
         Random(invitation.clientId.data(), invitation.clientId.size());
         invitation.host = "127.0.0.1";
         invitation.portStart = invitation.portEnd = Port(control);
+        if (dailyAdmission) {
+            invitation.portStart -= 2;
+            const auto day = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()) / 86400;
+            while (true) {
+                const auto schedule = ScheduleKey(invitation.serverSecret);
+                if (DailyPort(schedule, day, invitation.portStart, invitation.portEnd) == invitation.portEnd &&
+                    DailyPort(schedule, day + 1, invitation.portStart, invitation.portEnd) == invitation.portEnd)
+                    break;
+                Random(invitation.serverSecret.data(), invitation.serverSecret.size());
+            }
+        }
         envelope = EnvelopeKey(invitation.serverSecret);
         thread = std::thread([this] {
             try { Run(); }
@@ -107,16 +138,57 @@ struct Responder {
     }
     void HandleControl(const uint8_t* packet, size_t length, const sockaddr_in& peer) {
         Bytes plaintext; Message request;
-        if (Unseal(envelope, packet, length, plaintext) && DecodeMessage(plaintext, request) && request.operation == Operation::Hello) {
+        const bool admission = Unseal(envelope, packet, length, plaintext) && DecodeMessage(plaintext, request);
+        if (admission && request.operation == Operation::Bootstrap) {
+            if (!answerChallenge.load()) return;
+            Require(request.body.size() == 48, "bootstrap body");
+            const auto proof = BootstrapProof(invitation.clientSecret, request.operation, invitation.serverKey, invitation.clientId, request.request, {});
+            Require(VerifyBootstrapProof(proof, request.body.data() + 16), "bootstrap proof");
+            bootstrapChallenge.resize(32);
+            Random(bootstrapChallenge.data(), bootstrapChallenge.size());
+            Message reply{Operation::BootstrapReply, request.request, bootstrapChallenge};
+            Put64(reply.body, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()));
+            const auto signedReply = BootstrapProof(invitation.clientSecret, reply.operation, invitation.serverKey, invitation.clientId,
+                request.request, reply.body);
+            reply.body.insert(reply.body.end(), signedReply.begin(), signedReply.end());
+            Send(control, peer, Seal(envelope, EncodeMessage(reply)));
+            return;
+        }
+        if (admission && (request.operation == Operation::Hello || request.operation == Operation::FreshHello)) {
             Hello hello;
-            Require(DecodeHello(request.body, hello), "decode hello");
-            Require(hello.client == invitation.clientId && hello.proof == HelloProof(invitation.clientSecret, hello.client, hello.time, request.request, invitation.serverKey, hello.noise), "personal hello proof");
+            if (request.operation == Operation::FreshHello) {
+                Require(bootstrapChallenge.size() == 32 && request.body.size() > 32 &&
+                    std::equal(bootstrapChallenge.begin(), bootstrapChallenge.end(), request.body.begin()), "fresh challenge");
+                Require(DecodeHello(Bytes(request.body.begin() + 32, request.body.end()), hello), "decode fresh hello");
+                Bytes transcript = bootstrapChallenge;
+                transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
+                Require(hello.proof == BootstrapProof(invitation.clientSecret, request.operation, invitation.serverKey,
+                    invitation.clientId, request.request, transcript), "fresh hello proof");
+            } else {
+                Require(DecodeHello(request.body, hello), "decode hello");
+                Require(hello.client == invitation.clientId && hello.proof == HelloProof(invitation.clientSecret, hello.client, hello.time, request.request, invitation.serverKey, hello.noise), "personal hello proof");
+            }
             NoiseHandshake noise; Require(noise.Start(false, invitation.serverKey, &privateKey), "noise responder start");
             Bytes payload; Require(noise.Read(hello.noise, payload) && payload.size() == 5 && payload[0] == 1, "noise hello payload");
             controlPeer = peer;
             Random(offer.session.data(), offer.session.size());
             if (helloCount.load() == 0) firstSession = offer.session;
             helloCount.fetch_add(1);
+            if (busyReply) {
+                Busy busy;
+                busy.reason = BusyReason::InvitationLimit;
+                busy.retryAfterMs = 30000;
+                const auto fingerprint = HelloFingerprint(envelope, request.body);
+                auto body = EncodeBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId,
+                                       request.request, fingerprint);
+                Require(!body.empty(), "busy body");
+                if (tamperBusy) body.back() ^= 1;
+                const Message reply{Operation::Error, request.request, body};
+                Send(control, peer, Seal(envelope, EncodeMessage(reply), 384, 384));
+                sawHello.store(true);
+                return;
+            }
             Random(offer.secret.data(), offer.secret.size()); Random(offer.challenge.data(), offer.challenge.size());
             offer.port = Port(data); offer.addresses = {{Get32(payload.data() + 1), 0x0a4d0002}};
             Message reply{Operation::HelloReply, request.request, {}};
@@ -207,7 +279,7 @@ void ConnectedLifecycle(bool dual = false) {
     (void)dual;
 #endif
     {
-        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation);
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation, ProtocolV2Session::LoginMode::LegacyUtc);
         client.SetMaximumPayload(1200);
         Require(client.Start(0, supplied), "start without route");
         Require(!client.Snapshot() && client.Status() == "connecting", "no ready status before address");
@@ -240,7 +312,7 @@ void LongSleepRecovery(Responder::ResumeMode mode, bool alreadyPending = false) 
     Responder server;
     SOCKET reservation = BoundSocket();
     {
-        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation);
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation, ProtocolV2Session::LoginMode::LegacyUtc);
         suspendedMillis.store(0);
         ProtocolV2SessionTestAccess::SetSuspendedMillis(client, SuspendedMillis);
         Require(client.Start(0x7f000001), "sleep recovery start");
@@ -275,7 +347,7 @@ void LostReadyStatusRecovery() {
     Responder server(false, true);
     SOCKET reservation = BoundSocket();
     {
-        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation);
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation, ProtocolV2Session::LoginMode::LegacyUtc);
         Require(client.Start(0x7f000001), "lost READY start");
         Await([&] { return client.Snapshot() != nullptr; }, server, "STATUS reconciles lost READY", std::chrono::seconds(10));
         Require(client.Snapshot()->addresses.at(0x7f000001) == 0x0a4d0002, "lost READY mapping");
@@ -287,7 +359,7 @@ void InitialAllConfirmationLossRecovery() {
     Responder server(false, false, std::chrono::seconds(31));
     SOCKET reservation = BoundSocket();
     {
-        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation);
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation, ProtocolV2Session::LoginMode::LegacyUtc);
         const auto started = Clock::now();
         Require(client.Start(0x7f000001), "initial complete loss start");
         Await([&] { return server.sawHello.load(); }, server, "initial complete loss hello");
@@ -313,7 +385,7 @@ void TamperedReplyAndStop() {
     Responder server(true);
     SOCKET reservation = BoundSocket();
     {
-        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation);
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation, ProtocolV2Session::LoginMode::LegacyUtc);
         Require(client.Start(0x7f000001), "tampered test start");
         Await([&] { return server.sawHello.load(); }, server, "tampered hello timeout");
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -324,6 +396,238 @@ void TamperedReplyAndStop() {
     closesocket(reservation);
 }
 }
+#ifdef _WIN32
+class TimeResponder {
+public:
+    std::atomic<bool> answering{false};
+    TimeResponder() : socket_(BoundSocket(123)), worker_([this] {
+        while (!stopping_) {
+            fd_set inputs;
+            FD_ZERO(&inputs);
+            FD_SET(socket_, &inputs);
+            timeval timeout{0, 100000};
+            if (select(0, &inputs, nullptr, nullptr, &timeout) != 1) continue;
+            std::array<uint8_t, 48> request{};
+            sockaddr_in peer{};
+            SocketLength length = sizeof(peer);
+            if (recvfrom(socket_, reinterpret_cast<char*>(request.data()), static_cast<int>(request.size()), 0,
+                         reinterpret_cast<sockaddr*>(&peer), &length) != 48 || !answering)
+                continue;
+            const auto utc = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const uint64_t timestamp = uint64_t(static_cast<uint32_t>(utc + 2208988800LL)) << 32 | 1;
+            Bytes reply(24);
+            reply[0] = 0x24;
+            reply[1] = 2;
+            Put64(reply, Get64(request.data() + 40));
+            Put64(reply, timestamp);
+            Put64(reply, timestamp);
+            sendto(socket_, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+        }
+    }) {}
+    ~TimeResponder() {
+        stopping_ = true;
+        worker_.join();
+        closesocket(socket_);
+    }
+private:
+    SOCKET socket_;
+    std::atomic<bool> stopping_{false};
+    std::thread worker_;
+};
+
+void ConfirmedCompatibility() {
+    using Mode = ProtocolV2Session::LoginMode;
+    using Confirmation = ProtocolV2Session::LoginConfirmation;
+    Responder server(false, false, std::chrono::seconds(0), true);
+    TimeResponder timeServer;
+    std::atomic<Confirmation> stored{Confirmation::None};
+    const auto socket = BoundSocket();
+    {
+        ProtocolV2Session session(server.invitation, htonl(INADDR_LOOPBACK), socket);
+        session.ConfigureLoginConfirmation(Confirmation::None, [&](Confirmation mode) { stored.store(mode); return true; });
+        Require(session.Start(0xc0a80102), "compatibility start");
+        Require(!session.RequestCompatibility(true), "legacy action before an unanswered challenge");
+        // The service path waits up to 3 s for an answer the responder never gives and the daily
+        // fallback another 2 s, so the default Await budget is shorter than the failure path.
+        Await([&] { return session.Status() == "unavailable"; }, server, "SNTP timeout", std::chrono::seconds(8));
+        Require(session.CompatibilityAction().empty() && server.helloCount.load() == 0,
+                "no-time failure reached VPN or offered a mode change");
+        timeServer.answering = true;
+        Await([&] { return session.CompatibilityAction() == "try_legacy"; }, server, "legacy offer", std::chrono::seconds(35));
+        Require(stored.load() == Confirmation::None && server.helloCount.load() == 0 && !session.Snapshot(), "implicit downgrade on silence");
+        Require(session.RequestCompatibility(true), "explicit legacy action");
+        Await([&] { return bool(session.Snapshot()); }, server, "legacy ready");
+        Require(stored.load() == Confirmation::LegacyUtc && session.CompatibilityAction() == "reset_challenge", "legacy not confirmed before publication");
+
+        server.answerChallenge.store(true);
+        Require(session.RequestCompatibility(false), "explicit protected reset");
+        Require(stored.load() != Confirmation::LegacyUtc, "reset not persisted before acknowledgement");
+        // A protected reconnect runs the service bootstrap first, which waits three seconds for an
+        // answer the responder never gives, so the default Await budget is too short here.
+        Await([&] { return stored.load() == Confirmation::Challenge && session.Status() == "ready"; }, server, "protected ready", std::chrono::seconds(10));
+        Require(session.CompatibilityAction().empty() && !session.RequestCompatibility(true), "protected profile offered downgrade");
+        session.Stop();
+    }
+    {
+        server.answerChallenge.store(false);
+        ProtocolV2Session restarted(server.invitation, htonl(INADDR_LOOPBACK), socket, Mode::Challenge);
+        restarted.ConfigureLoginConfirmation(stored.load(), [&](Confirmation mode) { stored.store(mode); return true; });
+        Require(restarted.Start(0xc0a80102), "protected restart");
+        Await([&] { return restarted.Status() == "unavailable"; }, server, "protected timeout", std::chrono::seconds(35));
+        Require(!restarted.RequestCompatibility(true) && restarted.CompatibilityAction().empty() &&
+            stored.load() == Confirmation::Challenge, "protected restart accepted a legacy downgrade");
+        restarted.Stop();
+    }
+    closesocket(socket);
+    std::puts("Windows admission: pinned Noise/READY, explicit legacy, durable reset and protected restart passed");
+}
+#endif
+namespace {
+enum class BindLoss { FirstBind, FirstReady, StaleStatus };
+
+void MobileBindRecovery(BindLoss loss) {
+    const SOCKET serverControl = BoundSocket(), serverData = BoundSocket();
+    const SOCKET clientControl = BoundSocket(), clientData = BoundSocket();
+    Invitation invitation;
+    invitation.portStart = invitation.portEnd = Port(serverControl);
+    Random(invitation.serverSecret.data(), invitation.serverSecret.size());
+    const auto envelope = EnvelopeKey(invitation.serverSecret);
+    SessionSnapshot pending;
+    Random(pending.session.data(), pending.session.size());
+    Key secret{}, hash{};
+    Random(secret.data(), secret.size());
+    Random(hash.data(), hash.size());
+    pending.keys = DeriveSession(secret, hash, invitation.clientId, pending.session);
+    pending.port = Port(serverData);
+    ProtocolV2Session client(invitation, htonl(INADDR_LOOPBACK), clientData, ProtocolV2Session::LoginMode::LegacyUtc);
+    const auto receive = [](SOCKET socket, sockaddr_in& peer, const char* reason) {
+        fd_set read;
+        FD_ZERO(&read);
+        FD_SET(socket, &read);
+        timeval timeout{0, 800000};
+        const int selected = select(static_cast<int>(socket) + 1, &read, nullptr, nullptr, &timeout);
+        Require(selected > 0, reason);
+        Bytes packet(MaxControl);
+        SocketLength size = sizeof(peer);
+        const int length = recvfrom(socket, reinterpret_cast<char*>(packet.data()), static_cast<int>(packet.size()), 0,
+                                    reinterpret_cast<sockaddr*>(&peer), &size);
+        Require(length > 0, "mobile bind recv");
+        packet.resize(static_cast<size_t>(length));
+        return packet;
+    };
+    const uint64_t previousGeneration = loss == BindLoss::StaleStatus ? 1 : 0;
+    const auto promotedGeneration = previousGeneration + 1;
+    auto responder = std::async(std::launch::async, [&] {
+        sockaddr_in peer{};
+        const auto firstBind = receive(serverData, peer, "mobile initial BIND datagram");
+        const auto retryBind = receive(serverData, peer, "mobile retried BIND datagram");
+        Require(firstBind == retryBind, "mobile BIND retry changed sealed bytes");
+        Id id{};
+        uint64_t counter = 0;
+        Message bind{};
+        Require(UnsealControl(envelope, pending.keys.controlC2S, retryBind.data(), retryBind.size(), id, counter, bind) &&
+                id == pending.session && bind.operation == Operation::Bind, "authenticated mobile BIND retry");
+        const auto statusPacket = receive(serverControl, peer, "mobile STATUS datagram");
+        Message status{};
+        Require(UnsealControl(envelope, pending.keys.controlC2S, statusPacket.data(), statusPacket.size(), id, counter, status) &&
+                id == pending.session && status.operation == Operation::Status && status.body.empty() &&
+                status.request != bind.request && counter > 1, "fresh authenticated STATUS");
+        if (loss != BindLoss::FirstBind) {
+            Message answer{Operation::Ready, status.request, {}};
+            Put64(answer.body, 0);
+            Put64(answer.body, loss == BindLoss::StaleStatus ? previousGeneration : promotedGeneration);
+            Send(serverControl, peer, SealControl(envelope, pending.keys.controlS2C, pending.session, 1, answer));
+        }
+        if (loss != BindLoss::FirstReady) {
+            Message answer{Operation::Ready, bind.request, {}};
+            Put64(answer.body, 0);
+            Put64(answer.body, promotedGeneration);
+            Send(serverControl, peer, SealControl(envelope, pending.keys.controlS2C, pending.session, 2, answer));
+        }
+    });
+    Message response{};
+    const bool bound = ProtocolV2SessionTestAccess::Bind(client, pending, invitation.portStart, clientControl, response, previousGeneration);
+    responder.get();
+    closesocket(serverControl);
+    closesocket(serverData);
+    closesocket(clientData);
+    Require(bound && response.body.size() == 16 && Get64(response.body.data() + 8) == promotedGeneration,
+            "mobile bind confirmation must describe the promoted generation");
+}
+}
+
+void BusyFingerprintModes() {
+    Invitation invitation;
+    Random(invitation.serverKey.data(), invitation.serverKey.size());
+    Random(invitation.serverSecret.data(), invitation.serverSecret.size());
+    Random(invitation.clientSecret.data(), invitation.clientSecret.size());
+    Random(invitation.clientId.data(), invitation.clientId.size());
+    const auto envelope = EnvelopeKey(invitation.serverSecret);
+    Hello hello;
+    hello.client = invitation.clientId;
+    hello.time = 1;
+    hello.noise.assign(32, 7);
+    hello.proof.fill(9);
+    const auto legacy = EncodeHello(hello);
+    Bytes fresh(32);
+    fresh.reserve(fresh.size() + legacy.size());
+    Random(fresh.data(), fresh.size());
+    fresh.insert(fresh.end(), legacy.begin(), legacy.end());
+    Id request{};
+    Random(request.data(), request.size());
+    for (const auto& body : {legacy, fresh}) {
+        Busy busy;
+        busy.reason = BusyReason::InvitationLimit;
+        busy.retryAfterMs = 30000;
+        const auto fingerprint = HelloFingerprint(envelope, body);
+        const auto encoded = EncodeBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId,
+                                        request, fingerprint);
+        Require(encoded.size() == 40, "busy body size");
+        Busy decoded;
+        Require(DecodeBusy(encoded, decoded) && VerifyBusy(decoded, invitation.clientSecret, invitation.serverKey,
+            invitation.clientId, request, fingerprint), "busy proof");
+        auto wrong = body;
+        wrong[0] ^= 1;
+        Require(!VerifyBusy(decoded, invitation.clientSecret, invitation.serverKey, invitation.clientId, request,
+            HelloFingerprint(envelope, wrong)), "busy fingerprint binding");
+    }
+}
+
+void BusyRefusal() {
+    Responder server(false, false, std::chrono::seconds(0), false, true, false);
+    SOCKET reservation = BoundSocket();
+    {
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation,
+                                 ProtocolV2Session::LoginMode::LegacyUtc);
+        Require(client.Start(0xc0a80102), "busy start");
+        Await([&] { return client.LastRefusal().present; }, server, "busy refusal");
+        const auto refusal = client.LastRefusal();
+        Require(refusal.reason == BusyReason::InvitationLimit && refusal.retryAfterMs == 30000 &&
+                refusal.nextRetryMs >= 2000 && refusal.nextRetryMs <= 120000, "busy fields");
+        Require(client.Status() == "unavailable" && !client.Snapshot(), "busy is not a session");
+        Require(server.helloCount.load() == 1, "busy answered once");
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        Require(server.helloCount.load() == 1, "busy must not be retried immediately");
+        client.Stop();
+    }
+    closesocket(reservation);
+
+    Responder tampered(false, false, std::chrono::seconds(0), false, true, true);
+    reservation = BoundSocket();
+    {
+        ProtocolV2Session client(tampered.invitation, htonl(INADDR_LOOPBACK), reservation,
+                                 ProtocolV2Session::LoginMode::LegacyUtc);
+        Require(client.Start(0xc0a80102), "tampered busy start");
+        Await([&] { return tampered.helloCount.load() > 0; }, tampered, "tampered busy hello");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(!client.LastRefusal().present && !client.Snapshot(), "tampered busy must not be accepted");
+        client.Stop();
+    }
+    closesocket(reservation);
+}
+
 int main() {
 #ifdef _WIN32
     WSADATA winsock{};
@@ -338,10 +642,18 @@ int main() {
         Require(!activity.Stale(169999) && activity.Stale(170000), "Android keepalive extends activity deadline");
         activity.lastData.store(150000);
         Require(!activity.Stale(239999) && activity.Stale(240000), "Android data extends activity deadline");
+        MobileBindRecovery(BindLoss::FirstBind);
+        MobileBindRecovery(BindLoss::FirstReady);
+        MobileBindRecovery(BindLoss::StaleStatus);
+        std::puts("Mobile BIND: lost BIND, lost READY, and stale STATUS passed");
+        BusyFingerprintModes();
+        BusyRefusal();
+        std::puts("BUSY: authenticated refusal, backoff, fingerprint modes and tamper rejection passed");
         ConnectedLifecycle();
 #ifndef _WIN32
         ConnectedLifecycle(true);
 #else
+        ConfirmedCompatibility();
         LongSleepRecovery(Responder::ResumeMode::Accept);
         LongSleepRecovery(Responder::ResumeMode::Reject);
         LongSleepRecovery(Responder::ResumeMode::RejectConfirmation);

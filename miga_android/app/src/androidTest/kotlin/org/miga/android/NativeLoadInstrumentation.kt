@@ -29,6 +29,27 @@ class NativeLoadInstrumentation : Instrumentation() {
         super.onStart()
         val result = Bundle()
         try {
+            if (suite == "route-echo") {
+                check(targetContext.packageName == "org.miga.android.devicechecks")
+                val destination = java.net.InetAddress.getByName("192.88.99.0")
+                val payload = "MIGA-QA1".toByteArray()
+                val until = android.os.SystemClock.elapsedRealtime() + 40000
+                var passed = false
+                java.net.DatagramSocket().use { socket ->
+                    socket.connect(destination, 17777)
+                    check(socket.localAddress.hostAddress == "10.254.83.2") { "Peer application has no MIGA route" }
+                    socket.soTimeout = 750
+                    while (!passed && android.os.SystemClock.elapsedRealtime() < until) {
+                        socket.send(java.net.DatagramPacket(payload, payload.size))
+                        val answer = java.net.DatagramPacket(ByteArray(64), 64)
+                        try { socket.receive(answer) } catch (_: java.net.SocketTimeoutException) { continue }
+                        passed = answer.data.copyOf(answer.length).contentEquals(payload)
+                    }
+                }
+                result.putString("route-echo", if (passed) "passed" else "timeout")
+                finish(if (passed) Activity.RESULT_OK else Activity.RESULT_CANCELED, result)
+                return
+            }
             if (targetContext.packageName == "org.miga.android.devicechecks") {
                 startActivitySync(Intent().setClassName(targetContext.packageName,
                     "org.miga.android.devicechecks.CheckActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
