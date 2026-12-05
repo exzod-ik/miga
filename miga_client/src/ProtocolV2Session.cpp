@@ -466,9 +466,10 @@ bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, u
     return !cancelled() && Clock::now() < deadline;
 }
 #endif
-bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, const Bytes* helloFingerprint) {
+ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, const Bytes* helloFingerprint) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
-    if (packet.empty()) return false;
+    auto outcome = ExchangeResult::Unavailable;
+    if (packet.empty()) return outcome;
     SOCKET control, socket;
     uint64_t entryEpoch;
     bool dataPath;
@@ -487,8 +488,8 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& r
     bool statusSent = false;
     size_t attempt = 0;
     for (int delay : retries) {
-        if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return false;
-        if (stopping_.load() || Clock::now() >= deadline) return false;
+        if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return outcome;
+        if (stopping_.load() || Clock::now() >= deadline) return outcome;
         uint16_t destination = port;
         const auto daySecond = ScheduleSeconds() % 86400;
         if (!sourcePort && (session || loginMode_ == LoginMode::LegacyUtc) && !dataPath && port == dailyCurrent_.load() && attempt % 2 == 1) {
@@ -497,14 +498,14 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& r
         }
 #ifdef __ANDROID__
         if (stage != PathStage::None && !PrepareMobilePath(socket, destination, entryEpoch, deadline, stage, packet))
-            return false;
+            return outcome;
 #endif
         if (mobileBind && attempt == 0) delay = 150;
         {
             std::lock_guard lock(mutex_);
             if (stopping_.load() || socketEpoch_.load(std::memory_order_relaxed) != entryEpoch || Clock::now() >= deadline)
-                return false;
-            if (!Send(socket, serverIp_, destination, packet)) return false;
+                return outcome;
+            if (!Send(socket, serverIp_, destination, packet)) return outcome;
             if (mobileBind && attempt == 1) {
                 statusRequest = NewRequest();
                 UpdatePorts();
@@ -517,41 +518,48 @@ bool ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& r
         uint32_t random = 0;
         Random(reinterpret_cast<uint8_t*>(&random), sizeof(random));
         const auto until = (std::min)(deadline, Clock::now() + std::chrono::milliseconds(delay * (800 + random % 401) / 1000));
-        while (Receive(response, session, until, sourcePort, mobileBind && attempt == 1)) {
-            if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return false;
-            if (statusSent && response.request == statusRequest && response.operation == Operation::Ready &&
-                response.body.size() == 16) {
-                const auto observed = Get64(response.body.data() + 8) & GenerationMask;
+        Message incoming;
+        while (Receive(incoming, session, until, sourcePort, mobileBind && attempt == 1)) {
+            if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return outcome;
+            if (statusSent && incoming.request == statusRequest && incoming.operation == Operation::Ready &&
+                incoming.body.size() == 16) {
+                const auto observed = Get64(incoming.body.data() + 8) & GenerationMask;
                 const auto previous = boundGeneration_ & GenerationMask;
                 if (observed && (boundSession_ != session->session || observed > previous)) {
                     MIGA_TRACE("connect: bind confirmed by status generation=%llu",
                                static_cast<unsigned long long>(observed));
-                    return true;
+                    response = std::move(incoming);
+                    return ExchangeResult::Received;
                 }
             }
-            if (response.request != request) continue;
-            if (response.operation == Operation::Error) {
-                if (!helloFingerprint) return false;
+            if (incoming.request != request) continue;
+            outcome = ExchangeResult::Rejected;
+            if (incoming.operation == Operation::Error) {
+                if (!helloFingerprint) return outcome;
                 Busy busy;
-                if (DecodeBusy(response.body, busy) &&
+                if (DecodeBusy(incoming.body, busy) &&
                     VerifyBusy(busy, invitation_.clientSecret, invitation_.serverKey,
                                invitation_.clientId, request, *helloFingerprint)) {
                     RecordRefusal(busy);
-                    return true;
+                    response = std::move(incoming);
+                    return ExchangeResult::Received;
                 }
                 continue;
             }
-            if (response.operation == expected) return true;
+            if (incoming.operation == expected) {
+                response = std::move(incoming);
+                return ExchangeResult::Received;
+            }
         }
     }
-    return false;
+    return outcome;
 }
 bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port, Clock::time_point deadline, uint16_t sourcePort, PathStage stage) {
     UpdatePorts();
     Message request{operation, NewRequest(), body};
     const auto packet = SealControl(envelope_, session.keys.controlC2S, session.session, ++counter_, request);
-    const bool result = Exchange(packet, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort, stage);
-    return result;
+    const auto result = Exchange(packet, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort, stage);
+    return result == ExchangeResult::Received;
 }
 #ifdef _WIN32
 void ProtocolV2Session::ConfigureLoginConfirmation(LoginConfirmation confirmation, RememberLogin remember) {
@@ -675,11 +683,11 @@ ProtocolV2Session::BootstrapResult ProtocolV2Session::BootstrapAt(const Id& id, 
     const auto proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, invitation_.clientId, request.request, {});
     request.body.insert(request.body.end(), proof.begin(), proof.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
-    const bool received = Exchange(packet, port, request.request,
+    const auto received = Exchange(packet, port, request.request,
                   service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply,
                   nullptr, response, deadline, port, PathStage::Bootstrap);
-    if (!received)
-        return response.request == request.request ? BootstrapResult::Rejected : BootstrapResult::Unavailable;
+    if (received != ExchangeResult::Received)
+        return received == ExchangeResult::Rejected ? BootstrapResult::Rejected : BootstrapResult::Unavailable;
     if (response.body.size() != 72) return BootstrapResult::Rejected;
     Bytes hint(response.body.begin(), response.body.begin() + 40);
     const auto replyProof = BootstrapProof(invitation_.clientSecret, response.operation, invitation_.serverKey, invitation_.clientId, request.request, hint);
@@ -724,7 +732,8 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     const auto packet = Seal(envelope_, EncodeMessage(request));
     const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
     const auto fingerprint = HelloFingerprint(envelope_, request.body);
-    if (!Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, &fingerprint)) {
+    if (Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, &fingerprint) !=
+        ExchangeResult::Received) {
         MIGA_TRACE("connect: hello reply missing local=%u remote=%u", unsigned(LocalPort(control_)), unsigned(port));
         return false;
     }

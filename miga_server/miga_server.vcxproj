@@ -135,6 +135,7 @@
   <ItemGroup>
     <ClInclude Include="include\ClientStore.h" />
     <ClInclude Include="include\V2Server.h" />
+    <ClInclude Include="include\V2DataRecords.h" />
     <ClInclude Include="ServerVersion.inc" />
     <ClInclude Include="..\Shared\ProtocolV2.h" />
     <ClInclude Include="..\Shared\ProtocolV2Packets.h" />

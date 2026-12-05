@@ -9,6 +9,9 @@
 
 namespace miga::v2 {
 namespace {
+constexpr uint8_t KeepaliveMarker = 0x60;
+constexpr uint8_t ProbeRequestMarker = 0x71;
+constexpr uint8_t ProbeReplyMarker = 0x72;
 template <size_t N> void Append(Bytes &out, const std::array<uint8_t, N> &value) {
     out.insert(out.end(), value.begin(), value.end());
 }
@@ -473,12 +476,21 @@ bool ReplayWindow::Accept(uint64_t counter) {
     bitmap |= uint64_t(1) << distance;
     return true;
 }
+DataRecordKind ClassifyDataRecord(uint8_t firstByte) {
+    if ((firstByte >> 4) == 4) return DataRecordKind::IPv4;
+    if ((firstByte & 0xf0) == KeepaliveMarker) return DataRecordKind::Keepalive;
+    if (firstByte == ProbeRequestMarker) return DataRecordKind::ProbeRequest;
+    if (firstByte == ProbeReplyMarker) return DataRecordKind::ProbeReply;
+    return DataRecordKind::Unknown;
+}
 bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &keepalive) {
     keepalive = false;
     length = 0;
     if (!p || !available)
         return false;
-    if ((p[0] >> 4) != 4) {
+    const auto kind = ClassifyDataRecord(p[0]);
+    if (kind == DataRecordKind::Unknown) return false;
+    if (kind != DataRecordKind::IPv4) {
         keepalive = true;
         length = available;
         return true;
@@ -557,11 +569,11 @@ bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_
     const auto size = low + randombytes_uniform(uint32_t(ceiling - low + 1));
     Bytes plaintext(size - 8);
     Random(plaintext.data(), plaintext.size());
-    plaintext[0] = uint8_t((plaintext[0] & 15) | 0x60);
+    plaintext[0] = uint8_t((plaintext[0] & 15) | KeepaliveMarker);
     return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, size);
 }
 bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output) {
-    Bytes plaintext{static_cast<uint8_t>(reply ? 0x72 : 0x71)};
+    Bytes plaintext{static_cast<uint8_t>(reply ? ProbeReplyMarker : ProbeRequestMarker)};
     plaintext.insert(plaintext.end(), token.begin(), token.end());
     const auto tag = Hmac(key, plaintext.data(), plaintext.size());
     plaintext.insert(plaintext.end(), tag.begin(), tag.end());
@@ -569,7 +581,7 @@ bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, boo
 }
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token) {
     const size_t header = 1 + token.size();
-    if (plaintext.size() != header + Key{}.size() || plaintext[0] != (reply ? 0x72 : 0x71))
+    if (plaintext.size() != header + Key{}.size() || plaintext[0] != (reply ? ProbeReplyMarker : ProbeRequestMarker))
         return false;
     const auto tag = Hmac(key, plaintext.data(), header);
     if (sodium_memcmp(tag.data(), plaintext.data() + header, tag.size()) != 0)

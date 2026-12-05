@@ -35,6 +35,7 @@ test("store", ["miga_server/tests/ClientStoreTests.cpp", "miga_server/src/Client
 shared = ["Shared/DiagnosticLoad.cpp", "Shared/ProtocolV2.cpp", "Shared/ProtocolV2Packets.cpp", "Shared/InternetChecksum.cpp"]
 test("client-session", ["miga_client/tests/ProtocolV2SessionTests.cpp", "miga_client/src/ProtocolV2Session.cpp", *shared], crypto)
 test("shared-review", ["Shared/tests/ProtocolV2ReviewTests.cpp", *shared], crypto)
+test("data-records", ["miga_server/tests/V2DataRecordsTests.cpp", *shared], crypto)
 test("runtime", ["miga_server/tests/V2ServerTests.cpp", "miga_server/src/ClientStore.cpp",
                  "miga_server/src/DiagnosticLoadSocket.cpp", "miga_server/src/DiagnosticControl.cpp", "miga_server/src/DiagnosticNetworkStats.cpp",
                  "miga_server/src/InterfaceIpCache.cpp", *shared,

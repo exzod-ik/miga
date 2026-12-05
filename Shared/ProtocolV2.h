@@ -78,6 +78,8 @@ bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_
 bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output);
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token);
 bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output);
+enum class DataRecordKind { Unknown, IPv4, Keepalive, ProbeRequest, ProbeReply };
+DataRecordKind ClassifyDataRecord(uint8_t firstByte);
 bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool& keepalive);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);
 void Put16(Bytes& bytes, uint16_t value);

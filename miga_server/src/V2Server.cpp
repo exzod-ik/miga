@@ -1,4 +1,5 @@
 #include "V2Server.h"
+#include "V2DataRecords.h"
 #include "ClientStore.h"
 #include "ControlPortSignature.h"
 #include "DiagnosticControl.h"
@@ -1991,15 +1992,8 @@ void V2Server::Impl::DataLoop()
                         continue;
                     if (keepalive)
                     {
-                        socket.received.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-                        Id token{};
-                        if (ReadDataProbe(socket.keys.dataC2S, plaintext, false, token))
-                        {
-                            if (EncryptDataProbe(socket.keys.dataS2C, socket.keys.prefixS2C, token, true, encrypted))
-                                SendDataToClient(socket, encrypted);
-                        }
-                        else
-                            socket.accepted.fetch_add(1, std::memory_order_relaxed);
+                        if (HandleClientDataRecord(socket.keys, plaintext, encrypted, socket.received, socket.accepted))
+                            SendDataToClient(socket, encrypted);
                         continue;
                     }
                     const auto address = snapshot->routes.find(Get32(plaintext.data() + 12));

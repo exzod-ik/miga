@@ -14,6 +14,16 @@ struct ProtocolV2SessionTestAccess {
         session.suspendedMillis_ = clock;
     }
 #endif
+    static bool CheckBootstrap(ProtocolV2Session& client, SOCKET control, uint16_t port, const Id& id,
+                               bool expectResponse, bool expectAcceptance) {
+        using Result = ProtocolV2Session::BootstrapResult;
+        client.control_ = control;
+        Bytes challenge;
+        const auto result = client.BootstrapAt(id, challenge, port, Clock::now() + std::chrono::milliseconds(500), true);
+        if (expectAcceptance)
+            return result == Result::Ready && challenge.size() == 32;
+        return result == (expectResponse ? Result::Rejected : Result::Unavailable) && challenge.empty();
+    }
     static bool Bind(ProtocolV2Session& client, const SessionSnapshot& pending, uint16_t port, SOCKET control,
                      Message& response, uint64_t previousGeneration) {
         client.control_ = control;
@@ -63,6 +73,7 @@ void Send(SOCKET socket, const sockaddr_in& peer, const Bytes& bytes) {
 }
 struct Responder {
     enum class ResumeMode { Accept, Reject, RejectConfirmation };
+    enum class BootstrapReplies { None, OnlyStale, CurrentThenStale, StaleThenCurrent };
     SOCKET control = BoundSocket(), data = BoundSocket(), replacement = INVALID_SOCKET;
     Invitation invitation;
     Key privateKey{}, hash{}, envelope{};
@@ -78,6 +89,7 @@ struct Responder {
     std::atomic<unsigned> helloCount{0}, resumeCount{0}, rejectedStatusCount{0}, droppedReadyCount{0}, droppedStatusCount{0};
     std::atomic<ResumeMode> resumeMode{ResumeMode::Accept};
     std::atomic<bool> answerChallenge{false};
+    std::atomic<BootstrapReplies> bootstrapReplies{BootstrapReplies::None};
     Bytes bootstrapChallenge;
     uint16_t lastBoundPort = 0;
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
@@ -139,6 +151,26 @@ struct Responder {
     void HandleControl(const uint8_t* packet, size_t length, const sockaddr_in& peer) {
         Bytes plaintext; Message request;
         const bool admission = Unseal(envelope, packet, length, plaintext) && DecodeMessage(plaintext, request);
+        if (admission && request.operation == Operation::ServiceBootstrap) {
+            const auto replies = bootstrapReplies.load();
+            if (replies == BootstrapReplies::None) return;
+            const Id stale{41};
+            Require(request.request != stale, "stale fixture ID matches current bootstrapping request");
+            const auto sendReply = [&](Operation operation, const Id& id) {
+                Message reply{operation, id, Bytes(32, 7)};
+                Put64(reply.body, 172800);
+                const auto proof = BootstrapProof(invitation.clientSecret, operation, invitation.serverKey, invitation.clientId,
+                                                  id, reply.body);
+                reply.body.insert(reply.body.end(), proof.begin(), proof.end());
+                Send(control, peer, Seal(envelope, EncodeMessage(reply)));
+            };
+            if (replies == BootstrapReplies::CurrentThenStale)
+                sendReply(Operation::BootstrapReply, request.request);
+            sendReply(Operation::ServiceBootstrapReply, stale);
+            if (replies == BootstrapReplies::StaleThenCurrent)
+                sendReply(Operation::ServiceBootstrapReply, request.request);
+            return;
+        }
         if (admission && request.operation == Operation::Bootstrap) {
             if (!answerChallenge.load()) return;
             Require(request.body.size() == 48, "bootstrap body");
@@ -650,6 +682,29 @@ void BusyRefusal() {
     closesocket(reservation);
 }
 
+void BootstrapReplyCorrelation() {
+    using Replies = Responder::BootstrapReplies;
+    Responder server;
+    const auto control = BoundSocket();
+    const auto data = BoundSocket();
+    {
+        ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), data);
+        const uint16_t port = server.invitation.portStart;
+        using Access = ProtocolV2SessionTestAccess;
+        server.bootstrapReplies.store(Replies::OnlyStale);
+        Require(Access::CheckBootstrap(client, control, port, Id{40}, false, false),
+                "stale response changed an unanswered request");
+        server.bootstrapReplies.store(Replies::CurrentThenStale);
+        Require(Access::CheckBootstrap(client, control, port, Id{42}, true, false),
+                "stale response erased rejection of the current request");
+        server.bootstrapReplies.store(Replies::StaleThenCurrent);
+        Require(Access::CheckBootstrap(client, control, port, Id{43}, true, true),
+                "valid current reply after stale response was ignored");
+        Require(!server.failed.load(), "bootstrap responder failed");
+    }
+    closesocket(data);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA winsock{};
@@ -657,6 +712,8 @@ int main(int argc, char** argv) {
 #endif
     if (!Initialize()) return 1;
     try {
+        BootstrapReplyCorrelation();
+        std::puts("Bootstrap: stale replies, rejection and current authenticated response passed");
 #ifdef _WIN32
         if (argc == 2 && std::string_view(argv[1]) == "--windows-compatibility") {
             LegacyCompatibilityWithoutBootstrap(0);
