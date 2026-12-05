@@ -6,7 +6,7 @@ From an x64 Visual Studio Developer Command Prompt:
 miga_client\tests\run-tests.cmd
 ```
 
-The script builds and runs tests sequentially under Build/tests; tests sharing object filenames must not be built concurrently. No service or WinDivert driver is started. NetworkRuntimeTests substitute receive/send/completion APIs and keep their fixtures and log under Build/tests/runtime. ServiceRecoveryTests substitute ChangeServiceConfig2W and never open SCM. Other configuration/log fixtures also stay under Build/tests.
+The script builds and runs tests sequentially under Build/tests; tests sharing object filenames must not be built concurrently. No service or WinDivert driver is started. NetworkRuntimeTests substitute receive/send/completion APIs and keep their fixtures and log under Build/tests/runtime. Other configuration/log fixtures also stay under Build/tests.
 
 | Test | Coverage |
 | --- | --- |
@@ -14,11 +14,10 @@ The script builds and runs tests sequentially under Build/tests; tests sharing o
 | NetworkQueueTests | Current RuntimeMailbox: bounded backpressure, ownership transfer, stop/reset, event wakeup, 10,000 ordered concurrent items, delay accounting; IPv4 batch boundaries, maximum length, IHL and truncated TCP parsing. |
 | ProcessIdentityTests | PID reuse, retained process identity across queued work, concurrent name cache, retry after failure, bounded eviction/cleanup and real Windows process handles. |
 | RoutingIndexTests | Range normalization against linear lookup, edge addresses, configuration parsing and replacement, failed load preserving prior configuration. |
-| NetworkRuntimeTests | Production runtime with substituted WinDivert API: process isolation, owner deadlines, FIFO, tunnel wire round trip and reverse IP, route unavailability/recovery, direct DNS reinjection, private resolver routing in split and full modes, DNS replies in both orders, multiple A records, ID collision isolation, TTL, process/static/dynamic priority, server reorder, reload barrier, idle wakeup, cancellation and repeated network-loop stop/start; a corrupt batch closes both send queues and the next correct batch is processed, a run of corrupt batches stops the loop, and a fatal receive error still halts it. |
+| NetworkRuntimeTests | Production runtime with substituted WinDivert API: process isolation, owner deadlines, FIFO, tunnel wire round trip and reverse IP, route unavailability/recovery, direct DNS reinjection, private resolver routing in split and full modes, DNS replies in both orders, multiple A records, ID collision isolation, TTL, process/static/dynamic priority, server reorder, reload barrier, idle wakeup, cancellation and repeated network-loop stop/start. |
 | LoggerTests | Sync/async recording, captured timestamps, escaping, concurrent aggregates, queue overflow and level change without file truncation. |
 | PacketBufferPoolTests | Size classes, reuse, source preservation, cross-thread returns and buffers surviving pool destruction. |
-| TunnelSendTests | MTU fragmentation, checksums, asynchronous completion/error/cancellation, slot lifetime, batch limits, partial flush, double EndBatch idempotence and exception-safe flush/restart. |
-| ServiceRecoveryTests | Exact SCM failure actions (restart 5 s, restart 30 s, take no action), one-hour reset period, no failure flag, repeat configuration, propagated ChangeServiceConfig2 errors and null-handle rejection. |
+| TunnelSendTests | MTU fragmentation, checksums, asynchronous completion/error/cancellation, slot lifetime, batch limits, partial flush and restart. |
 
 После сборки запустите из корня репозитория `Build\tests\network-runtime-tests.exe --benchmark`. Тест измеряет путь от входа в PacketReceived до синхронной подмены WinDivertSendEx для установленных IPv4-потоков TCP и UDP, отдельно для исходящего и входящего трафика через VPS и напрямую. При включённом резолвере используется готовое соответствие виртуального и реального IP. Размеры IP-пакетов — 40 и 1400 байт, пачка — 64 пакета. После 64 прогревочных пачек выводятся медиана и 95-й процентиль среднего времени на пакет в пачке. По умолчанию флаги валидности контрольных сумм сброшены. Параметр `--benchmark-valid-checksums` измеряет случай, когда суммы уже вычислены до перехвата. Сравнивайте сборки с одинаковой оптимизацией при одинаковой загрузке машины.
 

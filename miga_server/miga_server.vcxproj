@@ -144,6 +144,7 @@
     <ClInclude Include="..\dependencies\libsodium-1.0.22.tar.gz" />
     <ClInclude Include="..\dependencies\noise-c-cfe25410979a87391bb9ac8d4d4bef64e9f268c6.tar.gz" />
     <ClInclude Include="..\dependencies\sqlite-amalgamation-3540100.zip" />
+    <ClInclude Include="..\Shared\ControlPortSignature.h" />
     <ClInclude Include="..\Shared\DiagnosticLoad.h" />
     <ClInclude Include="include\DiagnosticControl.h" />
     <ClInclude Include="include\DiagnosticLoadSocket.h" />

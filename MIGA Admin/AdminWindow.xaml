@@ -41,9 +41,23 @@
         <ListView.View>
           <GridView AllowsColumnReorder="False">
             <GridView.ColumnHeaderContainerStyle>
-              <Style TargetType="GridViewColumnHeader" BasedOn="{StaticResource {x:Type GridViewColumnHeader}}">
+              <Style TargetType="GridViewColumnHeader">
                 <Setter Property="IsHitTestVisible" Value="False"/>
                 <Setter Property="Focusable" Value="False"/>
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
+                <Setter Property="Background" Value="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"/>
+                <Setter Property="BorderBrush" Value="{DynamicResource DividerStrokeColorDefaultBrush}"/>
+                <Setter Property="Padding" Value="8,6"/>
+                <Setter Property="Template">
+                  <Setter.Value>
+                    <ControlTemplate TargetType="GridViewColumnHeader">
+                      <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                              BorderThickness="0,0,0,1" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter VerticalAlignment="Center" TextElement.Foreground="{TemplateBinding Foreground}"/>
+                      </Border>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
               </Style>
             </GridView.ColumnHeaderContainerStyle>
             <GridView.ColumnHeaderTemplate>

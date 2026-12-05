@@ -55,6 +55,7 @@ internal enum class Editor { NONE, ADD, ADMIN_ADD, ADMIN_JOIN, ADMIN_VPS, SERVER
 @Composable
 internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvailable: Boolean,
             onStart: () -> Unit, onStop: () -> Unit, onReconfigure: (FullPreferences?) -> Unit, onDeleteConnection: (String, Boolean) -> Unit, applying: Boolean, applyError: String, onRoutesVisible: (Boolean) -> Unit,
+            onThemeApplied: (dark: Boolean) -> Unit,
             modeChangeFrom: SavedSettings? = null,
             externalFile: android.net.Uri? = null, onFileConsumed: () -> Unit = {}) {
     val context = LocalContext.current
@@ -71,6 +72,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         ThemeChoice.DARK -> true
         ThemeChoice.LIGHT -> false
     }
+    SideEffect { onThemeApplied(dark) }
     val colors = when {
         android.os.Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(context)
         android.os.Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(context)

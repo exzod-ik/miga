@@ -47,7 +47,7 @@ try {
         $options = @("/p:Configuration=$Configuration", '/p:Platform=x64', '/p:PreferredToolArchitecture=x64')
         if ($Target -eq 'Server') {
             $run = Split-Path $work -Leaf
-            $options += "/p:MigaRemoteWorkId=$run"
+            $options += "/p:SolutionDir=$PSScriptRoot\", "/p:MigaRemoteWorkId=$run"
             if ($ServerOpenSslRoot) {
                 $options += "/p:MigaOpenSslIncludeDirectory=$ServerOpenSslRoot/include"
                 $options += "/p:MigaOpenSslLibraryDirectory=$ServerOpenSslRoot/lib"

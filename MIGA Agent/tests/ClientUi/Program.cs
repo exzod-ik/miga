@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using MIGA_Agent.Views;
+using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
 
@@ -362,15 +363,25 @@ internal static class Program
                 if (!((FrameworkElement)main.FindName(panel)).IsVisible)
                     throw new Exception($"navigation did not show {panel}");
             }
-            ((Button)main.FindName("GearButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var share = (RadioButton)main.FindName("NavShare");
+            var settings = (RadioButton)main.FindName("GearButton");
+            share.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             main.UpdateLayout();
-            if (!((FrameworkElement)main.FindName("PreferencesPanel")).IsVisible)
-                throw new Exception("settings gear did not show preferences");
-            VisualDescendants(main).OfType<Button>().Single(button => Equals(button.Tag, "Diagnostics"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            main.UpdateLayout();
-            if (!((FrameworkElement)main.FindName("DiagnosticsPanel")).IsVisible || main.FindName("DiagnosticsLogBox") == null)
-                throw new Exception("diagnostics and the client log level did not open from the gear");
+            if (!((FrameworkElement)main.FindName("PreferencesPanel")).IsVisible ||
+                settings.IsChecked != true || share.IsChecked != false)
+                throw new Exception("preferences should select Settings and clear the previous page");
+
+            foreach (var (section, panel) in new[] { ("Dns", "DnsPanel"), ("Diagnostics", "DiagnosticsPanel") })
+            {
+                VisualDescendants(main).OfType<Button>().Single(button => button.IsVisible && Equals(button.Tag, section))
+                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                main.UpdateLayout();
+                if (!((FrameworkElement)main.FindName(panel)).IsVisible || settings.IsChecked != true || share.IsChecked != false)
+                    throw new Exception($"{section} should remain under the selected Settings section");
+                settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                main.UpdateLayout();
+            }
             ((RadioButton)main.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
             main.UpdateLayout();
             VisualDescendants(main).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Параметры подключения"))
@@ -626,6 +637,10 @@ internal static class Program
         var preference = Path.Combine(directory, "ui-theme");
         if (ThemePreference.Read(preference) != "System") throw new Exception("missing preference does not select the system theme");
         var config = new ClientConfigService(Path.Combine(directory, "theme-config.json"));
+        await config.SaveAsync(new ClientConfig
+        {
+            Servers = [new ServerEntry { ProfileId = "theme-test", ServerIp = "theme.example.org", ConnectionName = "Тестовый профиль" }]
+        });
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
         var model = new MainViewModel(new DelayedService(), config, dialogs);
         await model.Initialization;
@@ -638,6 +653,7 @@ internal static class Program
             window.Show();
             var frame = (Border)window.FindName("ShellFrame");
             var caption = (Image)window.FindName("CaptionIcon");
+            var split = (System.Windows.Controls.Primitives.ToggleButton)window.FindName("HomeSplitSwitch");
             var brand = Color.FromRgb(0, 140, 255);
             var colors = new Dictionary<string, Color>();
             var expectedBrushes = new[]
@@ -658,6 +674,19 @@ internal static class Program
                 await window.Dispatcher.InvokeAsync(window.UpdateLayout, System.Windows.Threading.DispatcherPriority.Render);
                 foreach (var brush in expectedBrushes)
                     if (window.TryFindResource(brush) is not Brush) throw new Exception($"Fluent resource missing: {brush} ({theme})");
+                foreach (var (enabled, active) in new[] { (true, false), (true, true), (false, true) })
+                {
+                    split.IsEnabled = enabled;
+                    split.SetCurrentValue(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, active);
+                    window.UpdateLayout();
+                    var label = VisualDescendants(split).OfType<TextBlock>().Single();
+                    var role = enabled ? "TextFillColorPrimaryBrush" : "TextFillColorDisabledBrush";
+                    if (!split.IsVisible || label.Foreground is not SolidColorBrush actual ||
+                        split.FindResource(role) is not SolidColorBrush expected || actual.Color != expected.Color)
+                        throw new Exception($"split label did not use {role} in {theme}");
+                }
+                split.IsEnabled = true;
+
                 if (frame.Background is not SolidColorBrush background) throw new Exception($"main surface missing for {theme}");
                 colors.Add(theme, background.Color);
             }

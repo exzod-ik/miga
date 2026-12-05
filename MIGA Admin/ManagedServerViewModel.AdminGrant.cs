@@ -69,7 +69,7 @@ namespace MIGA_Agent.ViewModels
             string package = Path.Combine(AppContext.BaseDirectory, "ServerAdmin");
             var files = new[]
             {
-                "ADMIN_GRANT_PROTOCOL.md", "LICENSE.txt", "Noise-C-LICENSE.txt", "OpenSSL-LICENSE.txt", "libsodium-LICENSE.txt",
+                "LICENSE.txt", "Noise-C-LICENSE.txt", "OpenSSL-LICENSE.txt", "libsodium-LICENSE.txt",
                 "SHA256SUMS", "ServerVersion.inc", "admin_grants.py", "admin_host_ops.py", "admin_https.py", "admin_proof.py",
                 "admin_rpc.py", "admin_vpn_ops.py", "control-ports.py", "install-admin.sh", "install-v2.sh", "install.sh",
                 "miga_server", "prepare-dependencies.sh", "server-lifecycle.py", "update-v2.py"

@@ -223,7 +223,7 @@ if [[ ! -d "$target" ]]; then
     staged=$(mktemp -d "$root/versions/.new.XXXXXX")
     for file in admin_grants.py admin_proof.py admin_rpc.py admin_https.py admin_vpn_ops.py admin_host_ops.py \
         server-lifecycle.py control-ports.py install.sh install-v2.sh update-v2.py prepare-dependencies.sh \
-        ServerVersion.inc miga_server SHA256SUMS ADMIN_GRANT_PROTOCOL.md install-admin.sh OpenSSL-LICENSE.txt Noise-C-LICENSE.txt libsodium-LICENSE.txt LICENSE.txt; do
+        ServerVersion.inc miga_server SHA256SUMS install-admin.sh OpenSSL-LICENSE.txt Noise-C-LICENSE.txt libsodium-LICENSE.txt LICENSE.txt; do
         install -m 0600 "$file" "$staged/$file"
     done
     chmod 0700 "$staged/miga_server"

@@ -14,7 +14,7 @@ SERVER = ROOT / "miga_server"
 DEPENDENCIES = ROOT / "dependencies"
 DISTRIBUTION_NAME = "miga-server-admin-linux-x86_64-qa.tar.gz"
 SERVER_FILES = (
-    "ADMIN_GRANT_PROTOCOL.md", "ServerVersion.inc", "admin_grants.py",
+    "ServerVersion.inc", "admin_grants.py",
     "admin_host_ops.py", "admin_https.py", "admin_proof.py", "admin_rpc.py",
     "admin_vpn_ops.py", "install-admin.sh", "install-v2.sh", "install.sh",
     "prepare-dependencies.sh", "update-v2.py",

@@ -78,14 +78,12 @@ namespace MIGA_Agent.Views
             DnsPanel.Visibility = section == "Dns" ? Visibility.Visible : Visibility.Collapsed;
             DiagnosticsPanel.Visibility = section == "Diagnostics" ? Visibility.Visible : Visibility.Collapsed;
             SettingsPanel.Visibility = section == "Advanced" ? Visibility.Visible : Visibility.Collapsed;
-            string? nav = highlight ?? (section is "Tunnel" or "Servers" or "Share" or "Routes" ? section : null);
-            if (nav != null)
-            {
-                NavTunnel.IsChecked = nav == "Tunnel";
-                NavServers.IsChecked = nav == "Servers";
-                NavShare.IsChecked = nav == "Share";
-                NavRoutes.IsChecked = nav == "Routes";
-            }
+            string nav = highlight ?? section;
+            NavTunnel.IsChecked = nav == "Tunnel";
+            NavServers.IsChecked = nav == "Servers";
+            NavShare.IsChecked = nav == "Share";
+            NavRoutes.IsChecked = nav == "Routes";
+            GearButton.IsChecked = nav is "Preferences" or "Dns" or "Diagnostics";
             if (section != "Tunnel" && DataContext is MainViewModel viewModel)
             {
                 _openedTunnelProfile = null;
@@ -117,7 +115,6 @@ namespace MIGA_Agent.Views
             }
         }
 
-        private void ShowSettings_Click(object sender, RoutedEventArgs e) => SetSection("Preferences");
         private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
         private void Maximize_Click(object sender, RoutedEventArgs e) =>
             WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;

@@ -5,10 +5,12 @@ import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -62,12 +64,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         receiveFile(intent)
+        enableEdgeToEdge()
+        val systemBars = WindowCompat.getInsetsController(window, window.decorView)
         setContent {
             MigaApp(model, appsState.value, DirectSupport.available(this),
                 onStart = { prepareStart() }, onStop = ::stopRequested,
                 onDeleteConnection = ::deleteConnection, onReconfigure = ::reconfigure, applying = applying.value, applyError = applyError.value,
                 modeChangeFrom = modeChangeFrom.value,
                 onRoutesVisible = ::routesVisible,
+                onThemeApplied = { dark ->
+                    systemBars.isAppearanceLightStatusBars = !dark
+                    systemBars.isAppearanceLightNavigationBars = !dark
+                },
                 externalFile = externalFile.value,
                 onFileConsumed = { externalFile.value = null; setIntent(Intent(Intent.ACTION_MAIN)) })
         }

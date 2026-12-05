@@ -1,7 +1,5 @@
 # M.I.G.A. Android
 
-Full public IPv4 mode sends TCP/UDP and system DNS through one selected v2 server. IPv6 and the excluded IPv4 ranges (including LAN) use Android system routing by default. Applications querying a private resolver explicitly may reach it directly. Strict mode blocks IPv6 and captures then drops non-public IPv4 destinations. While the VPN is active, transport loss drops tunnel-bound packets until reconnection. Stop, revocation and process death restore Android routing. The Linux DNS override applies to UDP/53 only. Full-mode preferences are separate DataStore keys alongside the schema 6 document, which remains readable by existing clients. Full mode has no runtime dependency on DIRECT.
-
 Standalone Android Studio project. Open this directory, not the repository solution.
 
 The Kotlin/Java compile toolchain is 17. The Gradle daemon uses JDK 25 as specified by `gradle/gradle-daemon-jvm.properties`; these are separate settings. Android SDK 37, Gradle 9.6.0 and Android Gradle Plugin 9.4.1 are pinned. Run `gradlew.bat :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` on Windows.
@@ -18,9 +16,9 @@ The four source-built `libhev-socks5-tunnel.so` ABI libraries must be present un
 
 Only protocol v2 is supported. Import a `miga2:` invitation as text, as a `.miga` file in the server editor, or as a QR code; its public numeric IPv4 endpoint and control range are validated together with its keys. A profile can be renamed without revealing the saved invitation. The Android Keystore protects invitations in private no-backup files. Settings schema 6 migrates schemas 1вЂ“4 while preserving server IDs, names, application assignments, IPv4 rules, and domain rules. Migrated profiles require a new `miga2:` invitation before their rules can be used in a VPN session; old secrets are never read. Edit the existing profile to enter the invitation, including when the server address changes. QR import can update a uniquely matching migrated profile at the same address. Schema 5 profiles retain their working v2 invitations. Migration is persisted atomically by DataStore; malformed or unknown schemas are rejected without overwriting them. There is no v1 codec, SSH key import, old share format, or automatic protocol fallback.
 
-The JNI library compiles the same ProtocolV2Session, Noise handshake and packet codec as Windows. Each profile owns protected, physical-network-bound data and control sockets. The server assigns a session UDP port and virtual IPv4 mappings. Control ports follow the invitation's UTC/HMAC schedule; data uses the assigned port. Reconnection, authenticated control, ChaCha20 data, short-packet padding and idle keepalive follow PROTOCOL_V2_DESIGN.md. Data uses the base v2 format. Servers advertising path probes reply with a separate protected liveness record.
+The JNI library compiles the same ProtocolV2Session, Noise handshake and packet codec as Windows. Each profile owns protected, physical-network-bound data and control sockets. The server assigns a session UDP port and virtual IPv4 mappings. Control ports follow the invitation's UTC/HMAC schedule; data uses the assigned port. Reconnection, authenticated control, random-nonce ChaCha20 data, short-packet padding and idle keepalive follow PROTOCOL_V2_DESIGN.md. Data packets deliberately have no authentication tag or replay protection.
 
-The TUN MTU and maximum outgoing inner packet are 1280 bytes (`TunnelPacketLimits.TUN_MTU`). The v2 wire format adds an 8-byte random nonce suffix. A 1280-byte packet occupies 1288 bytes of UDP payload and 1316 bytes including the outer IPv4/UDP headers. TCP MSS also accounts for actual inner headers. Outgoing inner fragments are rejected; incoming inner fragments are bounded and reassembled in the native codec, scoped to session and generation. Restored packets must pass structural and checksum validation. While a session or address mapping is unavailable, packets are dropped with counters without direct fallback.
+The TUN MTU and maximum outgoing inner packet are 1400 bytes. The v2 payload adds 8 nonce bytes; outer IPv4/UDP adds 28 bytes, giving up to 1436 bytes without outer fragmentation. TCP MSS also accounts for actual inner headers. Outgoing inner fragments are rejected; incoming inner fragments are bounded and reassembled in the native codec, scoped to session and generation. Restored packets must pass structural and checksum validation. While a session or address mapping is unavailable, packets are dropped with counters without direct fallback.
 
 Multiple profiles retain independent application, IP and DNS rules. Disconnect before changing them. No automatic VPN start occurs after process restart. IPv6 and excluded IPv4 destinations retain the operating system's routing policy; lockdown may block bypass traffic. Device traffic, mobile NAT, path MTU and Doze require separate live verification.
 
@@ -40,7 +38,7 @@ A `NOT_VPN` internet network callback supplies both the initial network state an
 
 While no transport exists, the original TUN stays established. The single reader drains and discards captured packets immediately, with no replay queue; this prevents unbounded user-space buffering and direct fallback of selected public IPv4 traffic. Stop closes both descriptors and restores normal routing. A failed transport retries with capped exponential delay (1 to 30 seconds base, plus at most 20% jitter) only while an eligible network exists. There is one pending attempt per server at most. A successful local transport creation resets that server's backoff; it does not prove that the server is reachable. A valid decoded response for a pinned flow is the only server-reply signal. No heartbeat, wake lock, or battery-optimization exemption is used.
 
-Outgoing inner packets remain bounded by the 1280-byte TUN MTU. The native receiver validates v2 payloads and reassembles incoming inner fragments; the Java receive buffer is 65508 bytes to detect overlong UDP datagrams. Offline packets are discarded and counted as queue drops. Counters are scoped to transport generation.
+Outgoing inner packets remain bounded by the 1400-byte TUN MTU. The native receiver validates v2 payloads and reassembles incoming inner fragments; the Java receive buffer is 65508 bytes to detect overlong UDP datagrams. Offline packets are discarded and counted as queue drops. Counters are scoped to transport generation.
 
 ## Multiple servers and ownership (stage 6)
 
@@ -108,15 +106,3 @@ Release builds enable R8 code shrinking, optimization, obfuscation, and resource
 Archive `../Build/android/app/outputs/mapping/release/mapping.txt` with each released APK/AAB to decode obfuscated stack traces. The AAB also embeds this mapping in its obfuscation metadata. Do not reuse a mapping from another build.
 
 The 1.3.0 release optimization check built signed APK and AAB artifacts, ran app unit tests and release lint, verified all nine native method names and descriptors in both artifacts, checked native library hashes for all four ABIs, and verified APK signing. Mapping inspection confirmed application class renaming. These artifact checks do not replace running the optimized release on a physical device; no installation or publication was performed.
-
-## Linux administration bundle
-
-The VPS installer in the Android app takes its Linux payload from the assets directory passed with `-PmigaAdminAssets`. The release.ps1 entry point generates this directory automatically. For a manual Gradle build, generate it from the repository root with Python 3.9 or newer and the approved x86-64 Linux ELF.
-
-```powershell
-py -3 miga_server/build-admin-bundle.py --server $env:MIGA_SERVER_ELF --server-sha256 a2bdba0f3e03ec2ecc8d2b925e57df2bfa1e4f22c4ea2d349231552719021928 --assets-dir Build/android/admin-assets
-cd miga_android
-.\gradlew.bat "-PmigaAdminAssets=$((Resolve-Path ../Build/android/admin-assets).Path)" :app:assembleDebug
-```
-
-Set `MIGA_SERVER_ELF` to the reviewed `miga_server` 1.3.0.7 ELF for this QA build. The portable ELF recipe is `miga_server/build-portable.py` with the approved static OpenSSL 3.5.9. With the reviewed ELF and this source revision, `server-bundle.dat` reproduces SHA-256 `36b98a619fd096e925ee40f4dae925c3acbae83f538a1bc0019330dbaf2824e9`. The generator also reproduces the outer checksum file. Run `build-v2.py` and `build-hev.ps1` for a checkout that does not already have the four Android JNI builds.

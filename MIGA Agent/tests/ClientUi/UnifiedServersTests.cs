@@ -72,6 +72,40 @@ internal static class UnifiedServersTests
             Check(first.ServerIp == "owned.example.org" && second.ServerSshUser == "operator", "existing SSH settings were lost");
             Check(table.IsVisible && table.Items.Count == 2, "managed VPS table missing");
             Capture(window, "servers-vps-table.png");
+            var initialTheme = ThemePreference.Selected;
+            var initialResources = resources.ToArray();
+            var initialWidth = window.Width;
+            try
+            {
+                resources.Remove(fluent);
+                foreach (var theme in new[] { "Light", "Dark" })
+                {
+                    ThemePreference.Apply(Application.Current, theme);
+                    foreach (var width in new[] { 1000d, 855d })
+                    {
+                        window.Width = width;
+                        await LayoutAsync(window);
+                        var headers = Descendants(table).OfType<GridViewColumnHeader>().Where(item => item.Content is string).ToArray();
+                        Check(headers.Length == ((GridView)table.View).Columns.Count, $"VPS headers missing at {width} in {theme}");
+                        foreach (var header in headers)
+                        {
+                            var surface = Descendants(header).OfType<Border>().First();
+                            var title = Descendants(header).OfType<TextBlock>().Single();
+                            Check(Equals(surface.Background, header.FindResource("SolidBackgroundFillColorSecondaryBrush")) &&
+                                Equals(title.Foreground, header.FindResource("TextFillColorPrimaryBrush")),
+                                $"VPS header colors did not use Fluent resources at {width} in {theme}");
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ThemePreference.Apply(Application.Current, initialTheme);
+                resources.Clear();
+                foreach (var resource in initialResources)
+                    resources.Add(resource);
+                window.Width = initialWidth;
+            }
             await CheckSshOutcomesAsync(dialogs, window, table, details, back);
             await CheckVpsMenuLayoutAsync(window, table, second);
             Check(Descendants(table).OfType<Button>().Any(button => ReferenceEquals(button.DataContext, second) &&
