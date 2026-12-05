@@ -26,6 +26,13 @@ internal static class Program
             DirectoryInfo? directory = null;
             try
             {
+                if (args is [var check, var package, var uploaded] &&
+                    check is "--server-admin-package" or "--server-admin-package-reject")
+                {
+                    await ServerAdminPackageTests.CheckAsync(package, uploaded, check == "--server-admin-package-reject");
+                    app.Shutdown();
+                    return;
+                }
                 if (args is ["--admin-grant-key", var keyPath])
                 {
                     AdminGrantClientTests.PrintPublicKey(keyPath);

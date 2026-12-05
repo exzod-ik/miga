@@ -67,34 +67,8 @@ namespace MIGA_Agent.ViewModels
         {
             var binding = AcceptedManagement ?? throw new InvalidOperationException("Сначала восстановите управление этим VPS.");
             string package = Path.Combine(AppContext.BaseDirectory, "ServerAdmin");
-            var files = new[]
-            {
-                "LICENSE.txt", "Noise-C-LICENSE.txt", "OpenSSL-LICENSE.txt", "libsodium-LICENSE.txt",
-                "SHA256SUMS", "ServerVersion.inc", "admin_grants.py", "admin_host_ops.py", "admin_https.py", "admin_proof.py",
-                "admin_rpc.py", "admin_vpn_ops.py", "control-ports.py", "install-admin.sh", "install-v2.sh", "install.sh",
-                "miga_server", "prepare-dependencies.sh", "server-lifecycle.py", "update-v2.py"
-            };
-            if (files.Any(file => !File.Exists(Path.Combine(package, file))))
-                throw new InvalidOperationException("В этой установке нет серверного комплекта администрирования MIGA.");
-            string staged = "/usr/local/.miga-admin-" + Guid.NewGuid().ToString("N");
-            await _sshManager.ExecuteCheckedAsync($"mkdir -m 700 -- {staged}");
-            string reply;
-            try
-            {
-                foreach (string file in files)
-                    await _sshManager.UploadFileAsync(Path.Combine(package, file), $"{staged}/{file}");
-                reply = await _sshManager.ExecuteCheckedAsync(
-                    $"cd {staged} && bash install-admin.sh {port.ToString(CultureInfo.InvariantCulture)}", TimeSpan.FromMinutes(3));
-            }
-            finally
-            {
-                try
-                {
-                    string paths = string.Join(" ", files.Select(file => $"{staged}/{file}"));
-                    await _sshManager.ExecuteCheckedAsync($"rm -f -- {paths} && rmdir -- {staged}");
-                }
-                catch { _dialogService.ShowWarning("Не удалось убрать временные файлы комплекта с VPS."); }
-            }
+            string reply = await ServerAdminPackage.PrepareAsync(package, port, _sshManager,
+                () => _dialogService.ShowWarning("Не удалось убрать временные файлы комплекта с VPS."));
             var endpoint = AdminGrantEndpoint.FromProvisioning(binding, reply);
             var key = AdminDeviceKey.LoadOrCreate(GrantKeyPath(endpoint));
             string grant = await _sshManager.ExecuteCheckedAsync(

@@ -25,6 +25,7 @@
     <InternalsVisibleTo Include="ClientUiTests" />
     <Compile Include="..\MIGA Admin\*.cs" Exclude="..\MIGA Admin\App.xaml.cs" Link="Administration\%(Filename)%(Extension)" />
     <Page Include="..\MIGA Admin\AdminWindow.xaml" Link="Administration\AdminPanel.xaml" />
+    <EmbeddedResource Include="..\Shared\ServerAdminPackageFiles.json" LogicalName="MIGA.Admin.ServerAdminPackageFiles" />
     <EmbeddedResource Include="..\MIGA Admin\control-ports.py" LogicalName="MIGA.Admin.ControlPorts" />
     <EmbeddedResource Include="..\MIGA Admin\server-lifecycle.py" LogicalName="MIGA.Admin.ServerLifecycle" />
   </ItemGroup>
