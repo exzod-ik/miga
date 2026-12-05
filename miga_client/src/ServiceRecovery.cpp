@@ -12,7 +12,10 @@ bool ConfigureRecovery(SC_HANDLE service, const RecoveryApi& api) {
     failure.dwResetPeriod = FailureResetPeriodSeconds;
     failure.cActions = static_cast<DWORD>(actions.size());
     failure.lpsaActions = actions.data();
-    return api.change(service, SERVICE_CONFIG_FAILURE_ACTIONS, &failure) != FALSE;
+    if (!api.change(service, SERVICE_CONFIG_FAILURE_ACTIONS, &failure)) return false;
+
+    SERVICE_FAILURE_ACTIONS_FLAG flag{TRUE};
+    return api.change(service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag) != FALSE;
 }
 
 }

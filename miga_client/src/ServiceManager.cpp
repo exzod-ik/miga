@@ -213,8 +213,9 @@ void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
         }
     }
     FlushDnsCache();
+    g_Client->GetLogger().stopAsync();
     std::lock_guard lock(serviceStatusMutex);
-    if (result == ERROR_SUCCESS) PublishStatus(SERVICE_STOPPED, result);
+    PublishStatus(SERVICE_STOPPED, result);
 }
 
 DWORD WINAPI ServiceManager::ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LPVOID) {
@@ -238,7 +239,6 @@ DWORD WINAPI ServiceManager::ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LP
         return NO_ERROR;
 
     case SERVICE_CONTROL_INTERROGATE:
-        SetServiceStatus(m_StatusHandle, &m_Status);
         return NO_ERROR;
 
     default:

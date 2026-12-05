@@ -10,23 +10,29 @@ void Check(bool value, const char* message) {
 }
 
 struct Recorded {
-    int calls = 0;
+    std::vector<DWORD> levels;
     DWORD reset = 0;
     std::vector<SC_ACTION> actions;
-    bool fail = false;
+    bool recoverOnReportedError = false;
+    DWORD failingLevel = 0;
 };
 
 Recorded recorded;
 
 BOOL WINAPI FakeChangeServiceConfig2W(SC_HANDLE service, DWORD level, LPVOID info) {
-    ++recorded.calls;
     Check(service == reinterpret_cast<SC_HANDLE>(1), "unexpected service handle");
-    Check(level == SERVICE_CONFIG_FAILURE_ACTIONS, "only failure actions may be configured");
-    auto* failure = static_cast<SERVICE_FAILURE_ACTIONSW*>(info);
-    Check(failure != nullptr, "missing failure actions");
-    recorded.reset = failure->dwResetPeriod;
-    recorded.actions.assign(failure->lpsaActions, failure->lpsaActions + failure->cActions);
-    if (recorded.fail) {
+    Check(info != nullptr, "missing recovery configuration");
+    recorded.levels.push_back(level);
+    if (level == SERVICE_CONFIG_FAILURE_ACTIONS) {
+        auto* failure = static_cast<SERVICE_FAILURE_ACTIONSW*>(info);
+        recorded.reset = failure->dwResetPeriod;
+        recorded.actions.assign(failure->lpsaActions, failure->lpsaActions + failure->cActions);
+    } else if (level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG) {
+        recorded.recoverOnReportedError = static_cast<SERVICE_FAILURE_ACTIONS_FLAG*>(info)->fFailureActionsOnNonCrashFailures != FALSE;
+    } else {
+        Check(false, "unexpected service configuration");
+    }
+    if (level == recorded.failingLevel) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -45,7 +51,9 @@ int main() {
 
     recorded = {};
     Check(configure(), "recovery actions are configured");
-    Check(recorded.calls == 1, "exactly one ChangeServiceConfig2 call");
+    const std::vector<DWORD> expectedLevels{SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG};
+    Check(recorded.levels == expectedLevels && recorded.recoverOnReportedError,
+        "recovery applies to crashes and reported errors");
     Check(recorded.reset == 3600, "reset period is one hour");
     Check(recorded.actions.size() == 3, "three bounded actions");
     Check(recorded.actions[0].Type == SC_ACTION_RESTART && recorded.actions[0].Delay == 5000,
@@ -56,17 +64,23 @@ int main() {
 
     recorded = {};
     Check(configure(), "recovery configuration is repeatable");
-    Check(recorded.calls == 1 && recorded.actions.size() == 3, "repeat call has the same shape");
+    Check(recorded.levels == expectedLevels && recorded.actions.size() == 3 && recorded.recoverOnReportedError,
+        "repeat call has the same shape");
 
     recorded = {};
-    recorded.fail = true;
-    Check(!configure(), "change failure is propagated");
-    Check(GetLastError() == ERROR_ACCESS_DENIED, "change error is preserved");
+    recorded.failingLevel = SERVICE_CONFIG_FAILURE_ACTIONS;
+    Check(!configure(), "failure to set actions is propagated");
+    Check(GetLastError() == ERROR_ACCESS_DENIED && recorded.levels.size() == 1, "actions failure stops configuration");
+
+    recorded = {};
+    recorded.failingLevel = SERVICE_CONFIG_FAILURE_ACTIONS_FLAG;
+    Check(!configure(), "failure to enable recovery on reported errors is propagated");
+    Check(GetLastError() == ERROR_ACCESS_DENIED && recorded.levels == expectedLevels, "flag error is preserved");
 
     recorded = {};
     Check(!miga::service::ConfigureRecovery(nullptr, api), "null service is rejected");
     Check(GetLastError() == ERROR_INVALID_HANDLE, "null service reports an invalid handle");
-    Check(recorded.calls == 0, "null service does not reach SCM");
+    Check(recorded.levels.empty(), "null service does not reach SCM");
 
     std::cout << "service recovery tests passed\n";
 }
