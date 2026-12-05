@@ -12,6 +12,7 @@ using Id = std::array<uint8_t, 16>;
 using Prefix = std::array<uint8_t, 4>;
 constexpr size_t MaxControl = 1200;
 constexpr size_t MaxInner = 65499;
+constexpr size_t MaxKeepalivePlaintext = 256 - 8;
 constexpr uint64_t DataProbeCapability = uint64_t{1} << 63;
 constexpr uint64_t GenerationMask = (uint64_t{1} << 62) - 1;
 enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello, ServiceBootstrap, ServiceBootstrapReply };

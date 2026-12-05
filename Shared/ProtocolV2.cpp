@@ -489,7 +489,9 @@ bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &kee
     if (!p || !available)
         return false;
     const auto kind = ClassifyDataRecord(p[0]);
-    if (kind == DataRecordKind::Unknown) return false;
+    if (kind == DataRecordKind::Unknown ||
+        (kind == DataRecordKind::Keepalive && available > MaxKeepalivePlaintext))
+        return false;
     if (kind != DataRecordKind::IPv4) {
         keepalive = true;
         length = available;
@@ -562,7 +564,7 @@ bool EncryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, si
     return written != 0;
 }
 bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_t maximumPayload) {
-    const auto ceiling = std::min(size_t(256), maximumPayload);
+    const auto ceiling = std::min(MaxKeepalivePlaintext + 8, maximumPayload);
     if (ceiling < 9)
         return false;
     const auto low = std::min(size_t(96), ceiling);

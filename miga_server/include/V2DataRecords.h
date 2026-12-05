@@ -14,6 +14,8 @@ inline bool HandleClientDataRecord(const SessionKeys &keys, const Bytes &record,
     const auto kind = ClassifyDataRecord(record.front());
     if (kind == DataRecordKind::Keepalive)
     {
+        if (record.size() > MaxKeepalivePlaintext)
+            return false;
         received.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         accepted.fetch_add(1, std::memory_order_relaxed);
         return false;

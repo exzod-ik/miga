@@ -4,10 +4,48 @@
 
 using namespace miga::v2;
 
+static void KeepaliveBounds(const SessionKeys &keys)
+{
+    std::atomic<int64_t> received{-1};
+    std::atomic<uint64_t> accepted{7};
+    Bytes wire, record, reply;
+    assert(!EncryptKeepalive(keys.dataC2S, keys.prefixC2S, wire, 8));
+    assert(EncryptKeepalive(keys.dataC2S, keys.prefixC2S, wire, 9) && wire.size() == 9);
+    assert(DecryptData(keys.dataC2S, keys.prefixC2S, wire.data(), wire.size(), record));
+    assert(record.size() == 1);
+
+    for (const size_t length : {size_t{1}, size_t{247}, size_t{248}})
+    {
+        record.resize(length);
+        size_t actual = 0;
+        bool serviceRecord = false;
+        assert(ValidateInner(record.data(), record.size(), actual, serviceRecord));
+        assert(serviceRecord && actual == length);
+        received.store(-1);
+        const auto previous = accepted.load();
+        assert(!HandleClientDataRecord(keys, record, reply, received, accepted));
+        assert(received.load() != -1 && accepted.load() == previous + 1);
+    }
+
+    for (const size_t length : {size_t{249}, size_t{0}})
+    {
+        record.resize(length);
+        size_t actual = 0;
+        bool serviceRecord = false;
+        assert(!ValidateInner(record.data(), record.size(), actual, serviceRecord));
+        assert(actual == 0 && !serviceRecord);
+        received.store(-1);
+        const auto previous = accepted.load();
+        assert(!HandleClientDataRecord(keys, record, reply, received, accepted));
+        assert(received.load() == -1 && accepted.load() == previous);
+    }
+}
+
 int main()
 {
     assert(Initialize());
     const auto keys = DeriveSession(Key{1}, Key{2}, Id{3}, Id{4});
+    KeepaliveBounds(keys);
     const Id expected{5};
     std::atomic<int64_t> received{-1};
     std::atomic<uint64_t> accepted{7};
@@ -46,5 +84,5 @@ int main()
     assert(ReadDataProbe(keys.dataS2C, record, true, token) && token == expected);
     assert(!HandleClientDataRecord(keys, record, wire, received, accepted));
     assert(received.load() == lastActivity && accepted.load() == 8);
-    std::puts("V2 data records: keepalive, authenticated probe and rejected records passed");
+    std::puts("V2 data records: keepalive bounds, authenticated probe and rejected records passed");
 }
