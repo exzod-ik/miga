@@ -30,7 +30,6 @@ with tempfile.TemporaryDirectory() as scratch:
     database.chmod(0o600)
     assert invoke("capabilities")["add_request_id"] is True
     args = ["add", "--request-id", "ab" * 16, "--name", "Device", "--limit", "1"]
-    # Every call runs a separate process and opens its own SQLite connection.
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         results = list(pool.map(lambda _: invoke(*args), range(24)))
     assert len(invoke("list")) == 1 and all(x == results[0] for x in results)

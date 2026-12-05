@@ -68,8 +68,6 @@ public partial class MainViewModel
                 return true;
             }
 
-            // A rule key may change in the editor or belong to multiple rows sharing a VPN credential.
-            // Use the original row and reject an externally changed or reordered list.
             if (_effectiveConfig is not { } known || !SameConfig(known, before.Config) ||
                 JsonSerializer.Serialize(_boundProfileRows) != JsonSerializer.Serialize(before.Config.Servers) ||
                 selectedRow >= before.Config.Servers.Count)

@@ -15,24 +15,6 @@ struct ProtocolV2SessionTestAccess {
         Random(state->keys.dataS2C.data(), state->keys.dataS2C.size());
         session.Publish(state);
     }
-    // Publishes a numbered authenticated generation: dataAuthSupported is on, so the runtime must
-    // pass the S2C counter through DecryptData and into its replay window.
-    static void Tagged(ProtocolV2Session& session, uint16_t port, uint8_t seed, uint64_t generation, uint8_t identity) {
-        auto state = std::make_shared<SessionSnapshot>();
-        state->port = port;
-        state->generation = generation;
-        for (size_t i = 0; i < state->session.size(); ++i) state->session[i] = static_cast<uint8_t>(identity + i);
-        state->addresses.emplace(0xc0000201, 0x0a420001);
-        for (size_t i = 0; i < state->keys.dataC2S.size(); ++i) {
-            state->keys.dataC2S[i] = static_cast<uint8_t>((seed + i) & 0xff);
-            state->keys.dataS2C[i] = static_cast<uint8_t>((seed * 3 + i) & 0xff);
-            state->keys.dataAuthC2S[i] = static_cast<uint8_t>((seed * 5 + i) & 0xff);
-            state->keys.dataAuthS2C[i] = static_cast<uint8_t>((seed * 7 + i) & 0xff);
-        }
-        state->keys.prefixS2C = {seed, static_cast<uint8_t>(seed + 1), static_cast<uint8_t>(seed + 2), static_cast<uint8_t>(seed + 3)};
-        state->dataAuthSupported = true;
-        session.Publish(state);
-    }
     static void SetControl(ProtocolV2Session& session, uint16_t localPort, uint16_t remotePort) {
         session.controlLocal_.store(localPort);
         session.dailyCurrent_.store(remotePort);
@@ -556,7 +538,7 @@ struct NetworkRuntimeTests {
         Pump(*runtime);
         assert(runtime->dns.Select(*runtime->config, "unrelated.exe", 0xcb007160, Clock::now())->transport->id == 1);
         DelayedConnect(*runtime);
-        TaggedReplayTests(logger, source);
+        V2SessionAddressTests(logger, source);
         UnicodeProcessRules();
         DnsTests();
         ReloadTests(logger, source);
@@ -613,25 +595,22 @@ struct NetworkRuntimeTests {
         for (size_t i = 0; i < 8; ++i) runtime->DrainSessions();
         assert(runtime->sessionWaiting.empty() && runtime->sessionWaitingBytes == 0 && submissions.size() == before);
     }
-    static void TaggedReplayTests(Logger& logger, ConfigManager& source) {
-        using Access = miga::v2::ProtocolV2SessionTestAccess;
+    static void V2SessionAddressTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         const auto* server = runtime->config->ById(2);
         assert(server && server->transport->session);
         auto& session = *server->transport->session;
-        Access::Tagged(session, 20002, 0x20, 1, 0x40);
-        const auto deliver = [&](uint64_t value) {
-            const auto state = session.Snapshot();
-            assert(state && state->dataAuthSupported);
+        miga::v2::ProtocolV2SessionTestAccess::Ready(session, 20002);
+        const auto state = session.Snapshot();
+        const auto deliver = [&](uint32_t address) {
             auto reply = MakePacket(true, 443, 5002);
             Write32(reply.bytes->data() + 12, 0xcb007150);
-            Write32(reply.bytes->data() + 16, 0x0a420001);
+            Write32(reply.bytes->data() + 16, address);
             (*reply.bytes)[33] = 16;
             WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
             miga::v2::Bytes payload;
-            uint64_t counter = value;
-            assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(), reply.bytes->size(),
-                payload, 65507, &state->keys.dataAuthS2C, &counter));
+            assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C,
+                reply.bytes->data(), reply.bytes->size(), payload));
             TunnelDatagram wrapper;
             std::vector<uint8_t> outer;
             assert(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336402), htonl(0xc0000201),
@@ -644,30 +623,11 @@ struct NetworkRuntimeTests {
             runtime->PacketReceived(outer.data(), outer.size(), inbound);
         };
         const auto before = submissions.size();
-        // The first numbered reply of a generation is accepted even though its counter is zero.
-        deliver(0);
+        deliver(0x0a420002);
+        assert(submissions.size() == before);
+        deliver(0x0a420001);
         assert(submissions.size() == before + 1);
         assert(submissions.back().size() == 40 && Read32(submissions.back().data() + 16) == 0xc0000201);
-        // A forward jump keeps the bitmap of the skipped values: reordering inside it is accepted,
-        // a retransmitted counter is not.
-        deliver(3);
-        deliver(2);
-        assert(submissions.size() == before + 3);
-        deliver(3);
-        deliver(2);
-        deliver(0);
-        assert(submissions.size() == before + 3);
-        // A new generation installs new keys and a new work port; its first counter is accepted
-        // even though it is lower than everything the previous generation saw.
-        Access::Tagged(session, 20002, 0x30, 2, 0x40);
-        deliver(0);
-        assert(submissions.size() == before + 4);
-        deliver(0);
-        assert(submissions.size() == before + 4);
-        // A new session also resets the window when the generation number happens to repeat.
-        Access::Tagged(session, 20002, 0x50, 2, 0x60);
-        deliver(0);
-        assert(submissions.size() == before + 5);
         submissions.resize(before);
     }
     static void DiagnosticObservationTests() {
@@ -1021,8 +981,6 @@ struct NetworkRuntimeTests {
         auto pending = WaitReceive();
         const auto capturedAtStart = runtime->captured.load();
 
-        // The first packet is not parseable: it must be dropped and both send queues closed,
-        // but the network loop must remain alive for the next batch.
         auto reinjectEnds = runtime->reinject.BatchEnds();
         auto tunnelEnds = runtime->tunnel.BatchEnds();
         CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
@@ -1037,7 +995,6 @@ struct NetworkRuntimeTests {
             "correct batch after an invalid first packet was not processed");
         Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "valid batch left batching mode");
 
-        // announced length beyond the received bytes must be rejected without an out-of-bounds read.
         auto captured = runtime->captured.load();
         reinjectEnds = runtime->reinject.BatchEnds();
         tunnelEnds = runtime->tunnel.BatchEnds();
@@ -1052,7 +1009,6 @@ struct NetworkRuntimeTests {
         WaitFor([&] {return runtime->captured.load() == captured + 1;},
             "correct batch after an overlong batch was not processed");
 
-        // A non-multiple address length cannot be parsed at all.
         captured = runtime->captured.load();
         reinjectEnds = runtime->reinject.BatchEnds();
         tunnelEnds = runtime->tunnel.BatchEnds();
@@ -1068,8 +1024,6 @@ struct NetworkRuntimeTests {
         WaitFor([&] {return runtime->captured.load() == captured + 1;},
             "correct batch after a misaligned batch was not processed");
 
-        // A valid prefix before a corrupt packet is forwarded; only the unparseable suffix
-        // is dropped and the next batch still arrives.
         captured = runtime->captured.load();
         reinjectEnds = runtime->reinject.BatchEnds();
         tunnelEnds = runtime->tunnel.BatchEnds();
@@ -1089,7 +1043,6 @@ struct NetworkRuntimeTests {
         WaitFor([&] {return runtime->captured.load() == captured + 2;},
             "correct batch after a partially corrupt batch was not processed");
 
-        // A fatal receive failure must still end the loop instead of becoming a retry.
         pending = WaitReceive(pending);
         CompleteReceive(pending, {}, {}, true, ERROR_INVALID_HANDLE);
         WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},

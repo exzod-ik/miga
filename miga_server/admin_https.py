@@ -15,7 +15,6 @@ MAX_HTTP_BODY = 24576
 
 class GrantHandler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
-        # URLs and exceptions are intentionally excluded from process logs.
         pass
 
     def _reply(self, status, value):
@@ -96,7 +95,6 @@ class GrantHTTPS(ThreadingMixIn, HTTPServer):
             self.slots.release()
 
     def handle_error(self, _request, _client_address):
-        # A higher-level, structured error logger must not serialize request bodies.
         pass
 
 

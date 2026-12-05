@@ -76,7 +76,6 @@ namespace MIGA_Agent.ViewModels
             };
             if (files.Any(file => !File.Exists(Path.Combine(package, file))))
                 throw new InvalidOperationException("В этой установке нет серверного комплекта администрирования MIGA.");
-            // The path and command arguments below are generated locally, not supplied by the VPS.
             string staged = "/usr/local/.miga-admin-" + Guid.NewGuid().ToString("N");
             await _sshManager.ExecuteCheckedAsync($"mkdir -m 700 -- {staged}");
             string reply;

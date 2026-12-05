@@ -125,7 +125,6 @@ struct V2ServerTests {
         int64_t day = 22000;
         while (std::set<uint16_t>{portFor(day), portFor(day + 1), portFor(day + 10)}.size() != 3)
             ++day;
-        // Beyond the NTP era rollover, find a day whose legacy schedule picks the fixed port.
         int64_t collision = 24500;
         while (DailyPort(server.schedule, collision, invite.portStart, invite.portEnd) != invite.portStart)
             ++collision;
@@ -151,7 +150,6 @@ struct V2ServerTests {
         server.controls.clear();
         for (const auto& test : cases) {
             frozenUtc = test.utc;
-            // Leave a listening UDP sink on a disabled port so it cannot be reopened by maintenance.
             const auto blockedPort = test.blockDaily ? portFor(day + 1) : test.blockFixed ? invite.portStart : 0;
             const int blocker = blockedPort ? BindPort(blockedPort) : -1;
             assert(!blockedPort || blocker >= 0);
@@ -171,7 +169,6 @@ struct V2ServerTests {
             running = false;
             vpn.join();
             if (test.expected) {
-                // A STATUS recovery is only attempted after eight seconds waiting for BIND.
                 assert(Clock::now() - started < std::chrono::seconds(8));
                 assert(server.sessions.size() == 1);
                 const auto& admitted = *server.sessions.begin()->second;
@@ -215,7 +212,6 @@ struct V2ServerTests {
         const auto fd = server.controls.at(server.portStart);
         server.Bootstrap(fd, peer, bootstrap);
         assert(server.challenges.count({record.id, bootstrap.request}) == 1);
-        // Drain the bootstrap reply; only the refusal matters here.
         pollfd bootstrapReady{receiver, POLLIN, 0};
         assert(poll(&bootstrapReady, 1, 1000) == 1);
         std::array<uint8_t, MaxControl> discarded{};
@@ -255,8 +251,6 @@ struct V2ServerTests {
         const auto fingerprint = HelloFingerprint(server.envelope, fresh.body);
         assert(DecodeBusy(message.body, busy) && busy.reason == BusyReason::ServerLimit && busy.retryAfterMs == 0 &&
                VerifyBusy(busy, record.secret, invite.serverKey, record.id, fresh.request, fingerprint));
-        // The challenge was consumed before the refusal. A retransmission must be served from
-        // busyReplies even though no challenge exists anymore.
         assert(server.challenges.count({record.id, fresh.request}) == 0);
         server.HelloRequest(fd, peer, fresh);
         pollfd secondReady{receiver, POLLIN, 0};
@@ -267,8 +261,6 @@ struct V2ServerTests {
         second.resize(static_cast<size_t>(secondSize));
         assert(second == first);
         assert(server.sessions.empty());
-        // A retry of the same validated request can take a newly available seat
-        // within the original challenge's lifetime.
         server.maxSessions = oldLimit;
         server.HelloRequest(fd, peer, fresh);
         assert(server.busyReplies.count({record.id, fresh.request}) == 0);
@@ -351,7 +343,7 @@ struct V2ServerTests {
                 impl.Maintain();
             }
             impl.serviceTicks = TestBootSeconds;
-            if (boot == 2) bootTicks = 4; // A new kernel resets its uptime.
+            if (boot == 2) bootTicks = 4;
             assert(impl.StartServiceClock(boot == 2 ? secondBoot : firstBoot));
             const uint64_t expected = boot == 0 ? 86400 : boot == 1 ? 172804 : 259200;
             assert(impl.ServiceTime() == expected);
@@ -361,7 +353,6 @@ struct V2ServerTests {
                    static_cast<unsigned long long>(expected), static_cast<unsigned long long>(impl.ServiceTime()));
             impl.Maintain();
             assert(impl.controls.count(DailyChallengePort(impl.schedule, expected / 86400, invite.portStart, invite.portEnd)));
-            // The new transport must connect and resume without an NTP responder on UDP 123.
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
             if (!deviceDirectory.empty()) {

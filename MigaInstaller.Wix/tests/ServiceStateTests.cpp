@@ -66,8 +66,6 @@ UINT FakeSetProperty(MSIHANDLE, LPCWSTR name, LPCWSTR value) {
 int FakeLog(MSIHANDLE, INSTALLMESSAGE, MSIHANDLE) { ++failures; return 0; }
 }
 
-// Compile the real action code and fake only the MSI and SCM boundaries. No real services
-// or installer transactions are touched by this test.
 #define OpenSCManagerW FakeOpenManager
 #define OpenServiceW FakeOpenService
 #define CloseServiceHandle FakeClose
@@ -97,7 +95,7 @@ UINT Restore(const wchar_t* action) {
 int main() {
     Reset(SERVICE_RUNNING);
     Require(CaptureServiceState(1) == ERROR_SUCCESS && properties[L"MigaPriorServiceState"] == L"running", "capture running");
-    serviceState = SERVICE_STOPPED; // MSI has installed the replacement.
+    serviceState = SERVICE_STOPPED;
     Require(Restore(L"RestoreNewMigaService") == ERROR_SUCCESS && serviceState == SERVICE_RUNNING && starts == 1,
         "upgrade restores running");
     Require(StopReplacementService(1) == ERROR_SUCCESS && serviceState == SERVICE_STOPPED && stops == 1,

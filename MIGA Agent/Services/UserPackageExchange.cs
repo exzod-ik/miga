@@ -16,7 +16,6 @@ internal static class UserPackageExchange
         UserPackageCodec.StableId(server.ProfileId is { Length: > 0 } id ? $"profile/{id}" :
             $"endpoint/{server.ServerIp.ToLowerInvariant()}/{server.ControlPorts.Start}/{server.ControlPorts.End}");
 
-    // Non-negative targets index the local configuration. Negative targets reference a new profile by its source row.
     internal static int NewTarget(int sourceIndex) => -1 - sourceIndex;
 
     internal static async Task<ExchangeMatching> MatchAsync(ClientConfig config, UserPackage package, Func<string, Task<string>> readAccess)
@@ -167,7 +166,6 @@ internal static class UserPackageExchange
             foreach (int index in group)
             {
                 var row = package.Servers[index];
-                // Remember an explicit mapping without changing the target's own ID or exporting the association.
                 if (!package.Legacy && matching.Rows[index].Target != target)
                 {
                     string sourceId = ImportedId(row, row.Invitation == null ? null : ProtocolV2Invitation.Parse(row.Invitation));
@@ -277,7 +275,6 @@ internal static class UserPackageExchange
                 server.RedirectIps, server.RedirectDomains, null));
         }
 
-        // Validate all portable parameters before accessing any stored credential.
         UserPackageCodec.Encode(new("windows", rows, routing));
         for (int index = 0; index < selected.Count; index++)
         {

@@ -22,8 +22,6 @@ inline bool VerifyControlPorts(const Key& serverKey, const std::string& message,
 
 inline bool SignControlPorts(const Key& privateKey, const std::string& message, ControlPortSignature& proof)
 {
-    // XEd25519, Signal specification sections 2–3 and 5. Carry the Edwards point in
-    // the proof so verification can use libsodium to match it to the pinned X25519 key.
     struct SigningState {
         std::array<uint8_t, 64> wide{}, random{};
         Key scalar{}, negated{}, nonce{}, challenge{}, product{};

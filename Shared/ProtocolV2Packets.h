@@ -5,7 +5,7 @@
 #include <list>
 
 namespace miga::v2 {
-bool FragmentInner(const uint8_t* packet, size_t length, std::vector<Bytes>& fragments, Bytes& icmp, size_t maximum = MaxInner);
+bool FragmentInner(const uint8_t* packet, size_t length, std::vector<Bytes>& fragments, Bytes& icmp);
 class Ipv4Reassembler {
 public:
     enum class Result { Complete, Waiting, Rejected };

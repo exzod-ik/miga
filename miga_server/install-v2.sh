@@ -14,7 +14,6 @@ host=$1
 interface=$2
 update_mode=${3:-}
 if [ -n "$update_mode" ] && [ "$update_mode" != --legacy-1.2.5 ] && [ "$update_mode" != --update-v2 ]; then exit 1; fi
-# The updater already holds this lock when invoking the install phase.
 if [ -z "$update_mode" ]; then
     exec 9>>/run/miga-update.lock
     flock -n 9

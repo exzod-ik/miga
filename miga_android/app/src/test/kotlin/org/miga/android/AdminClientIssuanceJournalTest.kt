@@ -33,7 +33,7 @@ class AdminClientIssuanceJournalTest {
             val original = calls.putIfAbsent(request.id, request.body)
             if (original != null) assertArrayEquals(original, request.body)
         }
-        send(operation) // The remote side accepted the request, but the response was lost.
+        send(operation)
 
         val restarted = AdminClientIssuanceJournal(storage, actor)
         val retry = checkNotNull(restarted.read())

@@ -3,7 +3,6 @@ using Renci.SshNet.Common;
 
 namespace MIGA_Agent.Services;
 
-// One coordinator per VPS row. Opening the row never invokes this service.
 internal sealed class BoundVpsSsh(ISshManager ssh,
     Func<string, int, string, bool> verifyPin)
 {

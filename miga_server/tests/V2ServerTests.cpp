@@ -260,7 +260,6 @@ exit 0
             impl.tun = tun[0];
             impl.maxSessions = 2;
             {
-                // The S2C replay counter starts at one because ReplayWindow rejects zero.
                 const V2Server::Impl::Socket fresh;
                 assert(fresh.dataCounter.load() == 1);
             }
@@ -281,7 +280,6 @@ exit 0
             impl.controls[controlPort] = listener;
             impl.Maintain();
             assert(impl.controls.count(impl.portStart) == 1);
-            // A bounded sweep rotates failed cleanup and backs off before trying it again.
             impl.firewall = false;
             for (uint16_t port = 16001; port <= 16012; ++port)
             {
@@ -303,10 +301,6 @@ exit 0
             assert(impl.quarantine.front().retryAt == deferred);
             impl.quarantine.clear();
             impl.firewall = true;
-            // The reserve filter must not hand out a port whose firewall state is unknown. The
-            // fake backend fails each stage in turn: a rejected ACCEPT releases the reservation
-            // immediately, while a failed DROP whose ACCEPT rollback also fails keeps the socket
-            // and reservation in quarantine until the bounded maintenance retry cleans both.
             const auto recordedPort = [&] {
                 std::ifstream file(iptablesPortFile);
                 unsigned value = 0;
@@ -343,8 +337,6 @@ exit 0
             assert(cleaned >= 0);
             close(cleaned);
             assert(impl.store.ReservePort(deferredPort) && impl.store.ReleasePort(deferredPort));
-            // A restored reservation whose ACCEPT removal failed is also retried before the
-            // expiry path may remove its DROP and release the port.
             const int restoredProbe = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
             assert(restoredProbe >= 0);
             sockaddr_in restoredAddress{};
@@ -381,7 +373,6 @@ exit 0
             impl.Maintain();
             assert(impl.occupiedRetiredPorts.empty());
             assert(impl.store.ReservePort(occupiedPort) && impl.store.ReleasePort(occupiedPort));
-            // Expiry releases the database reservation while the original socket stays bound.
             assert(BindPort(occupiedPort) < 0 && errno == EADDRINUSE);
             close(occupied);
             std::atomic<bool> running{true};
@@ -462,15 +453,11 @@ exit 0
             assert(limited.ReceiveBusy(limitedBusy, &limitedReply));
             assert(limitedBusy.reason == BusyReason::InvitationLimit && limitedBusy.retryAfterMs == 30000);
             assert(limitedReply.size() == 384 && limitedReply.size() <= limited.hello.size());
-            // The one-time request is gone from the server's point of view only once a session is
-            // created; a retransmission must come from the bounded refusal cache.
             assert(Send(limited.control, limited.server, limited.hello));
             Busy repeatedBusy;
             assert(limited.ReceiveBusy(repeatedBusy, &limitedRetry));
             assert(repeatedBusy.reason == limitedBusy.reason && repeatedBusy.retryAfterMs == limitedBusy.retryAfterMs &&
                    limitedRetry == limitedReply);
-            // A refusal is only an oracle for an authenticated invitation: a wrong personal proof
-            // must stay silent even though the server is already at its limit.
             Client unauthorized(invitation, controlPort);
             assert(unauthorized.Start(false));
             assert(!unauthorized.Receive(response, 150));
@@ -505,9 +492,6 @@ exit 0
             Busy serverBusy;
             assert(full.ReceiveBusy(serverBusy) && serverBusy.reason == BusyReason::ServerLimit &&
                    serverBusy.retryAfterMs == 0);
-            // Controlled refusal measurement (N >= 200). Samples use twenty loopback source
-            // addresses (ten requests each) so every per-IP bucket keeps its normal burst; the
-            // real SQLite lookup, HMAC, sealing and control loop are included.
             std::vector<int64_t> busyLatency;
             for (int attempt = 0; attempt < 200; ++attempt)
             {
@@ -722,8 +706,6 @@ exit 0
             std::strcpy(endpoint.sun_path, impl.adminPath.c_str());
             assert(bind(impl.admin, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
             assert(listen(impl.admin, 8) == 0);
-            // A request above the 4096-byte limit gets an explicit administrative error instead
-            // of a silent disconnect; the 500 ms deadline only covers the first datagram.
             int oversized[2];
             assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, oversized) == 0);
             const Bytes oversizedRequest(4097, static_cast<uint8_t>('x'));

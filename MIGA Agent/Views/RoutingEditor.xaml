@@ -3,8 +3,8 @@
              DataContextChanged="Editor_DataContextChanged" IsVisibleChanged="Editor_VisibilityChanged">
     <UserControl.Resources>
         <Style x:Key="EditorCard" TargetType="Border">
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="BorderBrush" Value="#D1DAED"/>
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="12"/>
             <Setter Property="Padding" Value="12"/>
@@ -29,9 +29,9 @@
                       MinWidth="220" SelectionChanged="ServerBox_SelectionChanged" AutomationProperties.Name="Сервер для правил"/>
         </DockPanel>
         <WrapPanel Grid.Row="2" Margin="0,0,0,8">
-            <RadioButton x:Name="ApplicationTab" GroupName="RoutingKinds" Content="Приложения (0)" Tag="Process" IsChecked="True" Click="Category_Click" Margin="0,0,16,0"/>
-            <RadioButton x:Name="DomainTab" GroupName="RoutingKinds" Content="Домены (0)" Tag="Domain" Click="Category_Click" Margin="0,0,16,0"/>
-            <RadioButton x:Name="AddressTab" GroupName="RoutingKinds" Content="IP (0)" Tag="Ip" Click="Category_Click"/>
+            <RadioButton x:Name="ApplicationTab" GroupName="RoutingKinds" Style="{StaticResource MigaPageChoice}" Content="Приложения (0)" Tag="Process" IsChecked="True" Click="Category_Click" Margin="0,0,16,0"/>
+            <RadioButton x:Name="DomainTab" GroupName="RoutingKinds" Style="{StaticResource MigaPageChoice}" Content="Домены (0)" Tag="Domain" Click="Category_Click" Margin="0,0,16,0"/>
+            <RadioButton x:Name="AddressTab" GroupName="RoutingKinds" Style="{StaticResource MigaPageChoice}" Content="IP (0)" Tag="Ip" Click="Category_Click"/>
         </WrapPanel>
         <Grid x:Name="EditorFields" Grid.Row="3">
             <Grid.ColumnDefinitions>
@@ -66,7 +66,7 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
                         <Label Content="Добавить правила" Target="{Binding ElementName=AddRuleBox}" FontWeight="SemiBold" Padding="0,0,0,5"/>
-                        <TextBlock x:Name="AddHelp" TextWrapping="Wrap" Foreground="#465675" Margin="0,0,0,8"/>
+                        <TextBlock x:Name="AddHelp" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,8"/>
                         <TextBox x:Name="AddRuleBox" Height="100" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
                                  AutomationProperties.Name="Одно правило или список правил" TextChanged="AddRuleBox_TextChanged" Margin="0,0,0,8"/>
                         <WrapPanel>
@@ -79,6 +79,6 @@
             </Border>
         </Grid>
         <TextBlock x:Name="EditorStatus" Grid.Row="4" TextWrapping="Wrap" MaxHeight="54" Margin="0,8,0,0"
-                   Foreground="#465675" AutomationProperties.LiveSetting="Polite"/>
+                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite"/>
     </Grid>
 </UserControl>

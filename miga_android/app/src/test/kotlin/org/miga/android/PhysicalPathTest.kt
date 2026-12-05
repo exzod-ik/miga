@@ -53,7 +53,6 @@ class PhysicalPathTest {
         assertTrue(gate.requiresRebind(wifi.copy(networkHandle = 102L), 1_000L))
         gate.confirm(cellular)
         assertTrue(gate.requiresRebind(wifi, 1_001L))
-        // A pending address settle window must not delay a network change.
         gate.confirm(wifi)
         assertFalse(gate.requiresRebind(wifi.copy(source = address(17)), 2_000L))
         assertTrue(gate.requiresRebind(cellular, 2_100L))
@@ -62,9 +61,6 @@ class PhysicalPathTest {
     @Test fun transientUnknownAfterNetworkChangeKeepsTheConfirmedPathThenRebinds() {
         val gate = PhysicalPathRebindGate()
         gate.confirm(wifi)
-        // During the handover both networks are visible but the new source is not in
-        // LinkProperties yet, so the observation is ambiguous and must not replace
-        // the confirmed path or pick a candidate by transport type.
         val duringHandover = listOf(
             PhysicalCandidate(wifi.networkHandle, wifi.egress, emptyList()),
             PhysicalCandidate(cellular.networkHandle, cellular.egress, emptyList()))
@@ -73,8 +69,6 @@ class PhysicalPathTest {
         assertFalse(gate.requiresRebind(unknown, 1_000L))
         assertFalse(gate.requiresRebind(null, 6_000L))
         assertEquals(wifi, gate.path)
-        // Once the new network advertises the source, the confirmed handle/type
-        // changed, so no settle delay applies.
         val handover = listOf(
             PhysicalCandidate(wifi.networkHandle, wifi.egress, listOf(requireNotNull(wifi.source))),
             PhysicalCandidate(cellular.networkHandle, cellular.egress, listOf(requireNotNull(cellular.source))))
@@ -85,7 +79,6 @@ class PhysicalPathTest {
     @Test fun failedMeasurementAfterRebindDoesNotForgetTheConfirmedPath() {
         val gate = PhysicalPathRebindGate()
         gate.confirm(wifi)
-        // The next known route must configure sockets opened while the route was unknown.
         gate.confirm(null)
         assertEquals(wifi, gate.path)
         assertTrue(gate.requiresRebind(wifi, 1_000L))
@@ -112,10 +105,8 @@ class PhysicalPathTest {
         val first = wifi.copy(source = address(17))
         val second = wifi.copy(source = address(18))
         assertFalse(gate.requiresRebind(first, 1_000L))
-        // A different address replaces the pending one and restarts the window.
         assertFalse(gate.requiresRebind(second, 5_000L))
         assertFalse(gate.requiresRebind(first, 9_000L))
-        // Returning to the confirmed address cancels the pending change entirely.
         assertFalse(gate.requiresRebind(wifi, 10_000L))
         assertFalse(gate.requiresRebind(first, 12_000L))
         assertFalse(gate.requiresRebind(first, 21_999L))

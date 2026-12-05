@@ -49,7 +49,6 @@ def configure_isolation(stack, root):
 
 
 def kill_child(root):
-    # Park after replacing the config but before committing the receipt.
     with ExitStack() as stack:
         configure_isolation(stack, root)
         write = ports.atomic_write

@@ -32,9 +32,6 @@ valid_directory_path /run && valid_regular_path /run/miga-admin-install.lock &&
     valid_regular_path /run/miga-update.lock || { echo unsafe_admin_lock_paths >&2; exit 1; }
 exec 9>>/run/miga-admin-install.lock
 flock -n 9 || { echo admin_install_busy >&2; exit 1; }
-# A restart terminates the Admin cgroup, including any running VPN maintenance
-# command. Take the same nonblocking lock before changing files or the service.
-# The core installer completes and releases this lock before calling this script.
 exec 8>>/run/miga-update.lock
 flock -n 8 || { echo server_maintenance_busy >&2; exit 1; }
 unit=/etc/systemd/system/miga-admin.service
@@ -83,7 +80,6 @@ restore_file() {
 }
 
 validate_transaction() {
-    # Never follow paths stored in a journal or use a foreign filesystem object.
     local entry name
     [[ -d "$transaction" && ! -L "$transaction" && $(stat -c '%u:%a' -- "$transaction") == 0:700 ]] || return 1
     for entry in "$transaction"/*; do

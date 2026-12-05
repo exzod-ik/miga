@@ -46,8 +46,6 @@ class DeviceRequest:
     body: bytes
 
     def transcript(self, challenge):
-        # Body bytes are hashed/validated by the caller after proof. JSON is only
-        # used for the fixed outer tuple; no floating point or map ordering.
         if not isinstance(self.body, bytes) or len(self.body) > MAX_BODY:
             raise ProofError("invalid_request_body")
         if not isinstance(self.request_id, str) or not isinstance(self.operation, str) or not HEX_ID.fullmatch(self.request_id) or not re.fullmatch(r"[a-z_]{1,32}", self.operation):

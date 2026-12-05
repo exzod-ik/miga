@@ -56,7 +56,6 @@ internal fun HomeRouting(settings: SavedSettings, phase: Phase,
                     uncheckedThumbColor = colors.onSurfaceVariant, uncheckedBorderColor = colors.outline))
         }
     }
-    if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
     pending?.let { (id, enabled) ->
         AlertDialog(onDismissRequest = { pending = null }, title = { Text("Сменить основной сервер?") },
             text = { Text("Android применит выбранный сервер к действующему подключению.") },

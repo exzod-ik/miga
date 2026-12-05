@@ -24,12 +24,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
@@ -75,7 +71,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         ThemeChoice.DARK -> true
         ThemeChoice.LIGHT -> false
     }
-    val colors = if (dark) variantDark else variantLight
+    val colors = when {
+        android.os.Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(context)
+        android.os.Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(context)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
     var openedProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var pageName by rememberSaveable { mutableStateOf(Page.TUNNEL.name) }
     var settingsReturnPage by rememberSaveable { mutableStateOf(Page.SERVERS.name) }
@@ -158,6 +159,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = colors.background,
+            contentColor = colors.onBackground,
             snackbarHost = { SnackbarHost(snack) },
             bottomBar = {
                 if (editor == Editor.NONE && (page in listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES) ||
@@ -172,9 +174,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 2.dp)) {
                                     row.forEach { item ->
                                         val selected = section == item
-                                        val text = if (selected) colors.primary else colors.onSurfaceVariant
+                                        val text = if (selected) colors.onSurface else colors.onSurfaceVariant
                                         Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(10.dp))
-                                            .background(if (selected) colors.secondaryContainer else colors.surface)
                                             .selectable(selected = selected, role = Role.Tab, onClick = { pageName = item.name })
                                             .padding(horizontal = 3.dp, vertical = 3.dp),
                                             verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
@@ -183,6 +184,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                             BasicText(pageTitle(item), style = MaterialTheme.typography.labelMedium.copy(
                                                 color = text, textAlign = TextAlign.Center, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium), maxLines = 1,
                                                 autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
+                                            Spacer(Modifier.width(30.dp).height(3.dp)
+                                                .background(if (selected) MigaBlue else Color.Transparent))
                                         }
                                     }
                                 }
@@ -265,7 +268,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 }
                                 else -> onStart()
                             }
-                        }, onStop = onStop, dark = dark, modifier = Modifier.fillMaxWidth())
+                        }, onStop = onStop, modifier = Modifier.fillMaxWidth())
                     val shownSettings = modeChangeFrom ?: applied ?: saved
                     Text(if (modeChangeFrom != null) "Применяем режим VPN…" else when (status.phase) {
                         Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
@@ -275,8 +278,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     },
                         Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (modeChangeFrom == null && status.phase == Phase.REPLIED) Color(if (dark) 0xFFA3E9BF else 0xFF11603D)
-                            else MaterialTheme.colorScheme.onSurfaceVariant)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                     val legacyChoices by MigaVpnService.legacyChoices.collectAsStateWithLifecycle()
                     (applied ?: saved)?.profiles?.filter { it.id in legacyChoices }?.forEach { profile ->
                         Text("Сервер «" + profile.name + "» пока не подтвердил подключение.")
@@ -293,9 +295,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         } else {
                             HomeRouting(shownSettings ?: settings, status.phase, applying, onReconfigure,
                                 onAdd = { addConnection() })
-                            if (!(shownSettings ?: settings).full.enabled) TextButton(onClick = { pageName = Page.ROUTES.name }) {
-                                Text("Выбрать, что направить через VPN")
-                            }
+
                         }
                     }
                     if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true) {
@@ -305,6 +305,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                             Text(if (applying) "Применяем…" else "Применить изменения")
                         }
                         if (applyError.isNotEmpty()) Text(applyError, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (shownSettings?.let { it.vpnProfiles.isNotEmpty() && !it.full.enabled } == true) {
+                        TextButton(onClick = { pageName = Page.ROUTES.name }) {
+                            Text("Выбрать, что направить через VPN")
+                        }
                     }
                     shownSettings?.full?.takeIf { it.enabled && modeChangeFrom == null }?.let { full ->
                         Text(stringResource(if (full.strict) R.string.full_scope_strict else R.string.full_scope))
@@ -506,9 +512,10 @@ private fun pageIcon(page: Page) = when (page) {
 }
 
 @Composable private fun TunnelScreen(phase: Phase, saved: SavedSettings?, applying: Boolean,
-    onStart: () -> Unit, onStop: () -> Unit, dark: Boolean, modifier: Modifier = Modifier) {
+    onStart: () -> Unit, onStop: () -> Unit, modifier: Modifier = Modifier) {
     val on = tunnelOn(phase)
     val off = phase == Phase.IDLE || phase == Phase.STOPPED
+    val confirmed = phase == Phase.REPLIED || phase == Phase.PARTIAL || phase == Phase.LEGACY_REPLY
     val waiting = phase == Phase.PREPARING || phase == Phase.STARTING
     val stopping = phase == Phase.STOPPING
     val label = when {
@@ -524,24 +531,12 @@ private fun pageIcon(page: Page) = when (page) {
     }
     BoxWithConstraints(modifier.padding(top = 10.dp, bottom = 5.dp), contentAlignment = Alignment.Center) {
         val diameter = minOf(236.dp, maxWidth - 16.dp).coerceAtLeast(72.dp)
-        val outline = if (on || !dark) colors.primary else colors.outlineVariant
-        val dashed = off && !dark
-        val ring = if (dashed) Modifier.drawWithContent {
-            drawContent()
-            val width = 2.dp.toPx()
-            drawCircle(outline, radius = (size.minDimension - width) / 2,
-                style = Stroke(width = width,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx()))))
-        } else Modifier
-        if (on) Box(Modifier.size(diameter + 12.dp).background(colors.secondaryContainer, CircleShape))
         Surface(onClick = { if (waiting || on) onStop() else onStart() }, enabled = !stopping && !applying,
-            modifier = Modifier.size(diameter).then(ring).semantics { contentDescription = label },
-            shape = CircleShape, border = if (dashed) null else BorderStroke(2.dp, outline),
-            color = colors.surfaceVariant, contentColor = if (on || !dark) colors.primary else colors.onSurface) {
-            val visual = if (on) Modifier.background(Brush.radialGradient(
-                if (dark) listOf(Color(0xFF214442), Color(0xFF152626)) else listOf(Color(0xFFF0FBF8), Color(0xFFC7E8DF))
-            )) else Modifier
-            Column(Modifier.fillMaxSize().clip(CircleShape).then(visual).padding(horizontal = 18.dp),
+            modifier = Modifier.size(diameter).semantics { contentDescription = label },
+            shape = CircleShape, border = BorderStroke(2.dp, MigaBlue),
+            color = if (confirmed) MigaBlue else colors.surface,
+            contentColor = if (confirmed) Color.White else colors.onSurface) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(painterResource(R.drawable.ic_nav_tunnel), contentDescription = null, modifier = Modifier.size(30.dp))
@@ -661,7 +656,9 @@ private fun pageIcon(page: Page) = when (page) {
         if (!directAvailable) Text(stringResource(R.string.direct_unavailable), color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (directAvailable)
             Text(stringResource(R.string.route_priority), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        PrimaryTabRow(selectedTabIndex = tab.ordinal) {
+        PrimaryTabRow(selectedTabIndex = tab.ordinal, indicator = {
+            TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(tab.ordinal, matchContentSize = true), color = MigaBlue)
+        }) {
             RouteTab.entries.forEach { item -> Tab(selected = item == tab, onClick = { onTab(item) },
                 enabled = directAvailable || item == RouteTab.APPS,
                 text = { Text(when (item) { RouteTab.APPS -> stringResource(R.string.applications)

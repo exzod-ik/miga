@@ -55,9 +55,6 @@ struct BootstrapScope {
     ~BootstrapScope() { active.store(0, std::memory_order_release); }
 };
 
-// A malformed batch is data loss, not a reason to stop capture. Close both send queues
-// before the loop continues; a repeated run of corrupt batches escalates to Halt so a
-// service that cannot receive is not reported as connected.
 class BatchScope {
 public:
     BatchScope(AsyncTunnelSender& reinject, AsyncTunnelSender& tunnel, Logger* logger)
@@ -69,8 +66,6 @@ public:
     BatchScope(const BatchScope&) = delete;
     BatchScope& operator=(const BatchScope&) = delete;
 
-    // Called explicitly before Halt()/RequestStop(), and from the destructor on every
-    // other path. Each queue is closed even if the other EndBatch throws.
     void Finish() noexcept {
         if (closed_) return;
         closed_ = true;
@@ -834,12 +829,8 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
     if (!options.preserveMss) dirty |= ClampMss(work, view, config->mss);
     const auto& transport = server.transport;
     auto state = transport->session->Snapshot();
-    // A tagged datagram carries an 8-byte MAC after the ciphertext, so it costs the path MTU
-    // exactly like the 8-byte v2 header does.
-    const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr;
-    const auto tagSize = dataAuth ? miga::v2::DataTagSize : size_t{0};
     if (options.dontFragment) {
-        if (view.length + 36 + tagSize > ready.mtu) {
+        if (view.length + 36 > ready.mtu) {
             diagnostics.RejectBeforeSend(options.session);
             return;
         }
@@ -847,7 +838,7 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         dirty = true;
     }
     if (!options.preserveMss && view.tuple.protocol == 6 && view.syn) {
-        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4 + tagSize);
+        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4);
         if (ready.mtu > overhead) dirty |= ClampMss(work, view, static_cast<uint16_t>((std::min)(uint32_t(config->mss), ready.mtu - overhead)));
     }
     if (!state || !state->addresses.count(view.tuple.localIp)) {
@@ -877,23 +868,17 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
     if (state) {
         const auto transmit = [&](uint8_t* packet, size_t length) {
             if (!miga::v2::TranslateAddress(packet, length, view.tuple.localIp, state->addresses.at(view.tuple.localIp), true)) return false;
-            const size_t maximumPayload = ready.mtu > 28 + tagSize ? ready.mtu - 28 - tagSize : 0;
-            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload)) + tagSize;
+            const size_t maximumPayload = ready.mtu > 28 ? ready.mtu - 28 : 0;
+            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload));
             return datagram.BuildGenerated(capacity, [&](uint8_t* output, size_t available) {
-                uint64_t counter = 0;
-                uint64_t* number = nullptr;
-                if (state->dataCounter) {
-                    counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
-                    number = &counter;
-                }
                 return miga::v2::EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
-                    packet, length, output, available, maximumPayload, dataAuth, number);
+                    packet, length, output, available, maximumPayload);
             }, ready.path.source, transport->destination, transport->localPort, state->port, ++packetId,
                 ready.mtu, sendBatch, options.dontFragment);
         };
-        if (view.length > miga::v2::MaxInner - tagSize) {
+        if (view.length > miga::v2::MaxInner) {
             std::vector<miga::v2::Bytes> fragments; miga::v2::Bytes icmp;
-            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp, miga::v2::MaxInner - tagSize)) {Drop("v2_fragment_invalid"); return;}
+            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp)) {Drop("v2_fragment_invalid"); return;}
             if (!icmp.empty()) {
                 auto reply = address; reply.Outbound = 0; reply.IPChecksum = 1;
                 reinject.Send(network, icmp.data(), icmp.size(), &reply, 1); return;
@@ -971,26 +956,9 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     const auto decodedState = remote->transport->session->Snapshot();
     {
         const auto& state = decodedState;
-        // The server tags its data datagrams only after this session negotiated the capability,
-        // and DecryptData verifies and strips the MAC when the key is supplied.
-        const auto* dataAuth = state && state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr;
-        bool tagged = false;
-        uint64_t counter = 0;
-        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2, &tagged, dataAuth, &counter)) {Drop("v2_invalid_payload"); return;}
-        // Only a tagged datagram carries a counter covered by the MAC. An untagged one still has
-        // the random nonce in that field, so the replay window must never see it. The window is
-        // checked after the MAC and resets when the decrypted datagram belongs to a new
-        // session/generation (new work port or keys), so a rekey cannot false-drop the first reply.
-        if (tagged && !remote->transport->receiveWindow.Accept(state->session, state->generation, counter)) {
-            Drop("v2_replayed_payload");
-            return;
-        }
-        // Symmetry with the Android path: once the server has tagged a datagram in this generation,
-        // an untagged reply is an authentication downgrade and must not be accepted.
-        if (tagged)
-            remote->transport->taggedGeneration.store(state->generation, std::memory_order_relaxed);
-        else if (state->dataAuthSupported && remote->transport->taggedGeneration.load(std::memory_order_relaxed) == state->generation) {
-            Drop("v2_unauthenticated_payload");
+        if (!state || view.tuple.localPort != state->port ||
+            !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2)) {
+            Drop("v2_invalid_payload");
             return;
         }
         inner = decryptedV2.data();
@@ -1031,8 +999,7 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         uint16_t maximum = config->mss;
         if (decodedState && decoded.tuple.protocol == 6 && decoded.syn) {
             const auto route = routes.find(remote->transport->id);
-            const auto tagSize = decodedState->dataAuthSupported ? miga::v2::DataTagSize : size_t{0};
-            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4 + tagSize);
+            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4);
             if (route != routes.end() && route->second.mtu > overhead)
                 maximum = static_cast<uint16_t>((std::min)(uint32_t(maximum), route->second.mtu - overhead));
         }
@@ -1324,24 +1291,16 @@ void NetworkRuntime::Impl::NetworkLoop() {
             if (!api.result(network, &current.operation, &bytes, FALSE)) {
                 const auto error = GetLastError();
                 if (error == ERROR_IO_INCOMPLETE) {
-                    // The event was signalled but the operation is still incomplete.
-                    // Treat it as a spurious wake-up instead of tearing down the driver.
                     ResetEvent(current.operation.hEvent);
                 } else {
-                    // The overlapped operation is finished with an error. Clear the
-                    // pending flag so Stop does not cancel and complete it a second time.
                     current.pending = false;
                     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT &&
                         (error == ERROR_OPERATION_ABORTED || error == ERROR_NO_DATA)) {
-                        break;  // Shutdown cancelled the pending receive.
+                        break;
                     } else if (error == ERROR_INSUFFICIENT_BUFFER) {
-                        // Receive buffers are fixed at 256 KiB / 64 addresses. A reply that
-                        // still does not fit cannot make progress, so retrying would spin.
                         Error("network_receive_failed", error);
                         break;
                     } else {
-                        // ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_DATA
-                        // while running: the receive path is no longer usable.
                         Error("network_receive_failed", error);
                         break;
                     }
@@ -1380,8 +1339,6 @@ void NetworkRuntime::Impl::NetworkLoop() {
                 if (!invalid && offset != dataBytes) invalid = "length_sum";
             }
 
-            // Dispatch the valid prefix; the unparseable suffix is dropped. No resync:
-            // after a corrupt IPv4 length the next packet boundary is unknown.
             size_t offset = 0;
             for (size_t i = 0; i < parsed; ++i) {
                 const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);

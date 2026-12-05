@@ -53,7 +53,6 @@ data class SavedSettings(
     val selectedPackages: Set<String> get() = assignments.keys
 }
 
-// Local row IDs and insertion order are not part of a routing decision.
 internal fun SavedSettings.sameRoutes(other: SavedSettings): Boolean =
     assignments == other.assignments &&
         ipv4Rules.map { it.profileId to Ipv4Interval.parse(it.expression) }.toSet() ==
@@ -83,7 +82,6 @@ data class FullPreferences(val enabled: Boolean = false, val profileId: String? 
 data class StoredSettings(val document: String?, val full: FullPreferences = FullPreferences()) {
     fun decode(): SavedSettings {
         val settings = SettingsCodec.decode(document)
-        // A previous APK may have removed the selected profile without knowing about this preference.
         return settings.copy(full = full.copy(profileId = full.profileId?.takeIf { id -> settings.profiles.any { it.id == id } }))
     }
 }
@@ -183,7 +181,6 @@ object SettingsCodec {
             require(rules.all { it.profileId in profileIds && UUID.fromString(it.id).toString() == it.id })
             require(domains.all { it.profileId in profileIds && UUID.fromString(it.id).toString() == it.id })
             require(rules.map { it.id }.distinct().size == rules.size && domains.map { it.id }.distinct().size == domains.size)
-            // Retain the earliest equivalent legacy row, as in the former ordered lookup.
             val normalizedRules = rules.map { it.copy(expression = Ipv4Interval.normalize(it.expression)) }
                 .distinctBy { Ipv4Interval.parse(it.expression) }
             val normalizedDomains = domains.map { it.copy(pattern = DomainNames.pattern(it.pattern)) }
@@ -568,7 +565,7 @@ class SettingsRepository(
         val primary = saved.full.profileId ?: saved.activeProfileId
         val routing = primary?.takeIf { it in ids }?.let { SharedRouting(it, !saved.full.enabled) }
         val bytes = UserPackageCodec.encode(UserPackage(rows, "android", routing))
-        UserPackageCodec.read(bytes.inputStream()) // Ensure legacy local values satisfy the portable contract.
+        UserPackageCodec.read(bytes.inputStream())
         bytes
     }
 
@@ -606,7 +603,6 @@ class SettingsRepository(
             try {
                 settingsStore.write(document, updated.full)
             } catch (ex: Exception) {
-                // A failed acknowledgement can follow a durable commit.
                 val stored = runCatching { settingsStore.read().decode() }.getOrNull()
                 if (stored != updated) {
                     if (stored == preview.before) discard(staged)

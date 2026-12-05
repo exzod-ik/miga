@@ -120,7 +120,6 @@ internal sealed class AdminGrantClient : IDisposable
     {
         if (!IsOperation(operation) || requestId.Length != 32 || !requestId.All(IsLowerHex) || body.Length > MaxBodySize)
             throw new ArgumentException("Неверные параметры запроса управления.");
-        // Freeze exact bytes before the challenge so caller changes cannot alter the signed operation.
         byte[] payload = body.ToArray();
         using (var json = JsonDocument.Parse(payload))
             if (json.RootElement.ValueKind != JsonValueKind.Object)

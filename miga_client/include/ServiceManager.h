@@ -15,7 +15,6 @@ private:
     static SERVICE_STATUS_HANDLE m_StatusHandle;
     static bool ReportRunning();
     static void ReportStopping();
-    // Caller serializes status publication with control callbacks.
     static bool PublishStatus(DWORD state, DWORD error = ERROR_SUCCESS);
     static bool ConfigureRecovery();
 

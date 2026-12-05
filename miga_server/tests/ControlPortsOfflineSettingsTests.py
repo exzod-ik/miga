@@ -33,7 +33,6 @@ def run(binary, root):
     def change_limit():
         return subprocess.run(command, capture_output=True, text=True, check=False)
 
-    # A real stopped-server command initializes the local identity and invitation DB.
     assert change_limit().returncode == 0
     assert json.loads(ports.CONFIG.read_bytes())["max_sessions"] == 96
     original_write = ports.atomic_write
@@ -71,7 +70,6 @@ if __name__ == "__main__":
     binary = Path(os.environ["MIGA_TEST_SERVER_BINARY"]).resolve(strict=True)
     if len(sys.argv) == 2:
         root = Path(sys.argv[1])
-        # Fail before touching /run unless it is the bind mount created in our namespace.
         assert Path("/run/.miga-offline-test").samefile(root / "run" / ".miga-offline-test")
         run(binary, root)
     else:

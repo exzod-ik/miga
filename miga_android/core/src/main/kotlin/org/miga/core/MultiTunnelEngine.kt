@@ -68,7 +68,6 @@ class MultiTunnelEngine(
     }
     private val lock = Any()
     private val active = mutableMapOf<String, Active>()
-    // Readers that ended for good; a transport whose reader died must be recreated, not rebound.
     private val deadReaders = mutableSetOf<String>()
     private var direct: DirectActive? = null
     private val routePolicy = StaticRoutePolicy(uidProfiles.toMap(), rules)
@@ -192,8 +191,6 @@ class MultiTunnelEngine(
     }
 
     private fun readUdp(server: ServerTransport) {
-        // A rebind swaps the socket under this reader, so a transient exception must not end the
-        // loop: a dead reader keeps the tunnel sending while nothing is ever received again.
         var attempt = 0
         try {
             while (running.get()) {
@@ -207,9 +204,6 @@ class MultiTunnelEngine(
                     if (!queue.offer(Event.In(server.profileId, server.generation, received))) queueDrops.incrementAndGet()
                 } catch (_: Exception) {
                     if (++attempt > 3) {
-                        // Mark the reader dead before escalating: onFailure asks readerAlive()
-                        // whether a rebind may keep this transport. The generation check keeps a
-                        // stale reader from poisoning the transport that replaced it.
                         synchronized(lock) {
                             if (active[server.profileId]?.server?.generation == server.generation) deadReaders.add(server.profileId)
                         }

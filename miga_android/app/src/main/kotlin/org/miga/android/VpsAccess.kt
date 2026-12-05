@@ -26,8 +26,6 @@ internal object VpsAccess {
         }.toSet()
     }
 
-    // No variable from the UI is interpolated into the remote command. Only the public
-    // 32-byte component of the root-owned MIGA identity is sent back over SSH.
     private val readIdentity = """
         import base64, json, os, stat
         if os.geteuid() != 0: raise ValueError()

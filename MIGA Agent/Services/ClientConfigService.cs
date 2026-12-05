@@ -172,9 +172,9 @@ namespace MIGA_Agent.Services
                     else File.Move(temporary, path);
                     return true;
                 }
-                catch (IOException error) when (error.HResult is unchecked((int)0x80070020)  // ERROR_SHARING_VIOLATION
-                    or unchecked((int)0x80070021)  // ERROR_LOCK_VIOLATION
-                    or unchecked((int)0x80070497)) // ERROR_UNABLE_TO_REMOVE_REPLACED
+                catch (IOException error) when (error.HResult is unchecked((int)0x80070020)
+                    or unchecked((int)0x80070021)
+                    or unchecked((int)0x80070497))
                 {
                     if (attempt == maxRetries)
                         throw new IOException("Не удалось заменить файл конфигурации. Закройте программы, которые используют этот файл, и повторите действие.", error);

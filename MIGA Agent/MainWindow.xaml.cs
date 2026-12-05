@@ -35,6 +35,8 @@ namespace MIGA_Agent.Views
             InitializeComponent();
             _notificationCenter = notificationCenter;
             _dialogService = dialogService;
+            ThemeSelection.SelectedValue = ThemePreference.Selected;
+            ThemeSelection.SelectionChanged += ThemeSelection_Changed;
             RoutesPanel.Dialogs = dialogService;
             _adminConfig = adminConfig;
             NotificationList.ItemsSource = notificationCenter.Items;
@@ -97,6 +99,22 @@ namespace MIGA_Agent.Views
         private void NavigateSection_Click(object sender, RoutedEventArgs e)
         {
             if (sender is FrameworkElement { Tag: string section }) SetSection(section);
+        }
+
+        private void ThemeSelection_Changed(object sender, SelectionChangedEventArgs e)
+        {
+            if (ThemeSelection.SelectedValue is not string selected)
+                return;
+
+            ThemePreference.Apply(Application.Current, selected);
+            try
+            {
+                ThemePreference.Save(ThemePreference.FilePath, selected);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _dialogService.ShowError("Не удалось сохранить тему для следующего запуска MIGA.");
+            }
         }
 
         private void ShowSettings_Click(object sender, RoutedEventArgs e) => SetSection("Preferences");

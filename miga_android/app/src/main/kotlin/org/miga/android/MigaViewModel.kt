@@ -102,8 +102,6 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal suspend fun deleteConnection(id: String) {
-        // A crash can leave a committed device profile with an outstanding receipt.
-        // Ordinary local deletion must still work when the invitation secret is unavailable.
         pendingDevices.all.entries.firstOrNull { it.value == id }?.let { entry ->
             pendingSecrets.delete(id)
             check(pendingDevices.edit().remove(entry.key).commit()) { "Не удалось завершить выдачу" }
@@ -143,7 +141,6 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal suspend fun confirmMode(mode: FullPreferences) {
         mutableSettings.value = try { repository.confirmMode(mode) }
         catch (e: Exception) {
-            // A storage failure may arrive after the write was committed.
             repository.load().takeIf { it.full == mode } ?: throw e
         }
     }

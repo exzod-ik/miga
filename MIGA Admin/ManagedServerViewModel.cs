@@ -359,8 +359,6 @@ namespace MIGA_Agent.ViewModels
                 else
                 {
                     managementRestored = false;
-                    // Keeping the evidence of a loaded legacy row cannot grant management. Every other
-                    // observation is recorded with its origin so a restart cannot make it legacy evidence.
                     if (legacyManagement == null) ManagementInspectionOnly = true;
                     VerifiedManagement = observed ?? legacyManagement;
                 }

@@ -128,7 +128,6 @@ class AdminHTTPSTests(AdminRPCTests):
     def restart(self):
         super().restart()
         if hasattr(self, "server"):
-            # Simulate losing process memory while keeping the private SQLite state.
             self.server.rpc = self.rpc
 
     def post(self, path, fields):

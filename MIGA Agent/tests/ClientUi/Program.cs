@@ -16,6 +16,10 @@ internal static class Program
     private static int Main(string[] args)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/MIGA;component/Views/TabPages.xaml")
+        });
         app.Startup += async (_, _) =>
         {
             DirectoryInfo? directory = null;
@@ -70,6 +74,7 @@ internal static class Program
                 await LegacyVpsBindingTests.RunAsync(directory.FullName);
                 await QuickVpsTests.RunAsync(directory.FullName);
                 await HomeRoutingTests.RunAsync(directory.FullName);
+                await CheckWindowsThemeAsync(directory.FullName);
                 await CheckShellVisualAsync(directory.FullName);
                 Console.WriteLine("Home: .miga, duplicate handling, multiserver split, and automatic session transition passed");
                 await CheckRoutingAssignmentsAsync(directory.FullName);
@@ -615,6 +620,84 @@ internal static class Program
         }
     }
 
+
+    private static async Task CheckWindowsThemeAsync(string directory)
+    {
+        var preference = Path.Combine(directory, "ui-theme");
+        if (ThemePreference.Read(preference) != "System") throw new Exception("missing preference does not select the system theme");
+        var config = new ClientConfigService(Path.Combine(directory, "theme-config.json"));
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(new DelayedService(), config, dialogs);
+        await model.Initialization;
+
+        var application = Application.Current;
+        ThemePreference.Apply(application, "Light");
+        var window = new MainWindow(model, new NotificationCenter(), dialogs);
+        try
+        {
+            window.Show();
+            var frame = (Border)window.FindName("ShellFrame");
+            var caption = (Image)window.FindName("CaptionIcon");
+            var brand = Color.FromRgb(0, 140, 255);
+            var colors = new Dictionary<string, Color>();
+            var expectedBrushes = new[]
+            {
+                "SolidBackgroundFillColorBaseBrush", "SolidBackgroundFillColorSecondaryBrush",
+                "SolidBackgroundFillColorTertiaryBrush", "CardBackgroundFillColorDefaultBrush",
+                "ControlFillColorDefaultBrush", "ControlStrokeColorDefaultBrush", "CardStrokeColorDefaultBrush",
+                "ControlStrongStrokeColorDefaultBrush", "DividerStrokeColorDefaultBrush", "FocusStrokeColorOuterBrush",
+                "TextFillColorPrimaryBrush", "TextFillColorSecondaryBrush"
+            };
+
+            foreach (var theme in new[] { "Light", "Dark", "System" })
+            {
+                ThemePreference.Save(preference, theme);
+                var restored = ThemePreference.Read(preference);
+                if (restored != theme) throw new Exception($"{theme} did not persist");
+                ThemePreference.Apply(application, restored);
+                await window.Dispatcher.InvokeAsync(window.UpdateLayout, System.Windows.Threading.DispatcherPriority.Render);
+                foreach (var brush in expectedBrushes)
+                    if (window.TryFindResource(brush) is not Brush) throw new Exception($"Fluent resource missing: {brush} ({theme})");
+                if (frame.Background is not SolidColorBrush background) throw new Exception($"main surface missing for {theme}");
+                colors.Add(theme, background.Color);
+            }
+
+            if (!SystemParameters.HighContrast && (colors["Light"] == colors["Dark"] ||
+                colors["System"] != colors["Light"] && colors["System"] != colors["Dark"]))
+                throw new Exception("the window did not use the selected theme");
+            if (caption.Source != window.Icon || caption.Source is null)
+                throw new Exception("the visible title bar does not display the MIGA icon");
+
+            var tunnel = (RadioButton)window.FindName("NavTunnel");
+            var servers = (RadioButton)window.FindName("NavServers");
+            static Border Underline(RadioButton item) => (Border)item.Template.FindName("Underline", item);
+            if (Underline(tunnel).Visibility != Visibility.Visible ||
+                Underline(tunnel).Background is not SolidColorBrush current || current.Color != brand)
+                throw new Exception("the selected navigation item has no brand indicator");
+
+            servers.IsChecked = true;
+            servers.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (Underline(tunnel).Visibility == Visibility.Visible || Underline(servers).Visibility != Visibility.Visible)
+                throw new Exception("navigation indicator did not move");
+
+            var routes = (RadioButton)window.FindName("NavRoutes");
+            routes.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await window.Dispatcher.InvokeAsync(window.UpdateLayout, System.Windows.Threading.DispatcherPriority.Render);
+            var editor = (RoutingEditor)window.FindName("RoutesPanel");
+            var applications = (RadioButton)editor.FindName("ApplicationTab");
+            var domains = (RadioButton)editor.FindName("DomainTab");
+            domains.IsChecked = true;
+            domains.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (Underline(applications).Visibility == Visibility.Visible || Underline(domains).Visibility != Visibility.Visible)
+                throw new Exception("routing tab indicator did not move");
+            Console.WriteLine("WPF theme: Light/Dark/System, Fluent roles, title icon and selection indicators passed");
+        }
+        finally
+        {
+            window.Close();
+            ThemePreference.Apply(application, "System");
+        }
+    }
 
     private static async Task CheckShellVisualAsync(string directory)
     {

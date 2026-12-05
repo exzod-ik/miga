@@ -212,7 +212,6 @@ class HostOperations:
                 self.identity.require(store.installation)
                 state, reply = self._service_transition(req.operation, host) if service_action else self._run(*spec)
                 if req.operation == "server_remove" and reply and reply.get("status") == "error":
-                    # The lifecycle command reserves "partial" for failures after the first mutation.
                     state = "rolled_back"
                 if state == "succeeded" and req.operation == "server_update":
                     state, reply = self._run(*self._spec("server_inspect", {}, host))

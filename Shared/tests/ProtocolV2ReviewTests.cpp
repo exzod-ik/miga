@@ -33,8 +33,6 @@ Bytes Udp() {
     Set16(p, 10, Sum(p.data(), 20)); return p;
 }
 Key KeyFrom(uint8_t seed) { Key key{}; for (size_t i = 0; i < key.size(); ++i) key[i] = uint8_t(seed + i); return key; }
-// A valid IPv4/UDP inner packet of an exact size: ValidateInner compares the header lengths with the
-// buffer, so the length fields have to follow the resize.
 Bytes SizedInner(size_t size) {
     auto packet = Udp();
     packet.resize(size, 0x5a);
@@ -131,33 +129,6 @@ void Replay() {
     Require(window.Accept(std::numeric_limits<uint64_t>::max()), "control replay high counter");
     Require(!window.Accept(65) && !window.Accept(0), "control replay wrap");
 }
-void ReceiveReplay() {
-    const Id first{1}, second{2};
-    // The first value of a generation is accepted unconditionally: the wire counter is zero for
-    // compatibility with older servers and may restart anywhere after a key change.
-    ReceiveReplayWindow window;
-    Require(window.Accept(first, 1, 0), "receive window first zero");
-    Require(!window.Accept(first, 1, 0), "receive window replayed first zero");
-    Require(window.Accept(first, 1, 2) && window.Accept(first, 1, 1), "receive window bounded reordering");
-    Require(!window.Accept(first, 1, 2) && !window.Accept(first, 1, 1), "receive window reordered replay");
-    // A forward jump moves the 64-value bitmap: the oldest representable value is accepted once,
-    // the value just below the bitmap is never accepted.
-    window = {};
-    Require(window.Accept(first, 1, 100) && !window.Accept(first, 1, 36), "receive window below bitmap");
-    Require(window.Accept(first, 1, 37), "receive window oldest bitmap value");
-    Require(!window.Accept(first, 1, 37), "receive window oldest bitmap replay");
-    // The window belongs to one (session, generation) pair. A new pair resets it, so the first
-    // datagram of a new work port, key or session is accepted even if its counter went backwards.
-    window = {};
-    Require(window.Accept(first, 1, 7) && window.Accept(first, 1, 8), "receive window generation baseline");
-    Require(window.Accept(first, 2, 0), "receive window resets on generation");
-    Require(!window.Accept(first, 2, 0) && window.Accept(first, 2, 1), "receive window after generation reset");
-    Require(window.Accept(second, 2, 1), "receive window resets on session");
-    Require(!window.Accept(second, 2, 1), "receive window new session replay");
-    window = {};
-    Require(window.Accept(first, 1, std::numeric_limits<uint64_t>::max()), "receive window maximum counter");
-    Require(!window.Accept(first, 1, 0), "receive window value below maximum");
-}
 void Packets() {
     const auto original = Udp(); Key key{}; Prefix prefix{}; Bytes encrypted, plain;
     auto contradictory = original; contradictory.resize(36); Set16(contradictory, 2, 36); Set16(contradictory, 24, 16); Set16(contradictory, 6, 0x6000);
@@ -200,107 +171,34 @@ void Packets() {
     Bytes oversized(MaxInner + 1, 0); oversized[0] = 0x60;
     Require(!EncryptData(key, prefix, oversized.data(), oversized.size(), encrypted), "oversized keepalive accepted");
 }
-void DataAuthentication() {
-    // Fixed keys, prefix and packet sizes: the nonce and the padding stay random, but every size
-    // asserted below is fixed by the packet length, so the assertions are exact.
-    const auto key = KeyFrom(0x00);
-    const auto auth = KeyFrom(0x40);
-    const Prefix prefix{0x11, 0x22, 0x33, 0x44};
-    const auto inner = SizedInner(1280); // past the 256-byte ceiling: encryption adds no padding
-    Bytes untagged, tagged, plain;
-    bool taggedFlag = false;
-    // 1. The tag is the eight bytes after an otherwise unchanged datagram and covers every byte
-    // before it, the random nonce header included.
-    Require(EncryptData(key, prefix, inner.data(), inner.size(), untagged), "untagged data encryption");
-    Require(EncryptData(key, prefix, inner.data(), inner.size(), tagged, 65507, &auth), "tagged data encryption");
-    Require(untagged.size() == inner.size() + 8 && tagged.size() == untagged.size() + DataTagSize, "tag length");
-    const auto mac = Hmac(auth, tagged.data(), tagged.size() - DataTagSize);
-    Require(std::equal(mac.begin(), mac.begin() + DataTagSize, tagged.data() + tagged.size() - DataTagSize), "tag coverage");
-    Require(DecryptData(key, prefix, tagged.data(), tagged.size(), plain, &taggedFlag, &auth) && taggedFlag && plain == inner, "tagged roundtrip");
-    // 2. Without a key the format does not change and the flag stays false.
-    Require(DecryptData(key, prefix, untagged.data(), untagged.size(), plain, &taggedFlag) && !taggedFlag && plain == inner, "untagged roundtrip");
-    // A datagram whose tag was removed is indistinguishable from an untagged one: it decrypts, and
-    // only tagged == false tells the caller that it was not authenticated.
-    const auto missingTag = Hmac(auth, untagged.data(), untagged.size() - DataTagSize);
-    Require(!std::equal(missingTag.begin(), missingTag.begin() + DataTagSize, untagged.data() + untagged.size() - DataTagSize), "untagged datagram carries a valid tag");
-    Require(DecryptData(key, prefix, untagged.data(), untagged.size(), plain, &taggedFlag, &auth) && !taggedFlag && plain == inner, "untagged legacy fallback");
-    // 3. A damaged tag fails the check and falls back to legacy decryption. The trailer is not
-    // encrypted, so the fallback treats it as trailing ciphertext, truncates it at the IP total
-    // length and returns the original packet: the call succeeds with tagged == false and an
-    // unchanged payload. The flag is the only signal that the datagram was not authenticated,
-    // which is why the server drops an untagged datagram from a peer that proved it tags.
-    auto tampered = tagged;
-    tampered.back() ^= 1;
-    Require(DecryptData(key, prefix, tampered.data(), tampered.size(), plain, &taggedFlag, &auth), "tampered tag legacy fallback");
-    Require(!taggedFlag, "tampered tag reported as authenticated");
-    Require(plain == inner, "tampered tag changed the legacy plaintext");
-    // The MAC also covers the random padding of a small inner packet.
-    const auto small = Udp();
-    Require(EncryptData(key, prefix, small.data(), small.size(), tagged, 65507, &auth), "padded tagged encryption");
-    Require(tagged.size() >= 96 + DataTagSize && tagged.size() <= 256 + DataTagSize, "padded tagged size");
-    Require(DecryptData(key, prefix, tagged.data(), tagged.size(), plain, &taggedFlag, &auth) && taggedFlag && plain == small, "padded tagged roundtrip");
-    // 4. Keepalives get the same trailer, and maximumPayload budgets the whole datagram, so the
-    // eight tag bytes have to be reserved out of it.
-    Bytes keepalive, keepalivePlain;
-    bool keepaliveTagged = false;
-    Require(EncryptKeepalive(key, prefix, keepalive), "untagged keepalive encryption");
-    Require(keepalive.size() >= 96 && keepalive.size() <= 256, "untagged keepalive size");
-    Require(DecryptData(key, prefix, keepalive.data(), keepalive.size(), keepalivePlain, &keepaliveTagged) && !keepaliveTagged, "untagged keepalive roundtrip");
-    Require(keepalive.size() == keepalivePlain.size() + 8, "untagged keepalive layout");
-    const auto budget = keepalive.size();
-    Require(EncryptKeepalive(key, prefix, keepalive, 65507, &auth), "tagged keepalive encryption");
-    Require(keepalive.size() >= 96 + DataTagSize && keepalive.size() <= 256 + DataTagSize, "tagged keepalive size");
-    Require(DecryptData(key, prefix, keepalive.data(), keepalive.size(), keepalivePlain, &keepaliveTagged, &auth) && keepaliveTagged, "tagged keepalive roundtrip");
-    Require(keepalive.size() == keepalivePlain.size() + 2 * DataTagSize && (keepalivePlain[0] >> 4) == 6, "tagged keepalive layout");
-    Require(EncryptKeepalive(key, prefix, keepalive, budget, &auth), "tagged keepalive under the untagged budget");
-    Require(keepalive.size() <= budget, "tagged keepalive exceeds maximumPayload");
-    Require(DecryptData(key, prefix, keepalive.data(), keepalive.size(), keepalivePlain, &keepaliveTagged, &auth) && keepaliveTagged, "budgeted tagged keepalive roundtrip");
-    Require(EncryptKeepalive(key, prefix, keepalive, 16), "minimum untagged keepalive budget");
-    Require(!EncryptKeepalive(key, prefix, keepalive, 16, &auth), "keepalive budget ignores the tag");
-    // 5. A tagged probe decrypts to a probe that still carries the token and the reply flag.
-    Id token{}, decoded{};
-    for (size_t i = 0; i < token.size(); ++i) token[i] = uint8_t(0x30 + i);
-    Bytes probe, probePlain;
-    bool probeTagged = false;
-    Require(EncryptDataProbe(key, prefix, token, false, probe, &auth), "tagged probe encryption");
-    Require(probe.size() == 1 + token.size() + Key{}.size() + 2 * DataTagSize, "tagged probe size");
-    Require(DecryptData(key, prefix, probe.data(), probe.size(), probePlain, &probeTagged, &auth) && probeTagged, "tagged probe decryption");
-    Require(ReadDataProbe(key, probePlain, false, decoded) && decoded == token, "tagged probe token");
-    Require(!ReadDataProbe(key, probePlain, true, decoded), "request probe accepted as a reply");
-    Require(EncryptDataProbe(key, prefix, token, true, probe, &auth), "tagged reply probe encryption");
-    Require(DecryptData(key, prefix, probe.data(), probe.size(), probePlain, &probeTagged, &auth) && probeTagged, "tagged reply probe decryption");
-    Require(ReadDataProbe(key, probePlain, true, decoded) && decoded == token, "tagged reply probe token");
-    Require(!ReadDataProbe(key, probePlain, false, decoded), "reply probe accepted as a request");
-    Require(EncryptDataProbe(key, prefix, token, false, probe) && probe.size() + DataTagSize == 1 + token.size() + Key{}.size() + 2 * DataTagSize, "untagged probe size");
-    Require(DecryptData(key, prefix, probe.data(), probe.size(), probePlain, &probeTagged) && !probeTagged && ReadDataProbe(key, probePlain, false, decoded), "untagged probe roundtrip");
-    // 6. The 65507-byte UDP payload cap covers the tag: the maximum inner packet still fits
-    // without it and no longer fits with it.
-    const auto maximum = SizedInner(MaxInner);
-    Require(!EncryptData(key, prefix, maximum.data(), maximum.size(), tagged, 65507, &auth), "maximum packet accepted with a tag");
-    Require(EncryptData(key, prefix, maximum.data(), maximum.size(), untagged) && untagged.size() == 65507, "maximum packet without a tag");
-    const auto fits = SizedInner(65507 - 8 - DataTagSize);
-    Require(EncryptData(key, prefix, fits.data(), fits.size(), tagged, 65507, &auth) && tagged.size() == 65507, "largest tagged packet");
-    Require(DecryptData(key, prefix, tagged.data(), tagged.size(), plain, &taggedFlag, &auth) && taggedFlag && plain == fits, "largest tagged roundtrip");
-    const auto overflows = SizedInner(65507 - 8 - DataTagSize + 1);
-    Require(!EncryptData(key, prefix, overflows.data(), overflows.size(), tagged, 65507, &auth), "tag over the UDP payload cap accepted");
-    Require(EncryptData(key, prefix, inner.data(), inner.size(), tagged, 65507, &auth) && tagged.size() == inner.size() + 8 + DataTagSize, "ordinary packet with a tag");
-    std::array<uint8_t, 1288 + DataTagSize> direct{};
-    direct.fill(0xa5);
-    Require(!EncryptDataInto(key, prefix, inner.data(), inner.size(), direct.data(), inner.size() + 8, 65507, &auth), "tag written without capacity");
-    Require(std::all_of(direct.begin(), direct.end(), [](uint8_t value) { return value == 0xa5; }), "rejected tagged encryption modified the buffer");
-    Require(EncryptDataInto(key, prefix, inner.data(), inner.size(), direct.data(), direct.size(), 65507, &auth) == direct.size(), "tagged conversion length");
-    Require(DecryptData(key, prefix, direct.data(), direct.size(), plain, &taggedFlag, &auth) && taggedFlag && plain == inner, "tagged conversion roundtrip");
-    // 7. The capability bits live above the generation counter, so masking keeps the counter.
-    Require(((DataProbeCapability | DataAuthCapability | 5) & GenerationMask) == 5, "generation mask leaks a capability bit");
-    Require((DataAuthCapability & GenerationMask) == 0 && (DataProbeCapability & GenerationMask) == 0, "capability inside the generation mask");
-    // The MAC keys are derived per direction and are never the encryption keys.
-    const auto derived = DeriveSession(Key{}, Key{}, Id{}, Id{});
-    Require(derived.dataAuthC2S != derived.dataAuthS2C && derived.dataAuthC2S != derived.dataC2S && derived.dataAuthC2S != derived.dataS2C &&
-            derived.dataAuthC2S != derived.controlC2S && derived.dataAuthC2S != derived.resume && derived.dataAuthS2C != derived.dataC2S,
-            "data authentication keys are not separated");
-    Require(EncryptData(derived.dataC2S, derived.prefixC2S, inner.data(), inner.size(), tagged, 65507, &derived.dataAuthC2S), "session tagged encryption");
-    Require(DecryptData(derived.dataC2S, derived.prefixC2S, tagged.data(), tagged.size(), plain, &taggedFlag, &derived.dataAuthC2S) && taggedFlag && plain == inner, "session tagged roundtrip");
-    Require(DecryptData(derived.dataC2S, derived.prefixC2S, tagged.data(), tagged.size(), plain, &taggedFlag, &derived.dataAuthS2C) && !taggedFlag, "opposite direction tag accepted");
+void DataWireFormat() {
+    const auto keys = DeriveSession(KeyFrom(0x40), KeyFrom(0x00), Id{1}, Id{2});
+    const auto verifyData = [](const Key& key, const Prefix& prefix) {
+        for (const auto size : {size_t{1280}, MaxInner}) {
+            const auto inner = SizedInner(size);
+            Bytes first, second, plain;
+            Require(EncryptData(key, prefix, inner.data(), inner.size(), first), "first IPv4 datagram");
+            Require(EncryptData(key, prefix, inner.data(), inner.size(), second), "second IPv4 datagram");
+            Require(first.size() == inner.size() + 8 && second.size() == first.size(), "ordinary framing");
+            Require(!std::equal(first.begin(), first.begin() + 8, second.begin()), "random nonce reused");
+            Require(DecryptData(key, prefix, first.data(), first.size(), plain) && plain == inner, "ordinary IPv4 roundtrip");
+            Require(!DecryptData(key, prefix, first.data(), first.size() - 1, plain), "truncated IPv4 accepted");
+        }
+    };
+    verifyData(keys.dataC2S, keys.prefixC2S);
+    verifyData(keys.dataS2C, keys.prefixS2C);
+
+    const Id expected{7, 8};
+    Id decoded{};
+    Bytes wire, plain;
+    Require(EncryptDataProbe(keys.dataC2S, keys.prefixC2S, expected, false, wire) && wire.size() == 57, "probe request framing");
+    Require(DecryptData(keys.dataC2S, keys.prefixC2S, wire.data(), wire.size(), plain), "probe request decode");
+    Require(ReadDataProbe(keys.dataC2S, plain, false, decoded) && decoded == expected, "probe token");
+    Require(!ReadDataProbe(keys.dataC2S, plain, true, decoded), "request accepted as response");
+    Require(EncryptDataProbe(keys.dataS2C, keys.prefixS2C, expected, true, wire) && wire.size() == 57, "probe response framing");
+    Require(DecryptData(keys.dataS2C, keys.prefixS2C, wire.data(), wire.size(), plain), "probe response decode");
+    Require(ReadDataProbe(keys.dataS2C, plain, true, decoded) && decoded == expected, "probe response token");
+    Require(((DataProbeCapability | (uint64_t{1} << 62) | 5) & GenerationMask) == 5, "generation mask leaked a reserved bit");
 }
 void Fragments() {
     auto packet = Udp(); packet.resize(65535);
@@ -378,6 +276,6 @@ void BusyRefusal() {
 }
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); ReceiveReplay(); Packets(); DataAuthentication(); TcpPackets(); Fragments(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

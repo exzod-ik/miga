@@ -23,7 +23,7 @@
     <Compile Include="..\MIGA Agent\Models\ServerConfig.cs;..\MIGA Agent\Models\PortRange.cs;..\MIGA Agent\Models\ProtocolV2Invitation.cs" Link="Models\%(Filename)%(Extension)" />
     <Compile Include="..\MIGA Agent\Helpers\PasswordBoxAssistant.cs;..\MIGA Agent\Helpers\ServerConfigUpdate.cs" Link="Helpers\%(Filename)%(Extension)" />
     <Compile Include="..\MIGA Agent\Services\ISshManager.cs;..\MIGA Agent\Services\SshManager.cs;..\MIGA Agent\Services\UnsavedChangesDecision.cs;..\MIGA Agent\Services\IDialogService.cs;..\MIGA Agent\Services\DialogService.cs;..\MIGA Agent\Services\NotificationCenter.cs;..\MIGA Agent\Services\InvitationHandoff.cs" Link="Services\%(Filename)%(Extension)" />
-    <Compile Include="..\MIGA Agent\Views\Dialogs\*.cs" Exclude="..\MIGA Agent\Views\Dialogs\DiagnosticsWindow.cs" Link="Views\Dialogs\%(Filename)%(Extension)" />
+    <Compile Include="..\MIGA Agent\Views\Dialogs\InvitationWindow.cs;..\MIGA Agent\Views\Dialogs\ProtocolV2ClientsWindow.cs;..\MIGA Agent\Views\Dialogs\*.xaml.cs" Link="Views\Dialogs\%(Filename)%(Extension)" />
     <Page Include="..\MIGA Agent\Views\Dialogs\*.xaml" Link="Views\Dialogs\%(Filename)%(Extension)" />
     <Page Include="..\MIGA Agent\Views\TabPages.xaml" Link="Views\TabPages.xaml"/>
     <Resource Include="Icon.ico" />

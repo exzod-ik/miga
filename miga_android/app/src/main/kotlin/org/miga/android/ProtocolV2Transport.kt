@@ -24,8 +24,7 @@ import org.miga.core.SessionCodec
 
 internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
 
-internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {    // Swapped by rebind while the reader is inside receive(), so the reference must be visible
-    // across threads; the swap itself happens under the same lock as close().
+internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {
     @Volatile private var data = DatagramSocket(null)
     @Volatile private var control = DatagramSocket(null)
     private val receiveBuffer = ByteArray(65508)
@@ -71,7 +70,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         confirmedPort() != 0 && ProtocolV2Native.ready(handle)
     }
 
-    /** Authenticated pre-session refusal; null means there is nothing to report. */
     fun refusal(): SessionRefusal? = synchronized(lock) {
         if (handle == 0L) return@synchronized null
         val reason = ProtocolV2Native.refusalReason(handle)
@@ -98,22 +96,13 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     }
 
     fun physicalPathChanged(target: Network): Boolean {
-        // Runs from the periodic check on the main thread, so it must not wait for a retry: one
-        // probe keeps the loop responsive. A transient null leaves the confirmed path untouched
-        // and the next periodic check measures again, which is how a short UNKNOWN is retried.
         val observed = physicalEgress(target)
         return synchronized(lock) { pathGate.requiresRebind(observed, SystemClock.elapsedRealtime()) }
     }
 
-    /**
-     * Keeps the authenticated session while the underlying network changes: the VPN
-     * sockets are recreated on the new network and the native worker re-binds the
-     * endpoint with RESUME instead of starting a new session.
-     */
     fun rebind(target: Network) {
         check(!closed) { "Retired VPN capture" }
         val freshData = DatagramSocket(null)
-        // The second constructor can fail; the first socket must not leak in that case.
         val freshControl = try {
             DatagramSocket(null)
         } catch (error: Throwable) {
@@ -141,9 +130,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             val egress = path?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
             val warmup = udpWarmupConfig(service)
-            // close() frees the native handle under the same lock, so the rebind call and the
-            // publication of the new pair must both hold it: a concurrent close must neither
-            // delete the handle mid-call nor leave the fresh sockets published after it ran.
             synchronized(lock) {
                 check(!closed) { "Retired VPN capture" }
                 check(handle != 0L) { "Retired VPN capture" }
@@ -179,9 +165,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             now - started >= 30_000 && !policy.getBoolean(pin, false)
     }
 
-    // UDP connect selects the route and source address without transmitting a packet. Use a
-    // separate socket with the same protection and binding policy, leaving the session sockets
-    // unconnected so their endpoints can change during negotiation and resume.
     private fun physicalEgress(target: Network): PhysicalPath? {
         val manager = connectivity ?: return null
         return try {
@@ -208,9 +191,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
     }
 
-    // Opening, rebinding and the periodic path check read the route from one probe.
-    // Right after a network switch that probe can return no source before the new
-    // interface is configured, so retry briefly instead of freezing UNKNOWN.
     private fun measuredPhysicalEgress(target: Network): PhysicalPath? =
         retryPhysicalMeasurement(PATH_PROBE_ATTEMPTS, PATH_PROBE_RETRY_MILLIS,
             { SystemClock.sleep(it) }) { physicalEgress(target) }
@@ -235,7 +215,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
     }
 
-    // The warmup tuple is read here (open) and again in rebind(); count 0 disables it.
     init {
         try {
             try { data.receiveBufferSize = DATA_RECEIVE_BUFFER_BYTES }
@@ -244,8 +223,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             for (socket in listOf(data, control)) {
                 socket.bind(InetSocketAddress(0))
                 check(service.protect(socket)) { "VPN socket protection failed" }
-                // A/B: with bindSocket the kernel accepted our datagrams but they never reached
-                // the wire, so route through the default network the way WireGuard does.
                 if (BIND_TO_NETWORK) {
                     try {
                         initialNetwork.bindSocket(socket)
@@ -351,7 +328,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             catch (_: SocketTimeoutException) { continue }
             catch (error: SocketException) {
                 if (closed) return null
-                // A rebind swaps the socket underneath the reader; retry on the new one.
                 if (socket !== data) continue
                 throw error
             }
@@ -369,7 +345,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         return null
     }
 
-    /** An engine may end its readership while the controller keeps both VPN sockets open. */
     fun lease(): DatagramTransport = object : DatagramTransport {
         private val retired = AtomicBoolean()
         override fun receive() = receiveUntil(retired::get)
@@ -393,12 +368,8 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
 private const val TAG = "MigaUdpBuffer"
 private const val DATA_RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
-// Bounded retry (3 x 100 ms) for a route probe that returns no source during a handover.
 private const val PATH_PROBE_ATTEMPTS = 3
 private const val PATH_PROBE_RETRY_MILLIS = 100L
-// Default for the mobile-path BIND warmup. One zero-filled 1000-byte datagram is the verified
-// working configuration; the dialog keeps 0/1/6 and the count can be raised to 6 for A/B via
-// vpn_diagnostics without a rebuild. Defaults: size 1000, fill 0x00, pause 150 ms.
 internal const val UDP_PATH_WARMUP = true
 private const val UDP_WARMUP_COUNT_KEY = "udp_path_warmup_count"
 private const val UDP_WARMUP_SIZE_KEY = "udp_path_warmup_size"
@@ -447,10 +418,6 @@ internal fun warmupLabel(config: UdpWarmupConfig, enabled: Boolean = true): Stri
     else "${config.count}×${config.size} Б" +
         (if (config.count > 1) ", ${config.pauseMs} мс" else "") + ", " +
         (if (config.content == 1) "handshake" else "0x${config.fill.toString(16).padStart(2, '0')}")
-// WireGuard routes through the default network with protect() only. Binding to a Network object
-// makes sendto succeed while the datagrams are dropped once that object is replaced, so the
-// binding is kept behind a switch until the route is proven on a live LTE session.
 private const val BIND_TO_NETWORK = false
 
-// SessionValidator builds the key from profile ID, pinned public key and client ID.
 internal fun challengePin(loginKey: String) = "challenge/" + loginKey

@@ -50,8 +50,6 @@ bool AsyncTunnelSender::SendObserved(HANDLE handle, const uint8_t* data, size_t 
 void AsyncTunnelSender::BeginBatch() { batching_.store(true, std::memory_order_relaxed); }
 
 bool AsyncTunnelSender::EndBatch() {
-    // Clear the flag before flushing so an exception from Submit/Fail cannot leave the
-    // sender stuck in batching mode. The batch itself is detached by Flush first.
     const bool wasBatching = batching_.exchange(false, std::memory_order_relaxed);
     if (wasBatching) batchEnds_.fetch_add(1, std::memory_order_relaxed);
     return Flush();
@@ -113,8 +111,6 @@ bool AsyncTunnelSender::Submit(HANDLE handle, const uint8_t* data, size_t size, 
 
 bool AsyncTunnelSender::Flush() {
     if (batchCount_ == 0) return true;
-    // Detach the batch before Submit so a throw from a completion/error handler cannot
-    // leave a partially consumed tail for the next batch. Submit owns the local buffer.
     std::vector<uint8_t> data;
     data.swap(batchData_);
     std::array<WINDIVERT_ADDRESS, 64> addresses{};

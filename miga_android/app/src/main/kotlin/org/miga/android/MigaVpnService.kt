@@ -89,8 +89,6 @@ class MigaVpnService : VpnService() {
         current = this
     }
 
-    // UI and VpnService share the app process and main looper. Only an established service
-    // can replace its TUN; no stop/start intents or foreground-service deadline are involved.
     internal fun replace(expected: SavedSettings, next: SessionSettings): SessionSettings {
         check(Looper.myLooper() == Looper.getMainLooper())
         val previous = checkNotNull(installed) { "VPN отключён" }
@@ -122,12 +120,9 @@ class MigaVpnService : VpnService() {
     private fun prepareCapture(settings: SessionSettings): PreparedCapture {
         val builder = Builder().setSession("M.I.G.A.").setMtu(TunnelPacketLimits.TUN_MTU)
             .setBlocking(false).addAddress("10.254.83.2", 32).addDnsServer("1.1.1.1")
-            // Protected transport sockets follow the system default network.
             .setUnderlyingNetworks(null)
         val full = settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4
         val strict = full && settings.strictFullMode
-        // The v2 tunnel carries IPv4. For a per-app VPN, Android should block
-        // IPv6 for the selected UIDs so their connections stay on the assigned path.
         if (!strict && settings.captureMode != CaptureMode.ASSIGNED_APPS)
             builder.allowFamily(OsConstants.AF_INET6)
         val routes = if (full) PublicRoutes.fullCaptureCidrs(strict) else PublicRoutes.publicCidrs()
@@ -143,7 +138,6 @@ class MigaVpnService : VpnService() {
                 try { builder.addAllowedApplication(names.next()) }
                 catch (_: PackageManager.NameNotFoundException) { names.remove() }
             }
-            // An empty platform allowlist captures every UID.
             check(captured.isNotEmpty()) { "Ни одно из выбранных приложений не установлено. Правила сохранены." }
         }
         val uidProfiles = assignedUidProfiles(captured, installedPackages)
@@ -167,7 +161,6 @@ class MigaVpnService : VpnService() {
         val id = next.profiles.keys.single()
         val token = checkNotNull(controllers[id]).token
         val transport = checkNotNull(transports[id])
-        // Build and validate the new allowlist before stopping packet processing on the old TUN.
         val prepared = prepareCapture(next)
         ++captureGeneration
         runCatching { auxiliaryDnsTcp?.close() }
@@ -218,8 +211,6 @@ class MigaVpnService : VpnService() {
         val prepared = prepareCapture(settings)
         startForeground(NOTIFICATION_ID, notification())
         val replacement = prepared.builder.establish() ?: error("VPN TUN was not established")
-        // Android switches routing at establish(). Keep the previous TUN and readers
-        // alive up to that point; any subsequent setup error is handled by replace().
         val cleanup = if (tun != null) release(keepForeground = true) else null
         tun = replacement
         check(cleanup == null) { cleanup.orEmpty() }
@@ -365,12 +356,8 @@ class MigaVpnService : VpnService() {
     private fun rebindTransport(id: String, network: Network, token: Long, force: Boolean): Boolean {
         val transport = transports[id] ?: return false
         if (controllers[id]?.token != token) return false
-        // A successful rebind keeps the transport, but a dead reader would never come back.
-        // Refuse it so the controller closes the transport and starts a fresh reader instead.
         if (engine?.readerAlive(id, token) != true) return false
         if (!force && !transport.physicalPathChanged(network)) return true
-        // A busy transport has no session yet but is still a live retry loop; tearing it down
-        // here would restart HELLO on every path change and bypass the refusal backoff.
         if (!transport.sessionReady() && transport.refusal() == null) return false
         return try {
             transport.rebind(network)
@@ -382,8 +369,6 @@ class MigaVpnService : VpnService() {
 
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
-        // Binding to the Network carried by the controller callback fails silently once that
-        // network is replaced, so protected sockets follow the system default.
         val transport = ProtocolV2Transport(this, network, profile, legacyAttempts.remove(id))
         try {
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)

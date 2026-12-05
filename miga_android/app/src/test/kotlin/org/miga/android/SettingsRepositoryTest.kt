@@ -203,7 +203,6 @@ class SettingsRepositoryTest {
         val id = repository.saveProfile(null, "One", "8.8.8.8", "12000", "12000",
             InvitationSecret(testInvitation("8.8.8.8", 12000, 12000))).profiles.single().id
         assertEquals(setOf(id), repository.snapshot(emptySet(), false).profiles.keys)
-        // Simulate the old APK editing only its schema 6 key.
         val legacy = SettingsCodec.decode(store.value)
         store.value = SettingsCodec.encode(legacy.copy(assignments = mapOf("org.example.app" to id)))
         val reopened = SettingsRepository(store, secrets) { false }

@@ -9,7 +9,6 @@ import android.os.SystemClock
 import kotlinx.coroutines.runBlocking
 import java.util.UUID
 
-/** Explicit QA entry point for an emulator provisioned with one synthetic profile. */
 class RoutingScaleInstrumentation : Instrumentation() {
     private var fixtureId = ""
     private var traffic = false
@@ -20,8 +19,6 @@ class RoutingScaleInstrumentation : Instrumentation() {
         start()
     }
     private fun clockProbe(legacy: Boolean, oldServer: Boolean) {
-        // The Android emulator maps 10.0.2.2 to the host loopback. The published UDP
-        // sockets belong exclusively to the isolated Linux fixture.
         val host = java.net.InetAddress.getByName("10.0.2.2")
         val ip = 0x0a000202
         val invitation = targetContext.filesDir.resolve(if (oldServer) "clock-qa-legacy.invitation" else "clock-qa.invitation").readText()
@@ -35,7 +32,6 @@ class RoutingScaleInstrumentation : Instrumentation() {
         java.net.DatagramSocket().use { data -> java.net.DatagramSocket().use { control ->
             android.os.ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 android.os.ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
-                    // The emulator fixture is loopback: no cellular path and no warmup burst.
                     val handle = ProtocolV2Native.open(invitation, ip, dataFd.fd, controlFd.fd, legacy,
                         false, 0, 1000, 0, 150, 0)
                     check(handle != 0L)
@@ -136,7 +132,6 @@ class RoutingScaleInstrumentation : Instrumentation() {
                 check(prefs.getBoolean("verified-legacy/" + identity, false))
                 val started = SystemClock.elapsedRealtime()
                 var active = false
-                // Read the same transport observation on both APKs without changing the installed service.
                 val field = MigaVpnService::class.java.getDeclaredField("transports").apply { isAccessible = true }
                 while (!active && SystemClock.elapsedRealtime() - started < 390_000) {
                     runOnMainSync {

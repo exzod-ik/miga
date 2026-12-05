@@ -323,7 +323,6 @@ internal sealed class AdminGrantWindow : Window
                 var active = await CallAsync("invite_active", new { actor = grant.Actor }, view.Token);
                 if (pendingView != view) return;
                 nextInvitationCheck = DateTimeOffset.UtcNow.AddSeconds(15);
-                // The list is capped. Absence proves closure only when the server sent fewer than the limit.
                 if (active.GetArrayLength() < 128 && !active.EnumerateArray().Any(item => Text(item, "id") == ready.Id))
                 {
                     CompleteInvitation();

@@ -137,7 +137,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Null mode applies the draft. Changing mode or primary uses the last confirmed rules.
     private fun reconfigure(mode: FullPreferences?) {
         if (applying.value) return
         val saved = model.settings.value ?: return
@@ -154,7 +153,6 @@ class MainActivity : ComponentActivity() {
                 }
                 val source = if (mode == null) saved.copy(full = live.full)
                     else saved.withRoutesFrom(live).copy(full = mode)
-                // Check missing apps, credentials and empty split routes before releasing a working TUN.
                 val next = prepareSnapshot(source)
                 check(VpnState.applied.value === live && tunnelOn(VpnState.status.value.phase)) { "Состояние VPN изменилось" }
                 val service = checkNotNull(MigaVpnService.current) { "Служба VPN недоступна" }

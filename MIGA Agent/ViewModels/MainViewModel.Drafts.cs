@@ -68,7 +68,6 @@ public partial class MainViewModel
         string? pendingMss = int.TryParse(mss, out int value) && value == active.TunnelMaxMss ? null : mss;
         string? pendingLog = log == active.LogLevel ? null : log;
         bool? pendingDns = dns == active.DnsResolverEnabled ? null : dns;
-        // A restored 1.3.4 draft had no baseline. Keep it unknown until the user resolves or reverts that field.
         var bases = new OptionBases(
             pendingMss is null ? null : _optionDraft?.Mss != null ? _optionDraft.Bases?.Mss : active.TunnelMaxMss,
             pendingLog is null ? null : _optionDraft?.Log != null ? _optionDraft.Bases?.Log : active.LogLevel,

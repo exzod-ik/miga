@@ -53,7 +53,6 @@ public partial class ManagedServerViewModel
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
         {
-            // Leave the request on disk if it could not be confirmed or cleared.
         }
     }
 

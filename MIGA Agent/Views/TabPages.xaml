@@ -1,5 +1,39 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <SolidColorBrush x:Key="MigaBrandBrush" Color="#008CFF"/>
+    <Style x:Key="MigaPageChoice" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
+        <Setter Property="Padding" Value="8,4,8,7"/>
+        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="PageSurface" Background="Transparent" BorderThickness="1" CornerRadius="4">
+                        <Grid>
+                            <ContentPresenter RecognizesAccessKey="True" Margin="{TemplateBinding Padding}"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
+                            <Border x:Name="Underline" Height="3" VerticalAlignment="Bottom" Margin="3,0"
+                                    CornerRadius="1.5" Visibility="Hidden" Background="{DynamicResource MigaBrandBrush}"/>
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="PageSurface" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="PageSurface" Property="BorderBrush" Value="{DynamicResource FocusStrokeColorOuterBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Underline" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="{DynamicResource TextFillColorDisabledBrush}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
     <Style x:Key="TabPageFrame" TargetType="Border">
         <Setter Property="CornerRadius" Value="6"/>
         <Setter Property="BorderThickness" Value="1"/>
@@ -18,7 +52,7 @@
                                               Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
                             <Border x:Name="Underline" Height="3" VerticalAlignment="Bottom"
                                     CornerRadius="1.5" Margin="2,0" Visibility="Hidden"
-                                    Background="{DynamicResource {x:Static SystemColors.HighlightBrushKey}}"/>
+                                    Background="{DynamicResource MigaBrandBrush}"/>
                         </Grid>
                     </Border>
                     <ControlTemplate.Triggers>

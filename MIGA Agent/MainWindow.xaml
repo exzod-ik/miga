@@ -6,7 +6,7 @@
         xmlns:helpers="clr-namespace:MIGA_Agent.Helpers"
         xmlns:services="clr-namespace:MIGA_Agent.Services"
         Title="{Binding WindowTitle}"
-        Height="570" Width="1000" MinHeight="530" MinWidth="855" WindowStyle="None" Background="#F2F5FC" UseLayoutRounding="True"
+        Height="570" Width="1000" MinHeight="530" MinWidth="855" WindowStyle="None" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" UseLayoutRounding="True"
         Icon="/MIGA;component/Icon.ico"
         WindowStartupLocation="CenterScreen">
     <shell:WindowChrome.WindowChrome>
@@ -33,43 +33,17 @@
             </Setter>
         </Style>
         <BooleanToVisibilityConverter x:Key="BooleanVisibility"/>
-        <SolidColorBrush x:Key="ShellInk" Color="#182442"/>
-        <SolidColorBrush x:Key="ShellPurple" Color="#4338BA"/>
-        <SolidColorBrush x:Key="ShellLine" Color="#CFD8EB"/>
-        <SolidColorBrush x:Key="ShellMuted" Color="#53617B"/>
-        <Style x:Key="ShellNavStyle" TargetType="RadioButton">
+        <Style x:Key="ShellNavStyle" TargetType="RadioButton" BasedOn="{StaticResource MigaPageChoice}">
             <Setter Property="Height" Value="40"/>
             <Setter Property="Margin" Value="0,0,0,4"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Foreground" Value="#384665"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="RadioButton">
-                        <Border x:Name="NavBackground" Background="Transparent" CornerRadius="8" Padding="9,0">
-                            <ContentPresenter VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="NavBackground" Property="Background" Value="#E9E5FC"/>
-                            </Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="NavBackground" Property="BorderBrush" Value="#7669FA"/>
-                                <Setter TargetName="NavBackground" Property="BorderThickness" Value="1"/>
-                            </Trigger>
-                            <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="NavBackground" Property="Background" Value="#E1DCFF"/>
-                                <Setter Property="Foreground" Value="#312587"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
         </Style>
         <Style x:Key="ShellCaptionButton" TargetType="Button">
             <Setter Property="Width" Value="22"/>
             <Setter Property="Height" Value="34"/>
-            <Setter Property="Foreground" Value="#384665"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="shell:WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
@@ -81,7 +55,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="CaptionBackground" Property="Background" Value="#DCE3F3"/>
+                                <Setter TargetName="CaptionBackground" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -89,15 +63,15 @@
             </Setter>
         </Style>
         <Style x:Key="ShellActionStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-            <Setter Property="Foreground" Value="#312587"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="MinHeight" Value="36"/>
             <Setter Property="Margin" Value="0,0,8,8"/>
             <Setter Property="Padding" Value="12,5"/>
         </Style>
         <Style x:Key="ShellCardStyle" TargetType="Border">
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="BorderBrush" Value="{StaticResource ShellLine}"/>
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="13"/>
             <Setter Property="Padding" Value="15"/>
@@ -107,20 +81,20 @@
             <Setter Property="Padding" Value="12,8"/>
             <Setter Property="Margin" Value="0,0,0,7"/>
             <Setter Property="MinHeight" Value="46"/>
-            <Setter Property="Foreground" Value="{StaticResource ShellInk}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Card" Background="#F9FAFF" BorderBrush="#D9E0EC" BorderThickness="1"
+                        <Border x:Name="Card" Background="{DynamicResource ControlFillColorDefaultBrush}" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1"
                                 Padding="{TemplateBinding Padding}" CornerRadius="9">
                             <DockPanel>
-                                <TextBlock DockPanel.Dock="Right" Text="›" FontSize="19" VerticalAlignment="Center" Foreground="{StaticResource ShellMuted}"/>
+                                <TextBlock DockPanel.Dock="Right" Text="›" FontSize="19" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
                                 <ContentPresenter VerticalAlignment="Center"/>
                             </DockPanel>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Card" Property="BorderBrush" Value="#B5ADEF"/></Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Card" Property="BorderBrush" Value="#7669FA"/></Trigger>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource ControlStrongStrokeColorDefaultBrush}"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource FocusStrokeColorOuterBrush}"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -131,9 +105,9 @@
             <Setter Property="HorizontalContentAlignment" Value="Left"/>
             <Setter Property="MinHeight" Value="34"/>
             <Setter Property="Padding" Value="10,6"/>
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="Foreground" Value="{StaticResource ShellInk}"/>
-            <Setter Property="BorderBrush" Value="{StaticResource ShellLine}"/>
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -143,8 +117,8 @@
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ActionBorder" Property="BorderBrush" Value="#9B8CEB"/></Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ActionBorder" Property="BorderBrush" Value="#7669FA"/></Trigger>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ActionBorder" Property="BorderBrush" Value="{DynamicResource ControlStrongStrokeColorDefaultBrush}"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ActionBorder" Property="BorderBrush" Value="{DynamicResource FocusStrokeColorOuterBrush}"/></Trigger>
                             <Trigger Property="IsEnabled" Value="False"><Setter TargetName="ActionBorder" Property="Opacity" Value=".50"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -158,17 +132,14 @@
             <Setter Property="Height" Value="208"/>
             <Setter Property="FontSize" Value="16"/>
             <Setter Property="FontWeight" Value="Bold"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="Background" Value="{StaticResource ShellPurple}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Grid>
-                            <Border x:Name="Circle" CornerRadius="104" BorderThickness="8"
-                                    BorderBrush="#E6E1FA" Background="{TemplateBinding Background}">
-                                <Border.Effect>
-                                    <DropShadowEffect BlurRadius="22" Direction="270" ShadowDepth="8" Color="#4338BA" Opacity=".12"/>
-                                </Border.Effect>
+                            <Border x:Name="Circle" CornerRadius="104" BorderThickness="2"
+                                    BorderBrush="{DynamicResource MigaBrandBrush}" Background="{TemplateBinding Background}">
                                 <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
                                     <Path x:Name="Power" Width="30" Height="30" Stretch="Uniform" StrokeThickness="2.2"
                                           StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,0,16"
@@ -178,21 +149,21 @@
                             </Border>
                             <Border x:Name="ActionFeedback" IsHitTestVisible="False" CornerRadius="104"/>
                             <Border x:Name="ActionFocus" IsHitTestVisible="False" CornerRadius="102" Margin="2"
-                                    BorderBrush="#281964" BorderThickness="2" Visibility="Collapsed"/>
+                                    BorderBrush="{DynamicResource FocusStrokeColorOuterBrush}" BorderThickness="2" Visibility="Collapsed"/>
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="Tag" Value="Add">
                                 <Setter TargetName="Power" Property="Data" Value="M 12,0 V 24 M 0,12 H 24"/>
                             </Trigger>
                             <DataTrigger Binding="{Binding HomeSessionConfirmed}" Value="True">
-                                <Setter TargetName="Circle" Property="Background" Value="#12755F"/>
-                                <Setter TargetName="Circle" Property="BorderBrush" Value="#CDECDD"/>
+                                <Setter TargetName="Circle" Property="Background" Value="{DynamicResource MigaBrandBrush}"/>
+                                <Setter Property="Foreground" Value="White"/>
                             </DataTrigger>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ActionFeedback" Property="Background" Value="#22FFFFFF"/>
+                                <Setter TargetName="ActionFeedback" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="ActionFeedback" Property="Background" Value="#24000000"/>
+                                <Setter TargetName="ActionFeedback" Property="Background" Value="{DynamicResource SubtleFillColorTertiaryBrush}"/>
                             </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="ActionFocus" Property="Visibility" Value="Visible"/>
@@ -213,7 +184,7 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ComboBox">
                         <Grid>
-                            <Border x:Name="Card" Background="White" BorderBrush="{StaticResource ShellLine}" BorderThickness="1" CornerRadius="11"/>
+                            <Border x:Name="Card" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="11"/>
                             <ToggleButton x:Name="CardTarget" Focusable="False" ClickMode="Press" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" MaxWidth="Infinity"
                                           IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
                                 <ToggleButton.Template>
@@ -221,21 +192,21 @@
                                 </ToggleButton.Template>
                             </ToggleButton>
                             <DockPanel IsHitTestVisible="False" Margin="11,5,11,5">
-                                <Border Width="31" Height="31" Background="#EEEAFE" CornerRadius="8" DockPanel.Dock="Left"
+                                <Border Width="31" Height="31" Background="{DynamicResource SubtleFillColorSecondaryBrush}" CornerRadius="8" DockPanel.Dock="Left"
                                         VerticalAlignment="Center" Margin="0,0,11,0">
-                                    <TextBlock Text="▤" Foreground="#312587" FontSize="15" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="▤" Foreground="{DynamicResource TextFillColorPrimaryBrush}" FontSize="15" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                                 </Border>
                                 <Path x:Name="CardArrow" DockPanel.Dock="Right" Data="M 1,1 L 4,4 L 7,1" Width="9" Height="6"
-                                      Stretch="None" Stroke="#182442" StrokeThickness="1.8" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                      Stretch="None" Stroke="{DynamicResource TextFillColorPrimaryBrush}" StrokeThickness="1.8" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="Основной сервер" FontSize="11" Foreground="{StaticResource ShellMuted}"/>
+                                    <TextBlock Text="Основной сервер" FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
                                     <TextBlock Text="{Binding HomePrimary.DisplayName}" FontSize="13" FontWeight="Bold"
-                                               TextTrimming="CharacterEllipsis" Foreground="{StaticResource ShellInk}"/>
+                                               TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
                                 </StackPanel>
                             </DockPanel>
                             <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" PopupAnimation="Fade"
                                    IsOpen="{TemplateBinding IsDropDownOpen}" Focusable="False">
-                                <Border Background="White" BorderBrush="{StaticResource ShellLine}" BorderThickness="1"
+                                <Border Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1"
                                         CornerRadius="8" Margin="0,4,0,0" Padding="4"
                                         MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="260">
                                     <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
@@ -244,15 +215,15 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Card" Property="Background" Value="#F7F5FF"/>
+                                <Setter TargetName="Card" Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}"/>
                             </Trigger>
                             <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                <Setter TargetName="Card" Property="BorderBrush" Value="{StaticResource ShellPurple}"/>
+                                <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
                             </Trigger>
                             <DataTrigger Binding="{Binding HomeHasMultipleProfiles}" Value="False">
                                 <Setter TargetName="CardArrow" Property="Visibility" Value="Collapsed"/>
                                 <Setter TargetName="CardTarget" Property="Visibility" Value="Collapsed"/>
-                                <Setter TargetName="Card" Property="Background" Value="White"/>
+                                <Setter TargetName="Card" Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
                                 <Setter Property="Cursor" Value="Arrow"/>
                                 <Setter Property="Focusable" Value="False"/>
                                 <Setter Property="IsTabStop" Value="False"/>
@@ -271,19 +242,19 @@
                         <Border x:Name="SplitFrame" Background="Transparent" BorderThickness="1" BorderBrush="Transparent"
                                 CornerRadius="9" Padding="{TemplateBinding Padding}">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <Border x:Name="Track" Background="#66728B" CornerRadius="9" Width="32" Height="18" Padding="3" Margin="0,0,8,0">
-                                    <Ellipse x:Name="Thumb" Fill="White" Width="12" Height="12" HorizontalAlignment="Left"/>
+                                <Border x:Name="Track" Background="{DynamicResource ControlStrongFillColorDefaultBrush}" CornerRadius="9" Width="32" Height="18" Padding="3" Margin="0,0,8,0">
+                                    <Ellipse x:Name="Thumb" Fill="{DynamicResource TextOnAccentFillColorPrimaryBrush}" Width="12" Height="12" HorizontalAlignment="Left"/>
                                 </Border>
                                 <ContentPresenter VerticalAlignment="Center"/>
                             </StackPanel>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Track" Property="Background" Value="{StaticResource ShellPurple}"/>
+                                <Setter TargetName="Track" Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
                                 <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
                             </Trigger>
-                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="SplitFrame" Property="Background" Value="#EEEAFE"/></Trigger>
-                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="SplitFrame" Property="BorderBrush" Value="{StaticResource ShellPurple}"/></Trigger>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="SplitFrame" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="SplitFrame" Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}"/></Trigger>
                             <Trigger Property="IsEnabled" Value="False"><Setter TargetName="SplitFrame" Property="Opacity" Value=".65"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -293,25 +264,25 @@
 
     </Window.Resources>
 
-    <Border x:Name="ShellFrame" BorderBrush="#CBD4E5" BorderThickness="1" CornerRadius="16" Background="#F2F5FC"
-            TextElement.Foreground="{StaticResource ShellInk}">
+    <Border x:Name="ShellFrame" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="16" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+            TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="52"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
-            <Border Background="#E7ECF8" BorderBrush="#D6DFF0" BorderThickness="0,0,0,1" CornerRadius="15,15,0,0" Padding="16,0,10,0">
+            <Border Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,0,1" CornerRadius="15,15,0,0" Padding="16,0,10,0">
                 <DockPanel>
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                        <Border Background="{StaticResource ShellPurple}" Width="29" Height="29" CornerRadius="9">
-                            <TextBlock Text="M" Foreground="White" FontWeight="ExtraBold" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <TextBlock Text="M I G A" FontWeight="ExtraBold" FontSize="17" Margin="9,0,0,0" VerticalAlignment="Center"/>
+                        <Image x:Name="CaptionIcon" Source="{Binding Icon, RelativeSource={RelativeSource AncestorType=Window}}" Width="25" Height="25"/>
+                        <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}"
+                                   FontFamily="{DynamicResource {x:Static SystemFonts.CaptionFontFamilyKey}}"
+                                   FontWeight="SemiBold" FontSize="15" Margin="9,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
                         <Button x:Name="GearButton" shell:WindowChrome.IsHitTestVisibleInChrome="True" Click="ShowSettings_Click"
-                                Width="106" Height="36" Margin="0,0,9,0" Background="#F7F7FF" Foreground="#362B86"
-                                BorderBrush="#D2D7ED" BorderThickness="1" FontWeight="SemiBold" FontSize="12">
+                                Width="106" Height="36" Margin="0,0,9,0" Background="{DynamicResource ControlFillColorDefaultBrush}" Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1" FontWeight="SemiBold" FontSize="12">
                             <Button.Template>
                                 <ControlTemplate TargetType="Button">
                                     <Border x:Name="GearBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
@@ -320,10 +291,10 @@
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="GearBorder" Property="Background" Value="#E9E3FE"/>
+                                            <Setter TargetName="GearBorder" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
                                         </Trigger>
                                         <Trigger Property="IsKeyboardFocused" Value="True">
-                                            <Setter TargetName="GearBorder" Property="BorderBrush" Value="#7669FA"/>
+                                            <Setter TargetName="GearBorder" Property="BorderBrush" Value="{DynamicResource FocusStrokeColorOuterBrush}"/>
                                         </Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
@@ -345,7 +316,7 @@
                     <ColumnDefinition Width="170"/>
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
-                <Border Background="#EBEFF9" BorderBrush="#D6DFF0" BorderThickness="0,0,1,0" CornerRadius="0,0,0,15">
+                <Border Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,1,0" CornerRadius="0,0,0,15">
                     <StackPanel Margin="8,15,8,0">
                         <RadioButton x:Name="NavTunnel" Tag="Tunnel" IsChecked="True" GroupName="Shell" Style="{StaticResource ShellNavStyle}" Click="NavigateSection_Click">
                             <StackPanel Orientation="Horizontal">
@@ -386,15 +357,15 @@
                                             Visibility="{Binding HomeShowTunnelAction, Converter={StaticResource BooleanVisibility}}"/>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,16">
-                                    <Ellipse Width="7" Height="7" Fill="#7886A3" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <Ellipse Width="7" Height="7" Fill="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
                                     <TextBlock Text="{Binding HomeDisplaySessionText}" FontSize="13" FontWeight="SemiBold"
-                                               Foreground="#384665" TextWrapping="Wrap" MaxWidth="380" AutomationProperties.LiveSetting="Polite"/>
+                                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" TextWrapping="Wrap" MaxWidth="380" AutomationProperties.LiveSetting="Polite"/>
                                 </StackPanel>
                                 <Button x:Name="HomeCompatibilityButton" Content="{Binding HomeCompatibilityText}"
                                         Command="{Binding HomeCompatibilityCommand}" Style="{StaticResource ShellActionStyle}"
                                         HorizontalAlignment="Center" Margin="0,0,0,12"
                                         Visibility="{Binding HomeShowCompatibility, Converter={StaticResource BooleanVisibility}}"/>
-                                <TextBlock x:Name="OpenedTunnelProfile" Visibility="Collapsed" FontSize="12" Foreground="{StaticResource ShellMuted}"
+                                <TextBlock x:Name="OpenedTunnelProfile" Visibility="Collapsed" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="0,-10,0,12"
                                            AutomationProperties.LiveSetting="Polite"/>
                                 <ComboBox x:Name="HomeProfileBox" Style="{StaticResource HomeProfileStyle}" Width="275" Height="56"
@@ -407,10 +378,10 @@
                                               HorizontalAlignment="Center" Margin="0,7,0,0" IsChecked="{Binding HomeSplitEnabled, Mode=OneWay}"
                                               Click="HomeSplit_Click" Visibility="{Binding HomeHasProfiles, Converter={StaticResource BooleanVisibility}}"/>
                                 <StackPanel Width="275" Margin="0,8,0,0" Visibility="{Binding HomeShowApply, Converter={StaticResource BooleanVisibility}}">
-                                    <Border Height="1" Background="#D5DDF0" Margin="0,0,0,7"/>
+                                    <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,0,0,7"/>
                                     <Button x:Name="HomeApplyButton" Content="Применить изменения" Style="{StaticResource ShellActionStyle}"
                                             HorizontalAlignment="Center" MinWidth="190" Command="{Binding ApplyConfigurationCommand}"/>
-                                    <TextBlock x:Name="ApplyPreparedErrorText" Text="{Binding ApplyPreparedError}" Foreground="#A12A35" TextWrapping="Wrap"
+                                    <TextBlock x:Name="ApplyPreparedErrorText" Text="{Binding ApplyPreparedError}" Foreground="{DynamicResource SystemFillColorCriticalBrush}" TextWrapping="Wrap"
                                                AutomationProperties.LiveSetting="Assertive" HorizontalAlignment="Center"/>
                                 </StackPanel>
                             </StackPanel>
@@ -424,8 +395,8 @@
                         </Grid.RowDefinitions>
                         <TextBlock Text="Серверы" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
                         <WrapPanel Grid.Row="1" Margin="0,0,0,10">
-                            <RadioButton x:Name="VpnServersTab" Content="Профили VPN" IsChecked="True" GroupName="ServerViews" Click="ShowVpnServers_Click" Margin="0,0,18,0"/>
-                            <RadioButton x:Name="ManagedServersTab" Content="Управление VPS по SSH" GroupName="ServerViews" Click="ShowManagedServers_Click"/>
+                            <RadioButton x:Name="VpnServersTab" Style="{StaticResource MigaPageChoice}" Content="Профили VPN" IsChecked="True" GroupName="ServerViews" Click="ShowVpnServers_Click" Margin="0,0,18,0"/>
+                            <RadioButton x:Name="ManagedServersTab" Style="{StaticResource MigaPageChoice}" Content="Управление VPS по SSH" GroupName="ServerViews" Click="ShowManagedServers_Click"/>
                         </WrapPanel>
                         <Grid x:Name="VpnServersPane" Grid.Row="2">
                             <Grid.RowDefinitions>
@@ -441,12 +412,12 @@
                                 <ItemsControl ItemsSource="{Binding SavedClientProfiles}">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
-                                            <Border BorderBrush="#D7E0F1" BorderThickness="0,0,0,1" Padding="8,6" Background="White">
+                                            <Border BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1" Padding="8,6" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
                                             <DockPanel>
                                                 <Button DockPanel.Dock="Right" Content="⋯" Click="OpenVpnRowMenu_Click" Padding="10,3"
                                                         AutomationProperties.Name="Действия профиля" ToolTip="Действия профиля"/>
                                                 <TextBlock DockPanel.Dock="Right" Text="{Binding DisplayedConnectionStatus}" MaxWidth="255"
-                                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{StaticResource ShellMuted}" Margin="8,0,14,0"/>
+                                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="8,0,14,0"/>
                                                 <TextBlock Text="{Binding SelectionLabel}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                                             </DockPanel>
                                         </Border>
@@ -469,8 +440,7 @@
                         <Border Style="{StaticResource ShellCardStyle}" Width="620" HorizontalAlignment="Left">
                             <StackPanel>
                                 <Button x:Name="ShareAccessButton" Content="Поделиться VPN-доступом" Tag="Access" Click="ShareUserPackage_Click"
-                                        Style="{StaticResource ExchangeShareStyle}" Background="{StaticResource ShellPurple}"
-                                        BorderBrush="{StaticResource ShellPurple}" Foreground="White" Margin="0,0,0,6"/>
+                                        Style="{StaticResource ExchangeShareStyle}" Margin="0,0,0,6"/>
                                 <Button x:Name="ShareSettingsButton" Content="Поделиться настройками" Tag="Settings"
                                         Click="ShareUserPackage_Click" Style="{StaticResource ExchangeShareStyle}"/>
                             </StackPanel>
@@ -478,15 +448,24 @@
                     </StackPanel>
 
                     <views:RoutingEditor x:Name="RoutesPanel" Visibility="Collapsed" IsEnabled="{Binding CanInteractWithConfiguration}"/>
-                    <StackPanel x:Name="PreferencesPanel" Visibility="Collapsed" Margin="24,24" IsEnabled="{Binding CanInteractWithConfiguration}">
+                    <StackPanel x:Name="PreferencesPanel" Visibility="Collapsed" Margin="24,24">
                         <TextBlock Text="Настройки" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
                         <Border Style="{StaticResource ShellCardStyle}" HorizontalAlignment="Left" MinWidth="440">
                             <StackPanel>
+                                <DockPanel Margin="0,0,0,10">
+                                    <Label Content="Тема" Target="{Binding ElementName=ThemeSelection}" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="ThemeSelection" Width="180" Margin="8,0,0,0" HorizontalAlignment="Left"
+                                              SelectedValuePath="Tag" AutomationProperties.Name="Тема">
+                                        <ComboBoxItem Content="Как в системе" Tag="System"/>
+                                        <ComboBoxItem Content="Светлая" Tag="Light"/>
+                                        <ComboBoxItem Content="Тёмная" Tag="Dark"/>
+                                    </ComboBox>
+                                </DockPanel>
                                 <Button Tag="Dns" Click="NavigateSection_Click" Style="{StaticResource ShellChoiceStyle}">
-                                    <StackPanel><TextBlock Text="DNS" FontWeight="Bold"/><TextBlock Text="Встроенный резолвер" Foreground="{StaticResource ShellMuted}"/></StackPanel>
+                                    <StackPanel><TextBlock Text="DNS" FontWeight="Bold"/><TextBlock Text="Встроенный резолвер" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/></StackPanel>
                                 </Button>
                                 <Button Tag="Diagnostics" Click="NavigateSection_Click" Style="{StaticResource ShellChoiceStyle}">
-                                    <StackPanel><TextBlock Text="Диагностика" FontWeight="Bold"/><TextBlock Text="Служба, проверка трафика и журнал" Foreground="{StaticResource ShellMuted}"/></StackPanel>
+                                    <StackPanel><TextBlock Text="Диагностика" FontWeight="Bold"/><TextBlock Text="Служба, проверка трафика и журнал" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/></StackPanel>
                                 </Button>
                             </StackPanel>
                         </Border>
@@ -495,12 +474,12 @@
                         <TextBlock Text="DNS" FontSize="22" FontWeight="Bold" Margin="0,0,0,14"/>
                         <CheckBox Content="Встроенный DNS-резолвер" IsChecked="{Binding DnsResolverEnabled}"/>
                         <TextBlock Text="В раздельном режиме выдаёт виртуальные IPv4 из 198.18.0.0/15 для выбора маршрута. Выключите резолвер, если этот диапазон используется вашей сетью."
-                                   MaxWidth="540" HorizontalAlignment="Left" TextWrapping="Wrap" Foreground="{StaticResource ShellMuted}" Margin="0,8,0,16"/>
+                                   MaxWidth="540" HorizontalAlignment="Left" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,8,0,16"/>
                         <Button Content="К настройкам" Tag="Preferences" Click="NavigateSection_Click" Style="{StaticResource ShellActionStyle}" HorizontalAlignment="Left"/>
                     </StackPanel>
                     <StackPanel x:Name="DiagnosticsPanel" Visibility="Collapsed" Margin="24" IsEnabled="{Binding CanInteractWithConfiguration}">
                         <TextBlock Text="Диагностика" FontSize="22" FontWeight="Bold" Margin="0,0,0,14"/>
-                        <TextBlock Text="{Binding ServiceStatus, StringFormat=Служба MIGA · {0}}" Foreground="{StaticResource ShellMuted}" Margin="0,0,0,10"/>
+                        <TextBlock Text="{Binding ServiceStatus, StringFormat=Служба MIGA · {0}}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,10"/>
                         <Label Content="Уровень журнала" Target="{Binding ElementName=DiagnosticsLogBox}" Padding="0,0,0,4"/>
                         <ComboBox x:Name="DiagnosticsLogBox" SelectedValuePath="Tag" SelectedValue="{Binding LogLevel}" Width="170" HorizontalAlignment="Left" Margin="0,0,0,8">
                             <ComboBoxItem Tag="none" Content="Выключено"/><ComboBoxItem Tag="error" Content="Ошибки"/>
@@ -517,11 +496,11 @@
                     </StackPanel>
                     <StackPanel x:Name="ConnectionPanel" Visibility="Collapsed" Margin="24" IsEnabled="{Binding CanInteractWithConfiguration}">
                         <TextBlock Text="Параметры подключения" FontSize="22" FontWeight="Bold" Margin="0,0,0,8"/>
-                        <TextBlock Text="Общие для этого устройства" Foreground="{StaticResource ShellMuted}" Margin="0,0,0,13"/>
+                        <TextBlock Text="Общие для этого устройства" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,13"/>
                         <Expander Header="Дополнительно" IsExpanded="True" HorizontalAlignment="Left" MinWidth="410">
                             <StackPanel Margin="0,8,0,3">
                                 <Label Content="TCP MSS, байт" Target="{Binding ElementName=ConnectionMssBox}" Padding="0,0,0,4"/>
-                                <TextBlock Text="Максимальный объём данных в одном TCP-сегменте" Foreground="{StaticResource ShellMuted}" Margin="0,0,0,6"/>
+                                <TextBlock Text="Максимальный объём данных в одном TCP-сегменте" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,6"/>
                                 <TextBox x:Name="ConnectionMssBox" Width="140" HorizontalAlignment="Left"
                                          Text="{Binding TunnelMaxMss, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, ValidatesOnNotifyDataErrors=True}"/>
                             </StackPanel>
@@ -536,7 +515,7 @@
                                     <StackPanel>
                                         <Label Content="Название подключения" Target="{Binding ElementName=ConnectionNameBox}" Padding="0,0,0,4"/>
                                         <TextBox x:Name="ConnectionNameBox" Text="{Binding ConnectionName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,8"/>
-                                        <TextBlock Text="{Binding ServerIp}" Foreground="{StaticResource ShellMuted}" Margin="0,0,0,8"/>
+                                        <TextBlock Text="{Binding ServerIp}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,8"/>
                                         <CheckBox Content="Использовать сервер" IsChecked="{Binding Enabled}" Margin="0,0,0,8"/>
                                         <Menu IsEnabled="{Binding IsNotBusy}" HorizontalAlignment="Left">
                                             <MenuItem Header="{Binding InvitationMenuTitle}" Padding="9,5" MinHeight="30">
@@ -556,7 +535,7 @@
             <ItemsControl x:Name="NotificationList">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                        <Border Background="#202630" BorderBrush="#49515E" BorderThickness="1"
+                        <Border Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1"
                                 CornerRadius="10" Margin="2,0,2,8" ClipToBounds="True">
                             <Border.Effect>
                                 <DropShadowEffect BlurRadius="16" ShadowDepth="3" Opacity="0.22"/>
@@ -566,20 +545,20 @@
                                     <ColumnDefinition Width="4"/>
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
-                                <Border x:Name="Accent" Background="#75A7F5"/>
+                                <Border x:Name="Accent" Background="{DynamicResource AccentFillColorDefaultBrush}"/>
                                 <Grid Grid.Column="1" Margin="13,10,9,11">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="28"/>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="28"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="Icon" Text="i" Foreground="#9AC1FF"
+                                    <TextBlock x:Name="Icon" Text="i" Foreground="{DynamicResource AccentFillColorDefaultBrush}"
                                                FontSize="17" FontWeight="Bold" VerticalAlignment="Top"
                                                HorizontalAlignment="Center"/>
                                     <StackPanel Grid.Column="1">
-                                        <TextBlock Text="{Binding Title}" Foreground="#F7F9FC"
+                                        <TextBlock Text="{Binding Title}" Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                                    FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap"/>
-                                        <TextBlock Text="{Binding Message}" Foreground="#D1D8E1"
+                                        <TextBlock Text="{Binding Message}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                    FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"/>
                                         <ProgressBar x:Name="OperationProgress" IsIndeterminate="True"
                                                      Height="3" Margin="0,10,0,0" Visibility="Collapsed"/>
@@ -594,22 +573,22 @@
                         </Border>
                         <DataTemplate.Triggers>
                             <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Warning}">
-                                <Setter TargetName="Accent" Property="Background" Value="#F3B75E"/>
+                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource SystemFillColorCautionBrush}"/>
                                 <Setter TargetName="Icon" Property="Text" Value="!"/>
-                                <Setter TargetName="Icon" Property="Foreground" Value="#F3B75E"/>
+                                <Setter TargetName="Icon" Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}"/>
                             </DataTrigger>
                             <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Error}">
-                                <Setter TargetName="Accent" Property="Background" Value="#EF7D83"/>
+                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource SystemFillColorCriticalBrush}"/>
                                 <Setter TargetName="Icon" Property="Text" Value="×"/>
-                                <Setter TargetName="Icon" Property="Foreground" Value="#EF7D83"/>
+                                <Setter TargetName="Icon" Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}"/>
                             </DataTrigger>
                             <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Success}">
-                                <Setter TargetName="Accent" Property="Background" Value="#70D2A0"/>
+                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource SystemFillColorSuccessBrush}"/>
                                 <Setter TargetName="Icon" Property="Text" Value="✓"/>
-                                <Setter TargetName="Icon" Property="Foreground" Value="#70D2A0"/>
+                                <Setter TargetName="Icon" Property="Foreground" Value="{DynamicResource SystemFillColorSuccessBrush}"/>
                             </DataTrigger>
                             <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Progress}">
-                                <Setter TargetName="Accent" Property="Background" Value="#9AC1FF"/>
+                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
                                 <Setter TargetName="Icon" Property="Text" Value="…"/>
                                 <Setter TargetName="OperationProgress" Property="Visibility" Value="Visible"/>
                                 <Setter TargetName="DismissButton" Property="Visibility" Value="Collapsed"/>

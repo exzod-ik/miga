@@ -96,7 +96,6 @@ object SessionValidator {
     }
 }
 
-/** Eligibility requires the exact existing local identity, credentials and transport endpoint. */
 internal fun sameSimpleModeTransport(previous: SessionSettings, next: SessionSettings): Boolean {
     if (setOf(previous.captureMode, next.captureMode) !=
         setOf(CaptureMode.FULL_PUBLIC_IPV4, CaptureMode.ASSIGNED_APPS)) return false

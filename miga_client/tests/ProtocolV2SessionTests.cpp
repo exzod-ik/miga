@@ -83,7 +83,7 @@ struct Responder {
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
     std::thread thread;
     explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0),
-                       bool dailyAdmission = false, bool busy = false, bool tamperRefusal = false)
+                       uint16_t dailySpan = 0, bool busy = false, bool tamperRefusal = false)
         : tamper(tamperReply), dropBindReady(loseReady), busyReply(busy), tamperBusy(tamperRefusal),
           dropAllDuration(loseAll) {
         Require(NoiseHandshake::GenerateKeypair(privateKey, invitation.serverKey), "server keypair");
@@ -92,8 +92,8 @@ struct Responder {
         Random(invitation.clientId.data(), invitation.clientId.size());
         invitation.host = "127.0.0.1";
         invitation.portStart = invitation.portEnd = Port(control);
-        if (dailyAdmission) {
-            invitation.portStart -= 2;
+        if (dailySpan) {
+            invitation.portStart -= dailySpan;
             const auto day = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()) / 86400;
             while (true) {
@@ -437,10 +437,38 @@ private:
     std::thread worker_;
 };
 
+void LegacyCompatibilityWithoutBootstrap(uint16_t portSpan) {
+    using Confirmation = ProtocolV2Session::LoginConfirmation;
+    Responder server(false, false, std::chrono::seconds(0), portSpan);
+    const auto socket = BoundSocket();
+    {
+        std::atomic<Confirmation> stored{Confirmation::None};
+        ProtocolV2Session session(server.invitation, htonl(INADDR_LOOPBACK), socket);
+        session.ConfigureLoginConfirmation(Confirmation::None, [&](Confirmation mode) { stored.store(mode); return true; });
+        Require(session.Start(0xc0a80102), "compatibility start");
+        Await([&] { return session.Status() == "unavailable"; }, server, "unavailable Challenge", std::chrono::seconds(15));
+        Require(!session.Snapshot() && server.helloCount.load() == 0 && stored.load() == Confirmation::None, "implicit protocol change");
+        Require(session.RequestCompatibility(true), "missing explicit legacy action");
+        Await([&] { return session.Status() == "ready" && bool(session.Snapshot()); }, server, "explicit legacy READY");
+        Require(stored.load() == Confirmation::LegacyUtc, "legacy confirmation was not recorded");
+        session.Stop();
+    }
+    {
+        ProtocolV2Session session(server.invitation, htonl(INADDR_LOOPBACK), socket);
+        session.ConfigureLoginConfirmation(Confirmation::Challenge, [](Confirmation) { return false; });
+        Require(session.Start(0xc0a80102), "confirmed Challenge start");
+        Await([&] { return session.Status() == "unavailable"; }, server, "confirmed Challenge failure", std::chrono::seconds(15));
+        Require(!session.RequestCompatibility(true) && session.CompatibilityAction().empty() && !session.Snapshot(),
+                "previously confirmed Challenge offered a policy change");
+        session.Stop();
+    }
+    closesocket(socket);
+}
+
 void ConfirmedCompatibility() {
     using Mode = ProtocolV2Session::LoginMode;
     using Confirmation = ProtocolV2Session::LoginConfirmation;
-    Responder server(false, false, std::chrono::seconds(0), true);
+    Responder server(false, false, std::chrono::seconds(0), 15);
     TimeResponder timeServer;
     std::atomic<Confirmation> stored{Confirmation::None};
     const auto socket = BoundSocket();
@@ -449,23 +477,17 @@ void ConfirmedCompatibility() {
         session.ConfigureLoginConfirmation(Confirmation::None, [&](Confirmation mode) { stored.store(mode); return true; });
         Require(session.Start(0xc0a80102), "compatibility start");
         Require(!session.RequestCompatibility(true), "legacy action before an unanswered challenge");
-        // The service path waits up to 3 s for an answer the responder never gives and the daily
-        // fallback another 2 s, so the default Await budget is shorter than the failure path.
         Await([&] { return session.Status() == "unavailable"; }, server, "SNTP timeout", std::chrono::seconds(8));
-        Require(session.CompatibilityAction().empty() && server.helloCount.load() == 0,
-                "no-time failure reached VPN or offered a mode change");
-        timeServer.answering = true;
-        Await([&] { return session.CompatibilityAction() == "try_legacy"; }, server, "legacy offer", std::chrono::seconds(35));
+        Require(session.CompatibilityAction() == "try_legacy", "legacy offer missing when SNTP is unavailable");
         Require(stored.load() == Confirmation::None && server.helloCount.load() == 0 && !session.Snapshot(), "implicit downgrade on silence");
         Require(session.RequestCompatibility(true), "explicit legacy action");
         Await([&] { return bool(session.Snapshot()); }, server, "legacy ready");
         Require(stored.load() == Confirmation::LegacyUtc && session.CompatibilityAction() == "reset_challenge", "legacy not confirmed before publication");
 
         server.answerChallenge.store(true);
+        timeServer.answering = true;
         Require(session.RequestCompatibility(false), "explicit protected reset");
         Require(stored.load() != Confirmation::LegacyUtc, "reset not persisted before acknowledgement");
-        // A protected reconnect runs the service bootstrap first, which waits three seconds for an
-        // answer the responder never gives, so the default Await budget is too short here.
         Await([&] { return stored.load() == Confirmation::Challenge && session.Status() == "ready"; }, server, "protected ready", std::chrono::seconds(10));
         Require(session.CompatibilityAction().empty() && !session.RequestCompatibility(true), "protected profile offered downgrade");
         session.Stop();
@@ -596,7 +618,7 @@ void BusyFingerprintModes() {
 }
 
 void BusyRefusal() {
-    Responder server(false, false, std::chrono::seconds(0), false, true, false);
+    Responder server(false, false, std::chrono::seconds(0), 0, true, false);
     SOCKET reservation = BoundSocket();
     {
         ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation,
@@ -614,7 +636,7 @@ void BusyRefusal() {
     }
     closesocket(reservation);
 
-    Responder tampered(false, false, std::chrono::seconds(0), false, true, true);
+    Responder tampered(false, false, std::chrono::seconds(0), 0, true, true);
     reservation = BoundSocket();
     {
         ProtocolV2Session client(tampered.invitation, htonl(INADDR_LOOPBACK), reservation,
@@ -628,13 +650,26 @@ void BusyRefusal() {
     closesocket(reservation);
 }
 
-int main() {
+int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA winsock{};
     if (WSAStartup(MAKEWORD(2, 2), &winsock)) return 1;
 #endif
     if (!Initialize()) return 1;
     try {
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--windows-compatibility") {
+            LegacyCompatibilityWithoutBootstrap(0);
+            LegacyCompatibilityWithoutBootstrap(1);
+            LegacyCompatibilityWithoutBootstrap(15);
+            std::puts("Windows admission: explicit LegacyUtc and protected policy for 1, 2 and 16 ports passed");
+            WSACleanup();
+            return 0;
+        }
+#else
+        (void)argc;
+        (void)argv;
+#endif
         AndroidSendActivity activity(1000);
         Require(!activity.Stale(90999) && activity.Stale(91000), "initial Android activity deadline");
         activity.lastData.store(50000);
@@ -653,6 +688,8 @@ int main() {
 #ifndef _WIN32
         ConnectedLifecycle(true);
 #else
+        LegacyCompatibilityWithoutBootstrap(0);
+        LegacyCompatibilityWithoutBootstrap(1);
         ConfirmedCompatibility();
         LongSleepRecovery(Responder::ResumeMode::Accept);
         LongSleepRecovery(Responder::ResumeMode::Reject);

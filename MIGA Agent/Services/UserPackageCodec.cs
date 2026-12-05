@@ -156,7 +156,7 @@ internal static class UserPackageCodec
             servers.Any(server => server.Apps.Distinct(appComparer).Count() != server.Apps.Count ||
                 server.Ipv4.Distinct().Count() != server.Ipv4.Count || server.Domains.Distinct().Count() != server.Domains.Count))
             throw Invalid();
-        if (!exporting) return; // Different source rows can be merged into a common target at import.
+        if (!exporting) return;
         if (apps.Distinct(appComparer).Count() != apps.Length ||
             ips.Select(ip => ip.Value).Distinct().Count() != ips.Length ||
             domains.Select(domain => domain.Value).Distinct().Count() != domains.Length) throw Invalid();

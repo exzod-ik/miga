@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Win32;
 using System;
 using System.IO;
 using System.Security.Principal;
@@ -44,6 +45,8 @@ namespace MIGA_Agent
                 return;
             }
 
+            ThemePreference.Apply(this, ThemePreference.Read(ThemePreference.FilePath));
+            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
             _host = CreateHostBuilder().Build();
             await _host.StartAsync();
 
@@ -109,8 +112,14 @@ namespace MIGA_Agent
                 });
         }
 
+        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            _ = Dispatcher.InvokeAsync(() => ThemePreference.Apply(this, ThemePreference.Selected));
+        }
+
         protected override async void OnExit(ExitEventArgs e)
         {
+            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             activationStopping.Cancel();
             if (_host != null)
             {

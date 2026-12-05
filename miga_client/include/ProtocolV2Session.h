@@ -41,19 +41,11 @@ struct SessionSnapshot {
     uint16_t port = 0;
     uint64_t generation = 0;
     bool dataProbeSupported = false;
-    // The server accepts data datagrams carrying the trailing 8-byte MAC, so this session may
-    // authenticate its endpoint with the datagram itself instead of the source address.
-    bool dataAuthSupported = false;
-    // Shared by every sender that uses the data keys: the data path (JNI or Windows) and the
-    // native keepalive/probe. A per-caller counter would reuse nonces under one key.
-    std::shared_ptr<std::atomic<uint64_t>> dataCounter;
 #ifdef __ANDROID__
     std::shared_ptr<AndroidSendActivity> sendActivity;
 #endif
     std::unordered_map<uint32_t, uint32_t> addresses;
 };
-// Authenticated pre-session refusal. `nextRetryMs` is the delay this client will actually use
-// after jitter and backoff; `retryAfterMs` is the server hint.
 struct Refusal {
     bool present = false;
     BusyReason reason = BusyReason::ServerLimit;
@@ -65,8 +57,6 @@ class ProtocolV2Session {
     friend struct ProtocolV2SessionTestAccess;
 public:
     enum class LoginMode { Challenge, LegacyUtc };
-    // mobilePath and the warmup tuple describe the Android transport path and are read before
-    // the worker starts. The defaults keep Windows and the C++ tests at zero warmup datagrams.
     ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation,
                       LoginMode loginMode = LoginMode::Challenge,
                       bool mobilePath = false, int warmupCount = 0,
@@ -86,10 +76,6 @@ public:
     void MarkAndroidDataSent(uint16_t port);
 #endif
     void RequestResume();
-    // Android: the VPN sockets are recreated when the underlying network changes.
-    // Swap them and let the worker re-authenticate the endpoint with RESUME, so the
-    // session, its keys and its virtual addresses survive the new NAT mapping.
-    // mobilePath and the warmup tuple classify the replacement path; other platforms ignore them.
     bool RebindSockets(SOCKET reservation, SOCKET control, bool mobilePath = false,
                        int warmupCount = 0, int warmupSize = 1000, int warmupFill = 0,
                        int warmupPause = 150, int warmupContent = 0);
@@ -121,8 +107,9 @@ private:
     void ClearRefusal();
     bool Resume(const SessionSnapshot& session);
     void CloseSession(const SessionSnapshot& session);
-    bool Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline);
-    bool BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline, bool service = false);
+    enum class BootstrapResult { Ready, Unavailable, Rejected };
+    BootstrapResult Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline);
+    BootstrapResult BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline, bool service = false);
     uint16_t DailyEntryPort(Clock::time_point deadline);
     uint64_t ScheduleSeconds() const;
     void UpdatePorts();
@@ -155,25 +142,17 @@ private:
     Clock::time_point pendingUntil_{};
     uint16_t pendingReadyPort_ = 0;
     uint64_t boundAccepted_ = 0, boundGeneration_ = 0;
-    // Session that produced boundGeneration_. Server generations restart at 1 for every session,
-    // so the split check must also compare the session id or a fresh session after a server
-    // restart looks like a stale Ready from the previous one.
     Id boundSession_{};
     int64_t boundObservedAt_ = 0;
     uint32_t serverIp_;
     std::atomic<SOCKET> reservation_;
     std::atomic<SOCKET> control_{INVALID_SOCKET};
-    // Sockets replaced by RebindSockets. They are closed by the worker, the only thread that
-    // reads them, so a swapped descriptor number cannot be reused under an in-flight read.
     std::vector<SOCKET> retired_;
     std::atomic<uint16_t> controlLocal_{0}, dataLocal_{0};
     std::atomic<uint16_t> dailyPrevious_{0}, dailyCurrent_{0}, dailyNext_{0}, pendingPort_{0};
     std::atomic<uint16_t> entryPort_{0};
     std::atomic<bool> readingTime_{false};
     std::atomic<bool> stopping_{false}, binding_{false}, resumeRequested_{false};
-    // Incremented whenever RebindSockets installs a new pair. An exchange that started before
-    // the swap must not keep retrying against the replaced socket, and the pending-Ready path
-    // uses it to tell "this attempt's request" from one that arrived meanwhile.
     std::atomic<uint64_t> socketEpoch_{0};
 #ifdef __ANDROID__
     std::atomic<bool> mobilePath_{false};
@@ -187,8 +166,6 @@ private:
 #endif
     std::atomic<int64_t> lastActivity_{0};
     std::atomic<uint64_t> sent_{0};
-    // Written by the session worker, read by the UI/JNI. A refusal is never exposed until its
-    // clientSecret proof has been verified in Connect().
     std::atomic<uint16_t> refusalReason_{0};
     std::atomic<uint32_t> refusalRetryMs_{0};
     std::atomic<uint32_t> refusalNextRetryMs_{0};

@@ -597,8 +597,6 @@ class MultiTunnelEngineTest {
                 answer(primary, 0x04040404, 6000, port, address, domain)
                 assertNotNull(device.output.poll(2, TimeUnit.SECONDS))
             }
-            // Delivery of the primary reply does not synchronize the auxiliary UDP readers.
-            // Each question must have a mapping for each of the three servers before pinning data.
             val expectedRecords = 2 * 3
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
             while (engine.dnsCounters.active < expectedRecords) {
@@ -860,7 +858,6 @@ class MultiTunnelEngineTest {
     }
 
     @Test fun fullPacketQueueStillDeliversReceiveFailureAndAllowsRetry() {
-        // Entry into the third read proves that the preceding two queue offers have returned.
         val reads = CountDownLatch(3)
         val device = Device { reads.countDown() }
         val fillerConsumed = CountDownLatch(1)
@@ -899,8 +896,6 @@ class MultiTunnelEngineTest {
             controller.failed(failure!!.second)
             assertEquals(1, scheduled.size)
             scheduled.single().invoke()
-            // Reattaching the transport does not drain the queue. Do not submit the retry packet
-            // until the worker takes the filler, otherwise dropping it is the expected behavior.
             assertTrue("The queue must have room for the retry", fillerConsumed.await(2, TimeUnit.SECONDS))
             device.input.add(packet(0x0afe5302, 0x05050505, 1002, 443))
             assertNotNull(replacement.output.poll(2, TimeUnit.SECONDS))

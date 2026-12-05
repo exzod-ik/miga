@@ -17,29 +17,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-internal val variantLight = lightColorScheme(
-    background = Color(0xFFF8FCFB), surface = Color(0xFFF8FCFB), surfaceVariant = Color(0xFFEDF5F3),
-    primary = Color(0xFF0A625A), onPrimary = Color.White,
-    primaryContainer = Color(0xFFDBEEE9), onPrimaryContainer = Color(0xFF162D2B),
-    secondary = Color(0xFF0A625A), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFDBEEE9), onSecondaryContainer = Color(0xFF162D2B),
-    onBackground = Color(0xFF162D2B), onSurface = Color(0xFF162D2B), onSurfaceVariant = Color(0xFF3F5C58),
-    outline = Color(0xFF567771), outlineVariant = Color(0xFFA9C4BF), surfaceTint = Color.Transparent,
-    surfaceContainer = Color(0xFFEDF5F3), surfaceContainerHigh = Color(0xFFEDF5F3),
-    error = Color(0xFFA62222),
-)
-
-internal val variantDark = darkColorScheme(
-    background = Color(0xFF101515), surface = Color(0xFF101515), surfaceVariant = Color(0xFF192122),
-    primary = Color(0xFF8DE3DC), onPrimary = Color(0xFF102C2A),
-    primaryContainer = Color(0xFF193434), onPrimaryContainer = Color(0xFFD5F5F1),
-    secondary = Color(0xFF8DE3DC), onSecondary = Color(0xFF102C2A),
-    secondaryContainer = Color(0xFF193434), onSecondaryContainer = Color(0xFFD5F5F1),
-    onBackground = Color(0xFFF6F4F7), onSurface = Color(0xFFF6F4F7), onSurfaceVariant = Color(0xFFBDCCCC),
-    outline = Color(0xFF7C9595), outlineVariant = Color(0xFF354647), surfaceTint = Color.Transparent,
-    surfaceContainer = Color(0xFF192122), surfaceContainerHigh = Color(0xFF192122),
-    error = Color(0xFFFFB4AE),
-)
+internal val MigaBlue = Color(0xFF008CFF)
 
 @Composable
 internal fun VariantPrimaryButton(label: String, onClick: () -> Unit,
@@ -48,7 +26,7 @@ internal fun VariantPrimaryButton(label: String, onClick: () -> Unit,
     OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, if (enabled) colors.primary else colors.outlineVariant),
-        colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.primaryContainer, contentColor = colors.onSurface)) {
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.primaryContainer, contentColor = colors.onPrimaryContainer)) {
         Text(label, textAlign = androidx.compose.ui.text.style.TextAlign.Center, fontWeight = FontWeight.Bold)
     }
 }

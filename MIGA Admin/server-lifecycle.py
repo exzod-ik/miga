@@ -186,7 +186,6 @@ def firewall_plan(config):
     diagnostic = str(config.get("diagnostics", {}).get("port", 47900))
     external = config["interface"]
     subnet = str(ipaddress.IPv4Network(config["virtual_subnet"]))
-    # The runtime rule shapes come from V2Server::Impl::SetupFirewall and Allow/Drop.
     hooks = {
         "filter": {"MIGA_V2_UDP": [["INPUT", "-p", "udp"], ["INPUT", "-p", "tcp", "--dport", diagnostic]],
                    "MIGA_V2_FORWARD": [["FORWARD"]]},
@@ -274,7 +273,6 @@ def removal_plan(reply, config):
         if present(name) and "MIGA_V2_" in path(name).read_text():
             raise Rejected("persistent_firewall")
     plan = firewall_plan(config)
-    # Bind confirmation to configuration and identity, rather than volatile session rows.
     digest = hashlib.sha256()
     for name in (BINARY, CONFIG, f"{SYSTEMD}/{UNIT}", f"{STATE}/identity"):
         with path(name).open("rb") as file:

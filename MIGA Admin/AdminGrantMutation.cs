@@ -57,7 +57,6 @@ internal sealed class AdminGrantMutation
     internal Task<JsonElement> ExecuteAsync(CancellationToken cancellationToken = default) =>
         client.ExecuteAsync(operation, receipt.RequestId, payload, cancellationToken);
 
-    // Clear only after the result needed by the caller is available locally.
     internal void Complete()
     {
         using var editor = Acquire(path);

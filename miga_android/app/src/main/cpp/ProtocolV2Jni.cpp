@@ -33,15 +33,6 @@ struct Context {
         }
         return probePath;
     }
-    // Generation in which the server first proved it tags its datagrams; from then on an
-    // untagged reply is treated as an attempt to strip the authentication.
-    uint64_t serverTaggedPath = 0;
-    uint32_t untaggedDrops = 0;
-    // Replay window over the server's authenticated counters. It is bound to the session snapshot
-    // that decrypted the datagram, so a new generation (new work port, key or session) starts a
-    // fresh window instead of comparing against counters of the previous one.
-    ReceiveReplayWindow receiveWindow;
-    uint32_t replayedDrops = 0;
     ~Context() { session.reset(); if (const int fd = data.load(); fd >= 0) close(fd); }
 };
 Context* Get(jlong handle) { return reinterpret_cast<Context*>(handle); }
@@ -73,15 +64,11 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         context->data.store(dup(data));
         const int dataSocket = context->data.load();
         if (dataSocket < 0) return 0;
-        // The Kotlin transport classifies the physical egress and reads the warmup tuple;
-        // the session only stores it for the worker.
         context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
             legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge,
             mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent);
         context->session->SetMaximumPayload(1408);
         const auto controlCopy = dup(control);
-        // The VpnService interface always owns 10.254.83.2/32. Start admission
-        // as soon as the protected transport exists, even before the first app packet.
         constexpr uint32_t tunnelAddress = 0x0afe5302;
         if (controlCopy < 0 || !context->session->Start(tunnelAddress, controlCopy)) return 0;
         return reinterpret_cast<jlong>(context.release());
@@ -130,7 +117,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_aut
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_legacyPath(JNIEnv*, jobject, jlong handle, jlong path) {
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;
-    return state && !state->dataProbeSupported && !state->dataAuthSupported &&
+    return state && !state->dataProbeSupported &&
         context->UpdateProbePath(*state) == static_cast<uint64_t>(path);
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong path, jint ip) {
@@ -141,14 +128,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sen
         Random(context->probe.data(), context->probe.size());
         context->awaitingProbeReply = false;
         Bytes packet;
-        uint64_t counter = 0;
-        uint64_t* number = nullptr;
-        if (state->dataCounter) {
-            counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
-            number = &counter;
-        }
-        if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet,
-                              state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr, number)) return JNI_FALSE;
+        if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet)) return JNI_FALSE;
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
         endpoint.sin_addr.s_addr = htonl(static_cast<uint32_t>(ip));
@@ -170,14 +150,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_e
         if (!state || !state->addresses.count(original)) { context->session->RequestAddress(original); return nullptr; }
         if (port != state->port || !TranslateAddress(packet.data(), packet.size(), original, state->addresses.at(original), true)) return nullptr;
         Bytes output;
-        uint64_t counter = 0;
-        uint64_t* number = nullptr;
-        if (state->dataCounter) {
-            counter = state->dataCounter->fetch_add(1, std::memory_order_relaxed);
-            number = &counter;
-        }
-        if (!EncryptData(state->keys.dataC2S, state->keys.prefixC2S, packet.data(), packet.size(), output, 1408,
-                         state->dataAuthSupported ? &state->keys.dataAuthC2S : nullptr, number)) return nullptr;
+        if (!EncryptData(state->keys.dataC2S, state->keys.prefixC2S, packet.data(), packet.size(), output, 1408)) return nullptr;
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
@@ -190,35 +163,9 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         if (!state || state->port != port) return nullptr;
         auto packet = Read(env, input);
         Bytes output;
-        bool tagged = false;
-        uint64_t counter = 0;
-        if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output, &tagged,
-                         state->dataAuthSupported ? &state->keys.dataAuthS2C : nullptr, &counter)) return nullptr;
-        // Only a tagged datagram carries a counter covered by the MAC; an untagged one still has
-        // the random nonce in that field, so the replay window must never see it. The window is
-        // checked after the MAC and resets on a new session/generation, so a rekey cannot
-        // false-drop the first numbered reply.
-        if (tagged && !context->receiveWindow.Accept(state->session, state->generation, counter)) {
-            if (context->replayedDrops++ < 5) {
-                __android_log_print(ANDROID_LOG_WARN, "MigaUdpBuffer",
-                                    "dropped replayed S2C generation=%llu counter=%llu",
-                                    static_cast<unsigned long long>(state->generation),
-                                    static_cast<unsigned long long>(counter));
-            }
+        if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output))
             return nullptr;
-        }
         const auto path = context->UpdateProbePath(*state);
-        if (tagged)
-            context->serverTaggedPath = path;
-        else if (state->dataAuthSupported && context->serverTaggedPath == path) {
-            // Silent here would look exactly like the old "server answers but nothing arrives"
-            // failure, so record the first occurrences.
-            if (context->untaggedDrops++ < 5) {
-                __android_log_print(ANDROID_LOG_WARN, "MigaUdpBuffer", "dropped untagged S2C generation=%llu",
-                                    static_cast<unsigned long long>(state->generation));
-            }
-            return nullptr;
-        }
         if (output.empty()) return nullptr;
         if ((output[0] >> 4) != 4) {
             Id token{};
@@ -246,10 +193,6 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
             if (context->fragments.Add(output.data(), output.size(), joined, identity) != Ipv4Reassembler::Result::Complete) return nullptr;
             output = std::move(joined);
         }
-        if (tagged) {
-            context->pathAuthenticated = true;
-            context->decodedAuthenticatedPath = path;
-        }
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
@@ -263,8 +206,6 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_reb
         if (controlCopy >= 0) close(controlCopy);
         return JNI_FALSE;
     }
-    // RebindSockets may allocate while queuing the retired descriptors; an exception must not
-    // cross the JNI boundary, so both copies are closed here on any failure.
     try {
         if (!context->session->RebindSockets(dataCopy, controlCopy, mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent)) {
             close(dataCopy);
@@ -276,8 +217,6 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_reb
         close(controlCopy);
         return JNI_FALSE;
     }
-    // RebindSockets took ownership of both copies and closed the previous descriptors,
-    // so the context only has to remember the new data socket.
     context->data.store(dataCopy);
     return JNI_TRUE;
 }

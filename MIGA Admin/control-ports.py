@@ -91,7 +91,6 @@ def occupied_udp(pid, current):
         for line in (PROC / "net" / name).read_text().splitlines()[1:]:
             fields = line.split()
             port = int(fields[1].rsplit(":", 1)[1], 16)
-            # Only existing control sockets are released without a persisted session reservation.
             if not (current[0] <= port <= current[1] and fields[9] in owned):
                 occupied.add(port)
     return occupied

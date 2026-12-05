@@ -40,7 +40,6 @@ internal object UserPackageCodec {
     fun parse(raw: String): UserPackage {
         if (raw.startsWith("miga2:")) {
             val qr = checkedInvitation(raw)
-            // The invitation itself is never used as a public identifier.
             val id = UUID.nameUUIDFromBytes("miga2/${qr.address}/${qr.firstPort}/${qr.lastPort}".toByteArray()).toString()
             return UserPackage(listOf(SharedServer(id, qr.address, qr.address, qr.firstPort, qr.lastPort,
                 emptyList(), emptyList(), emptyList(), raw)), "android", null, legacy = true)
@@ -119,7 +118,6 @@ internal object UserPackageCodec {
 
     private fun checkedInvitation(text: String): ServerQr {
         val qr = parseServerQr(text)
-        // The Android legacy parser also accepts trailing input. Never forward unparsed bytes.
         val bytes = java.util.Base64.getUrlDecoder().decode(text.substring(6))
         val obj = strictObject(bytes.decodeToString(throwOnInvalidSequence = true))
         for (field in listOf("host", "server_key", "server_secret", "client_id", "client_secret")) obj.string(field)

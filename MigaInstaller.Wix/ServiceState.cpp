@@ -25,7 +25,6 @@ UINT Fail(MSIHANDLE install, const wchar_t* operation, DWORD error) {
     return ERROR_INSTALL_FAILURE;
 }
 
-// Take a stable snapshot rather than turning a pending stop into a start on upgrade.
 DWORD StableState(SC_HANDLE service, DWORD& state) {
     const auto deadline = GetTickCount64() + TransitionTimeout;
     SERVICE_STATUS status{};

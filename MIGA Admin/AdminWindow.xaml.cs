@@ -32,7 +32,6 @@ public partial class AdminPanel : UserControl, IDisposable
     internal bool RecordsLoaded => ready;
     internal async Task<bool> HasVerifiedManagementAsync(string endpoint, Func<Task<string?>> readVpnFingerprint)
     {
-        // Keep the current editor state, but refuse local deletion if the list on disk cannot be read.
         await config.ReadExistingAsync();
         return await AdminConfigService.MatchesManagementAsync(servers.Select(Entry), endpoint, readVpnFingerprint, SshManager.MatchesPinnedIdentity);
     }
@@ -167,7 +166,6 @@ public partial class AdminPanel : UserControl, IDisposable
     private void VpsTable_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!e.WidthChanged) return;
-        // Reserve room for the vertical scroll bar and themed list and cell padding.
         double available = Math.Max(0, e.NewSize.Width - SystemParameters.VerticalScrollBarWidth - 12 - VpsActionsColumn.Width);
         VpsUserColumn.Width = Math.Min(available, Math.Clamp(Math.Floor(available * 0.20), 96, 108));
         double flexible = available - VpsUserColumn.Width;
