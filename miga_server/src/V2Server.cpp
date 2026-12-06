@@ -880,7 +880,7 @@ class V2Server::Impl
     void HelloRequest(int fd, const sockaddr_in &peer, const Message &message);
     void SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
                   const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until);
-    void SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length, Socket *binding = nullptr);
+    bool TrySessionControl(int fd, const sockaddr_in &peer, const Bytes &outer, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
     Json AdminCommand(const Json &command);
     void PollAdmin(bool acceptReady);
@@ -1658,9 +1658,11 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
     Bytes outer;
     if (!Unseal(envelope, data, length, outer))
         return;
-    Message message;
     const auto first = controls.find(portStart);
-    const bool firstPort = first != controls.end() && first->second == fd;
+    const bool sessionControlPort = first == controls.end() || first->second != fd || pingPortCarriesControl;
+    if (sessionControlPort && TrySessionControl(fd, peer, outer))
+        return;
+    Message message;
     const bool decoded = DecodeMessage(outer, message);
     if (decoded && (message.operation == Operation::Bootstrap || message.operation == Operation::ServiceBootstrap) &&
         length >= 384)
@@ -1673,26 +1675,19 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
         HelloRequest(fd, peer, message);
         return;
     }
-    if (firstPort && !pingPortCarriesControl) return;
-    if (decoded && message.operation == Operation::Hello)
-    {
+    if (sessionControlPort && decoded && message.operation == Operation::Hello)
         HelloRequest(fd, peer, message);
-        return;
-    }
-    SessionControl(fd, peer, data, length);
 }
 
-void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length,
-                                    Socket *binding)
+bool V2Server::Impl::TrySessionControl(int fd, const sockaddr_in &peer, const Bytes &outer, Socket *binding)
 {
-    Bytes outer;
-    if (!Unseal(envelope, data, length, outer) || outer.size() < 18)
-        return;
+    if (outer.size() < 18)
+        return false;
     Id id{};
     std::copy_n(outer.begin(), 16, id.begin());
     const auto found = sessions.find(id);
     if (found == sessions.end())
-        return;
+        return false;
     auto &session = *found->second;
     Message message;
     uint64_t counter = 0;
@@ -1701,24 +1696,24 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
     if (binding)
     {
         if (!session.pending || session.pending.get() != binding ||
-            !UnsealControl(envelope, binding->keys.controlC2S, data, length, verified, counter, message))
-            return;
+            !UnsealControl(binding->keys.controlC2S, outer, verified, counter, message))
+            return false;
         socket = session.pending;
     }
     else
     {
         if (session.active &&
-            UnsealControl(envelope, session.active->keys.controlC2S, data, length, verified, counter, message))
+            UnsealControl(session.active->keys.controlC2S, outer, verified, counter, message))
             socket = session.active;
         else if (session.pending &&
-                 UnsealControl(envelope, session.pending->keys.controlC2S, data, length, verified, counter, message))
+                 UnsealControl(session.pending->keys.controlC2S, outer, verified, counter, message))
             socket = session.pending;
         else
-            return;
+            return false;
     }
     if (verified != session.id || message.version != session.version ||
         message.operation >= Operation::Bootstrap || (binding && message.operation != Operation::Bind))
-        return;
+        return true;
     const auto input = EncodeMessage(message);
     const auto cached = session.replies.find(message.request);
     if (cached != session.replies.end())
@@ -1735,10 +1730,10 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             else
                 Send(fd, peer, cached->second.output);
         }
-        return;
+        return true;
     }
     if (!socket->replay.Accept(counter) || session.replies.size() >= 1024)
-        return;
+        return true;
     Message response;
     response.operation = Operation::Error;
     response.request = message.request;
@@ -1751,11 +1746,11 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
     case Operation::Bind: {
         if (!binding || message.body.size() != 32 ||
             !std::equal(message.body.begin(), message.body.end(), socket->challenge.begin()))
-            return;
+            return true;
         const auto daily = controls.find(
             session.bindReplyPort ? session.bindReplyPort : DailyPort(schedule, static_cast<uint64_t>(std::time(nullptr)) / 86400, portStart, portEnd));
         if (daily == controls.end())
-            return;
+            return true;
         socket->peer = peer;
         socket->bound = true;
         Retire(session.active);
@@ -1772,20 +1767,20 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
         break;
     }
     case Operation::DiagnosticOpen:
-        if (!message.body.empty() || !session.active || socket != session.active) return;
+        if (!message.body.empty() || !session.active || socket != session.active) return true;
         response.body = diagnostics.Authorize(session.active->diagnosticIdentity);
         response.operation = Operation::DiagnosticReply;
         break;
     case Operation::Status:
         if (!message.body.empty())
-            return;
+            return true;
         session.controlPeer = peer;
         session.controlFd = fd;
         response.operation = session.active ? Operation::Ready : Operation::Status;
         break;
     case Operation::AddAddress:
         if (message.body.size() != 4)
-            return;
+            return true;
         if (const auto address = Address(session, Get32(message.body.data())))
         {
             response.operation = Operation::AddressReply;
@@ -1797,9 +1792,9 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
         if (!session.active || socket != session.active || message.body.size() < 33 || message.body[32] > 16 ||
             message.body.size() != 33 + size_t(message.body[32]) * 4 ||
             !std::equal(message.body.begin(), message.body.begin() + 32, socket->keys.resume.begin()))
-            return;
+            return true;
         if (session.pending)
-            return;
+            return true;
         session.pending = Reserve();
         if (!session.pending)
             break;
@@ -1814,7 +1809,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
             {
                 Retire(session.pending);
                 Publish();
-                return;
+                return true;
             }
         }
         for (const auto &address : session.addresses)
@@ -1829,12 +1824,12 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
     }
     case Operation::Close:
         if (!message.body.empty())
-            return;
+            return true;
         response.operation = Operation::Close;
         closing = true;
         break;
     default:
-        return;
+        return true;
     }
     if (response.operation == Operation::Ready && session.active)
     {
@@ -1854,6 +1849,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
         sessions.erase(found);
         Publish();
     }
+    return true;
 }
 
 void V2Server::Impl::DataLoop()
@@ -2302,8 +2298,9 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                     }
                     else
                     {
-                        SessionControl(descriptors[i].fd, peer, buffer.data(), static_cast<size_t>(length),
-                                       pending[i - controlEnd].get());
+                        Bytes outer;
+                        if (Unseal(envelope, buffer.data(), static_cast<size_t>(length), outer))
+                            TrySessionControl(descriptors[i].fd, peer, outer, pending[i - controlEnd].get());
                         if (pending[i - controlEnd]->bound)
                             break;
                     }

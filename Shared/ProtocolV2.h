@@ -77,6 +77,7 @@ Bytes EncodeOpenReply(const OpenReply& reply);
 bool DecodeOpenReply(const Bytes& body, OpenReply& reply);
 Bytes SealControl(const Key& envelope, const Key& control, const Id& session, uint64_t counter, const Message& message);
 bool UnsealControl(const Key& envelope, const Key& control, const uint8_t* data, size_t length, Id& session, uint64_t& counter, Message& message);
+bool UnsealControl(const Key& control, const Bytes& outer, Id& session, uint64_t& counter, Message& message);
 size_t EncryptDataInto(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, uint8_t* output, size_t capacity, size_t maximumPayload = 65507);
 bool EncryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output, size_t maximumPayload = 65507);
 bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_t maximumPayload = 65507);

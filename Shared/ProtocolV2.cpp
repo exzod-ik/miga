@@ -468,7 +468,10 @@ Bytes SealControl(const Key &envelope, const Key &key, const Id &session, uint64
 bool UnsealControl(const Key &envelope, const Key &key, const uint8_t *data, size_t length, Id &session, uint64_t &counter,
                    Message &message) {
     Bytes outer;
-    if (!Unseal(envelope, data, length, outer) || outer.size() < 58)
+    return Unseal(envelope, data, length, outer) && UnsealControl(key, outer, session, counter, message);
+}
+bool UnsealControl(const Key &key, const Bytes &outer, Id &session, uint64_t &counter, Message &message) {
+    if (outer.size() < 58)
         return false;
     std::copy_n(outer.data(), 16, session.begin());
     const auto size = Get16(outer.data() + 16);
