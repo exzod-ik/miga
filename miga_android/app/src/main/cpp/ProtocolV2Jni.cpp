@@ -83,6 +83,10 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rea
     const auto* context = Get(handle);
     return context && context->session->Status() == "ready";
 }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_mayTryLegacy(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    return context && context->session->MayTryLegacy();
+}
 extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_refusalReason(JNIEnv*, jobject, jlong handle) {
     const auto* context = Get(handle);
     if (!context || !context->session) return 0;

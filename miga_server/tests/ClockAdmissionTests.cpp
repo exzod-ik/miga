@@ -75,7 +75,8 @@ struct V2ServerTests {
         auto other = peer;
         other.sin_port = htons(55142);
         auto fd = server.controls.at(server.portStart);
-        Message query{Operation::Bootstrap, {}, Bytes(record.id.begin(), record.id.end())};
+        Message query{Operation::Bootstrap, {}, Bytes(record.id.begin(), record.id.end()), ControlVersion::V21};
+        Put16(query.body, ChallengeCapability);
         Random(query.request.data(), query.request.size());
         auto proof = BootstrapProof(record.secret, query.operation, invite.serverKey, record.id, query.request, {});
         query.body.insert(query.body.end(), proof.begin(), proof.end());
@@ -83,6 +84,18 @@ struct V2ServerTests {
         server.Bootstrap(fd, peer, query);
         assert(server.challenges.empty());
         query.body.back() ^= 1;
+        auto invalid = query;
+        invalid.body[17] = 2;
+        server.Bootstrap(fd, peer, invalid);
+        assert(server.challenges.empty());
+        invalid = query;
+        invalid.body.pop_back();
+        server.Bootstrap(fd, peer, invalid);
+        assert(server.challenges.empty());
+        invalid = query;
+        invalid.version = static_cast<ControlVersion>(0x0202);
+        server.Bootstrap(fd, peer, invalid);
+        assert(server.challenges.empty());
         server.Bootstrap(fd, peer, query);
         auto key = std::make_pair(record.id, query.request);
         auto pending = server.challenges.at(key);
@@ -97,7 +110,7 @@ struct V2ServerTests {
         Bytes addr{1};
         Put32(addr, 0xc0a80108);
         assert(noise.Write(addr, hello.noise));
-        Message fresh{Operation::FreshHello, query.request, Bytes(pending.token.begin(), pending.token.end())};
+        Message fresh{Operation::FreshHello, query.request, Bytes(pending.token.begin(), pending.token.end()), ControlVersion::V21};
         auto transcript = fresh.body;
         transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
         hello.proof = BootstrapProof(record.secret, fresh.operation, invite.serverKey, record.id, fresh.request, transcript);
@@ -203,12 +216,13 @@ struct V2ServerTests {
         socklen_t length = sizeof(peer);
         assert(getsockname(receiver, reinterpret_cast<sockaddr*>(&peer), &length) == 0);
 
-        Message bootstrap{Operation::Bootstrap, {}, Bytes(record.id.begin(), record.id.end())};
+        Message bootstrap{Operation::Bootstrap, {}, Bytes(record.id.begin(), record.id.end()), ControlVersion::V21};
+        Put16(bootstrap.body, ChallengeCapability);
         Random(bootstrap.request.data(), bootstrap.request.size());
         const auto proof = BootstrapProof(record.secret, bootstrap.operation, invite.serverKey, record.id,
                                           bootstrap.request, {});
         bootstrap.body.insert(bootstrap.body.end(), proof.begin(), proof.end());
-        assert(bootstrap.body.size() == 48);
+        assert(bootstrap.body.size() == 50);
         const auto fd = server.controls.at(server.portStart);
         server.Bootstrap(fd, peer, bootstrap);
         assert(server.challenges.count({record.id, bootstrap.request}) == 1);
@@ -225,7 +239,7 @@ struct V2ServerTests {
         Bytes addresses{1};
         Put32(addresses, 0xc0a8010a);
         assert(noise.Write(addresses, hello.noise));
-        Message fresh{Operation::FreshHello, bootstrap.request, Bytes(challenge.token.begin(), challenge.token.end())};
+        Message fresh{Operation::FreshHello, bootstrap.request, Bytes(challenge.token.begin(), challenge.token.end()), ControlVersion::V21};
         Bytes transcript = fresh.body;
         transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
         hello.proof = BootstrapProof(record.secret, fresh.operation, invite.serverKey, record.id, fresh.request, transcript);
@@ -246,8 +260,8 @@ struct V2ServerTests {
         Busy busy;
         assert(first.size() == 384);
         assert(Unseal(server.envelope, first.data(), first.size(), plaintext));
-        assert(DecodeMessage(plaintext, message) && message.operation == Operation::Error &&
-               message.request == fresh.request);
+        assert(DecodeMessage(plaintext, message) && message.version == ControlVersion::V21 &&
+               message.operation == Operation::Error && message.request == fresh.request);
         const auto fingerprint = HelloFingerprint(server.envelope, fresh.body);
         assert(DecodeBusy(message.body, busy) && busy.reason == BusyReason::ServerLimit && busy.retryAfterMs == 0 &&
                VerifyBusy(busy, record.secret, invite.serverKey, record.id, fresh.request, fingerprint));

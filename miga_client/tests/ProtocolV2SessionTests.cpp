@@ -73,7 +73,9 @@ void Send(SOCKET socket, const sockaddr_in& peer, const Bytes& bytes) {
 }
 struct Responder {
     enum class ResumeMode { Accept, Reject, RejectConfirmation };
-    enum class BootstrapReplies { None, OnlyStale, CurrentThenStale, StaleThenCurrent };
+    enum class BootstrapReplies {
+        None, OnlyStale, CurrentThenStale, StaleThenCurrent, UnknownMinor, BadCapability, Truncated, BadProof
+    };
     SOCKET control = BoundSocket(), data = BoundSocket(), replacement = INVALID_SOCKET;
     Invitation invitation;
     Key privateKey{}, hash{}, envelope{};
@@ -140,12 +142,12 @@ struct Responder {
             if (request.operation == Operation::Status) droppedStatusCount.fetch_add(1);
             return;
         }
-        Message reply{Operation::Ready, request.request, {}};
+        Message reply{Operation::Ready, request.request, {}, request.version};
         Put64(reply.body, 0); Put64(reply.body, generation);
         Send(control, controlPeer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
     }
     void ReplyError(const Message& request) {
-        const Message reply{Operation::Error, request.request, {}};
+        const Message reply{Operation::Error, request.request, {}, request.version};
         Send(control, controlPeer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
     }
     void HandleControl(const uint8_t* packet, size_t length, const sockaddr_in& peer) {
@@ -157,32 +159,39 @@ struct Responder {
             const Id stale{41};
             Require(request.request != stale, "stale fixture ID matches current bootstrapping request");
             const auto sendReply = [&](Operation operation, const Id& id) {
-                Message reply{operation, id, Bytes(32, 7)};
+                Message reply{operation, id, Bytes(32, 7), ControlVersion::V21};
                 Put64(reply.body, 172800);
                 const auto proof = BootstrapProof(invitation.clientSecret, operation, invitation.serverKey, invitation.clientId,
                                                   id, reply.body);
+                Put16(reply.body, replies == BootstrapReplies::BadCapability ? 2 : ChallengeCapability);
                 reply.body.insert(reply.body.end(), proof.begin(), proof.end());
-                Send(control, peer, Seal(envelope, EncodeMessage(reply)));
+                if (replies == BootstrapReplies::BadProof) reply.body.back() ^= 1;
+                if (replies == BootstrapReplies::Truncated) reply.body.pop_back();
+                auto encoded = EncodeMessage(reply);
+                if (replies == BootstrapReplies::UnknownMinor) encoded[1] = 2;
+                Send(control, peer, Seal(envelope, encoded));
             };
             if (replies == BootstrapReplies::CurrentThenStale)
                 sendReply(Operation::BootstrapReply, request.request);
             sendReply(Operation::ServiceBootstrapReply, stale);
-            if (replies == BootstrapReplies::StaleThenCurrent)
+            if (replies != BootstrapReplies::OnlyStale && replies != BootstrapReplies::CurrentThenStale)
                 sendReply(Operation::ServiceBootstrapReply, request.request);
             return;
         }
         if (admission && request.operation == Operation::Bootstrap) {
             if (!answerChallenge.load()) return;
-            Require(request.body.size() == 48, "bootstrap body");
+            Require(request.version == ControlVersion::V21 && request.body.size() == 50 &&
+                Get16(request.body.data() + 16) == ChallengeCapability, "bootstrap body");
             const auto proof = BootstrapProof(invitation.clientSecret, request.operation, invitation.serverKey, invitation.clientId, request.request, {});
-            Require(VerifyBootstrapProof(proof, request.body.data() + 16), "bootstrap proof");
+            Require(VerifyBootstrapProof(proof, request.body.data() + 18), "bootstrap proof");
             bootstrapChallenge.resize(32);
             Random(bootstrapChallenge.data(), bootstrapChallenge.size());
-            Message reply{Operation::BootstrapReply, request.request, bootstrapChallenge};
+            Message reply{Operation::BootstrapReply, request.request, bootstrapChallenge, request.version};
             Put64(reply.body, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()));
             const auto signedReply = BootstrapProof(invitation.clientSecret, reply.operation, invitation.serverKey, invitation.clientId,
                 request.request, reply.body);
+            Put16(reply.body, ChallengeCapability);
             reply.body.insert(reply.body.end(), signedReply.begin(), signedReply.end());
             Send(control, peer, Seal(envelope, EncodeMessage(reply)));
             return;
@@ -190,6 +199,7 @@ struct Responder {
         if (admission && (request.operation == Operation::Hello || request.operation == Operation::FreshHello)) {
             Hello hello;
             if (request.operation == Operation::FreshHello) {
+                Require(request.version == ControlVersion::V21, "fresh HELLO not marked v2.1");
                 Require(bootstrapChallenge.size() == 32 && request.body.size() > 32 &&
                     std::equal(bootstrapChallenge.begin(), bootstrapChallenge.end(), request.body.begin()), "fresh challenge");
                 Require(DecodeHello(Bytes(request.body.begin() + 32, request.body.end()), hello), "decode fresh hello");
@@ -198,7 +208,7 @@ struct Responder {
                 Require(hello.proof == BootstrapProof(invitation.clientSecret, request.operation, invitation.serverKey,
                     invitation.clientId, request.request, transcript), "fresh hello proof");
             } else {
-                Require(DecodeHello(request.body, hello), "decode hello");
+                Require(request.version == ControlVersion::V20 && DecodeHello(request.body, hello), "decode legacy HELLO");
                 Require(hello.client == invitation.clientId && hello.proof == HelloProof(invitation.clientSecret, hello.client, hello.time, request.request, invitation.serverKey, hello.noise), "personal hello proof");
             }
             NoiseHandshake noise; Require(noise.Start(false, invitation.serverKey, &privateKey), "noise responder start");
@@ -216,14 +226,14 @@ struct Responder {
                                        request.request, fingerprint);
                 Require(!body.empty(), "busy body");
                 if (tamperBusy) body.back() ^= 1;
-                const Message reply{Operation::Error, request.request, body};
+                const Message reply{Operation::Error, request.request, body, request.version};
                 Send(control, peer, Seal(envelope, EncodeMessage(reply), 384, 384));
                 sawHello.store(true);
                 return;
             }
             Random(offer.secret.data(), offer.secret.size()); Random(offer.challenge.data(), offer.challenge.size());
             offer.port = Port(data); offer.addresses = {{Get32(payload.data() + 1), 0x0a4d0002}};
-            Message reply{Operation::HelloReply, request.request, {}};
+            Message reply{Operation::HelloReply, request.request, {}, request.version};
             Require(noise.Write(EncodeOpenReply(offer), reply.body) && noise.Complete() && noise.Hash(hash), "noise reply");
             keys = DeriveSession(offer.secret, hash, invitation.clientId, offer.session);
             auto sealed = Seal(envelope, EncodeMessage(reply));
@@ -237,7 +247,7 @@ struct Responder {
             const uint32_t local = Get32(request.body.data());
             const uint32_t virtualIp = 0x0a4d0002 + static_cast<uint32_t>(offer.addresses.size());
             offer.addresses.emplace_back(local, virtualIp);
-            Message reply{Operation::AddressReply, request.request, request.body}; Put32(reply.body, virtualIp);
+            Message reply{Operation::AddressReply, request.request, request.body, request.version}; Put32(reply.body, virtualIp);
             Send(control, peer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
         } else if (request.operation == Operation::Resume) {
             Require(request.body.size() == 33 + offer.addresses.size() * 4 && std::equal(keys.resume.begin(), keys.resume.end(), request.body.begin()), "resume proof");
@@ -247,11 +257,11 @@ struct Responder {
             OpenReply next = offer;
             Random(next.secret.data(), next.secret.size()); Random(next.challenge.data(), next.challenge.size());
             next.port = Port(replacement);
-            Message reply{Operation::OpenReply, request.request, EncodeOpenReply(next)};
+            Message reply{Operation::OpenReply, request.request, EncodeOpenReply(next), request.version};
             Send(control, peer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
             offer = next; keys = DeriveSession(offer.secret, hash, invitation.clientId, offer.session); counter = 0;
         } else if (request.operation == Operation::DiagnosticOpen) {
-            Message reply{Operation::DiagnosticReply, request.request, Bytes(66, 7)};
+            Message reply{Operation::DiagnosticReply, request.request, Bytes(66, 7), request.version};
             Send(control, peer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
         } else if (request.operation == Operation::Status) Ready(request);
         else if (request.operation == Operation::Close) closed.store(true);
@@ -656,14 +666,8 @@ void BusyRefusal() {
         ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), reservation,
                                  ProtocolV2Session::LoginMode::LegacyUtc);
         Require(client.Start(0xc0a80102), "busy start");
-        Await([&] { return client.LastRefusal().present; }, server, "busy refusal");
-        const auto refusal = client.LastRefusal();
-        Require(refusal.reason == BusyReason::InvitationLimit && refusal.retryAfterMs == 30000 &&
-                refusal.nextRetryMs >= 2000 && refusal.nextRetryMs <= 120000, "busy fields");
-        Require(client.Status() == "unavailable" && !client.Snapshot(), "busy is not a session");
-        Require(server.helloCount.load() == 1, "busy answered once");
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        Require(server.helloCount.load() == 1, "busy must not be retried immediately");
+        Await([&] { return server.helloCount.load() > 0 && client.Status() == "unavailable"; }, server, "legacy rejects v2.1 refusal");
+        Require(!client.LastRefusal().present && !client.Snapshot(), "legacy accepted a v2.1 refusal");
         client.Stop();
     }
     closesocket(reservation);
@@ -700,6 +704,11 @@ void BootstrapReplyCorrelation() {
         server.bootstrapReplies.store(Replies::StaleThenCurrent);
         Require(Access::CheckBootstrap(client, control, port, Id{43}, true, true),
                 "valid current reply after stale response was ignored");
+        for (auto reply : {Replies::UnknownMinor, Replies::BadCapability, Replies::Truncated, Replies::BadProof}) {
+            server.bootstrapReplies.store(reply);
+            Require(Access::CheckBootstrap(client, control, port, Id{44}, true, false),
+                "invalid v2.1 response was accepted or treated as silence");
+        }
         Require(!server.failed.load(), "bootstrap responder failed");
     }
     closesocket(data);
@@ -740,7 +749,7 @@ int main(int argc, char** argv) {
         std::puts("Mobile BIND: lost BIND, lost READY, and stale STATUS passed");
         BusyFingerprintModes();
         BusyRefusal();
-        std::puts("BUSY: authenticated refusal, backoff, fingerprint modes and tamper rejection passed");
+        std::puts("BUSY: fingerprint, authentication and v2.0 rejection passed");
         ConnectedLifecycle();
 #ifndef _WIN32
         ConnectedLifecycle(true);

@@ -83,6 +83,14 @@ bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
     }
     return true;
 }
+void TraceRejectedControl(const char* message) {
+#ifdef _WIN32
+    OutputDebugStringA(message);
+#else
+    MIGA_TRACE("%s", message);
+    (void)message;
+#endif
+}
 Id NewRequest() { Id id{}; Random(id.data(), id.size()); return id; }
 uint32_t Uniform(uint32_t bound) {
     uint32_t random = 0;
@@ -135,8 +143,8 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
 #ifdef __ANDROID__
     warmedPaths_.clear();
 #endif
+    bootstrapAvailability_.store(BootstrapAvailability::Unchecked);
 #ifdef _WIN32
-    unansweredChallenge_.store(false);
     compatibilityRequest_.store(0);
 #endif
     state_.store(State::Connecting);
@@ -400,7 +408,8 @@ int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_
     }
     return 0;
 }
-bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort, bool preciseWait) {
+ProtocolV2Session::ReceiveResult ProtocolV2Session::Receive(Message& message, const Message& request,
+    const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort, bool preciseWait) {
     std::array<uint8_t, MaxControl + 1> buffer{};
     uint16_t port = 0;
     while (const int count = ReceiveDatagram(buffer.data(), buffer.size(), port, until, preciseWait)) {
@@ -411,14 +420,26 @@ bool ProtocolV2Session::Receive(Message& message, const SessionSnapshot* session
         if (session) {
             Id id{};
             uint64_t counter = 0;
-            if (!UnsealControl(envelope_, session->keys.controlS2C, buffer.data(), count, id, counter, message) || id != session->session || !receiveWindow_.Accept(counter)) continue;
+            if (!UnsealControl(envelope_, session->keys.controlS2C, buffer.data(), count, id, counter, message) ||
+                id != session->session) continue;
+            if (message.version == request.version && !receiveWindow_.Accept(counter)) continue;
         } else {
             Bytes plaintext;
-            if (!Unseal(envelope_, buffer.data(), count, plaintext) || !DecodeMessage(plaintext, message)) continue;
+            if (!Unseal(envelope_, buffer.data(), count, plaintext)) continue;
+            if (!DecodeMessage(plaintext, message)) {
+                if (!HasControlRequest(plaintext, request.request)) continue;
+                TraceRejectedControl("MIGA: malformed or unsupported protected control reply\n");
+                return ReceiveResult::Rejected;
+            }
         }
-        return true;
+        if (message.version != request.version) {
+            if (message.request != request.request) continue;
+            TraceRejectedControl("MIGA: unexpected protocol version in protected control reply\n");
+            return ReceiveResult::Rejected;
+        }
+        return ReceiveResult::Received;
     }
-    return false;
+    return ReceiveResult::Timeout;
 }
 #ifdef __ANDROID__
 bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
@@ -466,7 +487,7 @@ bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, u
     return !cancelled() && Clock::now() < deadline;
 }
 #endif
-ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, const Bytes* helloFingerprint) {
+ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packet, uint16_t port, const Message& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort, PathStage stage, const Bytes* helloFingerprint) {
     static constexpr int retries[] = {1000, 2000, 4000, 8000, 15000};
     auto outcome = ExchangeResult::Unavailable;
     if (packet.empty()) return outcome;
@@ -510,7 +531,7 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
                 statusRequest = NewRequest();
                 UpdatePorts();
                 const auto statusPacket = SealControl(envelope_, session->keys.controlC2S, session->session,
-                                                      ++counter_, {Operation::Status, statusRequest, {}});
+                                                      ++counter_, {Operation::Status, statusRequest, {}, session->version});
                 statusSent = Send(control, serverIp_, sourcePort ? sourcePort : dailyCurrent_.load(), statusPacket);
             }
         }
@@ -519,8 +540,11 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
         Random(reinterpret_cast<uint8_t*>(&random), sizeof(random));
         const auto until = (std::min)(deadline, Clock::now() + std::chrono::milliseconds(delay * (800 + random % 401) / 1000));
         Message incoming;
-        while (Receive(incoming, session, until, sourcePort, mobileBind && attempt == 1)) {
+        while (true) {
+            const auto received = Receive(incoming, request, session, until, sourcePort, mobileBind && attempt == 1);
             if (socketEpoch_.load(std::memory_order_relaxed) != entryEpoch) return outcome;
+            if (received == ReceiveResult::Timeout) break;
+            if (received == ReceiveResult::Rejected) return ExchangeResult::Rejected;
             if (statusSent && incoming.request == statusRequest && incoming.operation == Operation::Ready &&
                 incoming.body.size() == 16) {
                 const auto observed = Get64(incoming.body.data() + 8) & GenerationMask;
@@ -532,34 +556,37 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
                     return ExchangeResult::Received;
                 }
             }
-            if (incoming.request != request) continue;
-            outcome = ExchangeResult::Rejected;
+            if (incoming.request != request.request) continue;
             if (incoming.operation == Operation::Error) {
-                if (!helloFingerprint) return outcome;
+                if (!helloFingerprint || request.version != ControlVersion::V21) return ExchangeResult::Rejected;
                 Busy busy;
                 if (DecodeBusy(incoming.body, busy) &&
                     VerifyBusy(busy, invitation_.clientSecret, invitation_.serverKey,
-                               invitation_.clientId, request, *helloFingerprint)) {
+                               invitation_.clientId, request.request, *helloFingerprint)) {
                     RecordRefusal(busy);
                     response = std::move(incoming);
                     return ExchangeResult::Received;
                 }
-                continue;
-            }
-            if (incoming.operation == expected) {
+            } else if (incoming.operation == expected) {
                 response = std::move(incoming);
                 return ExchangeResult::Received;
             }
+            TraceRejectedControl("MIGA: unexpected or unauthenticated control reply\n");
+            return ExchangeResult::Rejected;
         }
     }
     return outcome;
 }
 bool ProtocolV2Session::Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port, Clock::time_point deadline, uint16_t sourcePort, PathStage stage) {
     UpdatePorts();
-    Message request{operation, NewRequest(), body};
+    Message request{operation, NewRequest(), body, session.version};
     const auto packet = SealControl(envelope_, session.keys.controlC2S, session.session, ++counter_, request);
-    const auto result = Exchange(packet, port ? port : dailyCurrent_.load(), request.request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort, stage);
+    const auto result = Exchange(packet, port ? port : dailyCurrent_.load(), request, expected, &session, response, (std::min)(deadline, Clock::now() + std::chrono::seconds(30)), sourcePort, stage);
     return result == ExchangeResult::Received;
+}
+bool ProtocolV2Session::MayTryLegacy() const {
+    return loginMode_.load() == LoginMode::Challenge && !stopping_.load() &&
+        bootstrapAvailability_.load() == BootstrapAvailability::Unavailable && !Snapshot();
 }
 #ifdef _WIN32
 void ProtocolV2Session::ConfigureLoginConfirmation(LoginConfirmation confirmation, RememberLogin remember) {
@@ -570,8 +597,7 @@ std::string ProtocolV2Session::CompatibilityAction() const {
     if (!rememberLogin_ || stopping_.load() || compatibilityRequest_.load()) return {};
     const auto confirmed = loginConfirmation_.load();
     if (confirmed == LoginConfirmation::LegacyUtc && loginMode_.load() == LoginMode::LegacyUtc) return "reset_challenge";
-    if (confirmed == LoginConfirmation::None && loginMode_.load() == LoginMode::Challenge &&
-        unansweredChallenge_.load() && !Snapshot()) return "try_legacy";
+    if (confirmed == LoginConfirmation::None && MayTryLegacy()) return "try_legacy";
     return {};
 }
 bool ProtocolV2Session::RequestCompatibility(bool legacy) {
@@ -592,7 +618,7 @@ void ProtocolV2Session::ApplyCompatibilityRequest() {
     std::lock_guard guard(loginPolicyMutex_);
     const int request = compatibilityRequest_.exchange(0);
     const auto confirmed = loginConfirmation_.load();
-    if (request == 1 && confirmed == LoginConfirmation::None && unansweredChallenge_.load() && !pending_ && !Snapshot()) {
+    if (request == 1 && confirmed == LoginConfirmation::None && !pending_ && MayTryLegacy()) {
         loginMode_.store(LoginMode::LegacyUtc);
         oneTimeLegacy_ = true;
     } else if (request == 2 && confirmed == LoginConfirmation::LegacyUtc) {
@@ -604,7 +630,7 @@ void ProtocolV2Session::ApplyCompatibilityRequest() {
         loginMode_.store(LoginMode::Challenge);
         oneTimeLegacy_ = false;
     } else return;
-    unansweredChallenge_.store(false);
+    bootstrapAvailability_.store(BootstrapAvailability::Unchecked);
     pendingPort_.store(0);
     resumeRequested_.store(false);
     state_.store(State::Connecting);
@@ -619,7 +645,6 @@ bool ProtocolV2Session::ConfirmLogin() {
         return false;
     }
     loginConfirmation_.store(mode);
-    unansweredChallenge_.store(false);
     oneTimeLegacy_ = false;
     return true;
 }
@@ -627,7 +652,7 @@ void ProtocolV2Session::CompleteFailedCompatibilityAttempt() {
     if (!oneTimeLegacy_) return;
     oneTimeLegacy_ = false;
     loginMode_.store(LoginMode::Challenge);
-    unansweredChallenge_.store(false);
+    bootstrapAvailability_.store(BootstrapAvailability::Unchecked);
 }
 #endif
 uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
@@ -670,6 +695,7 @@ ProtocolV2Session::BootstrapResult ProtocolV2Session::Bootstrap(Bytes& challenge
         entryPort_.store(port);
         return port ? BootstrapResult::Ready : BootstrapResult::Rejected;
     }
+    if (service == BootstrapResult::Rejected) return service;
     port = DailyEntryPort((std::min)(deadline, Clock::now() + std::chrono::milliseconds(2000)));
     if (!port) return service;
     entryPort_.store(port);
@@ -678,20 +704,28 @@ ProtocolV2Session::BootstrapResult ProtocolV2Session::Bootstrap(Bytes& challenge
     return daily == BootstrapResult::Unavailable ? service : daily;
 }
 ProtocolV2Session::BootstrapResult ProtocolV2Session::BootstrapAt(const Id& id, Bytes& challenge, uint16_t port, Clock::time_point deadline, bool service) {
-    Message request{service ? Operation::ServiceBootstrap : Operation::Bootstrap, id, {}}, response{};
+    Message request{service ? Operation::ServiceBootstrap : Operation::Bootstrap, id, {}, ControlVersion::V21}, response{};
     request.body.assign(invitation_.clientId.begin(), invitation_.clientId.end());
+    Put16(request.body, ChallengeCapability);
     const auto proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, invitation_.clientId, request.request, {});
     request.body.insert(request.body.end(), proof.begin(), proof.end());
     const auto packet = Seal(envelope_, EncodeMessage(request));
-    const auto received = Exchange(packet, port, request.request,
+    const auto received = Exchange(packet, port, request,
                   service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply,
                   nullptr, response, deadline, port, PathStage::Bootstrap);
     if (received != ExchangeResult::Received)
         return received == ExchangeResult::Rejected ? BootstrapResult::Rejected : BootstrapResult::Unavailable;
-    if (response.body.size() != 72) return BootstrapResult::Rejected;
-    Bytes hint(response.body.begin(), response.body.begin() + 40);
+    if (response.body.size() != BootstrapHintSize + sizeof(ChallengeCapability) + Key{}.size() ||
+        Get16(response.body.data() + BootstrapHintSize) != ChallengeCapability) {
+        TraceRejectedControl("MIGA: invalid v2.1 bootstrap capability or reply length\n");
+        return BootstrapResult::Rejected;
+    }
+    Bytes hint(response.body.begin(), response.body.begin() + BootstrapHintSize);
     const auto replyProof = BootstrapProof(invitation_.clientSecret, response.operation, invitation_.serverKey, invitation_.clientId, request.request, hint);
-    if (!VerifyBootstrapProof(replyProof, response.body.data() + 40)) return BootstrapResult::Rejected;
+    if (!VerifyBootstrapProof(replyProof, response.body.data() + BootstrapHintSize + sizeof(ChallengeCapability))) {
+        TraceRejectedControl("MIGA: invalid v2.1 bootstrap proof\n");
+        return BootstrapResult::Rejected;
+    }
     scheduleBase_ = Get64(hint.data() + 32);
     scheduleReceived_ = Clock::now();
     UpdatePorts();
@@ -717,12 +751,16 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
         hello.proof = HelloProof(invitation_.clientSecret, hello.client, hello.time, request.request, invitation_.serverKey, hello.noise);
     } else {
         const auto admission = Bootstrap(request.body, request.request, port, deadline);
-#ifdef _WIN32
-        if (rememberLogin_) unansweredChallenge_.store(admission == BootstrapResult::Unavailable && !stopping_.load());
-#endif
+        if (admission != BootstrapResult::Unavailable) {
+            bootstrapAvailability_.store(BootstrapAvailability::VersionedReply);
+        } else {
+            auto previous = BootstrapAvailability::Unchecked;
+            bootstrapAvailability_.compare_exchange_strong(previous, BootstrapAvailability::Unavailable);
+        }
         if (admission != BootstrapResult::Ready) { MIGA_TRACE("connect: bootstrap failed"); return false; }
         MIGA_TRACE("connect: bootstrap ok port=%u", unsigned(port));
         request.operation = Operation::FreshHello;
+        request.version = ControlVersion::V21;
         Bytes transcript = request.body;
         transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
         hello.proof = BootstrapProof(invitation_.clientSecret, request.operation, invitation_.serverKey, hello.client, request.request, transcript);
@@ -732,7 +770,7 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     const auto packet = Seal(envelope_, EncodeMessage(request));
     const auto sourcePort = request.operation == Operation::FreshHello ? port : uint16_t{0};
     const auto fingerprint = HelloFingerprint(envelope_, request.body);
-    if (Exchange(packet, port, request.request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, &fingerprint) !=
+    if (Exchange(packet, port, request, Operation::HelloReply, nullptr, response, deadline, sourcePort, PathStage::Hello, &fingerprint) !=
         ExchangeResult::Received) {
         MIGA_TRACE("connect: hello reply missing local=%u remote=%u", unsigned(LocalPort(control_)), unsigned(port));
         return false;
@@ -743,14 +781,15 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     Key hash{};
     OpenReply reply;
     if (!noise.Read(response.body, replyPayload) || !noise.Complete() || !noise.Hash(hash) || !DecodeOpenReply(replyPayload, reply)) return false;
-    return Activate(reply, hash, deadline, sourcePort);
+    return Activate(reply, hash, deadline, request.version, sourcePort);
 }
-bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, uint16_t readyPort) {
+bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort) {
     if (reply.port < 1024 || (reply.port >= invitation_.portStart && reply.port <= invitation_.portEnd) || reply.addresses.empty() || reply.addresses.size() > 16) return false;
     auto pending = std::make_shared<SessionSnapshot>();
     pending->session = reply.session;
     pending->keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
     pending->port = reply.port;
+    pending->version = version;
     for (const auto& address : reply.addresses) {
         if (!address.first || !address.second || std::any_of(pending->addresses.begin(), pending->addresses.end(), [&address](const auto& item) { return item.second == address.second; }) || !pending->addresses.emplace(address).second) return false;
     }
@@ -836,7 +875,7 @@ bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
     MIGA_TRACE("resume: start generation=%llu", static_cast<unsigned long long>(session.generation));
     state_.store(State::Recovering);
     const auto deadline = Clock::now() + std::chrono::seconds(30);
-    if (loginMode_ == LoginMode::Challenge) {
+    if (session.version == ControlVersion::V21) {
         Bytes challenge;
         Id request{};
         uint16_t port = 0;
@@ -855,10 +894,10 @@ bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
         const auto existing = session.addresses.find(address.first);
         if (existing == session.addresses.end() || existing->second != address.second) return false;
     }
-    return Activate(reply, hash_, deadline);
+    return Activate(reply, hash_, deadline, session.version);
 }
 void ProtocolV2Session::CloseSession(const SessionSnapshot& session) {
-    Message close{Operation::Close, NewRequest(), {}};
+    Message close{Operation::Close, NewRequest(), {}, session.version};
     Send(control_, serverIp_, dailyCurrent_.load(), SealControl(envelope_, session.keys.controlC2S, session.session, ++counter_, close));
 }
 #ifdef _WIN32

@@ -17,9 +17,7 @@ struct V2ServerTests
         SessionKeys keys;
         uint64_t counter = 0;
         Bytes hello;
-        Message helloMessage;
         NoiseHandshake noise;
-        std::chrono::steady_clock::time_point sentAt{}, receivedAt{};
         Client(const Invitation &value, uint16_t port, uint32_t source = INADDR_LOOPBACK) : invitation(value)
         {
             control = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -49,7 +47,6 @@ struct V2ServerTests
             if (count <= 0)
                 return false;
             response.resize(static_cast<size_t>(count));
-            receivedAt = std::chrono::steady_clock::now();
             return true;
         }
         bool Start(bool validSecret = true)
@@ -70,28 +67,8 @@ struct V2ServerTests
             message.operation = Operation::Hello;
             message.request = request;
             message.body = EncodeHello(value);
-            helloMessage = message;
             hello = Seal(EnvelopeKey(invitation.serverSecret), EncodeMessage(message));
-            sentAt = std::chrono::steady_clock::now();
             return Send(control, server, hello);
-        }
-        bool ReceiveBusy(Busy &busy, Bytes *raw = nullptr)
-        {
-            Bytes response, plaintext;
-            Message message;
-            if (!Receive(response) ||
-                !Unseal(EnvelopeKey(invitation.serverSecret), response.data(), response.size(), plaintext) ||
-                !DecodeMessage(plaintext, message) || message.operation != Operation::Error ||
-                message.request != request)
-                return false;
-            const auto fingerprint = HelloFingerprint(EnvelopeKey(invitation.serverSecret), helloMessage.body);
-            if (!DecodeBusy(message.body, busy) ||
-                !VerifyBusy(busy, invitation.clientSecret, invitation.serverKey, invitation.clientId, request,
-                            fingerprint))
-                return false;
-            if (raw)
-                *raw = std::move(response);
-            return true;
         }
         bool Complete()
         {
@@ -448,16 +425,9 @@ exit 0
             assert(client.Receive(response));
             Client limited(invitation, controlPort);
             assert(limited.Start());
-            Busy limitedBusy;
-            Bytes limitedReply, limitedRetry;
-            assert(limited.ReceiveBusy(limitedBusy, &limitedReply));
-            assert(limitedBusy.reason == BusyReason::InvitationLimit && limitedBusy.retryAfterMs == 30000);
-            assert(limitedReply.size() == 384 && limitedReply.size() <= limited.hello.size());
+            assert(!limited.Receive(response, 150));
             assert(Send(limited.control, limited.server, limited.hello));
-            Busy repeatedBusy;
-            assert(limited.ReceiveBusy(repeatedBusy, &limitedRetry));
-            assert(repeatedBusy.reason == limitedBusy.reason && repeatedBusy.retryAfterMs == limitedBusy.retryAfterMs &&
-                   limitedRetry == limitedReply);
+            assert(!limited.Receive(response, 150));
             Client unauthorized(invitation, controlPort);
             assert(unauthorized.Start(false));
             assert(!unauthorized.Receive(response, 150));
@@ -489,27 +459,7 @@ exit 0
             std::this_thread::sleep_for(std::chrono::seconds(1));
             Client full(secondInvitation, controlPort);
             assert(full.Start());
-            Busy serverBusy;
-            assert(full.ReceiveBusy(serverBusy) && serverBusy.reason == BusyReason::ServerLimit &&
-                   serverBusy.retryAfterMs == 0);
-            std::vector<int64_t> busyLatency;
-            for (int attempt = 0; attempt < 200; ++attempt)
-            {
-                Client probe(invitation, controlPort, INADDR_LOOPBACK + 1 + uint32_t(attempt % 20));
-                assert(probe.Start());
-                Busy probeBusy;
-                assert(probe.ReceiveBusy(probeBusy) && probeBusy.reason == BusyReason::InvitationLimit);
-                busyLatency.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    probe.receivedAt - probe.sentAt).count());
-            }
-            std::sort(busyLatency.begin(), busyLatency.end());
-            const auto percentile = [&](size_t percent) {
-                const auto rank = (busyLatency.size() * percent + 99) / 100;
-                return busyLatency[(std::max)(size_t{0}, rank - 1)];
-            };
-            std::cout << "busy_attempts=" << busyLatency.size() << " p50_ms=" << percentile(50)
-                      << " p95_ms=" << percentile(95) << " max_ms=" << busyLatency.back() << std::endl;
-            assert(percentile(95) <= 2000);
+            assert(!full.Receive(response, 150));
             assert(other.SendData(virtualIp));
             assert(poll(&ready, 1, 150) == 0);
             assert(other.SendData(otherVirtual));

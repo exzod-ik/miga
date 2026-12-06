@@ -162,7 +162,8 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
     fun mayTryLegacy(now: Long): Boolean = synchronized(lock) {
         confirmedPort() == 0 && !closed && !confirmed && !legacy && identity.isNotEmpty() &&
-            now - started >= 30_000 && !policy.getBoolean(pin, false)
+            now - started >= 30_000 && !policy.getBoolean(pin, false) &&
+            handle != 0L && ProtocolV2Native.mayTryLegacy(handle)
     }
 
     private fun physicalEgress(target: Network): PhysicalPath? {

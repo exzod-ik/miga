@@ -23,7 +23,10 @@ struct Invitation {
     Key serverKey{}, serverSecret{}, clientSecret{};
     Id clientId{};
 };
-struct Message { Operation operation = Operation::Error; Id request{}; Bytes body; };
+enum class ControlVersion : uint16_t { V20 = 0x0002, V21 = 0x0201 };
+constexpr uint16_t ChallengeCapability = 1;
+constexpr size_t BootstrapHintSize = Key{}.size() + sizeof(uint64_t);
+struct Message { Operation operation = Operation::Error; Id request{}; Bytes body; ControlVersion version = ControlVersion::V20; };
 struct SessionKeys {
     ~SessionKeys();
     Key dataC2S{}, dataS2C{}, controlC2S{}, controlS2C{}, resume{};
@@ -58,6 +61,7 @@ uint16_t DailyChallengePort(const Key& schedule, uint64_t day, uint16_t start, u
 SessionKeys DeriveSession(const Key& secret, const Key& handshakeHash, const Id& client, const Id& session);
 Bytes EncodeMessage(const Message& message);
 bool DecodeMessage(const Bytes& bytes, Message& message);
+bool HasControlRequest(const Bytes& bytes, const Id& request);
 Bytes Seal(const Key& key, const Bytes& plaintext, size_t minimum = 384, size_t maximum = 768);
 bool Unseal(const Key& key, const uint8_t* data, size_t length, Bytes& plaintext);
 Bytes EncodeHello(const Hello& hello);

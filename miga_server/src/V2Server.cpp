@@ -498,6 +498,7 @@ class V2Server::Impl
     struct Session
     {
         Id id{}, client{};
+        ControlVersion version = ControlVersion::V20;
         Key handshake{};
         std::shared_ptr<Socket> active, pending;
         std::map<uint32_t, uint32_t> addresses;
@@ -1399,15 +1400,16 @@ void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &m
     const auto now = Clock::now();
     const uint16_t listener = AdmissionPort(fd);
     const bool service = message.operation == Operation::ServiceBootstrap;
-    if (!listener || (service && listener != portStart) || message.body.size() != 48 ||
-        !bootstrapBucket.Take(100, 100, now))
+    if (message.version != ControlVersion::V21 || !listener || (service && listener != portStart) ||
+        message.body.size() != Id{}.size() + sizeof(ChallengeCapability) + Key{}.size() ||
+        Get16(message.body.data() + Id{}.size()) != ChallengeCapability || !bootstrapBucket.Take(100, 100, now))
         return;
     Id id{};
     std::copy_n(message.body.begin(), id.size(), id.begin());
     ClientRecord client;
     if (!store.Get(id, client) || client.revoked) return;
     const auto proof = BootstrapProof(client.secret, message.operation, publicKey, id, message.request, {});
-    if (!VerifyBootstrapProof(proof, message.body.data() + id.size())) return;
+    if (!VerifyBootstrapProof(proof, message.body.data() + id.size() + sizeof(ChallengeCapability))) return;
     auto found = challenges.find({id, message.request});
     if (found == challenges.end())
     {
@@ -1425,9 +1427,10 @@ void V2Server::Impl::Bootstrap(int fd, const sockaddr_in &peer, const Message &m
     if (service != (issued.serviceTime != 0) || (!service && issued.port != listener) ||
         !controls.count(issued.port) || !SamePeer(issued.peer, peer) || issued.until <= now) return;
     Message response{service ? Operation::ServiceBootstrapReply : Operation::BootstrapReply, message.request,
-                     Bytes(issued.token.begin(), issued.token.end())};
+                     Bytes(issued.token.begin(), issued.token.end()), message.version};
     Put64(response.body, service ? issued.serviceTime : static_cast<uint64_t>(std::time(nullptr)));
     const auto mac = BootstrapProof(client.secret, response.operation, publicKey, id, message.request, response.body);
+    Put16(response.body, ChallengeCapability);
     response.body.insert(response.body.end(), mac.begin(), mac.end());
     Send(fd, peer, Seal(envelope, EncodeMessage(response), 384, 384));
 }
@@ -1436,6 +1439,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
 {
     Hello hello;
     const bool fresh = message.operation == Operation::FreshHello;
+    if (fresh != (message.version == ControlVersion::V21)) return;
     const uint16_t bootstrapPort = fresh ? AdmissionPort(fd) : 0;
     if (fresh && (!bootstrapPort || message.body.size() < 32)) return;
     if (!DecodeHello(fresh ? Bytes(message.body.begin() + 32, message.body.end()) : message.body, hello))
@@ -1556,6 +1560,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     if (sessions.count(session->id))
         return;
     session->client = hello.client;
+    session->version = message.version;
     session->bindReplyPort = bootstrapPort;
     session->controlPeer = peer;
     session->controlFd = fd;
@@ -1576,6 +1581,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     Message response;
     response.operation = Operation::HelloReply;
     response.request = message.request;
+    response.version = message.version;
     if (!valid || !noise.Write(EncodeOpenReply(parameters), response.body) || !noise.Complete() ||
         !noise.Hash(session->handshake))
     {
@@ -1599,6 +1605,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
 void V2Server::Impl::SendBusy(int fd, const sockaddr_in &peer, const ClientRecord &client, const Message &request,
                               const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until)
 {
+    if (request.version != ControlVersion::V21) return;
     Busy busy;
     busy.reason = reason;
     if (reason == BusyReason::InvitationLimit)
@@ -1609,7 +1616,7 @@ void V2Server::Impl::SendBusy(int fd, const sockaddr_in &peer, const ClientRecor
     const auto body = EncodeBusy(busy, client.secret, publicKey, client.id, request.request, fingerprint);
     if (body.empty())
         return;
-    const Message response{Operation::Error, request.request, body};
+    const Message response{Operation::Error, request.request, body, request.version};
     const auto output = Seal(envelope, EncodeMessage(response), 384, 384);
     if (output.empty())
         return;
@@ -1709,7 +1716,8 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
         else
             return;
     }
-    if (verified != session.id || (binding && message.operation != Operation::Bind))
+    if (verified != session.id || message.version != session.version ||
+        message.operation >= Operation::Bootstrap || (binding && message.operation != Operation::Bind))
         return;
     const auto input = EncodeMessage(message);
     const auto cached = session.replies.find(message.request);
@@ -1734,6 +1742,7 @@ void V2Server::Impl::SessionControl(int fd, const sockaddr_in &peer, const uint8
     Message response;
     response.operation = Operation::Error;
     response.request = message.request;
+    response.version = session.version;
     bool closing = false;
     int responseFd = fd;
     sockaddr_in responsePeer = peer;

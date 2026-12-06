@@ -235,11 +235,24 @@ SessionKeys DeriveSession(const Key &secret, const Key &hash, const Id &client, 
     std::copy(prefix.begin(), prefix.end(), keys.prefixS2C.begin());
     return keys;
 }
+namespace {
+constexpr size_t HeaderSize = 22;
+constexpr size_t RequestOffset = 4;
+
+bool SupportsOperation(ControlVersion version, uint16_t operation) {
+    if (operation < uint16_t(Operation::Hello)) return false;
+    switch (version) {
+    case ControlVersion::V20: return operation <= uint16_t(Operation::DiagnosticReply);
+    case ControlVersion::V21: return operation <= uint16_t(Operation::ServiceBootstrapReply);
+    }
+    return false;
+}
+}
 Bytes EncodeMessage(const Message &message) {
-    if (message.body.size() > MaxControl - 22)
+    if (message.body.size() > MaxControl - HeaderSize || !SupportsOperation(message.version, uint16_t(message.operation)))
         return {};
     Bytes out;
-    Put16(out, 2);
+    Put16(out, uint16_t(message.version));
     Put16(out, uint16_t(message.operation));
     Append(out, message.request);
     Put16(out, uint16_t(message.body.size()));
@@ -247,16 +260,21 @@ Bytes EncodeMessage(const Message &message) {
     return out;
 }
 bool DecodeMessage(const Bytes &bytes, Message &message) {
-    if (bytes.size() < 22 || bytes.size() > MaxControl || Get16(bytes.data()) != 2 || Get16(bytes.data() + 2) < 1 ||
-        Get16(bytes.data() + 2) > uint16_t(Operation::ServiceBootstrapReply))
-        return false;
+    if (bytes.size() < HeaderSize || bytes.size() > MaxControl) return false;
+    const auto version = ControlVersion(Get16(bytes.data()));
+    const auto operation = Get16(bytes.data() + 2);
     const auto length = Get16(bytes.data() + 20);
-    if (length > bytes.size() - 22)
+    if (!SupportsOperation(version, operation) || length > bytes.size() - HeaderSize)
         return false;
-    message.operation = Operation(Get16(bytes.data() + 2));
-    std::copy_n(bytes.data() + 4, 16, message.request.begin());
-    message.body.assign(bytes.begin() + 22, bytes.begin() + 22 + length);
+    message.version = version;
+    message.operation = Operation(operation);
+    std::copy_n(bytes.data() + RequestOffset, message.request.size(), message.request.begin());
+    message.body.assign(bytes.begin() + HeaderSize, bytes.begin() + HeaderSize + length);
     return true;
+}
+bool HasControlRequest(const Bytes& bytes, const Id& request) {
+    return bytes.size() >= RequestOffset + request.size() &&
+        std::equal(request.begin(), request.end(), bytes.begin() + RequestOffset);
 }
 Bytes Seal(const Key &key, const Bytes &plaintext, size_t minimum, size_t maximum) {
     const auto needed = plaintext.size() + 40;
@@ -317,6 +335,8 @@ bool DecodeHello(const Bytes &b, Hello &h) {
 Key BootstrapProof(const Key& secret, Operation operation, const Key& serverKey, const Id& client, const Id& request, const Bytes& payload) {
     constexpr char domain[] = "MIGA-BOOT-1";
     Bytes bytes(domain, domain + sizeof(domain) - 1);
+    Put16(bytes, uint16_t(ControlVersion::V21));
+    Put16(bytes, ChallengeCapability);
     Put16(bytes, uint16_t(operation));
     Append(bytes, serverKey);
     Append(bytes, client);

@@ -41,6 +41,7 @@ struct SessionSnapshot {
     uint16_t port = 0;
     uint64_t generation = 0;
     bool dataProbeSupported = false;
+    ControlVersion version = ControlVersion::V20;
 #ifdef __ANDROID__
     std::shared_ptr<AndroidSendActivity> sendActivity;
 #endif
@@ -68,6 +69,7 @@ public:
     std::shared_ptr<const SessionSnapshot> Snapshot() const;
     std::string Status() const;
     Refusal LastRefusal() const;
+    bool MayTryLegacy() const;
     bool RequestAddress(uint32_t localAddress);
     Bytes OpenDiagnostics();
     void MarkActivity();
@@ -94,15 +96,17 @@ private:
     void Publish(std::shared_ptr<const SessionSnapshot> state);
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
-    bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, uint16_t readyPort = 0);
+    bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort = 0);
     enum class ExchangeResult { Unavailable, Rejected, Received };
-    ExchangeResult Exchange(const Bytes& packet, uint16_t port, const Id& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None, const Bytes* helloFingerprint = nullptr);
+    ExchangeResult Exchange(const Bytes& packet, uint16_t port, const Message& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None, const Bytes* helloFingerprint = nullptr);
     bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0, PathStage stage = PathStage::None);
 #ifdef __ANDROID__
     bool PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
                            Clock::time_point deadline, PathStage stage, const Bytes& packet);
 #endif
-    bool Receive(Message& message, const SessionSnapshot* session, Clock::time_point until, uint16_t sourcePort, bool preciseWait = false);
+    enum class ReceiveResult { Timeout, Rejected, Received };
+    ReceiveResult Receive(Message& message, const Message& request, const SessionSnapshot* session,
+                          Clock::time_point until, uint16_t sourcePort, bool preciseWait);
     int ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until, bool preciseWait = false);
     void RecordRefusal(const Busy& busy);
     void ClearRefusal();
@@ -125,6 +129,8 @@ private:
     std::atomic<State> state_{State::Connecting};
     Invitation invitation_;
     std::atomic<LoginMode> loginMode_;
+    enum class BootstrapAvailability { Unchecked, Unavailable, VersionedReply };
+    std::atomic<BootstrapAvailability> bootstrapAvailability_{BootstrapAvailability::Unchecked};
 #ifdef _WIN32
     bool ConfirmLogin();
     void ApplyCompatibilityRequest();
@@ -132,7 +138,6 @@ private:
     std::atomic<LoginConfirmation> loginConfirmation_{LoginConfirmation::None};
     RememberLogin rememberLogin_;
     std::mutex loginPolicyMutex_;
-    std::atomic<bool> unansweredChallenge_{false};
     std::atomic<int> compatibilityRequest_{0};
     bool oneTimeLegacy_ = false;
 #endif

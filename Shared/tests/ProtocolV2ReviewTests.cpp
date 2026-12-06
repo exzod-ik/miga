@@ -240,6 +240,40 @@ void Fragments() {
     Require(assembler.Add(fragments[1].data(), fragments[1].size(), complete) == Ipv4Reassembler::Result::Complete && complete == packet, "option fragment roundtrip");
 }
 
+void ControlVersions() {
+    Id id{0x41};
+    const Bytes body{0x12, 0x34};
+    Bytes legacy{0, 2, 0, 1};
+    legacy.insert(legacy.end(), id.begin(), id.end());
+    legacy.insert(legacy.end(), {0, 2, 0x12, 0x34});
+    Require(EncodeMessage({Operation::Hello, id, body}) == legacy, "legacy HELLO wire changed");
+    Message received;
+    Require(DecodeMessage(legacy, received) && received.version == ControlVersion::V20 &&
+        received.operation == Operation::Hello && received.request == id && received.body == body, "legacy decode");
+    const auto extended = EncodeMessage({Operation::Bootstrap, id, body, ControlVersion::V21});
+    Require(extended.size() == legacy.size() && extended[0] == 2 && extended[1] == 1 &&
+        DecodeMessage(extended, received) && received.version == ControlVersion::V21 &&
+        received.operation == Operation::Bootstrap && received.body == body, "v2.1 header and decode");
+    const auto envelope = KeyFrom(17);
+    const auto packet = Seal(envelope, extended, 384, 384);
+    Bytes padded;
+    Require(Unseal(envelope, packet.data(), packet.size(), padded) && padded.size() > extended.size() &&
+        DecodeMessage(padded, received) && received.body == body, "v2.1 random padding changed the framed body");
+    auto invalid = extended;
+    invalid.pop_back();
+    Require(!DecodeMessage(invalid, received) && HasControlRequest(invalid, id), "truncated v2.1 accepted");
+    invalid = extended;
+    invalid[1] = 2;
+    Require(!DecodeMessage(invalid, received) && HasControlRequest(invalid, id), "unknown minor accepted");
+    invalid = extended;
+    invalid[0] = 0;
+    invalid[1] = 2;
+    Require(!DecodeMessage(invalid, received), "v2.0 accepted an extension operation");
+    invalid = extended;
+    invalid[3] = 20;
+    Require(!DecodeMessage(invalid, received), "unknown operation accepted");
+}
+
 void BusyRefusal() {
     static_assert(uint16_t(Operation::Error) == 12, "ERROR ordinal is a released-client contract");
     static_assert(uint16_t(Operation::ServiceBootstrapReply) == 19, "released clients reject newer operations");
@@ -276,6 +310,6 @@ void BusyRefusal() {
 }
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); ControlVersions(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
