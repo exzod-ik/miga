@@ -13,6 +13,10 @@ private:
 
     static SERVICE_STATUS m_Status;
     static SERVICE_STATUS_HANDLE m_StatusHandle;
+    static bool ReportRunning();
+    static void ReportStopping();
+    static bool PublishStatus(DWORD state, DWORD error = ERROR_SUCCESS);
+    static bool ConfigureRecovery();
 
     static void WINAPI ServiceMain(DWORD argc, LPWSTR* argv);
     static DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType,

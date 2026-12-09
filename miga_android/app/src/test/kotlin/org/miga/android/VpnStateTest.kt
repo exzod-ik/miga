@@ -26,12 +26,13 @@ class VpnStateTest {
         VpnState.updateServerState("one", ConnectionState.RUNNING)
         VpnState.updateServerStats("one", TunnelStats(sent = 1, unansweredSinceMillis = 2000))
         VpnState.update(Phase.RUNNING, "both local transports running")
-        VpnState.checkNoResponse(20_000)
+        VpnState.updateServerResponse("one", true)
         VpnState.update(Phase.PARTIAL, "one has no reply")
         assertEquals(true, VpnState.status.value.servers.getValue("one").noResponse)
         VpnState.updateServerStats("one", TunnelStats(sent = 2, unansweredSinceMillis = 2000))
         assertEquals(true, VpnState.status.value.servers.getValue("one").noResponse)
         VpnState.updateServerStats("one", TunnelStats(sent = 2, received = 1, lastReplyMillis = 20_000))
+        VpnState.updateServerResponse("one", false)
         assertEquals(false, VpnState.status.value.servers.getValue("one").noResponse)
         assertEquals(1L, VpnState.status.value.servers.getValue("two").stats.received)
         VpnState.update(Phase.STOPPED, "stopped")
@@ -40,18 +41,20 @@ class VpnStateTest {
         assertEquals(0L, VpnState.status.value.unknownOwnerDrops)
         assertEquals(TunnelStats(), VpnState.status.value.stats)
     }
-    @Test fun perServerNoResponseClearsOnlyOnNewValidReply() {
+    @Test fun trafficCountersCannotClearCurrentPathNoResponse() {
         VpnState.begin()
         VpnState.updateServerState("one", ConnectionState.RUNNING)
         VpnState.updateServerStats("one", TunnelStats(sent = 1, received = 1, lastReplyMillis = 1000))
         VpnState.updateServerStats("one", TunnelStats(sent = 2, received = 1,
             lastReplyMillis = 1000, unansweredSinceMillis = 2000))
-        VpnState.checkNoResponse(20_000)
+        VpnState.updateServerResponse("one", true)
         assertEquals(true, VpnState.status.value.servers["one"]!!.noResponse)
         VpnState.updateServerStats("one", TunnelStats(sent = 3, received = 1,
             lastReplyMillis = 1000, unansweredSinceMillis = 2000))
         assertEquals(true, VpnState.status.value.servers["one"]!!.noResponse)
         VpnState.updateServerStats("one", TunnelStats(sent = 3, received = 2, lastReplyMillis = 20_000))
+        assertEquals(true, VpnState.status.value.servers["one"]!!.noResponse)
+        VpnState.updateServerResponse("one", false)
         assertEquals(false, VpnState.status.value.servers["one"]!!.noResponse)
     }
     @Test fun staleReplyAndOutboundStatsDoNotClearNoResponse() {

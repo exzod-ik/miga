@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include "Logger.h"
@@ -31,6 +32,8 @@ struct IPRule {
 struct ServerConfig {
     std::string serverIP;
     std::string profileId;
+    std::string credentialId;
+    std::optional<miga::v2::ControlVersion> controlVersion;
     uint16_t portStart = 10000;
     uint16_t portEnd = 15000;
 
@@ -41,7 +44,7 @@ struct ServerConfig {
     std::vector<std::string> wildcardDomainSuffixes;
 
     bool IsDomainRedirect(std::string domain) const;
-    bool SameTransport(const ServerConfig& other) const;
+    bool SameTransport(const ServerConfig& other, bool negotiatedVersionMatches = false) const;
 };
 
 class ConfigManager {
@@ -55,6 +58,7 @@ private:
     std::string m_FullRoutingProfileId;
     bool m_DnsResolverEnabled = false;
     std::string m_ConfigPath;
+    std::string m_Revision;
 
     bool ParseServer(const json& serverJson, ServerConfig& server);
     bool ParseProcessRules(const json& config, ServerConfig& server);
@@ -72,6 +76,7 @@ public:
     int GetLogLevel() const;
     uint16_t GetTunnelMaxMss() const;
     bool GetDnsResolverEnabled() const { return m_DnsResolverEnabled; }
+    const std::string& GetRevision() const { return m_Revision; }
     const std::string& GetConfigPath() const { return m_ConfigPath; }
     const std::string& GetFullRoutingProfileId() const { return m_FullRoutingProfileId; }
 };

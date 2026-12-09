@@ -33,7 +33,11 @@ class TunPacketDevice(private val descriptor: ParcelFileDescriptor) : PacketDevi
     private var activeOperations = 0
     private val readBuffer = ByteArray(65535)
 
-    override fun read(): ByteArray? {
+    override fun read(): ByteArray? = readPacket(null)
+
+    override fun read(receivedAtNanos: LongArray): ByteArray? = readPacket(receivedAtNanos)
+
+    private fun readPacket(receivedAtNanos: LongArray?): ByteArray? {
         if (!enter()) return null
         try {
             while (!closed.get()) {
@@ -41,6 +45,7 @@ class TunPacketDevice(private val descriptor: ParcelFileDescriptor) : PacketDevi
                 try {
                     val count = Os.read(descriptor.fileDescriptor, readBuffer, 0, readBuffer.size)
                     if (count <= 0) throw IOException("TUN read ended")
+                    receivedAtNanos?.set(0, System.nanoTime())
                     return readBuffer.copyOf(count)
                 } catch (ex: ErrnoException) {
                     if (ex.errno != OsConstants.EAGAIN && ex.errno != OsConstants.EINTR) throw ex
@@ -53,11 +58,16 @@ class TunPacketDevice(private val descriptor: ParcelFileDescriptor) : PacketDevi
         } finally { leave() }
     }
 
-    override fun write(packet: ByteArray) {
+    override fun write(packet: ByteArray) = writePacket(packet, null)
+
+    override fun write(packet: ByteArray, submittedAtNanos: LongArray) = writePacket(packet, submittedAtNanos)
+
+    private fun writePacket(packet: ByteArray, submittedAtNanos: LongArray?) {
         if (!enter()) throw IOException("TUN is closed")
         try {
             while (!closed.get()) {
                 try {
+                    submittedAtNanos?.set(0, System.nanoTime())
                     val count = Os.write(descriptor.fileDescriptor, packet, 0, packet.size)
                     if (count != packet.size) throw IOException("Partial TUN packet write")
                     return

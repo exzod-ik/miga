@@ -1,3 +1,4 @@
+#include <winsock2.h>
 #include <windows.h>
 #include <atomic>
 #include <cassert>
@@ -58,7 +59,16 @@ int main() {
     assert(serverClosed);
     assert(miga::v2::Initialize());
     ProtocolProfiles profiles;
-    profiles.Start([](const std::string&) { return "ready"; });
+    std::atomic<int> attempts{0};
+    profiles.Start([](const std::string&) { return ProtocolProfiles::ProfileStatus{"ready", {}, 0}; }, {}, [&](const std::string& profile, const std::string& action) {
+        assert(profile == std::string(32, '0'));
+        if (action.empty()) return std::string("try_legacy");
+        if (action == "try_legacy") {
+            ++attempts;
+            return std::string("accepted");
+        }
+        return std::string();
+    });
     for (int attempt = 0; attempt < 30; ++attempt) {
         HANDLE pipe = Connect();
         Send(pipe, "{\"operation\":\"status\",\"profile_id\":\"00000000000000000000000000000000\"}\n");
@@ -66,9 +76,20 @@ int main() {
         char data[512]{};
         DWORD count = 0;
         assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
-        assert(std::string(data, count) == "{\"ok\":true,\"state\":\"ready\"}\n");
+        assert(std::string(data, count) == "{\"login_action\":\"try_legacy\",\"ok\":true,\"state\":\"ready\"}\n");
         CloseHandle(pipe);
     }
+    for (const auto* id : {"00000000000000000000000000000000", "../wrong"}) {
+        const auto pipe = Connect();
+        Send(pipe, std::string("{\"operation\":\"try_legacy\",\"profile_id\":\"") + id + "\"}\n");
+        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
+        char data[512]{};
+        DWORD count = 0;
+        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
+        assert(std::string(data, count) == (std::string(id).size() == 32 ? "{\"ok\":true}\n" : "{\"ok\":false}\n"));
+        CloseHandle(pipe);
+    }
+    assert(attempts.load() == 1);
     HANDLE disconnected = Connect();
     CloseHandle(disconnected);
     assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);

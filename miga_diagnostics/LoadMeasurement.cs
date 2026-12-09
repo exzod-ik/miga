@@ -1,4 +1,4 @@
-﻿using System.Buffers.Binary;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -171,14 +171,14 @@ public sealed partial class DiagnosticRunner
             if (direction == 0)
             {
                 stages.Add(("Приложение Windows отправило", sent.Snapshot()));
-                Add("Клиент MIGA перехватил", local, "captured"); Add("Клиент выбрал туннель", local, "selected");
-                Add("WinDivert подтвердил отправку", local, "wire_sent"); Add("Сервер MIGA принял", remote, "server_received");
+                Add("Локальная служба перехватила", local, "captured"); Add("Локальная служба выбрала туннель", local, "selected");
+                Add("WinDivert подтвердил отправку", local, "wire_sent"); Add("Служба приняла", remote, "server_received");
                 Add("Сервер записал в TUN", remote, "tun_written"); Add("Приложение сервера получило", remote, "app_received");
             }
             else
             {
                 Add("Приложение сервера отправило", remote, "app_sent"); Add("Сервер прочитал из TUN", remote, "tun_read");
-                Add("UDP-сокет подтвердил отправку", remote, "wire_sent"); Add("Клиент MIGA принял", local, "client_received");
+                Add("UDP-сокет подтвердил отправку", remote, "wire_sent"); Add("Локальная служба приняла", local, "client_received");
                 Add("WinDivert подтвердил reinject", local, "reinject"); stages.Add(("Приложение Windows получило", application));
             }
             var detail = FormatLoad(stages, rate, settings, elapsed);

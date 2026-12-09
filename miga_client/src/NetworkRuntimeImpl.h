@@ -20,6 +20,7 @@
 using namespace miga::runtime;
 
 struct NetworkRuntime::Impl {
+    static constexpr size_t MaximumConsecutiveBatchErrors = 32;
     struct DriverApi {
         decltype(&WinDivertRecvEx) receive = &WinDivertRecvEx;
         decltype(&GetOverlappedResult) result = &GetOverlappedResult;
@@ -34,6 +35,7 @@ struct NetworkRuntime::Impl {
         OVERLAPPED operation{};
         UINT length = 0, addressLength = 0;
         bool pending = false, ready = false;
+        Clock::time_point observed{};
         HANDLE handle = INVALID_HANDLE_VALUE;
         DriverApi* api = nullptr;
         Receive();
@@ -74,6 +76,11 @@ struct NetworkRuntime::Impl {
     FlowTable flows{directory};
     ProcessIdentityCache processes;
     PacketBufferPool buffers;
+    struct PacketDelays {
+        uint64_t samples = 0, over50 = 0, maxMicros = 0;
+        uint64_t waited = 0, waitedOver100 = 0, waitedMaxMicros = 0;
+        void Record(std::span<const AsyncTunnelSender::Timing> packets, Clock::time_point submitted);
+    } outboundDelay, inboundDelay;
     AsyncTunnelSender reinject, tunnel;
     TunnelDatagram datagram;
     TunnelRouteCache windowsRoutes;
@@ -107,7 +114,7 @@ struct NetworkRuntime::Impl {
     uint16_t packetId = 0;
     bool winsock = false;
     DWORD ownPid = GetCurrentProcessId();
-    std::atomic<uint64_t> captured{0}, sentDirect{0}, sentTunnel{0}, deferred{0}, dropped{0};
+    std::atomic<uint64_t> captured{0}, sentTunnel{0}, deferred{0}, dropped{0};
     struct DropSample {uint64_t count = 0; std::chrono::system_clock::time_point first;};
     std::unordered_map<std::string_view, DropSample> dropSamples;
     uint64_t dnsObservationsLost = 0;
@@ -163,17 +170,21 @@ struct NetworkRuntime::Impl {
         std::vector<DnsClassifier::Output> output, const std::string& processName);
     void ScheduleReady(const FlowKey& key, Waiting& group);
     void DrainReady();
-    void Defer(const uint8_t* bytes, size_t size, const WINDIVERT_ADDRESS& address, const PacketView& view);
+    void Defer(const uint8_t* bytes, size_t size, const WINDIVERT_ADDRESS& address, const PacketView& view,
+        AsyncTunnelSender::Timing timing);
     void ExpireWaiting();
     void ResumeRoutes();
     void Send(const Packet& packet, const FlowRoute& route, bool dirty, bool resumed = false);
     void Transmit(uint8_t* work, const PacketView& view, const WINDIVERT_ADDRESS& address, const FlowRoute& route,
-        bool dirty, const Server& server, const TunnelRouteCache::Route& ready);
-    void SendCaptured(uint8_t* bytes, const PacketView& view, const WINDIVERT_ADDRESS& address, const FlowRoute& route);
-    void Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, PacketView view);
-    void PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address);
-    void Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view, bool allowSyntheticDns);
-    void SyntheticResponse(uint8_t* bytes, const WINDIVERT_ADDRESS& address, const PacketView& view, size_t server);
+        bool dirty, const Server& server, const TunnelRouteCache::Route& ready, AsyncTunnelSender::Timing timing);
+    void SendCaptured(uint8_t* bytes, const PacketView& view, const WINDIVERT_ADDRESS& address, const FlowRoute& route,
+        AsyncTunnelSender::Timing timing);
+    void Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, PacketView view, Clock::time_point capturedAt);
+    void PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, Clock::time_point capturedAt = Clock::now());
+    void Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view, bool allowSyntheticDns,
+        Clock::time_point capturedAt, bool waitedForRoute = false);
+    void SyntheticResponse(uint8_t* bytes, const WINDIVERT_ADDRESS& address, const PacketView& view,
+        size_t server, Clock::time_point capturedAt);
     void RetrySynthetic(uint32_t ip);
     bool SyntheticAddress(uint32_t ip) const {
         return SyntheticDnsResolver::Contains(*config, ip);
@@ -183,5 +194,5 @@ struct NetworkRuntime::Impl {
     void NetworkLoop();
     bool Start();
     void Stop();
-    bool Reload(const std::string& path);
+    bool Reload(const std::string& path, std::string* revision = nullptr);
 };

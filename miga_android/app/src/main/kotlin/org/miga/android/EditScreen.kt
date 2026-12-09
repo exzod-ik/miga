@@ -35,6 +35,7 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
     var error by remember { mutableStateOf("") }
     var confirmDiscard by remember { mutableStateOf(false) }
     var attempted by remember { mutableStateOf(false) }
+    var transfer by remember { mutableStateOf<Pair<String, Map<String, String>>?>(null) }
     val errorName = stringResource(R.string.error_name)
     val errorEndpoint = stringResource(R.string.error_endpoint)
     val errorIp = stringResource(R.string.error_ip)
@@ -43,7 +44,7 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
     val errorInvitationFile = stringResource(R.string.error_invitation_file)
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
-    val openInvitationFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val openInvitationFile = rememberLauncherForActivityResult(OpenMigaDocument()) { uri ->
         if (uri == null || locked || saving) return@rememberLauncherForActivityResult
         saving = true
         error = ""
@@ -70,6 +71,18 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
         else -> false
     }
     fun requestClose() { if (saving) return; if (dirty) confirmDiscard = true else onClose() }
+    fun save(chosen: String?, approved: Map<String, String> = emptyMap()) {
+        saving = true
+        val success = { invitation = ""; saving = false; onClose() }
+        val failure: (String) -> Unit = { error = it; saving = false }
+        when (kind) {
+            Editor.SERVER -> if (server != null && invitation.isBlank()) model.renameProfile(server.id, name, server.address, success, failure)
+                else model.importInvitation(id, name, invitation, success, failure)
+            Editor.IP -> model.saveIpv4Rule(id, requireNotNull(chosen), expression, success, failure, approved)
+            Editor.DOMAIN -> model.saveDomainRule(id, requireNotNull(chosen), expression, success, failure, approved)
+            else -> Unit
+        }
+    }
     BackHandler { requestClose() }
     Column(modifier.imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -130,15 +143,14 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
             if (error.isNotEmpty()) return@Button
             val chosen = profileId
             if (kind != Editor.SERVER && chosen == null) { error = errorServer; return@Button }
-            saving = true
-            val success = { invitation = ""; saving = false; onClose() }
-            val failure: (String) -> Unit = { error = it; saving = false }
-            when (kind) {
-                Editor.SERVER -> if (server != null && invitation.isBlank()) model.renameProfile(server.id, name, server.address, success, failure)
-                    else model.importInvitation(id, name, invitation, success, failure)
-                Editor.IP -> model.saveIpv4Rule(id, chosen!!, expression, success, failure)
-                Editor.DOMAIN -> model.saveDomainRule(id, chosen!!, expression, success, failure)
-                else -> Unit
+            if (kind == Editor.SERVER) save(chosen)
+            else {
+                val target = requireNotNull(chosen)
+                val type = if (kind == Editor.IP) RouteTab.IP else RouteTab.DOMAINS
+                val transfers = try { saved.ruleTransfers(type, setOf(expression), target) }
+                    catch (ex: IllegalArgumentException) { error = ex.message ?: errorDomain; return@Button }
+                if (transfers.isNotEmpty()) transfer = target to transfers
+                else save(target)
             }
         }, enabled = !locked && !saving, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
             Text(stringResource(R.string.save))
@@ -146,6 +158,11 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
         TextButton(onClick = ::requestClose, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(stringResource(R.string.cancel))
         }
+    }
+    transfer?.let { (target, approved) ->
+        RuleTransferDialog(saved.transferDescription(approved, target),
+            onConfirm = { transfer = null; if (!locked && !saving) save(target, approved) },
+            onCancel = { transfer = null })
     }
     if (confirmDiscard) AlertDialog(onDismissRequest = { confirmDiscard = false },
         title = { Text(stringResource(R.string.unsaved_changes)) },

@@ -1,0 +1,335 @@
+using System.IO;
+using System.Reflection;
+using System.ServiceProcess;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using MIGA_Agent.Models;
+using MIGA_Agent.Services;
+using MIGA_Agent.ViewModels;
+using MIGA_Agent.Views;
+
+internal static class HomeRoutingTests
+{
+    internal static async Task RunAsync(string directory)
+    {
+        var resources = Application.Current.Resources.MergedDictionaries;
+        var fluent = new ResourceDictionary { Source = new("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml") };
+        var pages = new ResourceDictionary { Source = new("/MIGA;component/Views/TabPages.xaml", UriKind.Relative) };
+        resources.Add(fluent);
+        resources.Add(pages);
+        try
+        {
+            await CheckStartupSessionAsync(directory);
+            await CheckCardAsync(directory, 0);
+            await CheckCardAsync(directory, 1);
+            await CheckSwitchAndRulesAsync(directory);
+            await CheckCorruptHomeConfigAsync(directory);
+        }
+        finally
+        {
+            resources.Remove(pages);
+            resources.Remove(fluent);
+        }
+    }
+
+    private static async Task CheckStartupSessionAsync(string directory)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, "home-startup.json"));
+        var profile = Profile('a', "First");
+        await storage.SaveAsync(new ClientConfig { PrimaryProfileId = profile.ProfileId!, Servers = [profile] });
+        var query = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string state = "ready";
+        var profiles = new Profiles(id =>
+        {
+            if (query.TrySetResult(id)) return reply.Task;
+            return Task.FromResult(state);
+        });
+        var model = new MainViewModel(new SimulatedRuntime(ServiceControllerStatus.Running), storage,
+            DispatchProxy.Create<IDialogService, TestDialogs>(), profiles);
+        try
+        {
+            Check(await query.Task.WaitAsync(TimeSpan.FromSeconds(5)) == profile.ProfileId,
+                "startup did not query the active profile without a window timer");
+            Check(model.HomeDisplaySessionText == "Проверка состояния…" && !model.HomeSessionConfirmed,
+                "pending startup query did not show status checking");
+        }
+        finally { reply.TrySetResult("ready"); }
+        await model.Initialization;
+        Check(model.HomeSessionConfirmed && model.HomeDisplaySessionText.StartsWith("Подключено", StringComparison.Ordinal),
+            "startup did not display the existing ready session");
+
+        state = "connecting";
+        await model.RefreshHomeAsync();
+        Check(model.HomeDisplaySessionText == "Подключение…", "a connecting session did not show connecting");
+    }
+
+    private static async Task CheckCorruptHomeConfigAsync(string directory)
+    {
+        string path = Path.Combine(directory, "home-corrupt.json");
+        var storage = new ClientConfigService(path);
+        await storage.SaveAsync(new ClientConfig { Servers = [Profile('a', "First"), Profile('b', "Second")] });
+        var dialogs = DispatchProxy.Create<IDialogService, global::TestDialogs>();
+        var errors = ((global::TestDialogs)(object)dialogs).Errors;
+        var model = new MainViewModel(new SimulatedRuntime(ServiceControllerStatus.Stopped), storage, dialogs, new Profiles());
+        await model.Initialization;
+        await File.WriteAllTextAsync(path, "{ invalid config");
+        await model.HomeToggleCommand.ExecuteAsync(null);
+        Check(await model.ChooseHomeProfileAsync(model.HomeProfiles.Last()), "editing a profile unexpectedly accessed the disk");
+        Check(!await model.SaveAndApplyConfigurationAsync() && errors.Count == 2 &&
+            errors.All(error => error.Contains("некорректный JSON")) &&
+            (await File.ReadAllTextAsync(path)) == "{ invalid config", "Home overwrote a corrupt config");
+        Check(LocalServiceManager.MatchesReceipt("abcd\n42:3", "ABCD", 42) &&
+            !LocalServiceManager.MatchesReceipt("abcd\n41:3", "ABCD", 42) &&
+            !LocalServiceManager.MatchesReceipt("abcd\n42:0", "ABCD", 42),
+            "service receipts are not scoped to the active process and application attempt");
+    }
+
+    private static ServerEntry Profile(char id, string name) => new()
+    {
+        ProfileId = new string(id, 32), ServerIp = $"{name.ToLowerInvariant()}.example.org", ConnectionName = name,
+        RedirectProcesses = [$"{name}.exe"], RedirectDomains = [$"{name.ToLowerInvariant()}.example.org"],
+        RedirectIps = [id == 'a' ? "192.0.2.1" : "192.0.2.2"]
+    };
+
+    private static async Task CheckCardAsync(string directory, int count)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, $"home-card-{count}.json"));
+        await storage.SaveAsync(new ClientConfig { Servers = count == 0 ? [] : [Profile('a', "First")] });
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var service = new SimulatedRuntime(count == 0 ? ServiceControllerStatus.Running : ServiceControllerStatus.Stopped);
+        var model = new MainViewModel(service, storage, dialogs, new Profiles());
+        await model.Initialization;
+        var window = new MainWindow(model, new NotificationCenter(), dialogs);
+        try
+        {
+            window.Show();
+            window.Activate();
+            await LayoutAsync(window);
+            var circle = FindButton(window, count == 0 ? "Добавить сервер" : "Подключиться");
+            Check(circle.Cursor == Cursors.Hand && circle.Focusable, "circle is not interactive");
+            foreach (var point in new[] { new Point(104, 28), new(28, 104), new(176, 104), new(104, 176) })
+                Check(HitWithin(window, circle, point), "circle only responds near its label");
+            Check(Keyboard.Focus(circle) == circle, "circle cannot receive keyboard focus");
+            await LayoutAsync(window);
+            Check(circle.Template.FindName("ActionFocus", circle) is null &&
+                ReferenceEquals(circle.FocusVisualStyle, window.FindResource("KeyboardFocusMarker")),
+                "circle should use the shared focus marker without adding a focus ring");
+            var card = (ComboBox)window.FindName("HomeProfileBox");
+            if (count == 0) Check(!card.IsVisible, "empty home has a profile card");
+            else
+            {
+                Check(card.IsVisible && !card.Focusable && !((FrameworkElement)card.Template.FindName("CardArrow", card)).IsVisible,
+                    "single profile shows an actionable disclosure");
+                Check(Visuals(card).OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "First"), "single profile has no name");
+            }
+            Capture(window, count == 0 ? "home-empty.png" : "home-single.png");
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task CheckSwitchAndRulesAsync(string directory)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, "home-hot.json"));
+        var first = Profile('a', "First");
+        var second = Profile('b', "Second");
+        await storage.SaveAsync(new ClientConfig
+        {
+            PrimaryProfileId = first.ProfileId!,
+            Servers = [first, second, new ServerEntry { ServerIp = "export.example.org", ConnectionName = "Только настройки", Enabled = false, RequiresInvitation = true }]
+        });
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var messages = (TestDialogs)(object)dialogs;
+        var service = new SimulatedRuntime(ServiceControllerStatus.Running);
+        var model = new MainViewModel(service, storage, dialogs, new Profiles());
+        await model.Initialization;
+        var window = new MainWindow(model, new NotificationCenter(), dialogs);
+        try
+        {
+            window.Show();
+            window.Activate();
+            await model.RefreshHomeAsync();
+            await LayoutAsync(window);
+            var card = (ComboBox)window.FindName("HomeProfileBox");
+            var target = (ToggleButton)card.Template.FindName("CardTarget", card);
+            Check(card.Items.Count == 2 && card.Focusable && target.IsVisible, "home dropdown includes non-VPN rows or is unavailable");
+            Check(HitWithin(window, target, new(12, 12)) && HitWithin(window, target, new(250, 32)), $"only part of the card can be clicked ({target.ActualWidth}×{target.ActualHeight}, {card.ActualWidth}×{card.ActualHeight})");
+            target.SetCurrentValue(ToggleButton.IsCheckedProperty, true);
+            await LayoutAsync(window);
+            Check(card.IsDropDownOpen, "card did not open profile choices");
+            card.SetCurrentValue(ComboBox.SelectedIndexProperty, 1);
+            card.IsDropDownOpen = false;
+            await WaitUntilAsync(() => model.HomePrimary?.ProfileId == second.ProfileId && model.CanInteractWithConfiguration);
+            var choice = await storage.LoadAsync();
+            Check(choice.PrimaryProfileId == first.ProfileId && choice.RoutingMode == "split" && service.Requests.Count == 0,
+                "profile selection updated the running configuration");
+
+            var toggle = (ToggleButton)window.FindName("HomeSplitSwitch");
+            var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            service.NextReceipt = allow;
+            ClickToggle(toggle, false);
+            Check(toggle.IsChecked == false && service.Requests.Count == 0 && model.HomeSelectionPending,
+                "switching the mode did not stage the change");
+            var apply = model.SaveAndApplyConfigurationAsync();
+            await WaitUntilAsync(() => service.Requests.Count == 1);
+            Check(!model.HomeSessionConfirmed && model.HomeSessionText.Contains("Применяем", StringComparison.Ordinal),
+                "pending apply presented a confirmed session before receipt");
+            Check(messages.Questions == 0, "switching asked for a redundant confirmation");
+            allow.TrySetResult();
+            Check(await apply, "the running service did not accept full routing");
+            var full = await storage.LoadAsync();
+            Check(toggle.IsChecked == false && full.RoutingMode == "full" && full.FullRoutingProfileId == second.ProfileId &&
+                full.Servers[0].RedirectIps.SequenceEqual(first.RedirectIps) && full.Servers[1].RedirectProcesses.SequenceEqual(second.RedirectProcesses),
+                "full mode did not route through the selected profile or overwrote rules");
+            Capture(window, "home-full.png");
+
+            service.FailNext = true;
+            ClickToggle(toggle, true);
+            Check(!await model.SaveAndApplyConfigurationAsync() && service.Requests.Count == 3, "reload failure was not surfaced");
+            var restored = await storage.LoadAsync();
+            Check(toggle.IsChecked == true && model.HasUnsavedChanges && !model.ExchangeNeedsReload && restored.RoutingMode == "full" &&
+                service.Requests[1] == "split" && service.Requests[2] == "full" && messages.Warnings.Count != 0,
+                "failed apply did not restore the previous disk and runtime mode");
+
+            Check(await model.SaveAndApplyConfigurationAsync() && service.Requests.Count == 4, "the retained split edit was not retried");
+            var split = await storage.LoadAsync();
+            var reopened = new MainViewModel(service, storage, dialogs, new Profiles());
+            await reopened.Initialization;
+            Check(toggle.IsChecked == true && !reopened.IsFullRouting && split.FullRoutingProfileId == "" &&
+                reopened.HomePrimary?.ProfileId == second.ProfileId && split.Servers[0].RedirectDomains.SequenceEqual(first.RedirectDomains),
+                "split mode or saved primary did not survive reopening");
+            Capture(window, "home-split.png");
+
+        }
+        finally { window.Close(); }
+        Console.WriteLine("Home routing: 0/1/2 VPN profiles, circular hit area and focus, full/split receipt, rollback and routing lists passed");
+    }
+
+    private static void Click(ButtonBase button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static void ClickToggle(ToggleButton toggle, bool value)
+    {
+        toggle.SetCurrentValue(ToggleButton.IsCheckedProperty, value);
+        Click(toggle);
+    }
+
+    private static bool HitWithin(Window window, FrameworkElement element, Point atElement)
+    {
+        var position = element.TranslatePoint(atElement, window);
+        for (var node = window.InputHitTest(position) as DependencyObject; node is Visual; node = VisualTreeHelper.GetParent(node))
+            if (node == element) return true;
+        return false;
+    }
+
+    private static Button FindButton(Window window, string text) =>
+        Visuals(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, text));
+
+    private static IEnumerable<DependencyObject> Visuals(DependencyObject item)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(item); i++)
+        {
+            var child = VisualTreeHelper.GetChild(item, i);
+            yield return child;
+            foreach (var next in Visuals(child)) yield return next;
+        }
+    }
+
+    private static Task LayoutAsync(Window window) => window.Dispatcher.InvokeAsync(window.UpdateLayout, DispatcherPriority.ApplicationIdle).Task;
+
+    private static async Task WaitUntilAsync(Func<bool> predicate)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(4);
+        while (!predicate() && DateTime.UtcNow < deadline) await Task.Delay(12);
+        Check(predicate(), "WPF did not complete an asynchronous action");
+    }
+
+    private static void Capture(Window window, string name)
+    {
+        string? directory = Environment.GetEnvironmentVariable("MIGA_133_SNAPSHOTS");
+        if (string.IsNullOrEmpty(directory)) return;
+        var frame = window.FindName("ShellFrame") as FrameworkElement ?? window;
+        var dpi = VisualTreeHelper.GetDpi(frame);
+        var bitmap = new RenderTargetBitmap((int)Math.Ceiling(frame.ActualWidth * dpi.DpiScaleX),
+            (int)Math.Ceiling(frame.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        var drawing = new DrawingVisual();
+        var bounds = new Rect(frame.RenderSize);
+        using (var render = drawing.RenderOpen())
+        {
+            render.DrawRectangle(Brushes.White, null, bounds);
+            render.DrawRectangle(new VisualBrush(frame), null, bounds);
+        }
+        bitmap.Render(drawing);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var stream = File.Create(Path.Combine(directory, name));
+        encoder.Save(stream);
+    }
+
+    private static void Check(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    public class TestDialogs : DispatchProxy
+    {
+        public List<string> Warnings { get; } = [];
+        public int Questions { get; private set; }
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method?.Name == nameof(IDialogService.ShowError)) throw new InvalidOperationException((string)args![0]!);
+            if (method?.Name == nameof(IDialogService.ShowWarning)) Warnings.Add((string)args![0]!);
+            if (method?.Name == nameof(IDialogService.ShowYesNo)) Questions++;
+            return method?.ReturnType == typeof(bool) ? true : null;
+        }
+    }
+
+    private sealed class SimulatedRuntime(ServiceControllerStatus status) : ILocalServiceManager
+    {
+        public List<string> Requests { get; } = [];
+        public TaskCompletionSource? NextReceipt { get; set; }
+        public bool FailNext { get; set; }
+        public ServiceControllerStatus? GetStatus() => status;
+        public void Start() => status = ServiceControllerStatus.Running;
+        public void Stop() => status = ServiceControllerStatus.Stopped;
+        public void ReloadConfig() => throw new InvalidOperationException("reload did not request revision confirmation");
+
+        public async Task<bool> HasAppliedConfigurationAsync(string configPath, string revision)
+        {
+            try
+            {
+                await AwaitReceiptAsync(configPath, revision, CancellationToken.None);
+                return status == ServiceControllerStatus.Running;
+            }
+            catch (OperationCanceledException) { return false; }
+        }
+
+        public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token) =>
+            AwaitReceiptAsync(configPath, revision, token);
+
+        private async Task AwaitReceiptAsync(string configPath, string revision, CancellationToken token)
+        {
+            var snapshot = await new ClientConfigService(configPath).ReadSnapshotAsync();
+            Check(snapshot.Revision == revision, "requested revision does not match the saved bytes");
+            Requests.Add(snapshot.Config.RoutingMode);
+            if (FailNext)
+            {
+                FailNext = false;
+                throw new OperationCanceledException("simulated receipt timeout");
+            }
+            var receipt = NextReceipt;
+            NextReceipt = null;
+            if (receipt != null) await receipt.Task.WaitAsync(token);
+        }
+    }
+
+    private sealed class Profiles(Func<string, Task<string>>? readStatus = null) : IClientProfileAccess
+    {
+        public Task<string> GetStatusAsync(string profileId) => readStatus?.Invoke(profileId) ?? Task.FromResult("ready");
+        public Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles) => throw new InvalidOperationException();
+    }
+}

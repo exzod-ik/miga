@@ -5,14 +5,15 @@ import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -27,11 +28,9 @@ internal data class AppCatalogState(
 class MainActivity : ComponentActivity() {
     private val model by viewModels<MigaViewModel>()
     private val appsState = mutableStateOf(AppCatalogState(loading = true))
-    private val scannedServer = mutableStateOf<String?>(null)
-    private val qrScanner = registerForActivityResult(ScanContract()) { result ->
-        scannedServer.value = result.contents
-    }
     private var catalogJob: Job? = null
+    private val applyError = mutableStateOf("")
+    private val applying = mutableStateOf(false)
     private var startJob: Job? = null
     private val permission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val id = model.startCoordinator.vpnResult() ?: return@registerForActivityResult
@@ -42,18 +41,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var externalFile = mutableStateOf<android.net.Uri?>(null)
+
+    private fun receiveFile(intent: Intent?) {
+        val uri = when (intent?.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> androidx.core.content.IntentCompat.getParcelableExtra(intent,
+                Intent.EXTRA_STREAM, android.net.Uri::class.java)
+            else -> null
+        }
+        externalFile.value = uri?.takeIf { it.scheme == "content" }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveFile(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        receiveFile(intent)
+        enableEdgeToEdge()
+        val systemBars = WindowCompat.getInsetsController(window, window.decorView)
         setContent {
             MigaApp(model, appsState.value, DirectSupport.available(this),
-                onStart = ::prepareStart, onStop = ::stopRequested,
+                onStart = { prepareStart() }, onStop = ::stopRequested,
+                onDeleteConnection = { id, _ -> model.deleteConnection(id) }, onApply = ::applySettings,
+                onExit = ::finish, applying = applying.value, applyError = applyError.value,
                 onRoutesVisible = ::routesVisible,
-                onScanServer = {
-                    qrScanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        .setPrompt(getString(R.string.scan_server_prompt)).setBeepEnabled(false)
-                        .setOrientationLocked(false))
-                }, scannedServer = scannedServer.value,
-                onScanConsumed = { scannedServer.value = null })
+                onThemeApplied = { dark ->
+                    systemBars.isAppearanceLightStatusBars = !dark
+                    systemBars.isAppearanceLightNavigationBars = !dark
+                },
+                externalFile = externalFile.value,
+                onFileConsumed = { externalFile.value = null; setIntent(Intent(Intent.ACTION_MAIN)) })
         }
     }
 
@@ -92,13 +114,64 @@ class MainActivity : ComponentActivity() {
             .distinctBy { it.first }.sortedBy { it.second.lowercase() }
     }
 
-    private fun prepareStart() {
+    private suspend fun prepareSnapshot(source: SavedSettings, committed: Boolean = false): SessionSettings {
+        val installed = withContext(Dispatchers.IO) {
+            if (source.full.enabled || source.assignments.isEmpty()) emptySet()
+            else packageManager.getInstalledApplications(0).mapTo(HashSet()) { it.packageName }
+        }
+        return model.snapshot(installed, source, committed)
+    }
+
+    private fun applySettings(exit: Boolean) {
+        if (applying.value) return
+        applyError.value = ""
+        applying.value = true
+        lifecycleScope.launch {
+            try {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    model.applyEdits { next -> updateVpn(next) }
+                }
+                if (exit) finish()
+            } catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) {
+                applyError.value = ex.message ?: "Не удалось применить настройки VPN"
+                model.report(ex)
+            }
+            finally { applying.value = false }
+        }
+    }
+
+    private suspend fun updateVpn(next: SavedSettings): (suspend () -> Unit)? {
+        val live = VpnState.applied.value
+        if (live == null) {
+            check(!editsLocked(VpnState.status.value.phase)) { "Дождитесь завершения операции VPN." }
+            return null
+        }
+        if (live.full == next.full && live.sameRoutes(next) &&
+            live.profiles.map { it.copy(name = "") } == next.profiles.map { it.copy(name = "") }) return null
+        if (next.enabledVpnProfiles.isEmpty()) {
+            stopRequested()
+            val stopped = kotlinx.coroutines.withTimeoutOrNull(15000) { VpnState.status.first { !editsLocked(it.phase) } }
+            check(stopped?.phase == Phase.STOPPED) { "Остановка VPN не подтверждена." }
+            return { prepareStart(allowDirty = true) }
+        }
+        val prepared = prepareSnapshot(next)
+        val service = checkNotNull(MigaVpnService.current) { "Служба VPN недоступна." }
+        val previous = service.replace(live, prepared)
+        return { service.replace(next, previous) }
+    }
+
+    private fun prepareStart(allowDirty: Boolean = false) {
+        if (model.dirty.value && !allowDirty) {
+            model.report(IllegalStateException("Сначала примените изменения."))
+            return
+        }
         val id = model.startCoordinator.begin() ?: return
         VpnState.update(Phase.PREPARING, "Checking session settings")
         startJob = lifecycleScope.launch {
             try {
                 val settings = model.startCoordinator.prepare(id) {
-                    model.snapshot(withContext(Dispatchers.IO) { catalog().map { it.first }.toSet() })
+                    prepareSnapshot(model.committedSettings(), committed = true)
                 } ?: return@launch
                 model.preparedSettings = settings
                 val request = VpnService.prepare(this@MainActivity)

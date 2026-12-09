@@ -2,6 +2,7 @@ using System.IO;
 using System.Globalization;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
 using MIGA_Agent.Models;
@@ -13,18 +14,21 @@ public sealed class ProtocolV2ClientsWindow : Window
 {
     private readonly ISshManager ssh;
     private readonly Func<string, Task> applyInvitation;
-    private readonly ListBox clients = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+    private readonly Func<IReadOnlySet<string>, Task>? syncLocalInvitations;
+    private readonly ListBox clients = new()
+    {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        MaxHeight = double.PositiveInfinity
+    };
+    private readonly TextBlock emptyList = new()
+    {
+        Text = "Приглашений пока нет", HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Visibility = Visibility.Collapsed
+    };
     private readonly TextBox maxSessions = new() { Text = "64", Width = 80 };
     private readonly TextBox name = new();
     private readonly TextBox limit = new() { Text = "1", Width = 80, HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly TextBox invitation = new()
-    {
-        IsReadOnly = true,
-        TextWrapping = TextWrapping.Wrap,
-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Padding = new Thickness(10, 6, 10, 6)
-    };
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
     private readonly WrapPanel actions = new() { Margin = new Thickness(0, 8, 0, 4) };
     private readonly List<Button> selectedActions = [];
     private Button create = null!;
@@ -34,15 +38,17 @@ public sealed class ProtocolV2ClientsWindow : Window
         public string Display => $"{Name} — подключений: {Sessions}, лимит: {(Limit == 0 ? "общий лимит сервера" : Limit.ToString(CultureInfo.InvariantCulture))}";
     }
 
-    public ProtocolV2ClientsWindow(ISshManager ssh, Func<string, Task> applyInvitation, bool sharing = false)
+    public ProtocolV2ClientsWindow(ISshManager ssh, Func<string, Task> applyInvitation, bool sharing = false, string? server = null, Func<Task>? connectThisDevice = null,
+        Func<IReadOnlySet<string>, Task>? syncLocalInvitations = null)
     {
         this.ssh = ssh;
         this.applyInvitation = applyInvitation;
-        Title = sharing ? "Поделиться — создать приглашение для устройства" : "Приглашения MIGA";
+        this.syncLocalInvitations = syncLocalInvitations;
+        Title = sharing ? "Поделиться — создать приглашение для устройства" : "Приглашения" + (string.IsNullOrWhiteSpace(server) ? "" : " — " + server);
         Width = 960;
-        Height = 565;
+        Height = 430;
         MinWidth = 850;
-        MinHeight = 530;
+        MinHeight = 365;
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var root = new Grid { Margin = new Thickness(16) };
@@ -67,9 +73,18 @@ public sealed class ProtocolV2ClientsWindow : Window
         root.Children.Add(columns);
         var list = new DockPanel { Margin = new Thickness(0, 0, 14, 0) };
         columns.Children.Add(list);
-        var listTitle = new TextBlock { Text = "Список приглашений", FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 8) };
-        DockPanel.SetDock(listTitle, Dock.Top);
-        list.Children.Add(listTitle);
+        var listHeader = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+        DockPanel.SetDock(listHeader, Dock.Top);
+        list.Children.Add(listHeader);
+        listHeader.Children.Add(new TextBlock
+        {
+            Text = "Список приглашений", FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center
+        });
+        var refresh = new Button { ToolTip = "Обновить список" };
+        refresh.SetResourceReference(StyleProperty, "CompactRefreshButtonStyle");
+        AutomationProperties.SetName(refresh, "Обновить список");
+        refresh.Click += async (_, _) => await RunAsync(RefreshAsync);
+        listHeader.Children.Add(refresh);
         var clientText = new FrameworkElementFactory(typeof(TextBlock));
         clientText.SetBinding(TextBlock.TextProperty, new Binding(nameof(ClientRow.Display)));
         clientText.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
@@ -81,15 +96,20 @@ public sealed class ProtocolV2ClientsWindow : Window
         ScrollViewer.SetVerticalScrollBarVisibility(clients, ScrollBarVisibility.Auto);
         ScrollViewer.SetCanContentScroll(clients, true);
         VirtualizingPanel.SetScrollUnit(clients, ScrollUnit.Pixel);
-        var listActions = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-        DockPanel.SetDock(listActions, Dock.Bottom);
-        list.Children.Add(listActions);
-        AddButton("Новое приглашение", () => { clients.SelectedItem = null; invitation.Clear(); name.Clear(); limit.Text = "1"; name.Focus(); return Task.CompletedTask; }, listActions);
-        AddButton("Обновить список", RefreshAsync, listActions);
-        list.Children.Add(clients);
+        if (connectThisDevice != null)
+        {
+            var listActions = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            DockPanel.SetDock(listActions, Dock.Bottom);
+            list.Children.Add(listActions);
+            AddButton("Подключить это устройство", connectThisDevice, listActions);
+        }
+        var listContent = new Grid();
+        listContent.Children.Add(clients);
+        emptyList.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        listContent.Children.Add(emptyList);
+        list.Children.Add(listContent);
         clients.SelectionChanged += (_, _) =>
         {
-            invitation.Clear();
             if (clients.SelectedItem is ClientRow row)
             {
                 editorTitle.Text = "Изменить приглашение";
@@ -98,16 +118,11 @@ public sealed class ProtocolV2ClientsWindow : Window
             }
             else { editorTitle.Text = "Новое приглашение"; name.Clear(); limit.Text = "1"; }
             foreach (var button in selectedActions) button.IsEnabled = clients.SelectedItem is ClientRow;
-            create.IsEnabled = clients.SelectedItem == null;
+            create.Content = clients.SelectedItem == null ? "Выдать доступ" : "Новое приглашение";
         };
-        var editor = new Grid();
-        editor.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        editor.RowDefinitions.Add(new RowDefinition());
-        editor.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetColumn(editor, 1);
-        columns.Children.Add(editor);
         var fields = new StackPanel();
-        editor.Children.Add(fields);
+        Grid.SetColumn(fields, 1);
+        columns.Children.Add(fields);
         fields.Children.Add(editorTitle);
         var identity = new Grid();
         identity.ColumnDefinitions.Add(new ColumnDefinition());
@@ -124,48 +139,21 @@ public sealed class ProtocolV2ClientsWindow : Window
         identity.Children.Add(limitField);
         fields.Children.Add(identity);
         fields.Children.Add(actions);
-        create = AddButton("Создать", AddAsync);
-        selectedActions.Add(AddButton("Сохранить изменения", UpdateAsync));
-        selectedActions.Add(AddButton("Отключить подключения", () => SelectedAsync("disconnect")));
-        selectedActions.Add(AddButton("Отозвать приглашение", () => SelectedAsync("revoke")));
+        create = AddButton("Выдать доступ", () =>
+        {
+            if (clients.SelectedItem == null) return AddAsync();
+            clients.SelectedItem = null;
+            name.Focus();
+            return Task.CompletedTask;
+        });
+        selectedActions.Add(AddButton("Изменить лимит и имя", UpdateAsync));
+        selectedActions.Add(AddButton("Отключить текущие сеансы…", () => SelectedAsync("disconnect")));
+        selectedActions.Add(AddButton("Отозвать доступ…", () => SelectedAsync("revoke")));
         foreach (var button in selectedActions) button.IsEnabled = false;
 
-        var invitationPanel = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
-        var invitationLabel = new Label
-        {
-            Content = "Приглашение для передачи",
-            Target = invitation,
-            FontWeight = FontWeights.SemiBold,
-            Padding = new Thickness(0, 0, 0, 4)
-        };
-        DockPanel.SetDock(invitationLabel, Dock.Top);
-        invitationPanel.Children.Add(invitationLabel);
-        invitation.ToolTip = new TextBlock
-        {
-            Text = "Приглашение показано только после создания: сохраните файл или примените его до закрытия окна. Каждому устройству рекомендуется отдельное приглашение; лимит подключений действует на это приглашение. Изменение имени или лимита не создаёт новое приглашение.",
-            MaxWidth = 340,
-            TextWrapping = TextWrapping.Wrap
-        };
-        invitationPanel.Children.Add(invitation);
-        Grid.SetRow(invitationPanel, 1);
-        editor.Children.Add(invitationPanel);
-        var export = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
-        export.Children.Add(new TextBlock { Text = "Передавайте учётные данные только получателю.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
-        var share = new Button
-        {
-            Content = "Поделиться / открыть в MIGA Client…",
-            Padding = new Thickness(12, 5, 12, 5),
-            IsEnabled = false
-        };
-        invitation.TextChanged += (_, _) => share.IsEnabled = !string.IsNullOrWhiteSpace(invitation.Text);
-        share.Click += (_, _) => new InvitationWindow(applyInvitation, true, invitation.Text, true) { Owner = this }.ShowDialog();
-        export.Children.Add(share);
-        Grid.SetRow(export, 2);
-        editor.Children.Add(export);
         status.Margin = new Thickness(0, 8, 0, 0);
         Grid.SetRow(status, 2);
         root.Children.Add(status);
-        Closed += (_, _) => invitation.Clear();
         Loaded += async (_, _) => await RunAsync(RefreshAsync);
     }
 
@@ -181,7 +169,13 @@ public sealed class ProtocolV2ClientsWindow : Window
     {
         ((UIElement)Content).IsEnabled = false;
         status.Text = "Выполняется…";
-        try { await action(); status.Text = "Готово"; }
+        status.Visibility = Visibility.Visible;
+        try
+        {
+            await action();
+            status.Text = string.Empty;
+            status.Visibility = Visibility.Collapsed;
+        }
         catch (Exception error) { status.Text = SshCommandErrors.UserMessage(error); }
         finally { ((UIElement)Content).IsEnabled = true; }
     }
@@ -219,7 +213,13 @@ public sealed class ProtocolV2ClientsWindow : Window
         rows = rows.OrderBy(row => row.Name, StringComparer.Ordinal).ToList();
         string? selectedId = (clients.SelectedItem as ClientRow)?.Id;
         clients.ItemsSource = rows;
+        emptyList.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         if (selectedId != null) clients.SelectedItem = rows.FirstOrDefault(row => row.Id == selectedId);
+        if (syncLocalInvitations is { } sync)
+        {
+            var activeIds = rows.Select(row => ProtocolV2Invitation.ParseClientId(row.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            await sync(activeIds);
+        }
         string settings = await ssh.ExecuteCheckedAsync("miga-server settings get --json");
         if (settings.Length > 8192) throw new InvalidDataException();
         using var configuration = JsonDocument.Parse(settings);
@@ -243,15 +243,14 @@ public sealed class ProtocolV2ClientsWindow : Window
 
     private async Task AddAsync()
     {
-        invitation.Clear();
         string json = await ssh.ExecuteCheckedAsync("miga-server client add" + Options() + " --json");
         if (json.Length > 8192) throw new InvalidDataException();
         using var document = JsonDocument.Parse(json);
-        string value = document.RootElement.GetProperty("invitation").GetString() ?? "";
+        string value = ProtocolV2Invitation.ReadIssuedInvitation(document.RootElement);
         ProtocolV2Invitation.Parse(value);
         clients.SelectedItem = null;
+        new InvitationWindow(applyInvitation, true, value, true) { Owner = this }.ShowDialog();
         await RefreshAsync();
-        invitation.Text = value;
     }
 
     private async Task UpdateAsync()
@@ -264,7 +263,9 @@ public sealed class ProtocolV2ClientsWindow : Window
     private async Task SelectedAsync(string operation)
     {
         if (clients.SelectedItem is not ClientRow row) return;
-        if (MessageBox.Show(this, operation == "revoke" ? "Отозвать приглашение и закрыть все его подключения?" : "Закрыть все подключения клиента?", Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        if (!MessageDialog.Confirm(this, operation == "revoke"
+            ? "Отозвать доступ и закрыть все его подключения? Повторный вход по этому приглашению станет невозможен."
+            : "Отключить текущие сеансы? Устройство сможет подключиться снова.", Title)) return;
         await ssh.ExecuteCheckedAsync("miga-server client " + operation + " --id " + Quote(row.Id));
         await RefreshAsync();
     }

@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 class ConfigManager;
 class Logger;
@@ -12,8 +13,10 @@ public:
     ~NetworkRuntime();
     bool Start();
     void Stop();
-    bool ReloadConfig(const std::string& path);
+    bool ReloadConfig(const std::string& path, std::string* revision = nullptr);
     bool IsRunning() const;
+    bool IsFullRouting() const;
+    std::vector<std::string> NegotiatedProfiles() const;
 private:
     friend struct NetworkRuntimeTests;
     struct Impl;

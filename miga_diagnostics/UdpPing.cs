@@ -65,7 +65,7 @@ public sealed partial class DiagnosticRunner
         });
         if (response["ok"]?.GetValue<bool>() != true)
         {
-            Result("direct_ping", "unavailable", "Локальная служба MIGA не подтвердила прямой маршрут для STUN-сокета.");
+            Result("direct_ping", "unavailable", "Локальная служба не подтвердила прямой маршрут для STUN-сокета.");
             return;
         }
 
@@ -73,7 +73,7 @@ public sealed partial class DiagnosticRunner
         var watch = WatchDirectProbePipe(probeLifetime);
         try {await MeasureDirectPing(socket, endpoint, seconds, probeLifetime.Token);}
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-        {throw new IOException("Локальная служба MIGA закрыла прямой маршрут во время пробы.");}
+        {throw new IOException("Локальная служба закрыла прямой маршрут во время пробы.");}
         finally
         {
             probeLifetime.Cancel();
@@ -156,7 +156,10 @@ public sealed partial class DiagnosticRunner
         var clock = Stopwatch.StartNew();
         var gate = new object();
         var probes = new Dictionary<int, (double Sent, double? Rtt, bool Error)>();
-        var duplicates = 0; string receiveError = "";
+        int replies = 0, duplicates = 0;
+        double lastAnsweredAt = -1;
+        double? lastRtt = null;
+        string receiveError = "";
         using var receiveStop = CancellationTokenSource.CreateLinkedTokenSource(token);
         async Task Receive()
         {
@@ -166,13 +169,21 @@ public sealed partial class DiagnosticRunner
                 while (!receiveStop.IsCancellationRequested)
                 {
                     var reply = await socket.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), receiveStop.Token);
+                    double receivedAt = clock.Elapsed.TotalSeconds;
                     if (!reply.RemoteEndPoint.Equals(endpoint) || reply.ReceivedBytes < 20 || !buffer.AsSpan(0, 16).SequenceEqual(secret)) continue;
                     int id = BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(16));
                     lock (gate)
                     {
-                        if (!probes.TryGetValue(id, out var probe)) continue;
+                        if (!probes.TryGetValue(id, out var probe) || probe.Error) continue;
                         if (probe.Rtt != null) { duplicates++; continue; }
-                        probes[id] = (probe.Sent, (clock.Elapsed.TotalSeconds - probe.Sent) * 1000, probe.Error);
+                        double rtt = (receivedAt - probe.Sent) * 1000;
+                        probes[id] = (probe.Sent, rtt, false);
+                        replies++;
+                        if (probe.Sent >= lastAnsweredAt)
+                        {
+                            lastAnsweredAt = probe.Sent;
+                            lastRtt = rtt;
+                        }
                     }
                 }
             }
@@ -191,12 +202,18 @@ public sealed partial class DiagnosticRunner
                 var data = new byte[20]; secret.CopyTo(data, 0); BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(16), id);
                 lock (gate) probes[id] = (clock.Elapsed.TotalSeconds, null, false);
                 try { await socket.SendToAsync(data, SocketFlags.None, endpoint, token); }
-                catch (SocketException) { lock (gate) { var p = probes[id]; probes[id] = (p.Sent, null, true); } }
-                lock (gate)
+                catch (SocketException)
                 {
-                    var last = probes.Values.LastOrDefault(x => x.Rtt != null).Rtt;
-                    Program.Output(new { kind = "ping_progress", detail = $"UDP-пинг: отправлено {probes.Count}, ответов {probes.Values.Count(x => x.Rtt != null)}, последний RTT {(last is null ? "—" : $"{last:F1} мс")}" });
+                    lock (gate)
+                    {
+                        var probe = probes[id];
+                        if (probe.Rtt is null) probes[id] = (probe.Sent, null, true);
+                    }
                 }
+                int answered;
+                double? last;
+                lock (gate) (answered, last) = (replies, lastRtt);
+                Program.Output(new { kind = "ping_progress", detail = $"UDP-пинг: отправлено {sample + 1}, ответов {answered}, последний RTT {(last is null ? "—" : $"{last:F1} мс")}" });
             }
             await Task.Delay(2500, token);
         }
@@ -207,7 +224,7 @@ public sealed partial class DiagnosticRunner
         var sorted = rtts.Order().ToArray();
         int failed = values.Count(x => x.Error), pending = values.Count(x => !x.Error && x.Rtt == null && clock.Elapsed.TotalSeconds - x.Sent < 2.5);
         int lost = values.Count(x => !x.Error && x.Rtt == null) - pending;
-        var detail = $"Через MIGA до сервера: отправлено {values.Length - failed}, ответов {rtts.Length}, потеряно {lost} ({(values.Length == failed ? 0 : 100.0 * lost / (values.Length - failed)):F2}%), незавершённых {pending}, ошибок отправки {failed}, дубликатов {duplicates}.";
+        var detail = $"Через VPN до сервера: отправлено {values.Length - failed}, ответов {rtts.Length}, потеряно {lost} ({(values.Length == failed ? 0 : 100.0 * lost / (values.Length - failed)):F2}%), незавершённых {pending}, ошибок отправки {failed}, дубликатов {duplicates}.";
         if (rtts.Length > 0)
         {
             var jitter = rtts.Length > 1 ? rtts.Zip(rtts.Skip(1), (a, b) => Math.Abs(a - b)).Average() : 0;

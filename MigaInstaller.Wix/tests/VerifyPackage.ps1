@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$MsiPath,
+    [string]$PublishedMsiPath,
     [string]$ReportDirectory,
     [Parameter(Mandatory)][string]$PayloadDir,
     [string]$BuildOutputRoot,
@@ -9,19 +10,32 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.0-x64.msi' }
+if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.1-x64.msi' }
 if (!$ReportDirectory) { $ReportDirectory = Join-Path $repo 'Artifacts\msi-verification' }
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
 $source = Join-Path $ReportDirectory 'package.wxs'
 $extracted = Join-Path $ReportDirectory 'files'
-& $wix msi decompile $MsiPath -o $source -x $extracted
+$acceptance = if ($env:AcceptEula) { @('-acceptEula', $env:AcceptEula) }
+& $wix msi decompile @acceptance $MsiPath -o $source -x $extracted
 if ($LASTEXITCODE -ne 0) { throw 'MSI extraction failed.' }
 [xml]$xml = Get-Content -LiteralPath $source
 $stage = (Resolve-Path -LiteralPath $PayloadDir).ProviderPath
 if (!$BuildOutputRoot) { $BuildOutputRoot = Join-Path $repo 'Build' }
 $features = @{}
 $componentFeatures = @{}
+function Get-ExtractedSha256([string]$Path) {
+    for ($attempt = 0; ; $attempt++) {
+        try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
+        catch {
+            $cause = $_.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            $code = $cause.HResult -band 0xffff
+            if ($attempt -ge 19 -or $cause -isnot [IO.IOException] -or $code -notin @(32, 33)) { throw }
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
 foreach ($feature in $xml.SelectNodes('//*[local-name()="Feature"]')) {
     $features[$feature.Id] = [int]$feature.Level
     foreach ($reference in $feature.SelectNodes('./*[local-name()="ComponentRef"]')) {
@@ -29,7 +43,7 @@ foreach ($feature in $xml.SelectNodes('//*[local-name()="Feature"]')) {
         $componentFeatures[$reference.Id] = [string]$feature.Id
     }
 }
-if ($features.Count -ne 3 -or $features.Client -ne 1 -or $features.Admin -ne 2 -or $features.Common -ne 1) { throw 'Unexpected default/optional features.' }
+if ($features.Count -ne 2 -or $features.Client -ne 1 -or $features.Common -ne 1) { throw 'Unexpected installation features.' }
 $files = @()
 $targetPaths = @{}
 function RelativeDirectory([string]$Id) {
@@ -51,42 +65,46 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     if ($targetPaths.ContainsKey($relative)) { throw "Duplicate installed path: $relative" }
     $targetPaths[$relative] = [string]$component.Id
     $runtime = $relative.StartsWith('Runtime\', [StringComparison]::OrdinalIgnoreCase)
-    if ($name -match '(?i)\.(log|pdb|p12|pem|key|dpapi)$' -or $name -eq 'MIGA Agent.exe' -or ($name -match '(?i)\.json$' -and (!$runtime -or $name -notin @('Microsoft.NETCore.App.deps.json', 'Microsoft.NETCore.App.runtimeconfig.json', 'Microsoft.WindowsDesktop.App.deps.json', 'Microsoft.WindowsDesktop.App.runtimeconfig.json')))) { throw "Forbidden payload: $relative" }
+    if ($name -match '(?i)\.(log|pdb|p12|pem|key|dpapi)$' -or $name -in @('MIGA Agent.exe','MIGA Client.exe','MIGA Admin.exe') -or ($name -match '(?i)\.json$' -and (!$runtime -or $name -notin @('Microsoft.NETCore.App.deps.json', 'Microsoft.NETCore.App.runtimeconfig.json', 'Microsoft.WindowsDesktop.App.deps.json', 'Microsoft.WindowsDesktop.App.runtimeconfig.json')))) { throw "Forbidden payload: $relative" }
     $expectedFeature = switch -Regex ($name) {
-        '^(MIGA Client\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
-        '^(MIGA Admin\.exe|miga_server|install\.sh|install-v2\.sh|update-v2\.py|ServerVersion\.inc|prepare-dependencies\.sh)$' { 'Admin'; break }
+        '^(MIGA\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
+        '^(miga_server|install\.sh|install-v2\.sh|update-v2\.py|ServerVersion\.inc|prepare-dependencies\.sh)$' { 'Client'; break }
         default { 'Common' }
     }
     if ($componentFeatures[[string]$file.ParentNode.Id] -ne $expectedFeature) { throw "Wrong feature: $name" }
     $input = if ($runtime) { Join-Path $stage $relative } else { switch ($name) {
-        'MIGA Client.exe' { Join-Path $stage "Client\$name" }
-        'MIGA Admin.exe' { Join-Path $stage "Admin\$name" }
+        'MIGA.exe' { Join-Path $stage "Client\$name" }
         'miga_diagnostics.exe' { Join-Path $stage "Diagnostics\$name" }
         default { Join-Path $stage $name }
     } }
     $output = Join-Path $extracted ("File\" + $file.Id)
-    $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
+    $hash = Get-ExtractedSha256 $output
     if ($hash -ne (Get-FileHash -LiteralPath $input -Algorithm SHA256).Hash) { throw "Payload hash mismatch: $name" }
     $version = $null
-    if ($name -in @('MIGA Client.exe','MIGA Admin.exe','miga_client.exe','miga_diagnostics.exe')) {
+    if ($name -in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe')) {
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($output).FileVersion
-        if ($version -ne '1.3.0.0') { throw "Unexpected version: $name $version" }
+        if ($version -ne '1.3.1.0') { throw "Unexpected version: $name $version" }
     }
     $files += [pscustomobject]@{ name=$name; path=$relative; feature=$expectedFeature; sha256=$hash; version=$version }
 }
 $runtimeFiles = @($files | Where-Object path -Like 'Runtime\*')
-if ($runtimeFiles.Count -ne @(Get-ChildItem -LiteralPath (Join-Path $stage Runtime) -Recurse -File -Force).Count -or 'ZXing-LICENSE.txt' -notin $files.name -or 'ServerVersion.inc' -notin $files.name) { throw 'Missing runtime files or package license.' }
+if ($runtimeFiles.Count -ne @(Get-ChildItem -LiteralPath (Join-Path $stage Runtime) -Recurse -File -Force).Count -or 'ZXing-LICENSE.txt' -notin $files.name -or 'WinDivert-LICENSE.txt' -notin $files.name -or 'ServerVersion.inc' -notin $files.name) { throw 'Missing runtime files or package license.' }
 foreach ($required in @('Runtime\LICENSE.txt', 'Runtime\ThirdPartyNotices.txt', "Runtime\host\fxr\$runtimeVersion\hostfxr.dll", "Runtime\shared\Microsoft.NETCore.App\$runtimeVersion\coreclr.dll", "Runtime\shared\Microsoft.WindowsDesktop.App\$runtimeVersion\PresentationFramework.dll")) {
     if (!$targetPaths.ContainsKey($required)) { throw "Missing private runtime file: $required" }
 }
 $shortcuts = @($xml.SelectNodes('//*[local-name()="Shortcut"]'))
-if ($shortcuts.Count -ne 4 -or @($shortcuts | Where-Object Name -eq 'MIGA Client').Count -ne 2 -or @($shortcuts | Where-Object Name -eq 'MIGA Admin').Count -ne 2) { throw 'Unexpected shortcuts.' }
+if ($shortcuts.Count -ne 2 -or @($shortcuts | Where-Object Name -ne 'MIGA').Count -ne 0 -or
+    @($shortcuts | Where-Object Directory -eq 'ProgramMenuFolder').Count -ne 1 -or
+    @($shortcuts | Where-Object Directory -eq 'DesktopFolder').Count -ne 1) {
+    throw 'Expected one MIGA shortcut in the Start menu and one on the desktop.'
+}
+foreach ($required in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe','miga_server','install.sh','install-v2.sh','update-v2.py','ServerVersion.inc','prepare-dependencies.sh')) {
+    if (!$targetPaths.ContainsKey($required)) { throw "Missing unified payload: $required" }
+}
 $service = $xml.SelectSingleNode('//*[local-name()="ServiceInstall" and @Name="MigaClient"]')
-if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client') { throw 'Service is outside Client.' }
-$clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA Client.deps.json') -Raw
-$adminDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Admin\bin\Release\net10.0-windows\win-x64\MIGA Admin.deps.json') -Raw
-if ($clientDeps -match 'SSH.NET|Renci.Ssh') { throw 'SSH dependency in Client.' }
-if ($adminDeps -match 'System.ServiceProcess.ServiceController|MIGA Client') { throw 'Client service dependency in Admin.' }
+if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client') { throw 'Service is outside the mandatory application feature.' }
+$clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA.deps.json') -Raw
+if ($clientDeps -notmatch 'SSH.NET' -or $clientDeps -notmatch 'System.ServiceProcess.ServiceController') { throw 'MIGA does not reference both SSH and the local service.' }
 $sdkVersion = (& dotnet --version).Trim()
 $dotnetRoot = Split-Path (Get-Command dotnet).Source -Parent
 $hostModel = [Reflection.Assembly]::LoadFrom((Join-Path $dotnetRoot "sdk\$sdkVersion\Microsoft.NET.HostModel.dll"))
@@ -95,7 +113,7 @@ $searchOptions.Location = [Enum]::Parse($hostModel.GetType('Microsoft.NET.HostMo
 $searchOptions.AppRelativeDotNet = 'Runtime'
 $searchBytes = $hostModel.GetType('Microsoft.NET.HostModel.AppHost.HostWriter').GetMethod('GetSearchOptionBytes', [Reflection.BindingFlags]'NonPublic,Static').Invoke($null, @($searchOptions))
 if (!('MigaBundleSearch' -as [type])) { Add-Type 'using System; public static class MigaBundleSearch { public static int Find(byte[] data, byte[] pattern) => data.AsSpan().IndexOf(pattern); }' }
-foreach ($application in @(@('MIGA Client', 'MIGA Agent', 'Client'), @('MIGA Admin', 'MIGA Admin', 'Admin'), @('miga_diagnostics', 'miga_diagnostics', 'Diagnostics'))) {
+foreach ($application in @(@('MIGA', 'MIGA Agent', 'Client'), @('miga_diagnostics', 'miga_diagnostics', 'Diagnostics'))) {
     $name = $application[0]
     $configuration = Join-Path $BuildOutputRoot ( $application[1] + "\bin\Release\net10.0-windows\win-x64\$name.runtimeconfig.json")
     $bytes = [IO.File]::ReadAllBytes((Join-Path $stage ($application[2] + "\$name.exe")))
@@ -115,38 +133,160 @@ function Query([string]$Sql, [int]$Count) {
     $view = $database.OpenView($Sql)
     [void]$view.Execute()
     while ($record = $view.Fetch()) {
-        $values = for ($index=1; $index -le $Count; $index++) { $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,$index) }
+        $values = @(for ($index=1; $index -le $Count; $index++) { $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,$index) })
         ,$values
     }
+}
+$dialogs = @(Query 'SELECT `Dialog` FROM `Dialog`' 1 | ForEach-Object { $_[0] })
+if ('CustomizeDlg' -in $dialogs -or 'InstallDirDlg' -notin $dialogs) { throw 'Expected directory selection without component selection.' }
+$installDirectory = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''WIXUI_INSTALLDIR''' 1)
+if ($installDirectory.Count -ne 1 -or $installDirectory[0][0] -ne 'INSTALLFOLDER') { throw 'The wizard targets the wrong installation directory.' }
+$dialogTransitions = @(Query 'SELECT `Dialog_`,`Control_`,`Argument`,`Ordering` FROM `ControlEvent` WHERE `Event` = ''NewDialog''' 4)
+foreach ($transition in @(@('LicenseAgreementDlg', 'Next', 'InstallDirDlg'), @('InstallDirDlg', 'Next', 'MigaReadyDlg'), @('MigaReadyDlg', 'Back', 'InstallDirDlg'))) {
+    $selected = $dialogTransitions | Where-Object { $_[0] -eq $transition[0] -and $_[1] -eq $transition[1] } |
+        Sort-Object { [int]$_[3] } -Descending | Select-Object -First 1
+    if (!$selected -or $selected[2] -ne $transition[2]) {
+        throw "Wrong dialog transition from $($transition[0]) via $($transition[1])."
+    }
+}
+$checkbox = @(Query 'SELECT `Type`,`Property` FROM `Control` WHERE `Dialog_` = ''MigaReadyDlg'' AND `Control` = ''DesktopShortcut''' 2)
+$defaultDesktop = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''CREATEDESKTOPSHORTCUT'' OR `Property` = ''MigaDesktopShortcutChecked''' 1)
+$secure = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''SecureCustomProperties''' 1)
+if ($checkbox.Count -ne 1 -or $checkbox[0][0] -ne 'CheckBox' -or $checkbox[0][1] -ne 'MigaDesktopShortcutChecked' -or
+    $defaultDesktop.Count -ne 2 -or ($defaultDesktop | Where-Object { $_[0] -ne '1' }) -or
+    'CREATEDESKTOPSHORTCUT' -notin ($secure[0][0] -split ';')) {
+    throw 'Desktop shortcut must be selected by default and its choice passed to elevated installation.'
+}
+$desktopChoice = @(Query 'SELECT `Argument`,`Condition`,`Ordering` FROM `ControlEvent` WHERE `Dialog_` = ''MigaReadyDlg'' AND `Control_` = ''Install'' AND `Event` = ''[CREATEDESKTOPSHORTCUT]''' 3)
+if ($desktopChoice.Count -ne 2 -or
+    !($desktopChoice | Where-Object { $_[0] -eq '1' -and $_[1] -eq 'MigaDesktopShortcutChecked' -and $_[2] -eq '1' }) -or
+    !($desktopChoice | Where-Object { $_[0] -eq '0' -and $_[1] -eq 'NOT MigaDesktopShortcutChecked' -and $_[2] -eq '2' })) {
+    throw 'The Install button must pass both checkbox states to the installation sequence.'
+}
+$shortcutRows = @(Query 'SELECT `Shortcut`,`Component_`,`Target` FROM `Shortcut`' 3)
+$desktop = @($shortcutRows | Where-Object { $_[0] -eq 'MigaDesktopShortcut' })
+$startMenu = @($shortcutRows | Where-Object { $_[0] -eq 'MigaStartMenuShortcut' })
+$desktopCondition = @(Query 'SELECT `Condition` FROM `Component` WHERE `Component` = ''DesktopShortcut''' 1)
+if ($desktop.Count -ne 1 -or $desktop[0][1] -ne 'DesktopShortcut' -or $desktop[0][2] -ne '[#ClientGuiExe]' -or
+    $startMenu.Count -ne 1 -or $startMenu[0][1] -ne 'ClientGui' -or
+    $desktopCondition.Count -ne 1 -or $desktopCondition[0][0] -ne 'NOT Installed AND CREATEDESKTOPSHORTCUT = "1"') {
+    throw 'Desktop shortcut must be optional independently of the Start menu shortcut.'
+}
+$previousDesktop = @(Query 'SELECT `Component_`,`FileName`,`DirProperty`,`InstallMode` FROM `RemoveFile` WHERE `FileKey` = ''PreviousDesktopShortcut''' 4)
+$cleanupCondition = @(Query 'SELECT `Condition` FROM `Component` WHERE `Component` = ''RemovePreviousDesktopShortcut''' 1)
+if ($previousDesktop.Count -ne 1 -or $previousDesktop[0][0] -ne 'RemovePreviousDesktopShortcut' -or
+    $previousDesktop[0][1] -ne 'MIGA.lnk' -or $previousDesktop[0][2] -ne 'DesktopFolder' -or $previousDesktop[0][3] -ne '1' -or
+    $cleanupCondition.Count -ne 1 -or $cleanupCondition[0][0] -ne 'NOT Installed AND WIX_UPGRADE_DETECTED AND CREATEDESKTOPSHORTCUT <> "1"') {
+    throw 'An upgrade with the checkbox cleared must remove the previous desktop shortcut.'
 }
 $level = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''INSTALLLEVEL''' 1)
 if ($level[0][0] -ne '1') { throw 'INSTALLLEVEL is not 1.' }
 $commonFeature = @(Query 'SELECT `Attributes` FROM `Feature` WHERE `Feature` = ''Common''' 1)
 if (($commonFeature[0][0] -band 16) -eq 0) { throw 'Common runtime feature can be removed separately.' }
+$applicationFeature = @(Query 'SELECT `Attributes` FROM `Feature` WHERE `Feature` = ''Client''' 1)
+if (($applicationFeature[0][0] -band 16) -eq 0) { throw 'Main application feature can be removed separately.' }
+$lookup = @(Query 'SELECT `ComponentId`,`Type` FROM `CompLocator` WHERE `Signature_` = ''InstalledMigaServiceDirectory''' 2)
+$search = @(Query 'SELECT `Property` FROM `AppSearch` WHERE `Signature_` = ''InstalledMigaServiceDirectory''' 1)
+if ($lookup.Count -ne 1 -or $search.Count -ne 1 -or $lookup[0][0] -ne $service.ParentNode.Guid -or $lookup[0][1] -ne 1 -or $search[0][0] -ne 'INSTALLFOLDER') {
+    throw 'Upgrade does not reuse the service directory.'
+}
+$registry = @(Query 'SELECT `Key`, `Value`, `Component_` FROM `Registry`' 3)
+$association = @($registry | Where-Object {
+    $_[0] -in @('.miga', 'Software\Classes\.miga') -and $_[1] -eq 'MIGA.Client.Invitation.2' -and
+    $componentFeatures[[string]$_[2]] -eq 'Client'
+})
+$openCommand = @($registry | Where-Object {
+    $_[0] -in @('MIGA.Client.Invitation.2\shell\open\command', 'Software\Classes\MIGA.Client.Invitation.2\shell\open\command') -and
+    $_[1].Contains('[#ClientGuiExe]') -and $_[1].Contains('"%1"') -and
+    $componentFeatures[[string]$_[2]] -eq 'Client'
+})
+if ($association.Count -ne 1 -or $openCommand.Count -ne 1) { throw 'Missing or malformed .miga file association.' }
+
 $upgrades = @(Query 'SELECT `VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' 4)
-$inclusive = @($upgrades | Where-Object { $_[1] -eq '1.3.0' -and ([int]$_[2] -band 512) -ne 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
+$productVersion = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0][0]
+if ([IO.Path]::GetFileName($MsiPath) -ne "MIGA-$productVersion-x64.msi") {
+    throw "MSI name does not match ProductVersion $productVersion."
+}
+$productCode = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1)[0][0]
+if (@(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''MSIRESTARTMANAGERCONTROL''' 1)[0][0] -ne 'DisableShutdown') {
+    throw 'Restart Manager can stop the previous service before the rollback actions are registered.'
+}
+$inclusive = @($upgrades | Where-Object { $_[1] -eq $productVersion -and ([int]$_[2] -band 512) -ne 0 -and ([int]$_[2] -band 1) -eq 0 -and $_[3] -eq 'WIX_UPGRADE_DETECTED' })
 if ($inclusive.Count -ne 1) { throw 'Same-version replacement range missing.' }
-$sequence = @(Query 'SELECT `Action`,`Sequence` FROM `InstallExecuteSequence`' 2)
-$remove = [int](@($sequence | Where-Object { $_[0] -eq 'RemoveExistingProducts' })[0][1])
-$initialize = [int](@($sequence | Where-Object { $_[0] -eq 'InstallInitialize' })[0][1])
-if ($remove -ne $initialize + 1) { throw 'Unexpected legacy package removal sequence.' }
+$sequence = @{}
+$conditions = @{}
+foreach ($row in (Query 'SELECT `Action`,`Sequence`,`Condition` FROM `InstallExecuteSequence`' 3)) {
+    $sequence[$row[0]] = [int]$row[1]
+    $conditions[$row[0]] = [string]$row[2]
+}
+$remove = $sequence.RemoveExistingProducts
+if ($conditions.RemoveExistingProducts -ne 'WIX_UPGRADE_DETECTED AND NOT Installed') {
+    throw 'Old product removal must be skipped on clean installation.'
+}
+if (!($sequence.FindRelatedProducts -lt $sequence.SetREINSTALLMODE -and
+      $sequence.SetREINSTALLMODE -lt $sequence.CostFinalize -and
+      $sequence.FindRelatedProducts -lt $sequence.CaptureMigaServiceState -and
+      $sequence.CaptureMigaServiceState -lt $sequence.InstallValidate -and
+      $sequence.InstallInitialize -lt $sequence.RestoreOldMigaService -and
+      $sequence.RestoreOldMigaService -lt $sequence.ProcessComponents -and
+      $sequence.InstallServices -lt $sequence.InstallExecute -and
+      $remove -eq $sequence.InstallExecute + 1 -and
+      $remove -lt $sequence.StopReplacementMigaService -and
+      $sequence.StopReplacementMigaService -lt $sequence.RestoreNewMigaService -and
+      $sequence.RestoreNewMigaService -lt $sequence.InstallFinalize)) {
+    throw 'Unexpected service state or legacy package removal sequence.'
+}
+$expectedServiceActions = @{
+    CaptureMigaServiceState = @(1, 'CaptureServiceState')
+    RestoreOldMigaService = @(3393, 'RestoreServiceState')
+    StopReplacementMigaService = @(3393, 'StopReplacementService')
+    RestoreNewMigaService = @(3073, 'RestoreServiceState')
+}
+$reinstall = @(Query 'SELECT `Type`,`Source`,`Target` FROM `CustomAction` WHERE `Action` = ''SetREINSTALLMODE''' 3)
+if ($reinstall.Count -ne 1 -or ($reinstall[0] -join ',') -ne '51,REINSTALLMODE,amus' -or
+    $conditions.SetREINSTALLMODE -ne 'WIX_UPGRADE_DETECTED AND NOT Installed') {
+    throw 'Upgrade does not replace equal-file-version binaries.'
+}
+foreach ($row in (Query 'SELECT `Action`,`Type`,`Source`,`Target` FROM `CustomAction`' 4)) {
+    if (!$expectedServiceActions.ContainsKey($row[0])) { continue }
+    $action = $expectedServiceActions[$row[0]]
+    if ([int]$row[1] -ne $action[0] -or $row[2] -ne 'MigaServiceState' -or $row[3] -ne $action[1] -or
+        $conditions[$row[0]] -notmatch 'WIX_UPGRADE_DETECTED AND NOT Installed') {
+        throw "Unexpected service transaction action: $($row[0])"
+    }
+    $expectedServiceActions.Remove($row[0])
+}
+if ($expectedServiceActions.Count) { throw 'Missing upgrade service state actions.' }
+$helper = Join-Path $BuildOutputRoot 'ServiceState\bin\x64\Release\ServiceState.dll'
+$helperHash = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash
+if ((Get-ExtractedSha256 (Join-Path $extracted 'Binary\MigaServiceState')) -ne $helperHash) {
+    throw 'Packaged service-state helper does not match the build.'
+}
 $result = [pscustomobject]@{
-    msi=[IO.Path]::GetFullPath($MsiPath)
+    msi=[IO.Path]::GetFullPath($(if ($PublishedMsiPath) { $PublishedMsiPath } else { $MsiPath }))
+    product_version=$productVersion
+    product_code=$productCode
     sha256=(Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash
     size=(Get-Item -LiteralPath $MsiPath).Length
     features=$features
     verified_file_count=$files.Count
     files=$files
     shortcut_count=$shortcuts.Count
-    client_has_no_ssh_dependency=$true
-    admin_has_no_client_service_dependency=$true
+    shortcut_directories=@($shortcuts | ForEach-Object Directory | Sort-Object)
+    miga_file_association=$true
+    unified_gui_contains_client_and_ssh=$true
+    upgrade_reuses_service_directory=$true
     common_runtime_file_count=$runtimeFiles.Count
     unique_installed_paths=$true
     common_runtime_required_for_all_feature_selections=$true
     application_bundles_use_private_runtime_only=$true
     same_version_upgrade_inclusive=$true
+    upgrade_service_transaction_sequence_verified=$true
+    service_state_helper_sha256=$helperHash
     remove_existing_products_sequence=$remove
     client_service_component_guid=[string]$service.ParentNode.Guid
+    wizard_skips_component_selection=$true
+    wizard_install_directory='INSTALLFOLDER'
     installation_executed=$false
 }
 $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'verification.json') -Encoding utf8

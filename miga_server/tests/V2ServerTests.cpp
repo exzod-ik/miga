@@ -18,13 +18,13 @@ struct V2ServerTests
         uint64_t counter = 0;
         Bytes hello;
         NoiseHandshake noise;
-        Client(const Invitation &value, uint16_t port) : invitation(value)
+        Client(const Invitation &value, uint16_t port, uint32_t source = INADDR_LOOPBACK) : invitation(value)
         {
             control = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             data = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             sockaddr_in local{};
             local.sin_family = AF_INET;
-            local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            local.sin_addr.s_addr = htonl(source);
             assert(control >= 0 && data >= 0 &&
                    bind(control, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0 &&
                    bind(data, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0);
@@ -169,15 +169,43 @@ struct V2ServerTests
         const std::string path = directory;
         const auto priorPath = std::getenv("PATH");
         const std::string original = priorPath ? priorPath : "";
+        const std::string iptablesPortFile = path + "/iptables-port";
         for (const auto *name : {"iptables", "conntrack"})
         {
             const auto command = path + "/" + name;
             std::ofstream file(command);
-            file << "#!/bin/sh\nexit 0\n";
+            if (std::string(name) == "iptables")
+                file << R"FAKE(#!/bin/sh
+if [ "$MIGA_TEST_IPTABLES_FAIL" = hang ]; then
+    sleep 20
+fi
+previous=
+for argument in "$@"; do
+    if [ -n "$MIGA_TEST_IPTABLES_PORT_FILE" ] && [ "$previous" = "--dport" ]; then
+        printf '%s' "$argument" > "$MIGA_TEST_IPTABLES_PORT_FILE"
+    fi
+    previous="$argument"
+done
+case "$MIGA_TEST_IPTABLES_FAIL" in
+    accept)
+        case "$*" in *"-j ACCEPT"*) exit 1 ;; esac
+        ;;
+    rollback)
+        case "$*" in
+            *"-S MIGA_V2_UDP"*) exit 1 ;;
+            *"-D MIGA_V2_UDP"*) exit 1 ;;
+        esac
+        ;;
+esac
+exit 0
+)FAKE";
+            else
+                file << "#!/bin/sh\nexit 0\n";
             file.close();
             assert(chmod(command.c_str(), 0700) == 0);
         }
         assert(setenv("PATH", (path + ":" + original).c_str(), 1) == 0);
+        assert(setenv("MIGA_TEST_IPTABLES_PORT_FILE", iptablesPortFile.c_str(), 1) == 0);
         int tun[2];
         assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, tun) == 0);
         ClientRecord record;
@@ -225,20 +253,125 @@ struct V2ServerTests
             impl.controls[controlPort] = listener;
             impl.Maintain();
             assert(impl.controls.count(impl.portStart) == 1);
+            impl.firewall = false;
+            for (uint16_t port = 16001; port <= 16012; ++port)
+            {
+                auto retired = std::make_shared<V2Server::Impl::Socket>();
+                retired->port = port;
+                impl.quarantine.push_back({retired, Clock::now() + std::chrono::minutes(2)});
+            }
+            impl.Maintain();
+            const auto attempted = [&] {
+                return std::count_if(impl.quarantine.begin(), impl.quarantine.end(), [](const auto &entry) {
+                    return entry.retryAt != Clock::time_point{};
+                });
+            };
+            assert(attempted() == 8 && impl.quarantine.front().socket->port == 16009);
+            impl.Maintain();
+            assert(attempted() == 12 && impl.quarantine.front().socket->port == 16009);
+            const auto deferred = impl.quarantine.front().retryAt;
+            impl.Maintain();
+            assert(impl.quarantine.front().retryAt == deferred);
+            impl.quarantine.clear();
+            impl.firewall = true;
+            const auto recordedPort = [&] {
+                std::ifstream file(iptablesPortFile);
+                unsigned value = 0;
+                assert(file >> value && value >= 1024 && value <= 65535);
+                return static_cast<uint16_t>(value);
+            };
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "accept", 1) == 0);
+            assert(!impl.Reserve());
+            assert(impl.quarantine.empty());
+            const auto rejectedPort = recordedPort();
+            {
+                std::vector<uint16_t> reserved;
+                assert(impl.store.ReservedPorts(reserved) &&
+                       std::find(reserved.begin(), reserved.end(), rejectedPort) == reserved.end());
+            }
+            const int released = BindPort(rejectedPort);
+            assert(released >= 0);
+            close(released);
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
+            assert(!impl.Reserve());
+            assert(impl.quarantine.size() == 1);
+            const auto deferredPort = impl.quarantine.front().socket->port;
+            assert(impl.quarantine.front().socket->fd >= 0 && !impl.quarantine.front().dropped);
+            assert(BindPort(deferredPort) < 0 && errno == EADDRINUSE);
+            assert(!impl.store.ReservePort(deferredPort));
+            assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0);
+            impl.Maintain();
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().dropped);
+            assert(BindPort(deferredPort) < 0 && errno == EADDRINUSE);
+            impl.quarantine.front().until = Clock::now();
+            impl.Maintain();
+            assert(impl.quarantine.empty());
+            const int cleaned = BindPort(deferredPort);
+            assert(cleaned >= 0);
+            close(cleaned);
+            assert(impl.store.ReservePort(deferredPort) && impl.store.ReleasePort(deferredPort));
+            const int restoredProbe = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
+            assert(restoredProbe >= 0);
+            sockaddr_in restoredAddress{};
+            socklen_t restoredLength = sizeof(restoredAddress);
+            assert(getsockname(restoredProbe, reinterpret_cast<sockaddr *>(&restoredAddress), &restoredLength) == 0);
+            const uint16_t restoredPort = ntohs(restoredAddress.sin_port);
+            close(restoredProbe);
+            assert(restoredPort > impl.portEnd);
+            assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
+            assert(impl.store.ReservePort(restoredPort) && impl.RestoreRetiredPort(restoredPort));
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().socket->port == restoredPort &&
+                   !impl.quarantine.front().dropped);
+            assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0);
+            impl.Maintain();
+            assert(impl.quarantine.size() == 1 && impl.quarantine.front().dropped);
+            impl.quarantine.front().until = Clock::now();
+            impl.Maintain();
+            assert(impl.quarantine.empty());
+            const int restoredRelease = BindPort(restoredPort);
+            assert(restoredRelease >= 0);
+            close(restoredRelease);
+            assert(impl.store.ReservePort(restoredPort) && impl.store.ReleasePort(restoredPort));
+            const int occupied = BindPort(0, 256 * 1024, htonl(INADDR_LOOPBACK));
+            assert(occupied >= 0);
+            sockaddr_in owner{};
+            socklen_t ownerLength = sizeof(owner);
+            assert(getsockname(occupied, reinterpret_cast<sockaddr *>(&owner), &ownerLength) == 0);
+            const uint16_t occupiedPort = ntohs(owner.sin_port);
+            assert(occupiedPort > impl.portEnd);
+            assert(impl.store.ReservePort(occupiedPort) && impl.RestoreRetiredPort(occupiedPort));
+            assert(impl.quarantine.empty() && impl.occupiedRetiredPorts.count(occupiedPort) == 1);
+            assert(!impl.store.ReservePort(occupiedPort));
+            impl.occupiedRetiredPorts.at(occupiedPort) = Clock::now();
+            impl.Maintain();
+            assert(impl.occupiedRetiredPorts.empty());
+            assert(impl.store.ReservePort(occupiedPort) && impl.store.ReleasePort(occupiedPort));
+            assert(BindPort(occupiedPort) < 0 && errno == EADDRINUSE);
+            close(occupied);
+            impl.adminPath = path + "/admin.sock";
+            impl.admin = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            sockaddr_un probeAdmin{};
+            probeAdmin.sun_family = AF_UNIX;
+            assert(impl.admin >= 0 && impl.adminPath.size() < sizeof(probeAdmin.sun_path));
+            std::strcpy(probeAdmin.sun_path, impl.adminPath.c_str());
+            assert(bind(impl.admin, reinterpret_cast<const sockaddr *>(&probeAdmin), sizeof(probeAdmin)) == 0);
+            assert(listen(impl.admin, 8) == 0);
+            const auto expired = impl.PrepareProbe();
+            Bytes expiredId;
+            assert(Unbase64(expired.at("id"), expiredId) && expiredId.size() == Id{}.size());
+            Id expiredProbe{};
+            std::copy(expiredId.begin(), expiredId.end(), expiredProbe.begin());
+            impl.probeTickets.at(expiredProbe).expires = Clock::now();
+            impl.ExpireProbes(Clock::now());
+            assert(impl.probeTickets.empty());
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
 
             Client pinger(Invitation{}, impl.portStart);
-            Bytes request(24, 0);
-            std::memcpy(request.data(), "MIGAPNG1", 8);
-            Random(request.data() + 8, 16);
-            Bytes reply;
-            assert(Send(pinger.control, pinger.server, request) && pinger.Receive(reply));
-            assert(reply.size() == request.size() && std::memcmp(reply.data(), "MIGAPNG2", 8) == 0 &&
-                   std::equal(reply.begin() + 8, reply.end(), request.begin() + 8));
-            assert(Send(pinger.control, pinger.server, reply) && !pinger.Receive(reply, 100));
-            request.pop_back();
-            assert(Send(pinger.control, pinger.server, request) && !pinger.Receive(reply, 100));
+            Bytes legacyProbe(24, 0), legacyReply;
+            std::memcpy(legacyProbe.data(), "MIGAPNG1", 8);
+            Random(legacyProbe.data() + 8, 16);
+            assert(Send(pinger.control, pinger.server, legacyProbe) && !pinger.Receive(legacyReply, 100));
 
             Client wrong(invitation, controlPort);
             assert(wrong.Start(false));
@@ -299,6 +432,11 @@ struct V2ServerTests
             Client limited(invitation, controlPort);
             assert(limited.Start());
             assert(!limited.Receive(response, 150));
+            assert(Send(limited.control, limited.server, limited.hello));
+            assert(!limited.Receive(response, 150));
+            Client unauthorized(invitation, controlPort);
+            assert(unauthorized.Start(false));
+            assert(!unauthorized.Receive(response, 150));
             const uint32_t virtualIp = client.parameters.addresses[0].second;
             {
                 std::lock_guard lock(impl.diagnostics.mutex_);
@@ -326,7 +464,43 @@ struct V2ServerTests
             assert(otherVirtual != virtualIp);
             std::this_thread::sleep_for(std::chrono::seconds(1));
             Client full(secondInvitation, controlPort);
-            assert(full.Start() && !full.Receive(response, 150));
+            assert(full.Start());
+            assert(!full.Receive(response, 150));
+
+            const auto fullSnapshot = std::atomic_load(&impl.dataSnapshot);
+            assert(fullSnapshot->sockets.size() == 2);
+            const int probeControl = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            assert(probeControl >= 0 &&
+                   connect(probeControl, reinterpret_cast<const sockaddr *>(&probeAdmin), sizeof(probeAdmin)) == 0);
+            const auto prepare = Json{{"scope", "udp_probe"}, {"operation", "prepare"}}.dump();
+            assert(send(probeControl, prepare.data(), prepare.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(prepare.size()));
+            pollfd probeAdminReady{probeControl, POLLIN, 0};
+            assert(poll(&probeAdminReady, 1, 2000) == 1);
+            std::array<char, 4096> ticketData{};
+            const auto ticketSize = recv(probeControl, ticketData.data(), ticketData.size(), 0);
+            close(probeControl);
+            assert(ticketSize > 0);
+            const auto ticket = Json::parse(ticketData.data(), ticketData.data() + ticketSize);
+            Bytes id, keyBytes;
+            assert(ticket.at("port") == impl.portStart && Unbase64(ticket.at("id"), id) && id.size() == Id{}.size() &&
+                   Unbase64(ticket.at("key"), keyBytes) && keyBytes.size() == Key{}.size());
+            Key key{};
+            std::copy(keyBytes.begin(), keyBytes.end(), key.begin());
+            Bytes request(512);
+            const auto bodySize = request.size() - ProbeTagSize;
+            Random(request.data(), bodySize);
+            std::copy(id.begin(), id.end(), request.begin());
+            const auto requestTag = ProbeTag(key, 0, request.data(), bodySize);
+            std::copy(requestTag.begin(), requestTag.end(), request.begin() + bodySize);
+            Bytes reply;
+            request.back() ^= 1;
+            assert(Send(pinger.control, pinger.server, request) && !pinger.Receive(reply, 100));
+            request.back() ^= 1;
+            assert(Send(pinger.control, pinger.server, request) && pinger.Receive(reply) && reply.size() == request.size());
+            const auto responseTag = ProbeTag(key, 1, reply.data(), bodySize, &requestTag);
+            assert(std::equal(responseTag.begin(), responseTag.end(), reply.begin() + bodySize));
+            assert(Send(pinger.control, pinger.server, request) && !pinger.Receive(reply, 100));
+            assert(std::atomic_load(&impl.dataSnapshot) == fullSnapshot);
             assert(other.SendData(virtualIp));
             assert(poll(&ready, 1, 150) == 0);
             assert(other.SendData(otherVirtual));
@@ -352,7 +526,11 @@ struct V2ServerTests
                 packet[25] = 8;
                 return send(tun[1], packet.data(), packet.size(), 0) == static_cast<ssize_t>(packet.size());
             };
+            const auto firstReplyStarted = Clock::now();
             assert(respond(virtualIp) && client.ReceiveData(virtualIp));
+            std::cout << "first_data_reply_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - firstReplyStarted).count()
+                      << std::endl;
             {
                 const auto watched = impl.diagnostics.Command({{"command", "stats"}})["watches"][0];
                 assert(watched["received"] == 1 && watched["tun_written"] == 1 && watched["tun_response"] == 1);
@@ -390,7 +568,12 @@ struct V2ServerTests
             client.parameters = replacement;
             client.keys = DeriveSession(replacement.secret, client.hash, invitation.clientId, replacement.session);
             client.counter = 0;
-            assert(client.Bind() && client.SendData(virtualIp));
+            const auto readyStarted = Clock::now();
+            assert(client.Bind());
+            std::cout << "ready_ms="
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyStarted).count()
+                      << std::endl;
+            assert(client.SendData(virtualIp));
             assert(poll(&ready, 1, 1000) > 0);
             assert(recv(tun[1], inner.data(), inner.size(), 0) == 28);
             sockaddr_in old = client.server;
@@ -399,6 +582,12 @@ struct V2ServerTests
             assert(poll(&ready, 1, 150) == 0);
             running = false;
             thread.join();
+            assert(impl.sessions.size() == 2 && impl.probeTickets.empty());
+            size_t cachedForClient = 0;
+            for (const auto &entry : impl.busyReplies)
+                if (entry.first.first == invitation.clientId)
+                    ++cachedForClient;
+            assert(cachedForClient <= size_t{8});
             assert(impl.AdminCommand(
                            Json{{"scope", "client"}, {"operation", "disconnect"}, {"id", Base64(record.id.data(), 16)}})
                        .value("ok", false));
@@ -509,6 +698,19 @@ struct V2ServerTests
             std::strcpy(endpoint.sun_path, impl.adminPath.c_str());
             assert(bind(impl.admin, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
             assert(listen(impl.admin, 8) == 0);
+            int oversized[2];
+            assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, oversized) == 0);
+            const Bytes oversizedRequest(4097, static_cast<uint8_t>('x'));
+            assert(send(oversized[0], oversizedRequest.data(), oversizedRequest.size(), MSG_NOSIGNAL) ==
+                   static_cast<ssize_t>(oversizedRequest.size()));
+            impl.adminPending.emplace(oversized[1], Clock::now());
+            impl.PollAdmin(false);
+            std::array<char, 256> oversizedReply{};
+            const auto oversizedLength = recv(oversized[0], oversizedReply.data(), oversizedReply.size(), 0);
+            assert((oversizedLength > 0 &&
+                   Json::parse(oversizedReply.data(), oversizedReply.data() + oversizedLength) ==
+                       Json{{"error", "request_too_large"}}));
+            close(oversized[0]);
             const auto configPath = path + "/test-config.json";
             std::ofstream(configPath) << Json{{"protocol", 2}, {"state_directory", path}};
             impl.logger.setLevel(LOGGER_LEVEL_NONE);
@@ -526,7 +728,18 @@ struct V2ServerTests
                 assert(status == 0);
                 return Json::parse(response.str());
             };
+            std::array<int, 4> idleAdminConnections{};
+            for (auto &connection : idleAdminConnections)
+            {
+                connection = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+                assert(connection >= 0);
+                assert(connect(connection, reinterpret_cast<const sockaddr *>(&endpoint), sizeof(endpoint)) == 0);
+            }
+            const auto adminStarted = Clock::now();
             const auto all = listCommand(false);
+            assert(Clock::now() - adminStarted < std::chrono::seconds(1));
+            for (const int connection : idleAdminConnections)
+                close(connection);
             assert(all.is_array() && all.size() == listed.size() && all.dump().size() > 200 * 1024);
             const auto first = listCommand(true);
             assert(first.at("clients").size() == ClientPageSize && first.at("next").is_string());
@@ -535,18 +748,21 @@ struct V2ServerTests
             assert(unlink(configPath.c_str()) == 0);
         }
         close(restartedTun[1]);
-        assert(setenv("PATH", original.c_str(), 1) == 0);
-        for (const auto *name : {"iptables", "conntrack", "clients.sqlite3"})
-            assert(unlink((path + "/" + name).c_str()) == 0);
-        assert(rmdir(path.c_str()) == 0);
+        assert(setenv("MIGA_TEST_IPTABLES_FAIL", "hang", 1) == 0);
         const auto commandStarted = Clock::now();
-        assert(!RunCommand({"sh", "-c", "sleep 20"}));
+        assert(!RunCommand({"iptables", "-w", "-L"}));
         const auto elapsed = std::chrono::duration<double>(Clock::now() - commandStarted).count();
         assert(elapsed >= 4.5 && elapsed < 7);
         std::string blocked;
         const auto retryStarted = Clock::now();
-        assert(!Capture({"sh", "-c", "printf unexpected"}, blocked));
+        assert(!Capture({"iptables", "-w", "-S"}, blocked));
         assert(Clock::now() - retryStarted < std::chrono::milliseconds(100));
+        assert(RunCommand({"conntrack", "-L"}));
+        assert(setenv("PATH", original.c_str(), 1) == 0);
+        assert(unsetenv("MIGA_TEST_IPTABLES_FAIL") == 0 && unsetenv("MIGA_TEST_IPTABLES_PORT_FILE") == 0);
+        for (const auto *name : {"iptables", "conntrack", "iptables-port", "clients.sqlite3"})
+            assert(unlink((path + "/" + name).c_str()) == 0);
+        assert(rmdir(path.c_str()) == 0);
         std::cout << "v2_server_isolated_tests_passed" << std::endl;
     }
 };

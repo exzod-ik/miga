@@ -9,7 +9,8 @@ bool FragmentInner(const uint8_t* packet, size_t length, std::vector<Bytes>& fra
 class Ipv4Reassembler {
 public:
     enum class Result { Complete, Waiting, Rejected };
-    Result Add(const uint8_t* packet, size_t length, Bytes& complete, const std::string& context = {});
+    Result Add(const uint8_t* packet, size_t length, Bytes& complete, const std::string& context = {},
+        std::chrono::steady_clock::time_point* receivedAt = nullptr);
     void Clear();
 private:
     using Expiry = std::list<std::pair<std::string, std::chrono::steady_clock::time_point>>;
@@ -18,7 +19,7 @@ private:
         Expiry::iterator expiry;
         size_t end = 0, received = 0;
         bool hasEnd = false, invalid = false;
-        std::chrono::steady_clock::time_point created;
+        std::chrono::steady_clock::time_point created, firstReceived;
     };
     std::unordered_map<std::string, Entry> entries_;
     Expiry expiry_;

@@ -76,11 +76,16 @@ bool ClientStore::Open(const std::string &path)
                  "CREATE TABLE IF NOT EXISTS clients(id BLOB PRIMARY KEY CHECK(length(id)=16),secret BLOB NOT NULL "
                  "CHECK(length(secret)=32),name TEXT NOT NULL,max_connections INTEGER NOT NULL "
                  "CHECK(max_connections>=0),revoked INTEGER NOT NULL DEFAULT 0);"
+                 "CREATE TABLE IF NOT EXISTS client_issuances(server_key TEXT NOT NULL,request TEXT NOT NULL,"
+                 "client BLOB NOT NULL UNIQUE REFERENCES clients(id),name TEXT NOT NULL,lim INTEGER NOT NULL,"
+                 "host TEXT NOT NULL,first_port INTEGER NOT NULL,last_port INTEGER NOT NULL,PRIMARY KEY(server_key,request));"
                  "CREATE TABLE IF NOT EXISTS requests(client BLOB NOT NULL,request BLOB NOT NULL,fingerprint BLOB NOT "
                  "NULL,address INTEGER NOT NULL,port INTEGER NOT NULL,accepted INTEGER NOT NULL,PRIMARY "
                  "KEY(client,request));"
                  "CREATE INDEX IF NOT EXISTS requests_age ON requests(accepted);"
                  "CREATE TABLE IF NOT EXISTS clock(id INTEGER PRIMARY KEY CHECK(id=1),high_water INTEGER NOT NULL);"
+                 "CREATE TABLE IF NOT EXISTS service_clock(id INTEGER PRIMARY KEY CHECK(id=1),"
+                 "boot TEXT NOT NULL,base INTEGER NOT NULL,tick INTEGER NOT NULL);"
                  "CREATE TABLE IF NOT EXISTS addresses(value INTEGER PRIMARY KEY);"
                  "CREATE TABLE IF NOT EXISTS ports(value INTEGER PRIMARY KEY);"))
         return false;
@@ -90,6 +95,34 @@ bool ClientStore::Open(const std::string &path)
     if (sqlite3_step(clock.value) == SQLITE_ROW)
         lastWall_ = sqlite3_column_int64(clock.value, 0);
     return true;
+}
+
+bool ClientStore::LoadServiceClock(std::string &boot, int64_t &base, int64_t &tick)
+{
+    Statement query(db_, "SELECT boot,base,tick FROM service_clock WHERE id=1");
+    if (!query.value) return false;
+    const auto result = sqlite3_step(query.value);
+    if (result == SQLITE_DONE) {
+        boot.clear();
+        base = tick = 0;
+        return true;
+    }
+    if (result != SQLITE_ROW) return false;
+    const auto *value = reinterpret_cast<const char *>(sqlite3_column_text(query.value, 0));
+    if (!value || sqlite3_column_bytes(query.value, 0) != 36) return false;
+    boot.assign(value, 36);
+    base = sqlite3_column_int64(query.value, 1);
+    tick = sqlite3_column_int64(query.value, 2);
+    return base >= 86400 && tick >= 0;
+}
+
+bool ClientStore::SaveServiceClock(const std::string &boot, int64_t base, int64_t tick)
+{
+    Statement query(db_, "INSERT INTO service_clock(id,boot,base,tick) VALUES(1,?,?,?) "
+                         "ON CONFLICT(id) DO UPDATE SET boot=excluded.boot,base=excluded.base,tick=excluded.tick");
+    return query.value && sqlite3_bind_text(query.value, 1, boot.c_str(), 36, SQLITE_TRANSIENT) == SQLITE_OK &&
+           sqlite3_bind_int64(query.value, 2, base) == SQLITE_OK && sqlite3_bind_int64(query.value, 3, tick) == SQLITE_OK &&
+           sqlite3_step(query.value) == SQLITE_DONE;
 }
 
 bool ClientStore::Add(const ClientRecord &record)
@@ -103,6 +136,55 @@ bool ClientStore::Add(const ClientRecord &record)
                              SQLITE_TRANSIENT) == SQLITE_OK &&
            sqlite3_bind_int64(query.value, 4, record.maxConnections) == SQLITE_OK &&
            sqlite3_step(query.value) == SQLITE_DONE;
+}
+
+std::string ClientStore::AddOnce(const std::string &request, const std::string &serverKey, ClientRecord &record,
+                                 std::string &host, uint16_t &firstPort, uint16_t &lastPort)
+{
+    if (request.size() != 32 || request.find_first_not_of("0123456789abcdef") != std::string::npos)
+        return "invalid_request_id";
+    if (!Execute("BEGIN IMMEDIATE"))
+        return "database_unavailable";
+    struct Transaction {
+        sqlite3 *db;
+        ~Transaction() { if (!sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); }
+    } transaction{db_};
+    auto bindText = [](sqlite3_stmt *stmt, int n, const std::string &v) {
+        return sqlite3_bind_text(stmt, n, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+    };
+    Statement get(db_, "SELECT c.id,c.secret,c.name,c.max_connections,c.revoked,"
+                       "i.name,i.lim,i.host,i.first_port,i.last_port FROM client_issuances i "
+                       "JOIN clients c ON c.id=i.client WHERE i.server_key=? AND i.request=?");
+    if (!get.value || !bindText(get.value, 1, serverKey) || !bindText(get.value, 2, request))
+        return "database_unavailable";
+    const int status = sqlite3_step(get.value);
+    if (status == SQLITE_ROW)
+    {
+        const auto *name = reinterpret_cast<const char *>(sqlite3_column_text(get.value, 5));
+        const auto *address = reinterpret_cast<const char *>(sqlite3_column_text(get.value, 7));
+        if (!name || !address) return "database_unavailable";
+        if (record.name != name || record.maxConnections != sqlite3_column_int64(get.value, 6))
+            return "request_conflict";
+        if (!Read(get.value, record)) return "database_unavailable";
+        if (record.revoked) return "client_revoked";
+        host = address;
+        firstPort = static_cast<uint16_t>(sqlite3_column_int(get.value, 8));
+        lastPort = static_cast<uint16_t>(sqlite3_column_int(get.value, 9));
+        sqlite3_reset(get.value);
+    }
+    else if (status == SQLITE_DONE)
+    {
+        if (!Add(record)) return "client_add_failed";
+        Statement put(db_, "INSERT INTO client_issuances(server_key,request,client,name,lim,host,first_port,last_port)"
+                           " VALUES(?,?,?,?,?,?,?,?)");
+        if (!put.value || !bindText(put.value, 1, serverKey) || !bindText(put.value, 2, request) ||
+            !Bind(put.value, 3, record.id) || !bindText(put.value, 4, record.name) ||
+            sqlite3_bind_int64(put.value, 5, record.maxConnections) != SQLITE_OK || !bindText(put.value, 6, host) ||
+            sqlite3_bind_int(put.value, 7, firstPort) != SQLITE_OK || sqlite3_bind_int(put.value, 8, lastPort) != SQLITE_OK ||
+            sqlite3_step(put.value) != SQLITE_DONE) return "database_unavailable";
+    }
+    else return "database_unavailable";
+    return Execute("COMMIT") ? "" : "database_unavailable";
 }
 
 bool ClientStore::Get(const ClientId &id, ClientRecord &record)

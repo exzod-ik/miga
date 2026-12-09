@@ -34,6 +34,9 @@ struct Packet {
     WINDIVERT_ADDRESS address{};
     PacketView view;
     Clock::time_point received;
+    Clock::time_point captured{};
+    bool waitedForRoute = false;
+    bool fromTunnel = false;
 };
 struct SocketActivity {
     std::atomic<int64_t> lastSeen{0};

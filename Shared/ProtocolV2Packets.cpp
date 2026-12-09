@@ -70,7 +70,8 @@ bool FragmentInner(const uint8_t* p, size_t length, std::vector<Bytes>& fragment
     }
     return true;
 }
-Ipv4Reassembler::Result Ipv4Reassembler::Add(const uint8_t* p, size_t length, Bytes& complete, const std::string& context) {
+Ipv4Reassembler::Result Ipv4Reassembler::Add(const uint8_t* p, size_t length, Bytes& complete,
+    const std::string& context, std::chrono::steady_clock::time_point* receivedAt) {
     complete.clear();
     if (context.size() > 64) return Result::Rejected;
     if (!p || length < 20 || length > 65535 || (p[0] >> 4) != 4 || Get16(p + 2) != length) return Result::Rejected;
@@ -106,11 +107,13 @@ Ipv4Reassembler::Result Ipv4Reassembler::Add(const uint8_t* p, size_t length, By
         if (entries_.size() >= 1024 || bytes_ >= 4 * 1024 * 1024) return Result::Rejected;
         found = entries_.emplace(key, Entry{}).first;
         found->second.created = now;
+        found->second.firstReceived = receivedAt ? *receivedAt : now;
         expiry_.emplace_back(key, now);
         found->second.expiry = std::prev(expiry_.end());
     }
     auto& entry = found->second;
     if (entry.invalid) return Result::Rejected;
+    if (receivedAt) entry.firstReceived = (std::min)(entry.firstReceived, *receivedAt);
     const auto end = start + size;
     const auto growth = end > entry.payload.size() ? (end - entry.payload.size()) * 2 : 0;
     const auto headerGrowth = !start && entry.header.empty() ? header : 0;
@@ -144,6 +147,7 @@ Ipv4Reassembler::Result Ipv4Reassembler::Add(const uint8_t* p, size_t length, By
     Set16(complete.data() + 6, 0);
     Checksum(complete.data(), entry.header.size(), 10);
     bytes_ -= entry.payload.size() * 2 + entry.header.size();
+    if (receivedAt) *receivedAt = entry.firstReceived;
     expiry_.erase(entry.expiry);
     entries_.erase(found);
     return Result::Complete;

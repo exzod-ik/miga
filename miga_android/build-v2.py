@@ -37,6 +37,7 @@ inputs = native_sources + [
     root / "miga_client/include/ProtocolV2Session.h",
     root / "Shared/ProtocolV2.h",
     root / "Shared/ProtocolV2Packets.h",
+    root / "Shared/ControlPortSignature.h",
     root / "Shared/InternetChecksum.h",
 ] + sorted((root / "Shared/nlohmann").rglob("*.hpp"))
 def digest_file(path):
@@ -127,7 +128,7 @@ with tempfile.TemporaryDirectory(prefix="android-jni-", dir=work_root) as scratc
         command = [str(bin / "clang++.exe"), "--target=" + target + "29", "-std=c++20", "-O2", "-fPIC", "-shared", "-static-libstdc++", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384", "-DSODIUM_STATIC", "-I" + str(noise / "include"), "-I" + str(sodium / "src/libsodium/include"), "-I" + str(sodium / "src/libsodium/include/sodium"), "-I" + str(build / "src/libsodium/include"), "-I" + str(build / "src/libsodium/include/sodium"), "-I" + str(root / "Shared")]
         command += [str(p) for p in native_sources]
         temporary_output = build / output.name
-        command += [str(p) for p in objects] + ["-o", str(temporary_output)]
+        command += [str(p) for p in objects] + ["-llog", "-o", str(temporary_output)]
         run(command)
         if input_digests() != digests:
             raise RuntimeError("JNI inputs changed during the build; rerun build-v2.py")

@@ -52,7 +52,7 @@ public:
             header.Add(ip, 20);
             checksum = header.Value();
             std::memcpy(ip + 10, &checksum, 2);
-            return send(datagram_.data(), datagramSize, 1);
+            return send(datagram_.data(), datagramSize, 1, true);
         }
         const size_t fragmentSize = (std::min)(size_t(mtu), size_t(65535)) - 20;
         size_t offset = 0;
@@ -75,7 +75,7 @@ public:
             offset += size;
             ++count;
             if (count == 64 || offset == 8 + length) {
-                if (!send(batch_.data(), batch_.size(), count)) return false;
+                if (!send(batch_.data(), batch_.size(), count, offset == 8 + length)) return false;
                 batch_.clear();
                 count = 0;
             }

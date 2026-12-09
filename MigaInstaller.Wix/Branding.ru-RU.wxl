@@ -10,6 +10,7 @@
   <UI Dialog="ResumeDlg" Control="Bitmap" X="0" Y="0" Width="370" Height="234" />
 
   <!-- Fill the upper banner; reserve the right edge for the logo. -->
+  <UI Dialog="InstallDirDlg" Control="BannerBitmap" X="0" Y="0" Width="370" Height="44" />
   <UI Dialog="VerifyReadyDlg" Control="BannerBitmap" X="0" Y="0" Width="370" Height="44" />
   <UI Dialog="MaintenanceTypeDlg" Control="BannerBitmap" X="0" Y="0" Width="370" Height="44" />
   <UI Dialog="FilesInUse" Control="BannerBitmap" X="0" Y="0" Width="370" Height="44" />

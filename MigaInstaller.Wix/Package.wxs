@@ -1,13 +1,42 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <?define MigaUpgradeCode = "2654C1FC-1389-4A26-8E91-7BC1FEF638DC" ?>
   <Package Name="M.I.G.A." Manufacturer="Exzod" Version="$(var.ProductVersion)"
-           UpgradeCode="2654C1FC-1389-4A26-8E91-7BC1FEF638DC" Language="1049" Codepage="1251"
+           UpgradeCode="$(var.MigaUpgradeCode)" Language="1049" Codepage="1251"
            Scope="perMachine">
-    <!-- Remove the legacy MSI before installing the replacement service. -->
-    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
-                  DowngradeErrorMessage="Уже установлена более новая версия M.I.G.A." />
+    <Upgrade Id="$(var.MigaUpgradeCode)">
+      <UpgradeVersion Maximum="$(var.ProductVersion)" IncludeMaximum="yes" Property="WIX_UPGRADE_DETECTED" />
+      <UpgradeVersion Minimum="$(var.ProductVersion)" IncludeMinimum="no" OnlyDetect="yes" Property="WIX_DOWNGRADE_DETECTED" />
+    </Upgrade>
+    <Launch Condition="NOT WIX_DOWNGRADE_DETECTED" Message="Уже установлена более новая версия M.I.G.A." />
+    <Binary Id="MigaServiceState" SourceFile="$(var.ServiceStateDll)" />
+    <CustomAction Id="CaptureMigaServiceState" BinaryRef="MigaServiceState" DllEntry="CaptureServiceState" />
+    <CustomAction Id="RestoreOldMigaService" BinaryRef="MigaServiceState" DllEntry="RestoreServiceState"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="StopReplacementMigaService" BinaryRef="MigaServiceState" DllEntry="StopReplacementService"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RestoreNewMigaService" BinaryRef="MigaServiceState" DllEntry="RestoreServiceState"
+                  Execute="deferred" Impersonate="no" />
+    <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostFinalize" Sequence="execute"
+                 Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+    <InstallExecuteSequence>
+      <Custom Action="CaptureMigaServiceState" Before="InstallValidate" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <Custom Action="RestoreOldMigaService" After="InstallInitialize" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <InstallExecute Sequence="6500" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <RemoveExistingProducts After="InstallExecute" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
+      <Custom Action="StopReplacementMigaService" After="RemoveExistingProducts" Condition='MigaPriorServiceState = "running" AND WIX_UPGRADE_DETECTED AND NOT Installed' />
+      <Custom Action="RestoreNewMigaService" After="StopReplacementMigaService" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
+    </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" />
     <Property Id="INSTALLLEVEL" Value="1" />
+    <Property Id="CREATEDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <Property Id="MigaDesktopShortcutChecked" Value="1" />
+    <SetProperty Id="MigaDesktopShortcutChecked" Value="[MigaUnset]" Before="CostFinalize" Sequence="ui"
+                 Condition='CREATEDESKTOPSHORTCUT &lt;&gt; "1"' />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <ComponentSearch Id="InstalledMigaServiceDirectory" Guid="{E4C5364D-39C7-591B-8569-B3624AA4F584}" Type="file" />
+    </Property>
     <!-- MSI WindowsBuild can report a compatibility version; read the actual OS build. -->
     <Property Id="WINDOWSBUILDNUMBER" Secure="yes">
       <RegistrySearch Id="WindowsBuildNumberSearch" Root="HKLM"
@@ -17,7 +46,6 @@
     <Launch Condition="Installed OR (VersionNT64 AND WINDOWSBUILDNUMBER &gt;= 19041)"
             Message="Требуется Windows 10 x64 версии 2004 или новее." />
     <Icon Id="MigaIcon.exe" SourceFile="..\MIGA Agent\Icon.ico" />
-    <Icon Id="MigaAdminIcon.exe" SourceFile="..\MIGA Admin\Icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="MigaIcon.exe" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="M.I.G.A.">
@@ -26,18 +54,42 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
-    <ui:WixUI Id="WixUI_FeatureTree" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <DialogRef Id="CancelDlg" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="MigaReadyDlg"
+               Order="999" Condition="NOT Installed" />
+      <Dialog Id="MigaReadyDlg" Width="370" Height="270" Title="!(loc.VerifyReadyDlg_Title)">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="yes" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="290" Height="20" Transparent="yes" NoPrefix="yes"
+                 Text="!(loc.VerifyReadyDlgInstallTitle)" />
+        <Control Id="DesktopShortcut" Type="CheckBox" X="20" Y="65" Width="325" Height="18"
+                 Property="MigaDesktopShortcutChecked" CheckBoxValue="1" Text="Создать ярлык на рабочем столе" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="InstallDirDlg" />
+        </Control>
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" ElevationShield="yes"
+                 Text="&amp;Установить">
+          <Publish Property="CREATEDESKTOPSHORTCUT" Value="1" Order="1" Condition="MigaDesktopShortcutChecked" />
+          <Publish Property="CREATEDESKTOPSHORTCUT" Value="0" Order="2" Condition="NOT MigaDesktopShortcutChecked" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
     <WixVariable Id="WixUIBannerBmp" Value="TopBanner.png" />
     <WixVariable Id="WixUIDialogBmp" Value="DialogBackground.png" />
     <Feature Id="Common" Title="Общие компоненты" Level="1" Display="hidden" AllowAbsent="no">
       <ComponentGroupRef Id="CommonPayload" />
     </Feature>
-    <Feature Id="Client" Title="MIGA Client" Description="Подключения, правила приложений и служба туннеля." Level="1">
+    <Feature Id="Client" Title="MIGA" Description="Туннель VPN, правила перенаправления и управление серверами по SSH." Level="1" AllowAbsent="no">
       <ComponentGroupRef Id="ClientPayload" />
-    </Feature>
-    <Feature Id="Admin" Title="MIGA Admin" Description="Управление серверами по SSH, приглашения и лимиты." Level="2">
-      <ComponentGroupRef Id="AdminPayload" />
+      <ComponentGroupRef Id="ServerPayload" />
     </Feature>
   </Package>
   <Fragment>
@@ -64,20 +116,28 @@
         <File Id="DiagnosticsExe" Source="$(var.PayloadDir)\Diagnostics\miga_diagnostics.exe" KeyPath="yes" />
       </Component>
       <Component Id="ClientGui" Guid="*" Bitness="always64">
-        <File Id="ClientGuiExe" Source="$(var.ClientPublishDir)\MIGA Client.exe" KeyPath="yes">
-          <Shortcut Id="ClientStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA Client" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
-          <Shortcut Id="ClientDesktopShortcut" Directory="DesktopFolder" Name="MIGA Client" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
+        <File Id="ClientGuiExe" Source="$(var.ClientPublishDir)\MIGA.exe" KeyPath="yes">
+          <Shortcut Id="MigaStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
         </File>
+        <ProgId Id="MIGA.Client.Invitation.2" Description="Приглашение MIGA" Icon="ClientGuiExe" Advertise="no">
+          <Extension Id="miga" ContentType="application/vnd.miga.invitation" Advertise="no">
+            <Verb Id="open" Command="Открыть в MIGA" TargetFile="ClientGuiExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+      </Component>
+      <Component Id="DesktopShortcut" Guid="*" Bitness="always64" Condition='NOT Installed AND CREATEDESKTOPSHORTCUT = "1"'>
+        <RegistryValue Root="HKLM" Key="Software\MIGA\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="MigaDesktopShortcut" Directory="DesktopFolder" Name="MIGA" WorkingDirectory="INSTALLFOLDER"
+                  Target="[#ClientGuiExe]" Icon="MigaIcon.exe" />
+      </Component>
+      <Component Id="RemovePreviousDesktopShortcut" Guid="*" Bitness="always64"
+                 Condition='NOT Installed AND WIX_UPGRADE_DETECTED AND CREATEDESKTOPSHORTCUT &lt;&gt; "1"'>
+        <RegistryValue Root="HKLM" Key="Software\MIGA\Installer" Name="DesktopShortcutDisabled" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFile Id="PreviousDesktopShortcut" Directory="DesktopFolder" Name="MIGA.lnk" On="install" />
       </Component>
     </ComponentGroup>
-    <ComponentGroup Id="AdminPayload" Directory="INSTALLFOLDER">
+    <ComponentGroup Id="ServerPayload" Directory="INSTALLFOLDER">
       <Files Include="$(var.PayloadDir)\miga_server;$(var.PayloadDir)\install.sh;$(var.PayloadDir)\install-v2.sh;$(var.PayloadDir)\update-v2.py;$(var.PayloadDir)\ServerVersion.inc;$(var.PayloadDir)\prepare-dependencies.sh" />
-      <Component Id="AdminGui" Guid="*" Bitness="always64">
-        <File Id="AdminGuiExe" Source="$(var.AdminPublishDir)\MIGA Admin.exe" KeyPath="yes">
-          <Shortcut Id="AdminStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA Admin" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaAdminIcon.exe" />
-          <Shortcut Id="AdminDesktopShortcut" Directory="DesktopFolder" Name="MIGA Admin" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaAdminIcon.exe" />
-        </File>
-      </Component>
     </ComponentGroup>
   </Fragment>
 </Wix>

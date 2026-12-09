@@ -1,18 +1,39 @@
 #include <jni.h>
+#include <sodium.h>
+#include <android/log.h>
 #include "../../../../../miga_client/include/ProtocolV2Session.h"
 #include "ProtocolV2Packets.h"
+#include "ControlPortSignature.h"
 #include <memory>
 #include <algorithm>
+#include <atomic>
 
 namespace {
 using namespace miga::v2;
 struct Context {
-    int data = -1;
+    std::atomic<int> data{-1};
     std::unique_ptr<ProtocolV2Session> session;
     Ipv4Reassembler fragments;
     Id probe{};
-    uint64_t probeGeneration = 0;
-    ~Context() { session.reset(); if (data >= 0) close(data); }
+    Id probeSession{};
+    uint64_t probeSessionGeneration = 0;
+    uint64_t probePath = 0;
+    bool awaitingProbeReply = false;
+    bool firstProbeReplyReceived = false;
+    bool pathAuthenticated = false;
+    uint64_t decodedAuthenticatedPath = 0;
+    uint64_t UpdateProbePath(const SessionSnapshot& state) {
+        if (probePath == 0 || probeSession != state.session || probeSessionGeneration != state.generation) {
+            probeSession = state.session;
+            probeSessionGeneration = state.generation;
+            awaitingProbeReply = false;
+            firstProbeReplyReceived = false;
+            pathAuthenticated = false;
+            ++probePath;
+        }
+        return probePath;
+    }
+    ~Context() { session.reset(); if (const int fd = data.load(); fd >= 0) close(fd); }
 };
 Context* Get(jlong handle) { return reinterpret_cast<Context*>(handle); }
 Bytes Read(JNIEnv* env, jbyteArray input) {
@@ -30,7 +51,7 @@ jbyteArray Write(JNIEnv* env, const Bytes& bytes) {
     return result;
 }
 }
-extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(JNIEnv* env, jobject, jstring text, jint ip, jint data, jint control) {
+extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(JNIEnv* env, jobject, jstring text, jint ip, jint data, jint control, jboolean legacy, jboolean mobile, jint warmupCount, jint warmupSize, jint warmupFill, jint warmupPause, jint warmupContent) {
     try {
         if (!text || !miga::v2::Initialize()) return 0;
         const char* characters = env->GetStringUTFChars(text, nullptr);
@@ -40,12 +61,16 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         Invitation invitation;
         if (!ParseInvitation(encoded, invitation)) return 0;
         auto context = std::make_unique<Context>();
-        context->data = dup(data);
-        if (context->data < 0) return 0;
-        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), context->data);
+        context->data.store(dup(data));
+        const int dataSocket = context->data.load();
+        if (dataSocket < 0) return 0;
+        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
+            legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge,
+            mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent);
         context->session->SetMaximumPayload(1408);
         const auto controlCopy = dup(control);
-        if (controlCopy < 0 || !context->session->Start(0, controlCopy)) return 0;
+        constexpr uint32_t tunnelAddress = 0x0afe5302;
+        if (controlCopy < 0 || !context->session->Start(tunnelAddress, controlCopy)) return 0;
         return reinterpret_cast<jlong>(context.release());
     } catch (...) { return 0; }
 }
@@ -53,6 +78,26 @@ extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_port(JN
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;
     return state ? state->port : 0;
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_ready(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    return context && context->session->Status() == "ready";
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_hasNegotiatedUpgrade(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    return context && context->session->HasNegotiatedUpgrade();
+}
+extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_refusalReason(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    if (!context || !context->session) return 0;
+    const auto refusal = context->session->LastRefusal();
+    return refusal.present ? static_cast<jint>(static_cast<uint16_t>(refusal.reason)) : 0;
+}
+extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_refusalRetryAfterMs(JNIEnv*, jobject, jlong handle) {
+    const auto* context = Get(handle);
+    if (!context || !context->session) return 0;
+    const auto refusal = context->session->LastRefusal();
+    return refusal.present ? static_cast<jint>(refusal.nextRetryMs) : 0;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendStale(JNIEnv*, jobject, jlong handle) {
     auto* context = Get(handle);
@@ -62,28 +107,40 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sen
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_dataSent(JNIEnv*, jobject, jlong handle, jint port) {
     if (auto* context = Get(handle)) context->session->MarkAndroidDataSent(static_cast<uint16_t>(port));
 }
-extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_probeGeneration(JNIEnv*, jobject, jlong handle) {
+extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_probePath(JNIEnv*, jobject, jlong handle) {
     auto* context = Get(handle);
     const auto state = context ? context->session->Snapshot() : nullptr;
-    return state && state->dataProbeSupported ? static_cast<jlong>(state->generation) : 0;
+    return state ? static_cast<jlong>(context->UpdateProbePath(*state)) : 0;
 }
-extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong generation, jint ip) {
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_authenticatedPath(JNIEnv*, jobject, jlong handle, jlong path, jboolean latestDecode) {
+    auto* context = Get(handle);
+    const auto state = context ? context->session->Snapshot() : nullptr;
+    return state && context->UpdateProbePath(*state) == static_cast<uint64_t>(path) &&
+        (latestDecode ? context->decodedAuthenticatedPath == static_cast<uint64_t>(path) : context->pathAuthenticated);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_legacyPath(JNIEnv*, jobject, jlong handle, jlong path) {
+    auto* context = Get(handle);
+    const auto state = context ? context->session->Snapshot() : nullptr;
+    return state && !state->dataProbeSupported &&
+        context->UpdateProbePath(*state) == static_cast<uint64_t>(path);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_sendProbe(JNIEnv*, jobject, jlong handle, jlong path, jint ip) {
     try {
         auto* context = Get(handle);
         const auto state = context ? context->session->Snapshot() : nullptr;
-        if (!state || !state->dataProbeSupported || state->generation != static_cast<uint64_t>(generation)) return;
+        if (!state || !state->dataProbeSupported || context->UpdateProbePath(*state) != static_cast<uint64_t>(path)) return JNI_FALSE;
         Random(context->probe.data(), context->probe.size());
-        context->probeGeneration = 0;
+        context->awaitingProbeReply = false;
         Bytes packet;
-        if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet)) return;
+        if (!EncryptDataProbe(state->keys.dataC2S, state->keys.prefixC2S, context->probe, false, packet)) return JNI_FALSE;
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
         endpoint.sin_addr.s_addr = htonl(static_cast<uint32_t>(ip));
         endpoint.sin_port = htons(state->port);
-        if (sendto(context->data, packet.data(), packet.size(), MSG_DONTWAIT,
-                   reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) == static_cast<ssize_t>(packet.size()))
-            context->probeGeneration = state->generation;
-    } catch (...) {}
+        context->awaitingProbeReply = sendto(context->data.load(), packet.data(), packet.size(), MSG_DONTWAIT,
+                   reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) == static_cast<ssize_t>(packet.size());
+        return context->awaitingProbeReply ? JNI_TRUE : JNI_FALSE;
+    } catch (...) { return JNI_FALSE; }
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_encode(JNIEnv* env, jobject, jlong handle, jbyteArray input, jint port) {
     try {
@@ -101,20 +158,33 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_e
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
-extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_decode(JNIEnv* env, jobject, jlong handle, jbyteArray input, jint port) {
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_decode(
+    JNIEnv* env, jobject, jlong handle, jbyteArray input, jint port, jlongArray receivedAtNanos) {
     try {
         auto* context = Get(handle);
         if (!context) return nullptr;
+        context->decodedAuthenticatedPath = 0;
         const auto state = context->session->Snapshot();
         if (!state || state->port != port) return nullptr;
         auto packet = Read(env, input);
         Bytes output;
-        if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output)) return nullptr;
+        if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output))
+            return nullptr;
+        const auto path = context->UpdateProbePath(*state);
+        if (output.empty()) return nullptr;
         if ((output[0] >> 4) != 4) {
             Id token{};
-            if (context->probeGeneration != state->generation ||
+            if (!context->awaitingProbeReply ||
                 !ReadDataProbe(state->keys.dataS2C, output, true, token) || token != context->probe) return nullptr;
-            context->probeGeneration = 0;
+            context->awaitingProbeReply = false;
+            context->pathAuthenticated = true;
+            context->decodedAuthenticatedPath = path;
+            if (!context->firstProbeReplyReceived) {
+                context->firstProbeReplyReceived = true;
+                __android_log_print(ANDROID_LOG_INFO, "MigaUdpBuffer",
+                                    "first_authenticated_data_probe_reply generation=%llu port=%d",
+                                    static_cast<unsigned long long>(state->generation), port);
+            }
             return env->NewByteArray(0);
         }
         if (output.size() < 20) return nullptr;
@@ -125,10 +195,61 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
             Bytes joined;
             std::string identity(reinterpret_cast<const char*>(state->session.data()), state->session.size());
             identity.append(reinterpret_cast<const char*>(&state->generation), sizeof(state->generation));
-            if (context->fragments.Add(output.data(), output.size(), joined, identity) != Ipv4Reassembler::Result::Complete) return nullptr;
+            using Clock = std::chrono::steady_clock;
+            jlong nanos = 0;
+            if (receivedAtNanos) {
+                env->GetLongArrayRegion(receivedAtNanos, 0, 1, &nanos);
+                if (env->ExceptionCheck()) return nullptr;
+            }
+            auto receivedAt = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(nanos)));
+            if (context->fragments.Add(output.data(), output.size(), joined, identity,
+                receivedAtNanos ? &receivedAt : nullptr) != Ipv4Reassembler::Result::Complete) return nullptr;
+            if (receivedAtNanos) {
+                nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(receivedAt.time_since_epoch()).count();
+                env->SetLongArrayRegion(receivedAtNanos, 0, 1, &nanos);
+                if (env->ExceptionCheck()) return nullptr;
+            }
             output = std::move(joined);
         }
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rebind(JNIEnv*, jobject, jlong handle, jint data, jint control, jboolean mobile, jint warmupCount, jint warmupSize, jint warmupFill, jint warmupPause, jint warmupContent) {
+    auto* context = Get(handle);
+    if (!context || !context->session) return JNI_FALSE;
+    const int dataCopy = dup(data);
+    const int controlCopy = dup(control);
+    if (dataCopy < 0 || controlCopy < 0) {
+        if (dataCopy >= 0) close(dataCopy);
+        if (controlCopy >= 0) close(controlCopy);
+        return JNI_FALSE;
+    }
+    try {
+        if (!context->session->RebindSockets(dataCopy, controlCopy, mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent)) {
+            close(dataCopy);
+            close(controlCopy);
+            return JNI_FALSE;
+        }
+    } catch (...) {
+        close(dataCopy);
+        close(controlCopy);
+        return JNI_FALSE;
+    }
+    context->data.store(dataCopy);
+    return JNI_TRUE;
+}
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_close(JNIEnv*, jobject, jlong handle) { delete Get(handle); }
+
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_verifyControlPorts(
+        JNIEnv* env, jobject, jbyteArray keyBytes, jbyteArray signedMessage, jbyteArray proofBytes) {
+    const auto rawKey = Read(env, keyBytes);
+    const auto message = Read(env, signedMessage);
+    const auto rawProof = Read(env, proofBytes);
+    miga::v2::Key key{};
+    miga::v2::ControlPortSignature proof{};
+    if (rawKey.size() != key.size() || rawProof.size() != proof.size() || message.empty() || sodium_init() < 0)
+        return JNI_FALSE;
+    std::copy(rawKey.begin(), rawKey.end(), key.begin());
+    std::copy(rawProof.begin(), rawProof.end(), proof.begin());
+    return miga::v2::VerifyControlPorts(key, std::string(message.begin(), message.end()), proof);
+}

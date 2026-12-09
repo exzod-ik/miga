@@ -3,11 +3,10 @@ package org.miga.android
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import java.io.File
 import java.security.KeyStore
@@ -26,28 +25,51 @@ enum class ThemeChoice {
     }
 }
 
-class ThemePreference(private val context: Context) {
-    private val key = stringPreferencesKey("theme")
-    val choice: Flow<ThemeChoice> = context.settingsDataStore.data.map { preferences ->
-        ThemeChoice.fromStored(preferences[key])
-    }
-    suspend fun save(choice: ThemeChoice) { context.settingsDataStore.edit { it[key] = choice.name } }
-}
-
 class DataStoreSettings(private val context: Context) : SettingsStore {
     private val document = stringPreferencesKey("document")
-    override suspend fun read(): String? = context.settingsDataStore.data.first()[document]
-    override suspend fun write(value: String) {
-        context.settingsDataStore.edit { it[document] = value }
+    private val fullEnabled = booleanPreferencesKey("full_enabled")
+    private val fullProfile = stringPreferencesKey("full_profile")
+    private val fullStrict = booleanPreferencesKey("full_strict")
+    private val themeKey = stringPreferencesKey("theme")
+    override suspend fun read(): StoredSettings {
+        val preferences = context.settingsDataStore.data.first()
+        return StoredSettings(preferences[document], FullPreferences(preferences[fullEnabled] ?: false,
+            preferences[fullProfile], preferences[fullStrict] ?: false), ThemeChoice.fromStored(preferences[themeKey]))
+    }
+    internal suspend fun writeTheme(theme: ThemeChoice) {
+        context.settingsDataStore.edit { it[themeKey] = theme.name }
+    }
+
+    override suspend fun write(document: String, full: FullPreferences) = write(document, full, null)
+    override suspend fun write(document: String, full: FullPreferences, theme: ThemeChoice?) {
+        context.settingsDataStore.edit {
+            it[this.document] = document
+            it[fullEnabled] = full.enabled
+            if (full.profileId == null) it.remove(fullProfile) else it[fullProfile] = full.profileId
+            it[fullStrict] = full.strict
+            if (theme != null) it[themeKey] = theme.name
+        }
     }
 }
 
 class KeystoreSecretStore(context: Context) : SecretStore by DispatchingSecretStore(KeystoreFiles(context))
 
-private class KeystoreFiles(private val context: Context) : BlockingSecretStore {
-    private val alias = "miga_profile_invitations_v2"
+private class KeystoreFiles(context: Context) : BlockingSecretStore {
+    private val files = ProtectedFiles(context, "secrets", "miga_profile_invitations_v2")
+    override fun put(ref: String, keys: InvitationSecret) {
+        parseServerQr(keys.invitation)
+        files.put(ref, ref, keys.invitation, replace = false)
+    }
+    override fun get(ref: String): InvitationSecret {
+        val value = files.read(ref, ref)
+        parseServerQr(value)
+        return InvitationSecret(value)
+    }
+    override fun delete(ref: String) = files.delete(ref)
+}
 
-    private fun directory(): File = File(context.noBackupFilesDir, "secrets")
+internal class ProtectedFiles(private val context: Context, private val folder: String, private val alias: String) {
+    private fun directory(): File = File(context.noBackupFilesDir, folder)
         .also { check(it.isDirectory || it.mkdirs()) }
 
     private fun file(ref: String): File {
@@ -70,14 +92,14 @@ private class KeystoreFiles(private val context: Context) : BlockingSecretStore 
         return generator.generateKey()
     }
 
-    override fun put(ref: String, keys: InvitationSecret) {
-        parseServerQr(keys.invitation)
+    fun put(ref: String, contextKey: String, value: String, replace: Boolean) {
         val target = file(ref)
-        check(!target.exists()) { "Secret reference already exists" }
+        check(replace || !target.exists()) { "Secret reference already exists" }
+        require(value.toByteArray(Charsets.UTF_8).size in 1..4096)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(true)) // Provider creates a fresh random IV.
-        cipher.updateAAD(ref.toByteArray(Charsets.UTF_8))
-        val ciphertext = cipher.doFinal(keys.invitation.toByteArray(Charsets.UTF_8))
+        cipher.updateAAD(contextKey.toByteArray(Charsets.UTF_8))
+        val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
         val iv = cipher.iv
         check(iv.size == 12) { "Unsupported nonce length" }
         val temporary = File.createTempFile("key-", ".tmp", directory())
@@ -87,21 +109,21 @@ private class KeystoreFiles(private val context: Context) : BlockingSecretStore 
         } finally { temporary.delete() }
     }
 
-    override fun get(ref: String): InvitationSecret {
+    fun read(ref: String, contextKey: String): String {
         try {
             val data = file(ref).readBytes()
             if (data.size !in 30..4125 || data[0] != 2.toByte()) throw SecretUnavailable()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, data.copyOfRange(1, 13)))
-            cipher.updateAAD(ref.toByteArray(Charsets.UTF_8))
+            cipher.updateAAD(contextKey.toByteArray(Charsets.UTF_8))
             val plain = cipher.doFinal(data.copyOfRange(13, data.size))
-            val invitation = plain.toString(Charsets.UTF_8)
-            parseServerQr(invitation)
-            return InvitationSecret(invitation)
+            return try { plain.toString(Charsets.UTF_8) } finally { plain.fill(0) }
         } catch (_: Exception) { throw SecretUnavailable() }
     }
 
-    override fun delete(ref: String) {
+    fun exists(ref: String): Boolean = file(ref).exists()
+
+    fun delete(ref: String) {
         val target = file(ref)
         check(!target.exists() || target.delete()) { "Could not delete old keys" }
     }

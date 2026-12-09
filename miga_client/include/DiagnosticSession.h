@@ -21,7 +21,8 @@ public:
     void Stop();
     ~DiagnosticSession();
     void Configure(ProcessOwner owner, size_t server, bool force);
-    bool Route(const ProcessOwner& owner, FlowRoute& route);
+    bool Route(const ProcessOwner& owner, FlowRoute& route, const SocketTuple* registered = nullptr);
+    bool MatchesForcedFlow(const SocketTuple& tuple, size_t server);
     bool DirectProbeMatches(const SocketTuple& tuple);
     struct PacketOptions {
         uint64_t session = 0;

@@ -57,7 +57,7 @@
                 response.bytes->data(), response.bytes->size(), encrypted));
             TunnelDatagram wrapper;
             assert(wrapper.Build(encrypted.data(), encrypted.size(), transport->destination, htonl(localIp),
-                state->port, transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+                state->port, transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                     assert(count == 1);
                     response.bytes = std::make_shared<std::vector<uint8_t>>(data, data + length);
                     Receive(*runtime, response);

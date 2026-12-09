@@ -1,12 +1,16 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$ProductVersion = '1.3.0',
+    [string]$ProductVersion = '1.3.1',
     [string]$ServerBinary,
+    [string]$ServerOpenSslLicense,
     [string]$VisualStudioPath,
     [string]$CrtDirectory,
     [string]$DotNetRoot = (Split-Path (Get-Command dotnet -ErrorAction Stop).Source -Parent),
     [string]$DotNetRuntimeVersion = '10.0.14',
+    [string]$WinDivertArchive,
+    [string]$OutputDirectory,
+    [string]$VerificationDirectory,
     [switch]$Verify
 )
 $ErrorActionPreference = 'Stop'
@@ -19,6 +23,8 @@ if (!$PSBoundParameters.ContainsKey('DotNetRoot') -and
         $DotNetRoot = $localRuntime
     }
 }
+if (!$ServerOpenSslLicense) { $ServerOpenSslLicense = Join-Path $PSScriptRoot 'OpenSSL-LICENSE.txt' }
+if (!(Test-Path -LiteralPath $ServerOpenSslLicense -PathType Leaf)) { throw 'Missing OpenSSL license matching the Linux server.' }
 if (!$ServerBinary) {
     $ServerBinary = Join-Path $repoRoot 'Build\miga_server\bin\x64\Release\miga_server'
 }
@@ -54,6 +60,7 @@ foreach ($required in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 $work = New-MigaBuildWorkspace $repoRoot
 $previousWork = $env:MigaWorkRoot
 $previousOutput = $env:MigaOutputRoot
+$previousWinDivert = $env:MigaWinDivertDirectory
 try {
     $env:MigaWorkRoot = (Join-Path $work 'obj') + '\'
     $env:MigaOutputRoot = (Join-Path $work 'packages') + '\'
@@ -61,15 +68,24 @@ try {
     $payload = Join-Path $work 'payload'
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
     & (Join-Path $PSScriptRoot 'prepare-runtime.ps1') -Destination (Join-Path $payload 'Runtime') -RuntimeVersion $DotNetRuntimeVersion -DotNetRoot $DotNetRoot
+    $env:MigaWinDivertDirectory = Join-Path $repoRoot 'miga_client\windivert\x64'
+    $winDivertLicense = Join-Path $PSScriptRoot 'WinDivert-LICENSE.txt'
+    if ($WinDivertArchive) {
+        $env:MigaWinDivertDirectory = Join-Path $work 'windivert'
+        & (Join-Path $repoRoot 'dependencies\prepare-windivert.ps1') -Archive $WinDivertArchive -Destination $env:MigaWinDivertDirectory
+        $winDivertLicense = Join-Path $env:MigaWinDivertDirectory 'WinDivert-LICENSE.txt'
+    }
+    foreach ($name in @('WinDivert.lib', 'WinDivert.dll', 'WinDivert64.sys')) {
+        $file = Join-Path $env:MigaWinDivertDirectory $name
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing WinDivert file: $file" }
+    }
+    if (!(Test-Path -LiteralPath $winDivertLicense -PathType Leaf)) { throw "Missing WinDivert license: $winDivertLicense" }
     & (Join-Path $repoRoot 'dependencies\build-windows.ps1') -MSBuild $msbuild
     if ($LASTEXITCODE -ne 0) { throw 'Protocol v2 static dependency build failed.' }
     $clientPublishDir = Join-Path $payload 'Client'
     $publishOptions = @('--configuration', 'Release', '--runtime', 'win-x64', '--self-contained', 'false', '/p:PublishSingleFile=true', '/p:IncludeNativeLibrariesForSelfExtract=true', '/p:EnableCompressionInSingleFile=false', '/p:AppHostDotNetSearch=AppRelative', '/p:AppHostRelativeDotNet=Runtime', "/p:RuntimeFrameworkVersion=$DotNetRuntimeVersion")
     & dotnet publish (Join-Path $repoRoot 'MIGA Agent\MIGA Agent.csproj') @publishOptions /p:PublishReadyToRun=true "/p:SolutionDir=$repoRoot\" --output $clientPublishDir
     if ($LASTEXITCODE -ne 0) { throw 'Client publication failed.' }
-    $adminPublishDir = Join-Path $payload 'Admin'
-    & dotnet publish (Join-Path $repoRoot 'MIGA Admin\MIGA Admin.csproj') @publishOptions /p:PublishReadyToRun=true --output $adminPublishDir
-    if ($LASTEXITCODE -ne 0) { throw 'Admin publication failed.' }
     $diagnosticsPublishDir = Join-Path $payload 'Diagnostics'
     & dotnet publish (Join-Path $repoRoot 'miga_diagnostics\miga_diagnostics.csproj') @publishOptions --output $diagnosticsPublishDir
     if ($LASTEXITCODE -ne 0) { throw 'Diagnostics publication failed.' }
@@ -78,34 +94,47 @@ try {
     $clientOutput = Join-Path $env:MigaOutputRoot 'miga_client\bin\x64\Release'
     Copy-Item -LiteralPath (Join-Path $clientOutput 'miga_client.exe') -Destination $payload
     foreach ($driverFile in @('WinDivert.dll', 'WinDivert64.sys')) {
-        Copy-Item -LiteralPath (Join-Path $repoRoot "miga_client\windivert\x64\$driverFile") -Destination $payload
+        Copy-Item -LiteralPath (Join-Path $env:MigaWinDivertDirectory $driverFile) -Destination $payload
     }
+    Copy-Item -LiteralPath $winDivertLicense -Destination $payload
     Get-ChildItem -LiteralPath $CrtDirectory -File -Filter '*.dll' | Copy-Item -Destination $payload
     Copy-Item -LiteralPath $ServerBinary -Destination (Join-Path $payload 'miga_server')
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\install.sh') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\install-v2.sh') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\update-v2.py') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\ServerVersion.inc') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'miga_server\prepare-dependencies.sh') -Destination $payload
+    $serverScripts = Join-Path $repoRoot 'miga_server'
+    foreach ($name in @('install.sh', 'install-v2.sh', 'update-v2.py', 'ServerVersion.inc', 'prepare-dependencies.sh')) {
+        Copy-Item -LiteralPath (Join-Path $serverScripts $name) -Destination $payload
+    }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'dependencies\libsodium-1.0.22\LICENSE') -Destination (Join-Path $payload 'libsodium-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'dependencies\noise-c-cfe25410979a87391bb9ac8d4d4bef64e9f268c6\COPYING') -Destination (Join-Path $payload 'Noise-C-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE.txt') -Destination $payload
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'OpenSSL-LICENSE.txt') -Destination $payload
+    Copy-Item -LiteralPath $ServerOpenSslLicense -Destination (Join-Path $payload 'OpenSSL-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ZXing-LICENSE.txt') -Destination $payload
-    & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:AdminPublishDir=$adminPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion"
+    & $msbuild (Join-Path $PSScriptRoot 'ServiceState.vcxproj') /t:Build /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64
+    if ($LASTEXITCODE -ne 0) { throw 'Installer service-state helper build failed.' }
+    & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion"
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed.' }
     $relativePackage = "MigaInstaller.Wix\bin\Release\ru-RU\MIGA-$ProductVersion-x64.msi"
     $package = Join-Path $env:MigaOutputRoot $relativePackage
+    $finalPackage = if ($OutputDirectory) { Join-Path $OutputDirectory (Split-Path $package -Leaf) }
+        else { Join-Path (Join-Path $repoRoot 'Build') $relativePackage }
+    $finalPackage = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($finalPackage)
     if ($Verify) {
-        & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'tests\VerifyPackage.ps1') -MsiPath $package -PayloadDir $payload -BuildOutputRoot $env:MigaOutputRoot -RuntimeVersion $DotNetRuntimeVersion -ReportDirectory (Join-Path $work 'verification')
+        $verificationWork = Join-Path $work 'verification'
+        & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'tests\VerifyPackage.ps1') -MsiPath $package -PayloadDir $payload -BuildOutputRoot $env:MigaOutputRoot -RuntimeVersion $DotNetRuntimeVersion -ReportDirectory $verificationWork -PublishedMsiPath $finalPackage
         if ($LASTEXITCODE -ne 0) { throw 'MSI payload verification failed.' }
     }
-    $finalPackage = Join-Path (Join-Path $repoRoot 'Build') $relativePackage
     New-Item -ItemType Directory -Path (Split-Path $finalPackage -Parent) -Force | Out-Null
     Copy-Item -LiteralPath $package -Destination $finalPackage -Force
+    if ($Verify) {
+        if (!$VerificationDirectory) { $VerificationDirectory = Join-Path $repoRoot 'Artifacts\msi-verification' }
+        New-Item -ItemType Directory -Path $VerificationDirectory -Force | Out-Null
+        $report = Join-Path (Resolve-Path -LiteralPath $VerificationDirectory).ProviderPath 'verification.json'
+        Copy-Item -LiteralPath (Join-Path $verificationWork 'verification.json') -Destination $report -Force
+        Write-Host "MSI verification report: $report"
+    }
     Write-Output $finalPackage
 } finally {
     $env:MigaWorkRoot = $previousWork
     $env:MigaOutputRoot = $previousOutput
+    $env:MigaWinDivertDirectory = $previousWinDivert
     Remove-MigaBuildWorkspace $work
 }

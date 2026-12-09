@@ -9,6 +9,9 @@ class ConnectionController<N : Any>(
     private val order: (N) -> Long,
     private val open: (N, Long) -> Closeable,
     private val onState: (ConnectionState, N?) -> Unit,
+    private val rebind: ((N, Long) -> Boolean)? = null,
+    private val recover: ((N, Long) -> Boolean)? = rebind,
+    private val networkLossGraceMillis: Long = 0,
 ) : Closeable {
     private val candidates = linkedMapOf<N, Int>()
     private var selected: N? = null
@@ -33,6 +36,12 @@ class ConnectionController<N : Any>(
 
     fun failed(token: Long) {
         if (stopped || token != generation || connection == null) return
+        val move = recover
+        val target = selected ?: return
+        if (move != null && move(target, generation)) {
+            onState(ConnectionState.RUNNING, target)
+            return
+        }
         closeConnection()
         retry()
     }
@@ -48,15 +57,32 @@ class ConnectionController<N : Any>(
     private fun reconcile() {
         val best = preferred()
         if (best == null) {
+            if (selected == null && pending != null) return
             cancelPending()
-            closeConnection()
             selected = null
             attempt = 0
+            if (connection != null && rebind != null && networkLossGraceMillis > 0) {
+                val serial = retrySerial
+                pending = scheduler.schedule(networkLossGraceMillis) {
+                    if (stopped || serial != retrySerial || selected != null) return@schedule
+                    pending = null
+                    closeConnection()
+                }
+            } else {
+                closeConnection()
+            }
             onState(ConnectionState.WAITING_NETWORK, null)
             return
         }
         if (best != selected) {
             cancelPending()
+            val move = rebind
+            if (connection != null && move != null && !opening && move(best, generation)) {
+                selected = best
+                attempt = 0
+                onState(ConnectionState.RUNNING, best)
+                return
+            }
             closeConnection()
             selected = best
             attempt = 0

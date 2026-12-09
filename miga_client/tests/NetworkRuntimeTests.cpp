@@ -1,7 +1,9 @@
 #include "../src/NetworkRuntimeImpl.h"
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <filesystem>
+#include <stdexcept>
 
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
@@ -43,6 +45,7 @@ BOOL WINAPI CancelSend(HANDLE, OVERLAPPED* operation) {
 struct ReceiveState {
     void* bytes; UINT capacity; WINDIVERT_ADDRESS* addresses; UINT* addressLength;
     DWORD length = 0; bool complete = false, cancelled = false;
+    bool failResult = false; DWORD resultError = ERROR_INVALID_HANDLE;
 };
 std::mutex receiveMutex;
 std::condition_variable receiveChanged;
@@ -60,8 +63,10 @@ BOOL WINAPI ResultMock(HANDLE, OVERLAPPED* operation, DWORD* bytes, BOOL wait) {
     auto found = receiveStates.find(operation); assert(found != receiveStates.end());
     if (!found->second.complete && !found->second.cancelled) {SetLastError(ERROR_IO_INCOMPLETE); return FALSE;}
     *bytes = found->second.length; const bool cancelled = found->second.cancelled;
+    const bool failed = found->second.failResult; const auto failure = found->second.resultError;
     receiveStates.erase(found);
     if (cancelled) {SetLastError(ERROR_OPERATION_ABORTED); return FALSE;}
+    if (failed) {SetLastError(failure); return FALSE;}
     return TRUE;
 }
 BOOL WINAPI CancelMock(HANDLE, OVERLAPPED* operation) {
@@ -138,6 +143,15 @@ Configuration ConfigurationFixture() {
         config.servers.push_back(std::move(server));
     }
     config.Index(); return config;
+}
+void UnicodeProcessRules() {
+    auto config = ConfigurationFixture();
+    config.servers[0].rules.processRules.push_back("probe-\xD0\xB6\xE8\xB7\xAF.exe");
+    config.servers[1].rules.processRules.push_back("probe-\xD0\xB6-other.exe");
+    config.Index();
+    assert(config.Process("PROBE-\xD0\x96\xE8\xB7\xAF.EXE") == config.ById(1));
+    assert(config.Process("probe-\xD0\x96-OTHER.exe") == config.ById(2));
+    assert(config.Process("probe-\xD0\x96.exe") == nullptr);
 }
 void DnsTests() {
     DnsClassifier dns; PacketBufferPool pool; auto config = ConfigurationFixture();
@@ -260,6 +274,49 @@ struct NetworkRuntimeTests {
         }
         assert(false);
     }
+    static void Check(bool value, const char* message) {
+        if (!value) throw std::runtime_error(message);
+    }
+    template <class Predicate>
+    static void WaitFor(Predicate&& predicate, const char* message, int milliseconds = 3000) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
+        while (!predicate()) {
+            if (Clock::now() >= deadline) throw std::runtime_error(message);
+            Sleep(1);
+        }
+    }
+    static OVERLAPPED* WaitReceive(OVERLAPPED* exclude = nullptr) {
+        std::unique_lock lock(receiveMutex);
+        const auto ready = [&] {
+            for (const auto& item : receiveStates) if (item.first != exclude) return true;
+            return false;
+        };
+        if (!receiveChanged.wait_for(lock, std::chrono::seconds(3), ready))
+            throw std::runtime_error("network receive was not issued");
+        for (const auto& item : receiveStates) if (item.first != exclude) return item.first;
+        throw std::runtime_error("network receive is missing");
+    }
+    static void CompleteReceive(OVERLAPPED* operation, const std::vector<uint8_t>& bytes,
+        const std::vector<WINDIVERT_ADDRESS>& addresses, bool failResult = false,
+        DWORD resultError = ERROR_INVALID_HANDLE, DWORD declaredLength = 0,
+        UINT addressLengthOverride = 0) {
+        std::lock_guard lock(receiveMutex);
+        auto found = receiveStates.find(operation);
+        if (found == receiveStates.end()) throw std::runtime_error("receive operation is not pending");
+        Check(addresses.size() <= 64, "too many receive addresses");
+        auto& state = found->second;
+        Check(bytes.size() <= state.capacity, "receive batch exceeds the buffer");
+        if (!bytes.empty()) std::memcpy(state.bytes, bytes.data(), bytes.size());
+        if (!addresses.empty()) std::memcpy(state.addresses, addresses.data(),
+            addresses.size() * sizeof(WINDIVERT_ADDRESS));
+        *state.addressLength = addressLengthOverride ? addressLengthOverride :
+            static_cast<UINT>(addresses.size() * sizeof(WINDIVERT_ADDRESS));
+        state.length = declaredLength ? declaredLength : static_cast<DWORD>(bytes.size());
+        state.failResult = failResult;
+        state.resultError = resultError;
+        state.complete = true;
+        SetEvent(operation->hEvent);
+    }
 #include "NetworkRuntimeBenchmark.inl"
     static void Receive(Impl& runtime, Packet packet) {
         packet.bytes = std::make_shared<std::vector<uint8_t>>(*packet.bytes);
@@ -271,6 +328,7 @@ struct NetworkRuntimeTests {
         V2PendingTests(logger, source);
         SummaryPreservesPendingTests(logger, source);
         DiagnosticObservationTests();
+        FullRoutingDiagnosticTests(logger, source);
         {
             auto diagnostic = Fixture(logger, source);
             diagnostic->config->dnsResolverEnabled = true;
@@ -453,7 +511,7 @@ struct NetworkRuntimeTests {
         TunnelDatagram wrapper;
         std::vector<uint8_t> outer;
         assert(wrapper.Build(replyPayload.data(), replyPayload.size(), htonl(0xc6336402), htonl(0xc0000201),
-            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                 assert(count == 1); outer.assign(data, data + length); return true;
             }));
         WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
@@ -481,13 +539,18 @@ struct NetworkRuntimeTests {
         Pump(*runtime);
         assert(runtime->dns.Select(*runtime->config, "unrelated.exe", 0xcb007160, Clock::now())->transport->id == 1);
         DelayedConnect(*runtime);
+        V2SessionAddressTests(logger, source);
+        UnicodeProcessRules();
         DnsTests();
         ReloadTests(logger, source);
         NoActiveServersTests(logger, source);
         LocalDnsTests(logger, source);
         SyntheticDnsNetworkTests(logger, source);
         FullRoutingTests(logger, source);
+        PacketDelayTests();
         BootstrapDnsTests(logger, source);
+        BatchErrorTests(logger, source);
+        BatchUnusableTests(logger, source);
         LoopTests(logger, source);
         std::cout << "Network runtime routing and DNS tests passed\n";
     }
@@ -533,6 +596,41 @@ struct NetworkRuntimeTests {
         for (auto& pending : runtime->sessionWaiting) pending.packet.received -= std::chrono::seconds(31);
         for (size_t i = 0; i < 8; ++i) runtime->DrainSessions();
         assert(runtime->sessionWaiting.empty() && runtime->sessionWaitingBytes == 0 && submissions.size() == before);
+    }
+    static void V2SessionAddressTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        const auto* server = runtime->config->ById(2);
+        assert(server && server->transport->session);
+        auto& session = *server->transport->session;
+        miga::v2::ProtocolV2SessionTestAccess::Ready(session, 20002);
+        const auto state = session.Snapshot();
+        const auto deliver = [&](uint32_t address) {
+            auto reply = MakePacket(true, 443, 5002);
+            Write32(reply.bytes->data() + 12, 0xcb007150);
+            Write32(reply.bytes->data() + 16, address);
+            (*reply.bytes)[33] = 16;
+            WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
+            miga::v2::Bytes payload;
+            assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C,
+                reply.bytes->data(), reply.bytes->size(), payload));
+            TunnelDatagram wrapper;
+            std::vector<uint8_t> outer;
+            assert(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336402), htonl(0xc0000201),
+                20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
+                    assert(count == 1);
+                    outer.assign(data, data + length);
+                    return true;
+                }));
+            WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+            runtime->PacketReceived(outer.data(), outer.size(), inbound);
+        };
+        const auto before = submissions.size();
+        deliver(0x0a420002);
+        assert(submissions.size() == before);
+        deliver(0x0a420001);
+        assert(submissions.size() == before + 1);
+        assert(submissions.back().size() == 40 && Read32(submissions.back().data() + 16) == 0xc0000201);
+        submissions.resize(before);
     }
     static void DiagnosticObservationTests() {
         DiagnosticSession diagnostics;
@@ -682,7 +780,7 @@ struct NetworkRuntimeTests {
                 response.bytes->data(), response.bytes->size(), encrypted));
             TunnelDatagram datagram;
             assert(datagram.Build(encrypted.data(), encrypted.size(), server->transport->destination, htonl(query.view.tuple.localIp),
-                state->port, server->transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+                state->port, server->transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                     assert(count == 1);
                     auto outerReply = response;
                     outerReply.bytes = std::make_shared<std::vector<uint8_t>>(data, data + length);
@@ -735,6 +833,160 @@ struct NetworkRuntimeTests {
         Receive(*runtime, query);
         assert(submissions.size() == before + 2);
     }
+    static void FullRoutingDiagnosticTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->config->fullRoutingServerId = 1;
+        auto owner = Identity(1204, "miga_diagnostics.exe");
+        runtime->diagnostics.Configure(owner, 2, true);
+        auto probe = MakePacket(false, 5204, 47901);
+        runtime->diagnostics.registrations_.insert((17u << 16) | 5204u);
+        runtime->diagnostics.MarkPort(17, 5204);
+        runtime->directory.Observe(probe.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{owner, 41, 100}), Clock::now());
+        auto unrelated = MakePacket(false, 5205, 47901);
+        runtime->directory.Observe(unrelated.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(1205, "browser.exe"), 42, 100}), Clock::now());
+        const auto before = submissions.size();
+        Receive(*runtime, probe);
+        Receive(*runtime, unrelated);
+        assert(submissions.size() == before + 2);
+        assert(Read16(submissions[before].data() + 22) == 20002);
+        assert(Read16(submissions[before + 1].data() + 22) == 20001);
+
+        auto replyFromSecondary = [&](uint16_t destinationPort) {
+            auto reply = MakePacket(false, 47901, destinationPort);
+            Write32(reply.bytes->data() + 12, probe.view.tuple.remoteIp);
+            Write32(reply.bytes->data() + 16, 0x0a420001);
+            const auto state = runtime->config->ById(2)->transport->session->Snapshot();
+            miga::v2::Bytes encrypted;
+            assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(), reply.bytes->size(), encrypted));
+            TunnelDatagram wrapper;
+            assert(wrapper.Build(encrypted.data(), encrypted.size(), htonl(0xc6336402), htonl(0xc0000201),
+                20002, 60002, destinationPort, 1500, [&](const uint8_t* bytes, size_t size, size_t count, bool) {
+                    assert(count == 1);
+                    std::vector<uint8_t> wire(bytes, bytes + size);
+                    WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+                    runtime->PacketReceived(wire.data(), wire.size(), inbound);
+                    return true;
+                }));
+        };
+        replyFromSecondary(5205);
+        assert(submissions.size() == before + 2);
+        replyFromSecondary(5204);
+        assert(submissions.size() == before + 3 && Read16(submissions.back().data() + 22) == 5204);
+        runtime->diagnostics.Clear();
+        replyFromSecondary(5204);
+        assert(submissions.size() == before + 3 && runtime->config->fullRoutingServerId == 1);
+        submissions.resize(before);
+    }
+
+    static void PacketDelayTests() {
+        Logger logger;
+        logger.setLevel(LOGGER_LEVEL_NONE);
+        ConfigManager source(&logger);
+        auto runtime = Fixture(logger, source);
+        runtime->config->fullRoutingServerId = 1;
+        const auto packet = MakePacket(false);
+        const auto send = [&](Clock::time_point observed) {
+            auto copy = *packet.bytes;
+            runtime->PacketReceived(copy.data(), copy.size(), packet.address, observed);
+        };
+
+        const auto before = submissions.size();
+        send(Clock::now());
+        Check(runtime->outboundDelay.samples == 1 && submissions.size() == before + 1,
+            "an isolated packet is submitted and measured without a second packet");
+        const auto firstOver50 = runtime->outboundDelay.over50;
+
+        runtime->tunnel.BeginBatch();
+        const auto captured = Clock::now();
+        constexpr size_t burst = 16;
+        for (size_t i = 0; i < burst; ++i) send(captured);
+        Check(runtime->outboundDelay.samples == 1, "packets queued in the sender do not count as submitted");
+        std::this_thread::sleep_until(captured + std::chrono::milliseconds(65));
+        Check(runtime->tunnel.EndBatch(), "release the delayed burst");
+        Check(runtime->outboundDelay.samples == burst + 1 &&
+            runtime->outboundDelay.over50 == firstOver50 + burst && runtime->outboundDelay.maxMicros >= 65'000,
+            "the outbound delay includes the send queue for each packet of the burst");
+
+        const auto routes = runtime->routes;
+        runtime->routes.clear();
+        send(Clock::now() - std::chrono::milliseconds(80));
+        Check(runtime->routeWaiting.size() == 1 && runtime->outboundDelay.samples == burst + 1,
+            "waiting for the selected interface does not submit the packet");
+        runtime->routes = routes;
+        runtime->ResumeRoutes();
+        Check(runtime->outboundDelay.samples == burst + 2 && runtime->outboundDelay.over50 == firstOver50 + burst + 1,
+            "the timestamp survives the interface queue");
+
+        auto reply = MakePacket(false, 443, 5000);
+        Write32(reply.bytes->data() + 12, 0xcb007101);
+        Write32(reply.bytes->data() + 16, 0x0a420001);
+        WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
+        const auto state = runtime->config->servers[0].transport->session->Snapshot();
+        miga::v2::Bytes payload, outer;
+        Check(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(),
+            reply.bytes->size(), payload), "encode tunnel response");
+        TunnelDatagram wrapper;
+        Check(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336401), htonl(0xc0000201),
+            20001, 60001, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
+                Check(count == 1, "one response datagram");
+                outer.assign(data, data + length);
+                return true;
+            }), "build response datagram");
+        const auto singleResponse = outer;
+        runtime->reinject.BeginBatch();
+        runtime->PacketReceived(outer.data(), outer.size(), {}, Clock::now() - std::chrono::milliseconds(70));
+        Check(runtime->inboundDelay.samples == 0, "inbound sample waits for reinjection");
+        Check(runtime->reinject.EndBatch(), "submit the response to WinDivert");
+        Check(runtime->inboundDelay.samples == 1 && runtime->inboundDelay.over50 == 1 &&
+            runtime->inboundDelay.maxMicros >= 70'000, "inbound delay uses original capture time");
+
+        reply.bytes->resize(300, 0);
+        Write16(reply.bytes->data() + 2, static_cast<uint16_t>(reply.bytes->size()));
+        Write16(reply.bytes->data() + 24, static_cast<uint16_t>(reply.bytes->size() - 20));
+        WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
+        Check(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(),
+            reply.bytes->size(), payload), "encode a response before fragmentation");
+        outer.clear();
+        Check(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336401), htonl(0xc0000201),
+            20001, 60001, 2, 100, [&](const uint8_t* data, size_t length, size_t, bool) {
+                outer.insert(outer.end(), data, data + length);
+                return true;
+            }), "fragment the response datagram");
+        const auto firstFragmentAt = Clock::now() - std::chrono::milliseconds(90);
+        for (size_t offset = 0; offset < outer.size();) {
+            const auto size = Ipv4BatchPacketLength(outer.data(), outer.size(), offset);
+            Check(size != 0, "a complete outer fragment is available");
+            runtime->PacketReceived(outer.data() + offset, size, {}, offset ? Clock::now() : firstFragmentAt);
+            offset += size;
+        }
+        Check(runtime->inboundDelay.samples == 2 && runtime->inboundDelay.over50 == 2 &&
+            runtime->inboundDelay.maxMicros >= 90'000, "reassembly retains the arrival time of the first fragment");
+
+        runtime->reinject.BeginBatch();
+        const auto inboundCaptured = Clock::now();
+        for (size_t i = 0; i < burst; ++i) {
+            auto copy = singleResponse;
+            runtime->PacketReceived(copy.data(), copy.size(), {}, inboundCaptured);
+        }
+        Check(runtime->inboundDelay.samples == 2, "the inbound burst waits in the reinjection queue");
+        std::this_thread::sleep_until(inboundCaptured + std::chrono::milliseconds(65));
+        Check(runtime->reinject.EndBatch() && runtime->inboundDelay.samples == burst + 2 &&
+            runtime->inboundDelay.over50 == burst + 2, "each inbound burst packet exceeds the threshold after queuing");
+
+        Impl::PacketDelays limits;
+        const auto end = Clock::now();
+        const AsyncTunnelSender::Timing timing[]{{end - std::chrono::milliseconds(50), false},
+            {end - std::chrono::milliseconds(50) - std::chrono::microseconds(1), false},
+            {end - std::chrono::milliseconds(150), true}};
+        limits.Record(timing, end);
+        Check(limits.samples == 2 && limits.over50 == 1 && limits.waited == 1 && limits.waitedOver100 == 1,
+            "the 50 ms boundary is strict and classification waits are separate");
+        submissions.resize(before);
+        std::cout << "Windows packet latency: single submission, delayed burst, route queue, reinjection and strict thresholds passed\n";
+    }
+
     static void FullRoutingTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         auto packet = MakePacket(true);
@@ -850,7 +1102,7 @@ struct NetworkRuntimeTests {
             directReply.bytes->data(), directReply.bytes->size(), encrypted));
         TunnelDatagram wrapper;
         assert(wrapper.Build(encrypted.data(), encrypted.size(), htonl(0xc6336402), htonl(0xc0000201),
-            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                 assert(count == 1);
                 std::vector<uint8_t> outer(data, data + length);
                 runtime->PacketReceived(outer.data(), outer.size(), directReply.address);
@@ -868,6 +1120,115 @@ struct NetworkRuntimeTests {
         assert(runtime->routeWaiting.empty());
         Receive(*runtime, packet); Pump(*runtime);
         assert(submissions.size() == before + 2 && Read32(submissions.back().data() + 16) == 0xc6336401);
+    }
+    static void BatchErrorTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
+        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
+        ResetEvent(runtime->stop); runtime->networkCommands.Reset();
+        runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
+        runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
+        Check(runtime->reinject.Reset() && runtime->tunnel.Reset(), "send queues reset");
+        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
+
+        auto packet = MakePacket(false); packet.address.Outbound = 0;
+        const std::vector<uint8_t> one(packet.bytes->begin(), packet.bytes->end());
+        const std::vector<WINDIVERT_ADDRESS> oneAddress{packet.address};
+        auto pending = WaitReceive();
+        const auto capturedAtStart = runtime->captured.load();
+
+        auto reinjectEnds = runtime->reinject.BatchEnds();
+        auto tunnelEnds = runtime->tunnel.BatchEnds();
+        CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "invalid first packet did not close both batches");
+        Check(runtime->captured.load() == capturedAtStart, "invalid first packet reached the runtime");
+        Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "send queues stayed in batch mode");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == capturedAtStart + 1;},
+            "correct batch after an invalid first packet was not processed");
+        Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "valid batch left batching mode");
+
+        auto captured = runtime->captured.load();
+        reinjectEnds = runtime->reinject.BatchEnds();
+        tunnelEnds = runtime->tunnel.BatchEnds();
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, {}, oneAddress, false, ERROR_INVALID_HANDLE, 100);
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "overlong batch did not close both batches");
+        Check(runtime->captured.load() == captured, "overlong batch reached the runtime");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == captured + 1;},
+            "correct batch after an overlong batch was not processed");
+
+        captured = runtime->captured.load();
+        reinjectEnds = runtime->reinject.BatchEnds();
+        tunnelEnds = runtime->tunnel.BatchEnds();
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress, false, ERROR_INVALID_HANDLE, 0,
+            static_cast<UINT>(sizeof(WINDIVERT_ADDRESS) + 1));
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "misaligned batch did not close both batches");
+        Check(runtime->captured.load() == captured, "misaligned batch reached the runtime");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == captured + 1;},
+            "correct batch after a misaligned batch was not processed");
+
+        captured = runtime->captured.load();
+        reinjectEnds = runtime->reinject.BatchEnds();
+        tunnelEnds = runtime->tunnel.BatchEnds();
+        auto partial = one;
+        partial.resize(partial.size() + 3, 0);
+        const std::vector<WINDIVERT_ADDRESS> twoAddresses{packet.address, packet.address};
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, partial, twoAddresses);
+        WaitFor([&] {
+            return runtime->captured.load() == captured + 1;
+        }, "valid prefix before a corrupt packet was not forwarded");
+        WaitFor([&] {
+            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
+        }, "partially corrupt batch did not close both batches");
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, one, oneAddress);
+        WaitFor([&] {return runtime->captured.load() == captured + 2;},
+            "correct batch after a partially corrupt batch was not processed");
+
+        pending = WaitReceive(pending);
+        CompleteReceive(pending, {}, {}, true, ERROR_INVALID_HANDLE);
+        WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},
+            "fatal receive failure did not halt the network loop");
+        runtime->networkThread.join();
+        runtime->Stop();
+        Check(receiveStates.empty(), "pending receives survived the fatal loop exit");
+    }
+    static void BatchUnusableTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
+        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
+        ResetEvent(runtime->stop); runtime->networkCommands.Reset();
+        runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
+        runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
+        Check(runtime->reinject.Reset() && runtime->tunnel.Reset(), "send queues reset");
+        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
+
+        auto packet = MakePacket(false); packet.address.Outbound = 0;
+        const std::vector<WINDIVERT_ADDRESS> oneAddress{packet.address};
+        auto pending = WaitReceive();
+        for (size_t i = 0; i < Impl::MaximumConsecutiveBatchErrors; ++i) {
+            CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
+            if (i + 1 < Impl::MaximumConsecutiveBatchErrors) pending = WaitReceive(pending);
+        }
+        WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},
+            "a run of corrupt batches did not stop the network loop");
+        runtime->networkThread.join();
+        runtime->Stop();
+        Check(receiveStates.empty(), "pending receives survived the unusable-batch stop");
     }
     static void LoopTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
@@ -911,6 +1272,10 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories("Build/tests/runtime");
     assert(SetCurrentDirectoryW(L"Build/tests/runtime"));
     const std::string_view option = argc == 2 ? argv[1] : "";
+    if (option == "--packet-delay") {
+        NetworkRuntimeTests::PacketDelayTests();
+        return 0;
+    }
     if (option == "--benchmark" || option == "--benchmark-valid-checksums") {
         for (bool enabled : {false, true})
             for (bool tunnelled : {false, true})

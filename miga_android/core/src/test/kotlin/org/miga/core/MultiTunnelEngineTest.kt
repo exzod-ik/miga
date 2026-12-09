@@ -11,19 +11,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MultiTunnelEngineTest {
-    private class Device : PacketDevice {
+    private class Device(private val onRead: () -> Unit = {}) : PacketDevice {
         val input = LinkedBlockingQueue<ByteArray>()
         val output = LinkedBlockingQueue<ByteArray>()
         val readObserved = LinkedBlockingQueue<Unit>()
         @Volatile var closed = false
         override fun read(): ByteArray? {
+            onRead()
             while (!closed) input.poll(10, TimeUnit.MILLISECONDS)?.let { readObserved.add(Unit); return it }
             return null
         }
         override fun write(packet: ByteArray) { output.add(packet) }
         override fun close() { closed = true }
     }
-    private class Transport : DatagramTransport {
+    private class Transport(private val onReceive: () -> Unit = {}) : DatagramTransport {
         val input = LinkedBlockingQueue<ReceivedDatagram>()
         val output = LinkedBlockingQueue<ByteArray>()
         @Volatile var closed = false
@@ -36,6 +37,7 @@ class MultiTunnelEngineTest {
         var lateFailureGate: CountDownLatch? = null
         val receiveEntered = CountDownLatch(1)
         override fun receive(): ReceivedDatagram? {
+            onReceive()
             lateFailureGate?.let { gate ->
                 receiveEntered.countDown()
                 gate.await()
@@ -82,6 +84,109 @@ class MultiTunnelEngineTest {
     private val codec = TestCodec()
     private fun server(id: String, generation: Long, transport: Transport, ip: Int, port: Int) =
         ServerTransport(id, generation, transport, TestCodec(port), ip)
+
+    @Test fun fullModePinsDnsAndDataToOneServerWithoutOwnerOrFallback() {
+        val device = Device()
+        val chosen = Transport()
+        val other = Transport()
+        val engine = MultiTunnelEngine(device, { error("Full mode must skip the UID lookup") },
+            emptyMap(), "", { 1000L }, { _, _, _ -> }, { _, _ -> }, fullProfileId = "chosen")
+        val local = 0x0afe5302
+        val resolver = 0x01010101
+        engine.start()
+        try {
+            engine.attach(server("chosen", 1, chosen, 7, 6000))
+            engine.attach(server("other", 1, other, 8, 6001))
+            device.input.add(packet(local, 0x0a000001, 35001, 443))
+            for ((protocol, port) in listOf(17 to 53, 6 to 53, 17 to 443, 6 to 443)) {
+                val destination = if (port == 53) resolver else 0x08080808
+                val request = packet(local, destination, 35000, port, protocol)
+                device.input.add(request)
+                val sent = chosen.output.poll(2, TimeUnit.SECONDS) ?: error("Missing request")
+                assertTrue(request.contentEquals(codec.decode(sent, codec.port)))
+                val reply = packet(destination, local, port, 35000, protocol)
+                chosen.input.add(ReceivedDatagram(codec.encode(reply, codec.port), 7, 6000))
+                assertTrue(reply.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+            }
+            engine.detach("chosen", 1)
+            device.input.add(packet(local, resolver, 35000, 53))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (engine.directCounters.serverUnavailable == 0L) {
+                check(System.nanoTime() < deadline)
+                Thread.yield()
+            }
+            assertTrue(other.output.isEmpty())
+        } finally { engine.close() }
+    }
+
+    @Test fun isolatedPacketIsMeasuredInBothDirectionsAtTheStrictThreshold() {
+        val device = Device()
+        val transport = Transport()
+        val stats = LinkedBlockingQueue<TunnelStats>()
+        val clock = AtomicLong()
+        val engine = MultiTunnelEngine(device, { error("Unexpected UID lookup") }, emptyMap(), "", { 1_000L },
+            { _, _, value -> stats.add(value) }, { _, _ -> }, fullProfileId = "server", packetClockNanos = clock::get)
+        val local = 0x0afe5302
+        val remote = 0x08080808
+        engine.start()
+        try {
+            engine.attach(server("server", 1, transport, 7, 6000))
+            device.input.add(packet(local, remote, 35000, 443))
+            assertTrue(transport.output.poll(2, TimeUnit.SECONDS) != null)
+            awaitStat(stats) { it.outboundDelay == PacketDelayStats(samples = 1) }
+
+            clock.set(50_000_000)
+            val reply = packet(remote, local, 443, 35000)
+            transport.input.add(ReceivedDatagram(codec.encode(reply, codec.port), 7, 6000, receivedAtNanos = 0))
+            assertTrue(reply.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+            awaitStat(stats) { it.inboundDelay == PacketDelayStats(samples = 1, maxNanos = 50_000_000) }
+        } finally { engine.close() }
+    }
+
+    @Test fun queuedBurstRetainsCaptureTimeInBothDirections() {
+        val tunReads = LinkedBlockingQueue<Unit>()
+        val udpReads = LinkedBlockingQueue<Unit>()
+        val device = Device { tunReads.add(Unit) }
+        val transport = Transport { udpReads.add(Unit) }
+        val gate = CountDownLatch(1)
+        transport.sendGate = gate
+        val stats = LinkedBlockingQueue<TunnelStats>()
+        val clock = AtomicLong()
+        val engine = MultiTunnelEngine(device, { error("Unexpected UID lookup") }, emptyMap(), "", { 1_000L },
+            { _, _, value -> stats.add(value) }, { _, _ -> }, fullProfileId = "server", packetClockNanos = clock::get)
+        val local = 0x0afe5302
+        val remote = 0x08080808
+        val burst = 16
+        engine.start()
+        try {
+            engine.attach(server("server", 1, transport, 7, 6000))
+            device.input.add(packet(local, remote, 35000, 443))
+            assertTrue(transport.blockedSendEntered.poll(2, TimeUnit.SECONDS) != null)
+            repeat(burst) {
+                device.input.add(packet(local, remote, 35000, 443))
+                transport.input.add(ReceivedDatagram(codec.encode(packet(remote, local, 443, 35000), codec.port), 7, 6000))
+            }
+            repeat(burst + 2) { assertTrue(tunReads.poll(2, TimeUnit.SECONDS) != null) }
+            repeat(burst + 1) { assertTrue(udpReads.poll(2, TimeUnit.SECONDS) != null) }
+            clock.set(65_000_000)
+            gate.countDown()
+
+            awaitStat(stats) {
+                it.outboundDelay == PacketDelayStats(samples = 17, maxNanos = 65_000_000, over50Millis = 16) &&
+                    it.inboundDelay == PacketDelayStats(samples = 16, maxNanos = 65_000_000, over50Millis = 16) &&
+                    it.queueDrops == 0L
+            }
+            assertTrue(transport.output.size == burst + 1 && device.output.size == burst)
+        } finally {
+            gate.countDown()
+            engine.close()
+        }
+    }
+
+    @Test fun defaultFullRoutesPreserveSystemLanAndStrictCapturesIt() {
+        assertTrue(PublicRoutes.fullCaptureCidrs(true) == listOf(Ipv4Cidr(0, 0)))
+        assertTrue(PublicRoutes.fullCaptureCidrs(false) == PublicRoutes.publicCidrs())
+    }
 
     private fun awaitStat(queue: LinkedBlockingQueue<TunnelStats>, predicate: (TunnelStats) -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
@@ -557,6 +662,12 @@ class MultiTunnelEngineTest {
                 answer(primary, 0x04040404, 6000, port, address, domain)
                 assertNotNull(device.output.poll(2, TimeUnit.SECONDS))
             }
+            val expectedRecords = 2 * 3
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (engine.dnsCounters.active < expectedRecords) {
+                check(System.nanoTime() < deadline) { "Timed out waiting for the DNS mappings" }
+                Thread.yield()
+            }
             device.input.add(packet(vpnIp, first, 12346, 443))
             device.input.add(packet(vpnIp, second, 12346, 443))
             val sentOne = codec.decode(one.output.poll(2, TimeUnit.SECONDS), 7000)
@@ -726,7 +837,7 @@ class MultiTunnelEngineTest {
         } finally { engine.close() }
     }
 
-    @Test fun unknownCacheExpiresAndFlowTableEvictsBySizeAndAge() {
+    @Test fun unknownCacheExpiresAndFlowPinsEvictBySizeAndAge() {
         val device = Device(); val transport = Transport()
         val now = AtomicLong(1000)
         val lookups = AtomicInteger()
@@ -752,6 +863,10 @@ class MultiTunnelEngineTest {
             device.input.add(unknown); device.input.add(first)
             assertNotNull(transport.output.poll(2, TimeUnit.SECONDS))
             assertEquals(6, lookups.get())
+            now.decrementAndGet()
+            device.input.add(first)
+            assertNotNull(transport.output.poll(2, TimeUnit.SECONDS))
+            assertEquals(7, lookups.get())
         } finally { engine.close() }
     }
 
@@ -812,13 +927,21 @@ class MultiTunnelEngineTest {
     }
 
     @Test fun fullPacketQueueStillDeliversReceiveFailureAndAllowsRetry() {
-        val device = Device()
+        val reads = CountDownLatch(3)
+        val device = Device { reads.countDown() }
+        val fillerConsumed = CountDownLatch(1)
+        val fillerPort = 1003
         val gate = CountDownLatch(1)
         val first = Transport().apply { sendGate = gate }
         val replacement = Transport()
         val failures = LinkedBlockingQueue<Pair<String, Long>>()
         val scheduled = mutableListOf<() -> Unit>()
-        val engine = MultiTunnelEngine(device, { 11 }, mapOf(11 to "one"), "one", { 1000 },
+        val engine = MultiTunnelEngine(device, { flow ->
+            if (flow.sourcePort == fillerPort) {
+                fillerConsumed.countDown()
+                -1
+            } else 11
+        }, mapOf(11 to "one"), "one", { 1000 },
             { _, _, _ -> }, { id, token -> failures.add(id to token) }, queueCapacity = 1)
         engine.start()
         var opens = 0
@@ -834,15 +957,15 @@ class MultiTunnelEngineTest {
             controller.available(1, 0)
             device.input.add(packet(0x0afe5302, 0x04040404, 1001, 443))
             assertTrue(first.sendEntered.await(2, TimeUnit.SECONDS))
-            assertNotNull(device.readObserved.poll(2, TimeUnit.SECONDS))
-            device.input.add(byteArrayOf(1)) // Worker is blocked; this fills its one-slot queue.
-            assertNotNull(device.readObserved.poll(2, TimeUnit.SECONDS))
+            device.input.add(packet(0x0afe5302, 0x04040404, fillerPort, 443))
+            assertTrue("The filler must occupy the only queue slot", reads.await(2, TimeUnit.SECONDS))
             first.failReceive = true
             val failure = failures.poll(2, TimeUnit.SECONDS)
             assertEquals("one" to controller.token, failure)
             controller.failed(failure!!.second)
             assertEquals(1, scheduled.size)
             scheduled.single().invoke()
+            assertTrue("The queue must have room for the retry", fillerConsumed.await(2, TimeUnit.SECONDS))
             device.input.add(packet(0x0afe5302, 0x05050505, 1002, 443))
             assertNotNull(replacement.output.poll(2, TimeUnit.SECONDS))
         } finally { controller.close(); engine.close() }

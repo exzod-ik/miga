@@ -1,14 +1,15 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Windows','Client','Admin','Diagnostics','Server','Android','Installer')]
+    [ValidateSet('Windows','Client','Diagnostics','Server','Android','Installer')]
     [string]$Target = 'Windows',
     [ValidateSet('Debug','Release')]
     [string]$Configuration = 'Release',
-    [string]$ServerOpenSslRoot = $env:MIGA_SERVER_OPENSSL_ROOT
+    [string]$ServerOpenSslRoot = $env:MIGA_SERVER_OPENSSL_ROOT,
+    [string]$WinDivertArchive
 )
 $ErrorActionPreference = 'Stop'
 if ($Target -eq 'Installer') {
-    & (Join-Path $PSScriptRoot 'MigaInstaller.Wix\build.ps1')
+    & (Join-Path $PSScriptRoot 'MigaInstaller.Wix\build.ps1') -WinDivertArchive $WinDivertArchive
     return
 }
 if ($Target -eq 'Android') {
@@ -28,11 +29,11 @@ if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio C++ build tools not fou
 $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 $work = New-MigaBuildWorkspace $PSScriptRoot
 $previousWork = $env:MigaWorkRoot
+$previousWinDivert = $env:MigaWinDivertDirectory
 try {
     $env:MigaWorkRoot = $work + '\'
     $managed = switch ($Target) {
-        Windows { 'MIGA Agent\MIGA Agent.csproj'; 'MIGA Admin\MIGA Admin.csproj'; 'miga_diagnostics\miga_diagnostics.csproj' }
-        Admin { 'MIGA Admin\MIGA Admin.csproj' }
+        Windows { 'MIGA Agent\MIGA Agent.csproj'; 'miga_diagnostics\miga_diagnostics.csproj' }
         Diagnostics { 'miga_diagnostics\miga_diagnostics.csproj' }
     }
     foreach ($project in $managed) {
@@ -45,7 +46,7 @@ try {
         $options = @("/p:Configuration=$Configuration", '/p:Platform=x64', '/p:PreferredToolArchitecture=x64')
         if ($Target -eq 'Server') {
             $run = Split-Path $work -Leaf
-            $options += "/p:MigaRemoteWorkId=$run"
+            $options += "/p:SolutionDir=$PSScriptRoot\", "/p:MigaRemoteWorkId=$run"
             if ($ServerOpenSslRoot) {
                 $options += "/p:MigaOpenSslIncludeDirectory=$ServerOpenSslRoot/include"
                 $options += "/p:MigaOpenSslLibraryDirectory=$ServerOpenSslRoot/lib"
@@ -58,6 +59,10 @@ try {
                 if ($LASTEXITCODE -ne 0) { Write-Warning "Remote intermediate cleanup failed for build $run." }
             }
         } else {
+            if ($WinDivertArchive) {
+                $env:MigaWinDivertDirectory = Join-Path $work 'windivert'
+                & (Join-Path $PSScriptRoot 'dependencies\prepare-windivert.ps1') -Archive $WinDivertArchive -Destination $env:MigaWinDivertDirectory
+            }
             & (Join-Path $PSScriptRoot 'dependencies\build-windows.ps1') -MSBuild $msbuild
             & $msbuild $project /t:Build @options /m
             if ($LASTEXITCODE -ne 0) { throw "Build failed: $name" }
@@ -65,5 +70,6 @@ try {
     }
 } finally {
     $env:MigaWorkRoot = $previousWork
+    $env:MigaWinDivertDirectory = $previousWinDivert
     Remove-MigaBuildWorkspace $work
 }

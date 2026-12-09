@@ -7,6 +7,8 @@
 #include <vector>
 #include <functional>
 #include <atomic>
+#include <chrono>
+#include <span>
 
 class AsyncTunnelSender {
 public:
@@ -16,31 +18,56 @@ public:
         decltype(&CancelIoEx) cancel = &CancelIoEx;
     };
     using ErrorHandler = std::function<void(DWORD)>;
+    using Clock = std::chrono::steady_clock;
+    struct Timing {
+        Clock::time_point received;
+        bool waitedForRoute;
+    };
+    using Submission = std::function<void(std::span<const Timing>, Clock::time_point)>;
     AsyncTunnelSender();
     ~AsyncTunnelSender();
     AsyncTunnelSender(const AsyncTunnelSender&) = delete;
     AsyncTunnelSender& operator=(const AsyncTunnelSender&) = delete;
     void SetApi(Api api);
     void SetErrorHandler(ErrorHandler handler);
+    void SetSubmissionHandler(Submission handler);
     bool Reset();
     void RequestStop();
-    bool Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count);
+    bool Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count,
+        const Timing* timing = nullptr, bool direct = false);
     using Completion = std::function<void(bool)>;
-    bool SendObserved(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count, Completion completion);
+    bool SendObserved(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count,
+        Completion completion, const Timing* timing = nullptr, bool direct = false);
     void BeginBatch();
     bool EndBatch();
-    uint64_t TakeOverflows();
+    bool Batching() const;
+    uint64_t BatchEnds() const;
+    struct Counters {
+        uint64_t directSelected = 0;
+        uint64_t directSubmitted = 0;
+        uint64_t directCompleted = 0;
+        uint64_t failedSubmissions = 0;
+        uint64_t failedPackets = 0;
+        uint64_t overflowSubmissions = 0;
+        uint64_t overflowPackets = 0;
+    };
+    Counters TakeCounters();
     void Reap();
     bool Busy() const;
     void Drain();
 private:
     bool Submit(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses,
-        size_t count, std::vector<uint8_t>* owned, Completion* completion = nullptr);
+        size_t count, size_t directCount, std::vector<uint8_t>* owned, std::span<const Timing> timing,
+        Completion* completion = nullptr);
     bool Flush();
-    bool batching_ = false;
+    std::atomic<bool> batching_{false};
+    std::atomic<uint64_t> batchEnds_{0};
     std::vector<uint8_t> batchData_;
     std::array<WINDIVERT_ADDRESS, 64> batchAddresses_{};
     size_t batchCount_ = 0;
+    size_t batchDirectCount_ = 0;
+    std::array<Timing, 64> batchTiming_{};
+    size_t batchTimingCount_ = 0;
     HANDLE batchHandle_ = INVALID_HANDLE_VALUE;
     struct Slot {
         OVERLAPPED operation{};
@@ -49,15 +76,18 @@ private:
         HANDLE handle = INVALID_HANDLE_VALUE;
         DWORD sent = 0;
         UINT submitted = 0;
+        size_t count = 0;
+        size_t directCount = 0;
         bool pending = false;
         Completion completion;
     };
     std::array<Slot, 32> slots_;
     size_t next_ = 0;
-    std::atomic<uint64_t> overflows_{0};
+    Counters counters_;
     HANDLE stop_;
     Api api_;
     ErrorHandler error_;
-    bool Fail(DWORD code);
+    Submission submitted_;
+    bool Fail(size_t count, DWORD code = ERROR_SUCCESS);
     void Complete(Slot& slot, bool wait);
 };

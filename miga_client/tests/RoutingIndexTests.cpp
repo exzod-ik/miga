@@ -49,8 +49,8 @@ int main() {
     std::vector<std::string> loadedProfiles;
     ConfigManager config(&logger, [&](const std::string& id, miga::v2::Invitation& invitation) {
         loadedProfiles.push_back(id);
-        invitation.host = id == "first" ? "192.0.2.1" : "192.0.2.2";
-        return id == "first" || id == "second";
+        invitation.host = id == "second" ? "192.0.2.2" : "192.0.2.1";
+        return id == "first" || id == "second" || id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     });
     writeFixture(false);
     Require(config.Load(path), "load fixture");
@@ -129,6 +129,31 @@ int main() {
     Require(!config.Load(path) && config.GetDnsResolverEnabled(), "invalid resolver option preserves previous configuration");
     { std::ofstream file(path); file << R"({"protocol":2,"dns_resolver_enabled":false,"servers":[{"protocol":2,"profile_id":"first"}]})"; }
     Require(config.Load(path) && !config.GetDnsResolverEnabled(), "disable resolver");
+    { std::ofstream file(path); file << R"({"protocol":2,"servers":[{"protocol":2,"profile_id":"first","legacy_utc_login":true},{"protocol":2,"profile_id":"second"}]})"; }
+    Require(config.Load(path) && config.GetServers().size() == 2 &&
+        !config.GetServers()[0].controlVersion, "old unverified login preference is compatible");
+    { std::ofstream file(path); file << R"({"config_version":2,"servers":[{"protocol":"2.0","profile_id":"first"},{"protocol":"2.1","profile_id":"second"}]})"; }
+    Require(config.Load(path) && config.GetServers()[0].controlVersion == miga::v2::ControlVersion::V20 &&
+        config.GetServers()[1].controlVersion == miga::v2::ControlVersion::V21, "explicit protocol versions load");
+    const auto legacyTransport = config.GetServers()[0];
+    { std::ofstream file(path); file << R"({"config_version":2,"servers":[{"protocol":"2.1","profile_id":"first"}]})"; }
+    Require(config.Load(path) && !legacyTransport.SameTransport(config.GetServers()[0]), "protocol change replaces the transport");
+    const auto original = config.GetServers()[0];
+    loadedProfiles.clear();
+    { std::ofstream file(path); file << R"({"config_version":2,"routing_mode":"full","full_routing_profile_id":"first","servers":[{"protocol":"2.1","profile_id":"first","credential_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","redirect_domains":["example.test"]}]})"; }
+    Require(config.Load(path) && loadedProfiles == std::vector<std::string>{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} &&
+        config.GetServers()[0].profileId == "first" && config.GetFullRoutingProfileId() == "first" &&
+        config.GetServers()[0].IsDomainRedirect("example.test") &&
+        !original.SameTransport(config.GetServers()[0], true), "replacement credentials rebuild transport without changing routing identity");
+    for (const auto* invalid : {
+        R"({"config_version":2,"protocol":1,"servers":[]})",
+        R"({"config_version":2,"servers":[{"protocol":"2.2","profile_id":"first"}]})",
+        R"({"config_version":2,"servers":[{"protocol":2.1,"profile_id":"first"}]})",
+        R"({"config_version":2,"servers":[{"protocol":2,"profile_id":"first","credential_id":"invalid"}]})"}) {
+        { std::ofstream file(path); file << invalid; }
+        Require(!config.Load(path) && config.GetServers()[0].controlVersion == miga::v2::ControlVersion::V21,
+            "invalid version changed the active configuration");
+    }
     std::filesystem::remove(path);
     std::cout << "Routing index tests passed\n";
 }

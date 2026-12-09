@@ -5,6 +5,19 @@ import org.miga.core.StaticIpv4Rule
 import org.miga.core.DomainRule
 import java.util.Base64
 
+internal fun assignedUidProfiles(assignments: Map<String, String>, installed: Map<String, Int>): Map<Int, String?> {
+    val profiles = mutableMapOf<Int, String?>()
+    for ((name, profile) in assignments) {
+        val uid = installed[name] ?: continue
+        if (uid !in profiles) profiles[uid] = profile
+        else if (profiles[uid] != profile) profiles[uid] = null
+    }
+    for ((name, uid) in installed) {
+        if (uid in profiles && assignments[name] != profiles[uid]) profiles[uid] = null
+    }
+    return profiles
+}
+
 class SessionSettings(
     profiles: Map<String, ServerSession>,
     assignments: Map<String, String>,
@@ -12,6 +25,8 @@ class SessionSettings(
     val captureMode: CaptureMode = CaptureMode.ASSIGNED_APPS,
     ipv4Rules: List<StaticIpv4Rule> = emptyList(),
     domainRules: List<DomainRule> = emptyList(),
+    val strictFullMode: Boolean = false,
+    val source: SavedSettings? = null,
 ) {
     private val profileSnapshot = profiles.toMap()
     private val assignmentSnapshot = assignments.toMap()
@@ -22,6 +37,11 @@ class SessionSettings(
     val ipv4Rules: List<StaticIpv4Rule> get() = rulesSnapshot.toList()
     private val domainsSnapshot = domainRules.toList()
     val domainRules: List<DomainRule> get() = domainsSnapshot.toList()
+    internal fun withoutUnusedProfile(id: String): SessionSettings {
+        require(id !in profileSnapshot)
+        return SessionSettings(profileSnapshot, assignmentSnapshot, dnsProfileId, captureMode,
+            rulesSnapshot, domainsSnapshot, strictFullMode, source?.withoutProfile(id))
+    }
     // Compatibility accessors for the single-profile validator and its regression tests.
     private val first: ServerSession get() = profiles.values.first()
     val serverAddress: String get() = first.serverAddress
@@ -36,6 +56,8 @@ class ServerSession(
     val firstPort: Int,
     val lastPort: Int,
     val invitation: String,
+    val loginKey: String = "",
+    val protocol: String? = null,
 )
 
 object PendingSession {
@@ -52,6 +74,8 @@ object PendingSession {
 }
 
 object SessionValidator {
+    internal fun loginKey(profileId: String, qr: ServerQr) = "$profileId/${qr.publicKey}/${qr.clientId}"
+
     fun endpoint(address: String, first: String, last: String): Triple<String, Int, Int> {
         val octets = address.trim().split('.')
         require(octets.size == 4 && octets.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) && it.toIntOrNull() in 0..255 }) { "Enter a numeric IPv4 server address" }
@@ -69,6 +93,16 @@ object SessionValidator {
         val invitation = parseServerQr(secret.invitation)
         require(invitation.address == address && invitation.firstPort == first && invitation.lastPort == last) { "Invitation endpoint mismatch" }
         val ip = address.split('.').fold(0) { result, part -> (result shl 8) or part.toInt() }
-        return ServerSession(address, ip, first, last, secret.invitation)
+        return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation), invitation.protocol)
     }
+}
+
+internal fun sameSimpleModeTransport(previous: SessionSettings, next: SessionSettings): Boolean {
+    if (setOf(previous.captureMode, next.captureMode) !=
+        setOf(CaptureMode.FULL_PUBLIC_IPV4, CaptureMode.ASSIGNED_APPS)) return false
+    val old = previous.profiles.entries.singleOrNull() ?: return false
+    val replacement = next.profiles.entries.singleOrNull() ?: return false
+    return old.key == replacement.key && old.value.loginKey == replacement.value.loginKey &&
+        old.value.invitation == replacement.value.invitation && old.value.serverIp == replacement.value.serverIp &&
+        old.value.firstPort == replacement.value.firstPort && old.value.lastPort == replacement.value.lastPort
 }

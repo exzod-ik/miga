@@ -48,12 +48,14 @@ class MultiTunnelEngine(
     private val allowDirect: Boolean = false,
     domainRules: DomainRuleSet? = null,
     private val auxiliaryDnsTcp: ((DnsRouting.TcpQuery) -> Unit)? = null,
+    private val fullProfileId: String? = null,
+    private val packetClockNanos: () -> Long = System::nanoTime,
 ) : Closeable {
     init { require(queueCapacity > 0 && maxFlows > 0 && flowTtlMillis > 0) }
 
     private sealed interface Event {
-        data class Out(val bytes: ByteArray) : Event
-        data class In(val id: String, val generation: Long, val datagram: ReceivedDatagram) : Event
+        data class Out(val bytes: ByteArray, val receivedAtNanos: Long) : Event
+        data class In(val id: String, val generation: Long, val datagram: ReceivedDatagram, val receivedAtNanos: Long) : Event
         data class DirectIn(val generation: Long, val bytes: ByteArray) : Event
     }
     private data class Active(val server: ServerTransport, val reader: Thread)
@@ -67,6 +69,7 @@ class MultiTunnelEngine(
     }
     private val lock = Any()
     private val active = mutableMapOf<String, Active>()
+    private val deadReaders = mutableSetOf<String>()
     private var direct: DirectActive? = null
     private val routePolicy = StaticRoutePolicy(uidProfiles.toMap(), rules)
     private val dnsRules = domainRules ?: DomainRuleSet(emptyList())
@@ -79,6 +82,8 @@ class MultiTunnelEngine(
     private val queue = ArrayBlockingQueue<Event>(queueCapacity)
     private val running = AtomicBoolean(false)
     private val queueDrops = AtomicLong()
+    private val decodedAt = LongArray(1)
+    private val submittedAt = LongArray(1)
     private var tunReader: Thread? = null
     private var worker: Thread? = null
     private val stats = mutableMapOf<String, TunnelStats>()
@@ -127,6 +132,7 @@ class MultiTunnelEngine(
             check(server.profileId !in active)
             active[server.profileId] = Active(server, reader)
             stats[server.profileId] = TunnelStats()
+            deadReaders.remove(server.profileId)
         }
         reader.start()
     }
@@ -136,6 +142,7 @@ class MultiTunnelEngine(
             val current = active[id] ?: return
             if (current.server.generation != generation) return
             active.remove(id)
+            deadReaders.remove(id)
             auxiliaryPorts.entries.removeIf {
                 if (it.value.profileId == id && it.value.generation == generation) {
                     retireAuxiliaryPort(it.key); true
@@ -177,29 +184,56 @@ class MultiTunnelEngine(
     }
 
     private fun readTun() {
+        val receivedAt = LongArray(1)
         try {
             while (running.get()) {
-                val bytes = device.read()
+                receivedAt[0] = Long.MIN_VALUE
+                val bytes = device.read(receivedAt)
                 if (bytes == null) { if (running.get()) onFatal(); break }
-                if (!queue.offer(Event.Out(bytes))) queueDrops.incrementAndGet()
+                val arrived = receivedAt[0].takeUnless { it == Long.MIN_VALUE } ?: packetClockNanos()
+                if (!queue.offer(Event.Out(bytes, arrived))) queueDrops.incrementAndGet()
             }
         } catch (_: Exception) { if (running.get()) onFatal() }
     }
 
     private fun readUdp(server: ServerTransport) {
+        var attempt = 0
         try {
             while (running.get()) {
-                val received = server.transport.receive()
-                if (received == null) {
-                    signalFailure(server.profileId, server.generation)
-                    break
+                try {
+                    val received = server.transport.receive()
+                    if (received == null) {
+                        signalFailure(server.profileId, server.generation)
+                        break
+                    }
+                    attempt = 0
+                    val arrived = received.receivedAtNanos ?: packetClockNanos()
+                    if (!queue.offer(Event.In(server.profileId, server.generation, received, arrived))) queueDrops.incrementAndGet()
+                } catch (_: Exception) {
+                    if (++attempt > 3) {
+                        synchronized(lock) {
+                            if (active[server.profileId]?.server?.generation == server.generation) deadReaders.add(server.profileId)
+                        }
+                        signalFailure(server.profileId, server.generation)
+                        break
+                    }
+                    try {
+                        Thread.sleep(when (attempt) { 1 -> 100L; 2 -> 300L; else -> 600L })
+                    } catch (_: InterruptedException) {
+                        signalFailure(server.profileId, server.generation)
+                        break
+                    }
                 }
-                if (!queue.offer(Event.In(server.profileId, server.generation, received))) queueDrops.incrementAndGet()
             }
-        } catch (_: Exception) {
-            signalFailure(server.profileId, server.generation)
+        } finally {
+            synchronized(lock) {
+                if (active[server.profileId]?.server?.generation == server.generation) deadReaders.add(server.profileId)
+            }
         }
     }
+
+    fun readerAlive(id: String, generation: Long): Boolean =
+        synchronized(lock) { active[id]?.server?.generation == generation && id !in deadReaders }
 
     private fun signalFailure(id: String, generation: Long) {
         val current = synchronized(lock) { running.get() && active[id]?.server?.generation == generation }
@@ -211,19 +245,21 @@ class MultiTunnelEngine(
             val event = try { queue.take() } catch (_: InterruptedException) { break }
             if (!running.get()) break
             when (event) {
-                is Event.Out -> outgoing(event.bytes)
+                is Event.Out -> outgoing(event)
                 is Event.In -> incoming(event)
                 is Event.DirectIn -> incomingDirect(event)
             }
         }
     }
 
-    private fun outgoing(bytes: ByteArray) {
+    private fun outgoing(event: Event.Out) {
+        val bytes = event.bytes
         val packet = if (bytes.size <= TunnelPacketLimits.MAX_INNER_PACKET) Ipv4Packet.parse(bytes) else null
         if (packet == null) { queueDrops.incrementAndGet(); return }
         val key = FlowKey.from(packet)
         val now = clock.elapsedMillis()
-        if (packet.protocol == 17 && key.destinationPort == 53 &&
+        if (fullProfileId != null && !PublicRoutes.isPublic(key.destinationIp)) return
+        if (fullProfileId == null && packet.protocol == 17 && key.destinationPort == 53 &&
             key.destinationIp == DNS_ADDRESS) {
             val message = DnsParser.parse(packet.bytes.copyOfRange(packet.headerLength + 8, packet.bytes.size))
             if (message == null || message.response || message.truncated) return
@@ -249,8 +285,9 @@ class MultiTunnelEngine(
                     val port = server.codec.port
                     val encoded = server.codec.encode(send.packet, port)
                     if (encoded == null) { update(server.profileId, server.generation) { it.copy(queueDrops = it.queueDrops + 1) }; continue }
-                    server.transport.send(encoded, port)
+                    val delay = submitToTunnel(server, encoded, port, event.receivedAtNanos)
                     update(server.profileId, server.generation) { it.copy(sent = it.sent + 1,
+                        outboundDelay = it.outboundDelay.record(delay),
                         unansweredSinceMillis = if (it.unansweredSinceMillis == 0L) now else it.unansweredSinceMillis) }
                 } catch (_: Exception) { signalFailure(server.profileId, server.generation) }
             }
@@ -274,7 +311,7 @@ class MultiTunnelEngine(
         val actualIp = synchronized(lock) { pins[key]?.actualIp }
         val payload = if (actualIp != null && actualIp != key.destinationIp)
             PacketRewrite.address(Ipv4Packet.parse(clamped) ?: return, actualIp, true) else clamped
-        if (packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
+        if (fullProfileId == null && packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
             val generations = synchronized(lock) { active.mapValues { it.value.server.generation } }
             val observation = dnsRouting.observeTcpChecked(packet, true, server.generation,
                 generations, server.profileId, applicationRule = true)
@@ -287,7 +324,7 @@ class MultiTunnelEngine(
             val port = server.codec.port
             val encoded = server.codec.encode(payload, port)
             if (encoded == null) { update(server.profileId, server.generation) { it.copy(queueDrops = it.queueDrops + 1) }; return }
-            server.transport.send(encoded, port)
+            val delay = submitToTunnel(server, encoded, port, event.receivedAtNanos)
             if (packet.protocol == 6 && packet.bytes[packet.headerLength + 13].toInt() and 2 != 0 &&
                 key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS &&
                 key.sourceIp == VPN_ADDRESS) synchronized(lock) {
@@ -296,8 +333,21 @@ class MultiTunnelEngine(
                 }?.observed = true
             }
             update(server.profileId, server.generation) { it.copy(sent = it.sent + 1,
+                outboundDelay = it.outboundDelay.record(delay),
                 unansweredSinceMillis = if (it.unansweredSinceMillis == 0L) now else it.unansweredSinceMillis) }
         } catch (_: Exception) { signalFailure(server.profileId, server.generation) }
+    }
+
+    private fun submitToTunnel(server: ServerTransport, packet: ByteArray, port: Int, receivedAtNanos: Long): Long {
+        submittedAt[0] = packetClockNanos()
+        server.transport.send(packet, port, submittedAt)
+        return submittedAt[0] - receivedAtNanos
+    }
+
+    private fun submitToTun(packet: ByteArray): Long {
+        submittedAt[0] = packetClockNanos()
+        device.write(packet, submittedAt)
+        return submittedAt[0] - decodedAt[0]
     }
 
     private fun choose(key: FlowKey, now: Long): Target? {
@@ -317,7 +367,8 @@ class MultiTunnelEngine(
         val auxiliary = if (key.protocol == 6 && key.destinationPort == 53 &&
             key.destinationIp == DNS_ADDRESS && key.sourceIp == VPN_ADDRESS)
             synchronized(lock) { auxiliaryPorts[key.sourcePort] } else null
-        val decision = if (auxiliary != null) RouteDecision.Server(auxiliary.profileId)
+        val decision = if (fullProfileId != null) RouteDecision.Server(fullProfileId)
+            else if (auxiliary != null) RouteDecision.Server(auxiliary.profileId)
             else if (key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
                 val uid = try { owner.ownerUid(key) } catch (_: Exception) { -1 }
                 when {
@@ -410,7 +461,7 @@ class MultiTunnelEngine(
         }
         if (!owned) { rejectDirectReply(); return }
         try { device.write(event.bytes) }
-        catch (_: IOException) { onFatal(); return }
+        catch (_: Exception) { onFatal(); return }
         synchronized(lock) {
             if (direct?.generation == event.generation)
                 directCounts = directCounts.copy(received = directCounts.received + 1)
@@ -430,16 +481,18 @@ class MultiTunnelEngine(
         if (datagram.bytes.isEmpty() || datagram.bytes.size > 65507) {
             update(event.id, event.generation) { it.copy(oversized = it.oversized + 1) }; return
         }
-        val decoded = server.codec.decode(datagram.bytes, datagram.sourcePort) ?: return
+        decodedAt[0] = event.receivedAtNanos
+        val decoded = server.codec.decode(datagram.bytes, datagram.sourcePort, decodedAt) ?: return
         val packet = Ipv4Packet.parse(decoded)
         if (packet == null) { update(event.id, event.generation) { it.copy(malformed = it.malformed + 1) }; return }
-        if (packet.protocol == 17 && packet.sourcePort == 53 &&
+        if (fullProfileId == null && packet.protocol == 17 && packet.sourcePort == 53 &&
             FlowKey.from(packet).sourceIp == DNS_ADDRESS) {
             val answer = dnsRouting.answer(packet, event.id, event.generation)
             if (answer != null) {
                 answer.packet?.let {
-                    try { device.write(it) } catch (_: IOException) { onFatal(); return }
+                    val delay = try { submitToTun(it) } catch (_: Exception) { onFatal(); return }
                     update(event.id, event.generation) { stat -> stat.copy(received = stat.received + 1,
+                        inboundDelay = stat.inboundDelay.record(delay),
                         lastReplyMillis = clock.elapsedMillis(), unansweredSinceMillis = 0) }
                 }
                 return
@@ -465,13 +518,14 @@ class MultiTunnelEngine(
             else { pin.seen = now; true }
         }
         if (!stillOwned) return
-        if (packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
+        if (fullProfileId == null && packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
             if (!dnsRouting.observeTcpChecked(packet, false, event.generation,
                 primary = event.id).accepted) return
         }
-        try { device.write(payload) }
-        catch (_: IOException) { onFatal(); return }
-        update(event.id, event.generation) { it.copy(received = it.received + 1, lastReplyMillis = now, unansweredSinceMillis = 0) }
+        val delay = try { submitToTun(payload) }
+        catch (_: Exception) { onFatal(); return }
+        update(event.id, event.generation) { it.copy(received = it.received + 1,
+            inboundDelay = it.inboundDelay.record(delay), lastReplyMillis = now, unansweredSinceMillis = 0) }
     }
 
     private fun update(id: String, generation: Long, change: (TunnelStats) -> TunnelStats) {
@@ -548,7 +602,10 @@ class MultiTunnelEngine(
         runCatching { device.close() }.onFailure(errors::add)
         worker?.interrupt()
         (old.map { it.reader } + listOfNotNull(tunReader, worker)).forEach {
-            if (it !== Thread.currentThread()) runCatching { it.join(1_500) }.onFailure(errors::add)
+            if (it !== Thread.currentThread()) runCatching {
+                it.join(1_500)
+                check(!it.isAlive) { "VPN packet thread did not finish" }
+            }.onFailure(errors::add)
         }
         queue.clear()
         if (errors.isNotEmpty()) throw IOException("Multi-server tunnel cleanup failed").also { failure ->

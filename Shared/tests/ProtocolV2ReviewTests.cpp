@@ -32,14 +32,36 @@ Bytes Udp() {
     auto checksum = Sum(pseudo.data(), pseudo.size()); Set16(p, 26, checksum ? checksum : 65535);
     Set16(p, 10, Sum(p.data(), 20)); return p;
 }
+Key KeyFrom(uint8_t seed) { Key key{}; for (size_t i = 0; i < key.size(); ++i) key[i] = uint8_t(seed + i); return key; }
+Bytes SizedInner(size_t size) {
+    auto packet = Udp();
+    packet.resize(size, 0x5a);
+    Set16(packet, 2, uint16_t(size));
+    Set16(packet, 24, uint16_t(size - 20));
+    Set16(packet, 26, 0);
+    Set16(packet, 10, 0);
+    Set16(packet, 10, Sum(packet.data(), 20));
+    return packet;
+}
 void Invitations() {
     Invitation value; value.host = "vpn.example.org";
     for (size_t n = 0; n < 32; ++n) { value.serverSecret[n] = uint8_t(n); value.serverKey[n] = uint8_t(n + 1); value.clientSecret[n] = uint8_t(n + 2); }
     Invitation decoded;
     const auto invitation = FormatInvitation(value);
     Require(ParseInvitation(invitation, decoded), "valid seven-field invitation rejected");
-    Require(decoded.host == value.host && decoded.clientSecret == value.clientSecret, "invitation content changed");
+    Require(decoded.host == value.host && decoded.clientSecret == value.clientSecret && !decoded.controlVersion, "legacy invitation content changed");
+    for (auto version : {ControlVersion::V20, ControlVersion::V21}) {
+        value.controlVersion = version;
+        Require(ParseInvitation(FormatInvitation(value), decoded) && decoded.controlVersion == version &&
+            decoded.clientSecret == value.clientSecret, "invitation protocol did not round-trip");
+    }
     Bytes json; Require(Unbase64(invitation.substr(6), json), "base64 decode");
+    for (const auto* invalid : {"\"protocol\":\"2.2\"", "\"protocol\":2", "\"unrelated\":\"2.1\""}) {
+        std::string extended(json.begin(), json.end());
+        extended.insert(1, std::string(invalid) + ",");
+        Require(!ParseInvitation("miga2:" + Base64(reinterpret_cast<const uint8_t*>(extended.data()), extended.size()), decoded),
+            "unsupported invitation extension accepted");
+    }
     std::string duplicate(json.begin(), json.end()); duplicate.insert(1, "\"v\":2,");
     const auto duplicateEncoded = "miga2:" + Base64(reinterpret_cast<const uint8_t*>(duplicate.data()), duplicate.size());
     Require(!ParseInvitation(duplicateEncoded, decoded), "duplicate JSON field accepted");
@@ -160,6 +182,35 @@ void Packets() {
     Bytes oversized(MaxInner + 1, 0); oversized[0] = 0x60;
     Require(!EncryptData(key, prefix, oversized.data(), oversized.size(), encrypted), "oversized keepalive accepted");
 }
+void DataWireFormat() {
+    const auto keys = DeriveSession(KeyFrom(0x40), KeyFrom(0x00), Id{1}, Id{2});
+    const auto verifyData = [](const Key& key, const Prefix& prefix) {
+        for (const auto size : {size_t{1280}, MaxInner}) {
+            const auto inner = SizedInner(size);
+            Bytes first, second, plain;
+            Require(EncryptData(key, prefix, inner.data(), inner.size(), first), "first IPv4 datagram");
+            Require(EncryptData(key, prefix, inner.data(), inner.size(), second), "second IPv4 datagram");
+            Require(first.size() == inner.size() + 8 && second.size() == first.size(), "ordinary framing");
+            Require(!std::equal(first.begin(), first.begin() + 8, second.begin()), "random nonce reused");
+            Require(DecryptData(key, prefix, first.data(), first.size(), plain) && plain == inner, "ordinary IPv4 roundtrip");
+            Require(!DecryptData(key, prefix, first.data(), first.size() - 1, plain), "truncated IPv4 accepted");
+        }
+    };
+    verifyData(keys.dataC2S, keys.prefixC2S);
+    verifyData(keys.dataS2C, keys.prefixS2C);
+
+    const Id expected{7, 8};
+    Id decoded{};
+    Bytes wire, plain;
+    Require(EncryptDataProbe(keys.dataC2S, keys.prefixC2S, expected, false, wire) && wire.size() == 57, "probe request framing");
+    Require(DecryptData(keys.dataC2S, keys.prefixC2S, wire.data(), wire.size(), plain), "probe request decode");
+    Require(ReadDataProbe(keys.dataC2S, plain, false, decoded) && decoded == expected, "probe token");
+    Require(!ReadDataProbe(keys.dataC2S, plain, true, decoded), "request accepted as response");
+    Require(EncryptDataProbe(keys.dataS2C, keys.prefixS2C, expected, true, wire) && wire.size() == 57, "probe response framing");
+    Require(DecryptData(keys.dataS2C, keys.prefixS2C, wire.data(), wire.size(), plain), "probe response decode");
+    Require(ReadDataProbe(keys.dataS2C, plain, true, decoded) && decoded == expected, "probe response token");
+    Require(((DataProbeCapability | (uint64_t{1} << 62) | 5) & GenerationMask) == 5, "generation mask leaked a reserved bit");
+}
 void Fragments() {
     auto packet = Udp(); packet.resize(65535);
     for (size_t i = 29; i < packet.size(); ++i) packet[i] = uint8_t(i);
@@ -200,8 +251,91 @@ void Fragments() {
     Require(assembler.Add(fragments[1].data(), fragments[1].size(), complete) == Ipv4Reassembler::Result::Complete && complete == packet, "option fragment roundtrip");
 }
 
+void ControlVersions() {
+    Id id{0x41};
+    const Bytes body{0x12, 0x34};
+    Bytes legacy{0, 2, 0, 1};
+    legacy.insert(legacy.end(), id.begin(), id.end());
+    legacy.insert(legacy.end(), {0, 2, 0x12, 0x34});
+    Require(EncodeMessage({Operation::Hello, id, body}) == legacy, "legacy HELLO wire changed");
+    Message received;
+    Require(DecodeMessage(legacy, received) && received.version == ControlVersion::V20 &&
+        received.operation == Operation::Hello && received.request == id && received.body == body, "legacy decode");
+    Message helloReply{Operation::HelloReply, id, body};
+    const auto offerKey = KeyFrom(17);
+    helloReply.extension = EncodeProtocolOffer(helloReply, offerKey, {Revision20, Revision21, 0x0300});
+    auto framed = EncodeMessage(helloReply);
+    framed.resize(framed.size() + 12, 0xaa);
+    Require(DecodeMessage(framed, received) && received.body == body &&
+        OffersProtocol(received, offerKey, Revision21) && OffersProtocol(received, offerKey, 0x0300),
+        "authenticated offer was not decoded with the legacy body intact");
+    received.extension[10] ^= 1;
+    Require(!OffersProtocol(received, offerKey, Revision21), "modified protocol offer was accepted");
+    helloReply.extension = EncodeProtocolOffer(helloReply, offerKey, {Revision20, 0x0300});
+    Require(!OffersProtocol(helloReply, offerKey, Revision21), "a missing intermediate version was assumed");
+    helloReply.extension.clear();
+    Require(DecodeMessage(EncodeMessage(helloReply), received) && !OffersProtocol(received, offerKey, Revision21),
+        "old hello reply inherited a version offer");
+    const auto extended = EncodeMessage({Operation::Bootstrap, id, body, ControlVersion::V21});
+    Require(extended.size() == legacy.size() && extended[0] == 2 && extended[1] == 1 &&
+        DecodeMessage(extended, received) && received.version == ControlVersion::V21 &&
+        received.operation == Operation::Bootstrap && received.body == body, "v2.1 header and decode");
+    const auto envelope = KeyFrom(17);
+    const auto packet = Seal(envelope, extended, 384, 384);
+    Bytes padded;
+    Require(Unseal(envelope, packet.data(), packet.size(), padded) && padded.size() > extended.size() &&
+        DecodeMessage(padded, received) && received.body == body, "v2.1 random padding changed the framed body");
+    auto invalid = extended;
+    invalid.pop_back();
+    Require(!DecodeMessage(invalid, received) && HasControlRequest(invalid, id), "truncated v2.1 accepted");
+    invalid = extended;
+    invalid[1] = 2;
+    Require(!DecodeMessage(invalid, received) && HasControlRequest(invalid, id), "unknown minor accepted");
+    invalid = extended;
+    invalid[0] = 0;
+    invalid[1] = 2;
+    Require(!DecodeMessage(invalid, received), "v2.0 accepted an extension operation");
+    invalid = extended;
+    invalid[3] = 20;
+    Require(!DecodeMessage(invalid, received), "unknown operation accepted");
+}
+
+void BusyRefusal() {
+    static_assert(uint16_t(Operation::Error) == 12, "ERROR ordinal is a released-client contract");
+    static_assert(uint16_t(Operation::ServiceBootstrapReply) == 19, "released clients reject newer operations");
+    const auto clientSecret = KeyFrom(11), serverKey = KeyFrom(41), envelope = KeyFrom(71);
+    Id client{}, request{};
+    for (size_t i = 0; i < client.size(); ++i) client[i] = uint8_t(i + 3);
+    for (size_t i = 0; i < request.size(); ++i) request[i] = uint8_t(i + 19);
+    Hello hello; hello.client = client; hello.time = 7; hello.noise.assign(24, 5); hello.proof.fill(8);
+    const auto legacy = EncodeHello(hello);
+    Bytes fresh(32); for (size_t i = 0; i < fresh.size(); ++i) fresh[i] = uint8_t(i + 90);
+    fresh.insert(fresh.end(), legacy.begin(), legacy.end());
+    for (const auto &body : {legacy, fresh}) {
+        Busy busy; busy.reason = BusyReason::InvitationLimit; busy.retryAfterMs = 30000;
+        const auto fingerprint = HelloFingerprint(envelope, body);
+        const auto encoded = EncodeBusy(busy, clientSecret, serverKey, client, request, fingerprint);
+        Require(encoded.size() == 40, "busy body length");
+        Busy parsed;
+        Require(DecodeBusy(encoded, parsed) && parsed.reason == BusyReason::InvitationLimit &&
+                parsed.retryAfterMs == 30000, "busy roundtrip");
+        Require(VerifyBusy(parsed, clientSecret, serverKey, client, request, fingerprint), "busy proof");
+        auto changed = parsed; changed.reason = BusyReason::ServerLimit;
+        Require(!VerifyBusy(changed, clientSecret, serverKey, client, request, fingerprint), "busy reason tamper");
+        auto other = parsed; other.retryAfterMs = 30001;
+        Require(!VerifyBusy(other, clientSecret, serverKey, client, request, fingerprint), "busy retry tamper");
+        Require(!VerifyBusy(parsed, clientSecret, serverKey, client, request, HelloFingerprint(envelope, {1, 2})),
+                "busy fingerprint mismatch");
+        Require(!VerifyBusy(parsed, KeyFrom(12), serverKey, client, request, fingerprint), "busy client secret mismatch");
+        auto badBody = encoded; badBody.back() ^= 1;
+        Busy tampered; Require(DecodeBusy(badBody, tampered) &&
+            !VerifyBusy(tampered, clientSecret, serverKey, client, request, fingerprint), "busy proof tamper");
+    }
+    Require(std::string(BusyReasonName(BusyReason::ServerLimit)) == "server_busy" &&
+            std::string(BusyReasonName(BusyReason::InvitationLimit)) == "invitation_busy", "busy reason names");
+}
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); TcpPackets(); Fragments(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); ControlVersions(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

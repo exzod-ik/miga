@@ -14,6 +14,14 @@ host=$1
 interface=$2
 update_mode=${3:-}
 if [ -n "$update_mode" ] && [ "$update_mode" != --legacy-1.2.5 ] && [ "$update_mode" != --update-v2 ]; then exit 1; fi
+if [ -z "$update_mode" ]; then
+    exec 9>>/run/miga-update.lock
+    flock -n 9
+fi
+if [ -e /etc/miga/.miga-control-ports.journal ] || [ -L /etc/miga/.miga-control-ports.journal ]; then
+    printf '%s\n' 'control_port_recovery_required' >&2
+    exit 1
+fi
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 candidate="$source_dir/miga_server"
 bash "$source_dir/prepare-dependencies.sh"
@@ -121,7 +129,7 @@ for table in ('/proc/net/udp', '/proc/net/udp6'):
 result = dict(current)
 result.update(protocol=2, host=host, interface=interface, virtual_subnet=str(subnet), control_ports=ports)
 result.setdefault('max_sessions', 64)
-result.setdefault('log_level', 'info')
+result.setdefault('log_level', 'none')
 result.setdefault('dns_server', '8.8.8.8')
 with open(temporary, 'w') as target:
     json.dump(result, target, indent=2)
@@ -288,6 +296,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/miga_server --config /etc/miga/config.json
+KillMode=mixed
 Restart=on-failure
 RestartSec=10
 User=root

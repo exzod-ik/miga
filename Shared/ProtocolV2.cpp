@@ -9,6 +9,9 @@
 
 namespace miga::v2 {
 namespace {
+constexpr uint8_t KeepaliveMarker = 0x60;
+constexpr uint8_t ProbeRequestMarker = 0x71;
+constexpr uint8_t ProbeReplyMarker = 0x72;
 template <size_t N> void Append(Bytes &out, const std::array<uint8_t, N> &value) {
     out.insert(out.end(), value.begin(), value.end());
 }
@@ -119,7 +122,7 @@ bool ParseInvitation(const std::string &text, Invitation &invitation) {
             return true;
         };
         const auto j = nlohmann::json::parse(bytes.begin(), bytes.end(), callback);
-        if (duplicate || !j.is_object() || j.size() != 7)
+        if (duplicate || !j.is_object() || j.size() != (j.contains("protocol") ? 8u : 7u))
             return false;
         for (const auto* name : {"v", "host", "ports", "server_key", "server_secret", "client_id", "client_secret"})
             if (!j.contains(name))
@@ -127,6 +130,11 @@ bool ParseInvitation(const std::string &text, Invitation &invitation) {
         if (!j["v"].is_number_integer() || j["v"] != 2 || !j["host"].is_string())
             return false;
         Invitation next;
+        if (const auto protocol = j.find("protocol"); protocol != j.end()) {
+            if (*protocol == "2.0") next.controlVersion = ControlVersion::V20;
+            else if (*protocol == "2.1") next.controlVersion = ControlVersion::V21;
+            else return false;
+        }
         next.host = j["host"].get<std::string>();
         if (next.host.empty() || next.host.size() > 253 || next.host.front() == '.' || next.host.back() == '.' ||
             next.host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") != std::string::npos)
@@ -163,6 +171,7 @@ std::string FormatInvitation(const Invitation &i) {
                         {"server_secret", Base64(i.serverSecret.data(), 32)},
                         {"client_id", Base64(i.clientId.data(), 16)},
                         {"client_secret", Base64(i.clientSecret.data(), 32)}};
+    if (i.controlVersion) j["protocol"] = *i.controlVersion == ControlVersion::V20 ? "2.0" : "2.1";
     const auto text = j.dump();
     return "miga2:" + Base64(reinterpret_cast<const uint8_t *>(text.data()), text.size());
 }
@@ -170,6 +179,10 @@ Key Hmac(const Key &key, const uint8_t *data, size_t length) {
     Key out{};
     crypto_auth_hmacsha256(out.data(), data, length, key.data());
     return out;
+}
+Bytes HelloFingerprint(const Key &envelope, const Bytes &helloBody) {
+    const auto digest = Hmac(envelope, helloBody.data(), helloBody.size());
+    return Bytes(digest.begin(), digest.end());
 }
 Bytes Hkdf(const Key &secret, const std::string &label, const Bytes &context, size_t length) {
     if (length > 255 * 32)
@@ -206,6 +219,11 @@ uint16_t DailyPort(const Key &key, uint64_t day, uint16_t start, uint16_t end) {
     const auto hash = Hmac(key, bytes.data(), bytes.size());
     return uint16_t(start + Get64(hash.data()) % (uint32_t(end) - start + 1));
 }
+uint16_t DailyChallengePort(const Key &key, uint64_t day, uint16_t start, uint16_t end) {
+    if (uint32_t(start) + 2 > end) return 0;
+    const auto port = DailyPort(key, day, start, end);
+    return port == start ? DailyPort(key, day, start + 1, end) : port;
+}
 SessionKeys DeriveSession(const Key &secret, const Key &hash, const Id &client, const Id &session) {
     Bytes context;
     Append(context, hash);
@@ -223,28 +241,92 @@ SessionKeys DeriveSession(const Key &secret, const Key &hash, const Id &client, 
     std::copy(prefix.begin(), prefix.end(), keys.prefixS2C.begin());
     return keys;
 }
+namespace {
+constexpr size_t HeaderSize = 22;
+constexpr size_t RequestOffset = 4;
+
+bool SupportsOperation(ControlVersion version, uint16_t operation) {
+    if (operation < uint16_t(Operation::Hello)) return false;
+    switch (version) {
+    case ControlVersion::V20: return operation <= uint16_t(Operation::DiagnosticReply);
+    case ControlVersion::V21: return operation <= uint16_t(Operation::ServiceBootstrapReply);
+    }
+    return false;
+}
+}
+namespace {
+constexpr std::array<uint8_t, 8> ProtocolOfferMarker{'M', 'I', 'G', 'A', 'V', 'E', 'R', 1};
+constexpr size_t MaxOfferedRevisions = 16;
+constexpr size_t MaxProtocolOffer = ProtocolOfferMarker.size() + 1 + 2 * MaxOfferedRevisions + Key{}.size();
+
+Key ProtocolOfferProof(const Message& reply, const Key& key, const Bytes& offer) {
+    Bytes input = offer;
+    Append(input, reply.request);
+    Put16(input, uint16_t(reply.version));
+    return Hmac(key, input.data(), input.size());
+}
+}
+Bytes EncodeProtocolOffer(const Message& reply, const Key& key, const std::vector<uint16_t>& revisions) {
+    if (reply.operation != Operation::HelloReply || revisions.empty() || revisions.size() > MaxOfferedRevisions)
+        return {};
+    Bytes offer(ProtocolOfferMarker.begin(), ProtocolOfferMarker.end());
+    offer.push_back(uint8_t(revisions.size()));
+    for (const auto version : revisions) Put16(offer, version);
+    Append(offer, ProtocolOfferProof(reply, key, offer));
+    return offer;
+}
+bool OffersProtocol(const Message& reply, const Key& key, uint16_t revision) {
+    const auto& bytes = reply.extension;
+    if (reply.operation != Operation::HelloReply || bytes.size() < ProtocolOfferMarker.size() + 1 ||
+        !std::equal(ProtocolOfferMarker.begin(), ProtocolOfferMarker.end(), bytes.begin()))
+        return false;
+    const size_t count = bytes[ProtocolOfferMarker.size()];
+    const size_t length = ProtocolOfferMarker.size() + 1 + 2 * count;
+    if (!count || count > MaxOfferedRevisions || bytes.size() < length + Key{}.size())
+        return false;
+    const auto proof = ProtocolOfferProof(reply, key, Bytes(bytes.begin(), bytes.begin() + length));
+    if (!VerifyBootstrapProof(proof, bytes.data() + length)) return false;
+    for (size_t offset = ProtocolOfferMarker.size() + 1; offset < length; offset += 2)
+        if (Get16(bytes.data() + offset) == revision) return true;
+    return false;
+}
 Bytes EncodeMessage(const Message &message) {
-    if (message.body.size() > MaxControl - 22)
+    if (message.body.size() > MaxControl - HeaderSize || message.extension.size() > MaxControl - HeaderSize - message.body.size() ||
+        !SupportsOperation(message.version, uint16_t(message.operation)))
         return {};
     Bytes out;
-    Put16(out, 2);
+    Put16(out, uint16_t(message.version));
     Put16(out, uint16_t(message.operation));
     Append(out, message.request);
     Put16(out, uint16_t(message.body.size()));
     out.insert(out.end(), message.body.begin(), message.body.end());
+    out.insert(out.end(), message.extension.begin(), message.extension.end());
     return out;
 }
 bool DecodeMessage(const Bytes &bytes, Message &message) {
-    if (bytes.size() < 22 || bytes.size() > MaxControl || Get16(bytes.data()) != 2 || Get16(bytes.data() + 2) < 1 ||
-        Get16(bytes.data() + 2) > 14)
-        return false;
+    if (bytes.size() < HeaderSize || bytes.size() > MaxControl) return false;
+    const auto version = ControlVersion(Get16(bytes.data()));
+    const auto operation = Get16(bytes.data() + 2);
     const auto length = Get16(bytes.data() + 20);
-    if (length > bytes.size() - 22)
+    if (!SupportsOperation(version, operation) || length > bytes.size() - HeaderSize)
         return false;
-    message.operation = Operation(Get16(bytes.data() + 2));
-    std::copy_n(bytes.data() + 4, 16, message.request.begin());
-    message.body.assign(bytes.begin() + 22, bytes.begin() + 22 + length);
+    message.version = version;
+    message.operation = Operation(operation);
+    std::copy_n(bytes.data() + RequestOffset, message.request.size(), message.request.begin());
+    message.body.assign(bytes.begin() + HeaderSize, bytes.begin() + HeaderSize + length);
+    message.extension.clear();
+    if (message.operation == Operation::HelloReply) {
+        const auto offset = HeaderSize + length;
+        const auto available = bytes.size() - offset;
+        if (available >= ProtocolOfferMarker.size() + 1 &&
+            std::equal(ProtocolOfferMarker.begin(), ProtocolOfferMarker.end(), bytes.begin() + offset))
+            message.extension.assign(bytes.begin() + offset, bytes.begin() + offset + std::min(available, MaxProtocolOffer));
+    }
     return true;
+}
+bool HasControlRequest(const Bytes& bytes, const Id& request) {
+    return bytes.size() >= RequestOffset + request.size() &&
+        std::equal(request.begin(), request.end(), bytes.begin() + RequestOffset);
 }
 Bytes Seal(const Key &key, const Bytes &plaintext, size_t minimum, size_t maximum) {
     const auto needed = plaintext.size() + 40;
@@ -301,6 +383,79 @@ bool DecodeHello(const Bytes &b, Hello &h) {
     h.noise.assign(b.begin() + 26, b.begin() + 26 + n);
     std::copy_n(b.data() + 26 + n, 32, h.proof.begin());
     return true;
+}
+Key BootstrapProof(const Key& secret, Operation operation, const Key& serverKey, const Id& client, const Id& request, const Bytes& payload) {
+    constexpr char domain[] = "MIGA-BOOT-1";
+    Bytes bytes(domain, domain + sizeof(domain) - 1);
+    Put16(bytes, uint16_t(ControlVersion::V21));
+    Put16(bytes, ChallengeCapability);
+    Put16(bytes, uint16_t(operation));
+    Append(bytes, serverKey);
+    Append(bytes, client);
+    Append(bytes, request);
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    return Hmac(secret, bytes.data(), bytes.size());
+}
+bool VerifyBootstrapProof(const Key& expected, const uint8_t* received) {
+    return sodium_memcmp(expected.data(), received, expected.size()) == 0;
+}
+namespace {
+constexpr char BusyDomain[] = "MIGA-BUSY-1";
+Key BusyProof(const Key& secret, const Key& serverKey, const Id& client, const Id& request,
+              const Bytes& fingerprint, const Bytes& body) {
+    Bytes bytes(BusyDomain, BusyDomain + sizeof(BusyDomain) - 1);
+    Put16(bytes, uint16_t(Operation::Error));
+    Append(bytes, serverKey);
+    Append(bytes, client);
+    Append(bytes, request);
+    bytes.insert(bytes.end(), fingerprint.begin(), fingerprint.end());
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return Hmac(secret, bytes.data(), bytes.size());
+}
+Bytes EncodeBusyBody(const Busy& busy) {
+    Bytes body;
+    Put16(body, busy.version);
+    Put16(body, uint16_t(busy.reason));
+    Put32(body, busy.retryAfterMs);
+    return body;
+}
+}
+Bytes EncodeBusy(const Busy& busy, const Key& clientSecret, const Key& serverKey, const Id& client, const Id& request,
+                 const Bytes& helloFingerprint) {
+    if (busy.version != 1 || helloFingerprint.size() != 32 ||
+        (busy.reason != BusyReason::ServerLimit && busy.reason != BusyReason::InvitationLimit))
+        return {};
+    Bytes body = EncodeBusyBody(busy);
+    const auto proof = BusyProof(clientSecret, serverKey, client, request, helloFingerprint, body);
+    body.insert(body.end(), proof.begin(), proof.end());
+    return body;
+}
+bool DecodeBusy(const Bytes& body, Busy& busy) {
+    if (body.size() != 40 || Get16(body.data()) != 1)
+        return false;
+    const auto reason = Get16(body.data() + 2);
+    if (reason != uint16_t(BusyReason::ServerLimit) && reason != uint16_t(BusyReason::InvitationLimit))
+        return false;
+    busy.version = 1;
+    busy.reason = BusyReason(reason);
+    busy.retryAfterMs = Get32(body.data() + 4);
+    std::copy_n(body.data() + 8, busy.proof.size(), busy.proof.begin());
+    return true;
+}
+bool VerifyBusy(const Busy& busy, const Key& clientSecret, const Key& serverKey, const Id& client, const Id& request,
+                const Bytes& helloFingerprint) {
+    if (busy.version != 1 || helloFingerprint.size() != 32 ||
+        (busy.reason != BusyReason::ServerLimit && busy.reason != BusyReason::InvitationLimit))
+        return false;
+    const auto expected = BusyProof(clientSecret, serverKey, client, request, helloFingerprint, EncodeBusyBody(busy));
+    return sodium_memcmp(expected.data(), busy.proof.data(), expected.size()) == 0;
+}
+const char* BusyReasonName(BusyReason reason) {
+    switch (reason) {
+    case BusyReason::ServerLimit: return "server_busy";
+    case BusyReason::InvitationLimit: return "invitation_busy";
+    }
+    return "busy";
 }
 Key HelloProof(const Key &key, const Id &client, uint64_t time, const Id &request, const Key &server, const Bytes &noise) {
     Bytes b;
@@ -365,7 +520,10 @@ Bytes SealControl(const Key &envelope, const Key &key, const Id &session, uint64
 bool UnsealControl(const Key &envelope, const Key &key, const uint8_t *data, size_t length, Id &session, uint64_t &counter,
                    Message &message) {
     Bytes outer;
-    if (!Unseal(envelope, data, length, outer) || outer.size() < 58)
+    return Unseal(envelope, data, length, outer) && UnsealControl(key, outer, session, counter, message);
+}
+bool UnsealControl(const Key &key, const Bytes &outer, Id &session, uint64_t &counter, Message &message) {
+    if (outer.size() < 58)
         return false;
     std::copy_n(outer.data(), 16, session.begin());
     const auto size = Get16(outer.data() + 16);
@@ -393,12 +551,23 @@ bool ReplayWindow::Accept(uint64_t counter) {
     bitmap |= uint64_t(1) << distance;
     return true;
 }
+DataRecordKind ClassifyDataRecord(uint8_t firstByte) {
+    if ((firstByte >> 4) == 4) return DataRecordKind::IPv4;
+    if ((firstByte & 0xf0) == KeepaliveMarker) return DataRecordKind::Keepalive;
+    if (firstByte == ProbeRequestMarker) return DataRecordKind::ProbeRequest;
+    if (firstByte == ProbeReplyMarker) return DataRecordKind::ProbeReply;
+    return DataRecordKind::Unknown;
+}
 bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &keepalive) {
     keepalive = false;
     length = 0;
     if (!p || !available)
         return false;
-    if ((p[0] >> 4) != 4) {
+    const auto kind = ClassifyDataRecord(p[0]);
+    if (kind == DataRecordKind::Unknown ||
+        (kind == DataRecordKind::Keepalive && available > MaxKeepalivePlaintext))
+        return false;
+    if (kind != DataRecordKind::IPv4) {
         keepalive = true;
         length = available;
         return true;
@@ -470,18 +639,18 @@ bool EncryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, si
     return written != 0;
 }
 bool EncryptKeepalive(const Key &key, const Prefix &prefix, Bytes &output, size_t maximumPayload) {
-    const auto ceiling = std::min(size_t(256), maximumPayload);
+    const auto ceiling = std::min(MaxKeepalivePlaintext + 8, maximumPayload);
     if (ceiling < 9)
         return false;
     const auto low = std::min(size_t(96), ceiling);
     const auto size = low + randombytes_uniform(uint32_t(ceiling - low + 1));
     Bytes plaintext(size - 8);
     Random(plaintext.data(), plaintext.size());
-    plaintext[0] = uint8_t((plaintext[0] & 15) | 0x60);
+    plaintext[0] = uint8_t((plaintext[0] & 15) | KeepaliveMarker);
     return EncryptData(key, prefix, plaintext.data(), plaintext.size(), output, size);
 }
 bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output) {
-    Bytes plaintext{static_cast<uint8_t>(reply ? 0x72 : 0x71)};
+    Bytes plaintext{static_cast<uint8_t>(reply ? ProbeReplyMarker : ProbeRequestMarker)};
     plaintext.insert(plaintext.end(), token.begin(), token.end());
     const auto tag = Hmac(key, plaintext.data(), plaintext.size());
     plaintext.insert(plaintext.end(), tag.begin(), tag.end());
@@ -489,7 +658,7 @@ bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, boo
 }
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token) {
     const size_t header = 1 + token.size();
-    if (plaintext.size() != header + Key{}.size() || plaintext[0] != (reply ? 0x72 : 0x71))
+    if (plaintext.size() != header + Key{}.size() || plaintext[0] != (reply ? ProbeReplyMarker : ProbeRequestMarker))
         return false;
     const auto tag = Hmac(key, plaintext.data(), header);
     if (sodium_memcmp(tag.data(), plaintext.data() + header, tag.size()) != 0)

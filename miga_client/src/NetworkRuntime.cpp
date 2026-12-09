@@ -54,16 +54,62 @@ struct BootstrapScope {
     }
     ~BootstrapScope() { active.store(0, std::memory_order_release); }
 };
+
+class BatchScope {
+public:
+    BatchScope(AsyncTunnelSender& reinject, AsyncTunnelSender& tunnel, Logger* logger)
+        : reinject_(reinject), tunnel_(tunnel), logger_(logger) {
+        reinject_.BeginBatch();
+        tunnel_.BeginBatch();
+    }
+    ~BatchScope() noexcept { Finish(); }
+    BatchScope(const BatchScope&) = delete;
+    BatchScope& operator=(const BatchScope&) = delete;
+
+    void Finish() noexcept {
+        if (closed_) return;
+        closed_ = true;
+        try { tunnel_.EndBatch(); } catch (...) { LogCloseFailure(); }
+        try { reinject_.EndBatch(); } catch (...) { LogCloseFailure(); }
+    }
+
+private:
+    void LogCloseFailure() noexcept {
+        try {
+            if (logger_) logger_->log(LOGGER_LEVEL_ERROR, "network_batch_end_failed");
+        } catch (...) {
+        }
+    }
+
+    AsyncTunnelSender& reinject_;
+    AsyncTunnelSender& tunnel_;
+    Logger* logger_ = nullptr;
+    bool closed_ = false;
+};
 }
 
 NetworkRuntime::NetworkRuntime(ConfigManager* config, Logger* logger) : impl_(std::make_unique<Impl>(config, logger)) {}
+bool NetworkRuntime::IsFullRouting() const {
+    const auto configuration = impl_->published.load();
+    return configuration && configuration->fullRoutingServerId != 0;
+}
+
+std::vector<std::string> NetworkRuntime::NegotiatedProfiles() const {
+    std::vector<std::string> profiles;
+    if (const auto configuration = impl_->published.load())
+        for (const auto& server : configuration->servers)
+            if (server.transport->session && server.transport->session->HasNegotiatedUpgrade())
+                profiles.push_back(server.rules.credentialId);
+    return profiles;
+}
+
 NetworkRuntime::~NetworkRuntime() = default;
 bool NetworkRuntime::Start() {
     try { if (impl_->Start()) return true; } catch (...) { impl_->Error("runtime_start_failed", ERROR_NOT_ENOUGH_MEMORY); }
     impl_->Stop(); return false;
 }
 void NetworkRuntime::Stop() { impl_->Stop(); }
-bool NetworkRuntime::ReloadConfig(const std::string& path) { return impl_->Reload(path); }
+bool NetworkRuntime::ReloadConfig(const std::string& path, std::string* revision) { return impl_->Reload(path, revision); }
 bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitForSingleObject(impl_->stop, 0) == WAIT_TIMEOUT; }
 
 NetworkRuntime::Impl::Receive::Receive() { operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
@@ -75,7 +121,27 @@ NetworkRuntime::Impl::Receive::~Receive() {
     if (operation.hEvent) CloseHandle(operation.hEvent);
 }
 
-NetworkRuntime::Impl::Impl(ConfigManager* source, Logger* output) : initial(source), logger(output), syntheticDns(output) {}
+NetworkRuntime::Impl::Impl(ConfigManager* source, Logger* output) : initial(source), logger(output), syntheticDns(output) {
+    tunnel.SetSubmissionHandler([this](auto packets, auto submitted) {outboundDelay.Record(packets, submitted);});
+    reinject.SetSubmissionHandler([this](auto packets, auto submitted) {inboundDelay.Record(packets, submitted);});
+}
+
+void NetworkRuntime::Impl::PacketDelays::Record(std::span<const AsyncTunnelSender::Timing> packets,
+    Clock::time_point submitted) {
+    for (const auto& packet : packets) {
+        const auto elapsed = submitted - packet.received;
+        const auto micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+        if (packet.waitedForRoute) {
+            ++waited;
+            if (elapsed > std::chrono::milliseconds(100)) ++waitedOver100;
+            waitedMaxMicros = (std::max)(waitedMaxMicros, micros);
+        } else {
+            ++samples;
+            if (elapsed > std::chrono::milliseconds(50)) ++over50;
+            maxMicros = (std::max)(maxMicros, micros);
+        }
+    }
+}
 
 NetworkRuntime::Impl::~Impl() { Stop(); if (stop) CloseHandle(stop); }
 
@@ -286,8 +352,12 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
     auto newSessions = std::make_shared<std::vector<std::weak_ptr<miga::v2::ProtocolV2Session>>>();
     for (const auto& rules : servers) {
         std::shared_ptr<Transport> transport;
-        if (previous) for (const auto& old : previous->servers)
-            if (!reused.count(old.transport->id) && old.rules.SameTransport(rules)) { transport = old.transport; break; }
+        if (previous) for (const auto& old : previous->servers) {
+            if (reused.count(old.transport->id)) continue;
+            const bool negotiatedVersionMatches = rules.controlVersion == miga::v2::ControlVersion::V21 &&
+                old.transport->session && old.transport->session->HasNegotiatedUpgrade();
+            if (old.rules.SameTransport(rules, negotiatedVersionMatches)) { transport = old.transport; break; }
+        }
         if (!transport) {
             transport = std::make_shared<Transport>();
             transport->id = ++nextServer;
@@ -322,8 +392,25 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
         if (error != NO_ERROR) Error("tunnel_route_failed", error);
         if (!transport->session) {
             miga::v2::Invitation invitation;
-            if (!ProtocolProfiles::Load(rules.profileId, invitation)) return {};
-            transport->session = std::make_shared<miga::v2::ProtocolV2Session>(invitation, transport->destination, transport->reservation);
+            if (!ProtocolProfiles::Load(rules.credentialId, invitation)) return {};
+            using Session = miga::v2::ProtocolV2Session;
+            const bool knownV21 = rules.controlVersion == miga::v2::ControlVersion::V21 ||
+                ProtocolProfiles::HasNegotiatedV21(rules.credentialId, invitation);
+            const auto confirmation = rules.controlVersion || knownV21 ? Session::LoginConfirmation::None
+                : ProtocolProfiles::LoadLoginConfirmation(rules.credentialId, invitation);
+            const bool legacy = !knownV21 && (rules.controlVersion == miga::v2::ControlVersion::V20 ||
+                confirmation == Session::LoginConfirmation::None || confirmation == Session::LoginConfirmation::LegacyUtc);
+            const auto loginMode = legacy ? Session::LoginMode::LegacyUtc : Session::LoginMode::Challenge;
+            transport->session = std::make_shared<Session>(invitation, transport->destination, transport->reservation, loginMode);
+            if (!rules.controlVersion && !knownV21) {
+                transport->session->ConfigureLoginConfirmation(confirmation,
+                    [profile = rules.credentialId, serverKey = invitation.serverKey, clientId = invitation.clientId](auto mode) {
+                        miga::v2::Invitation identity;
+                        identity.serverKey = serverKey;
+                        identity.clientId = clientId;
+                        return ProtocolProfiles::SaveLoginConfirmation(profile, identity, mode);
+                    });
+            }
             transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
             newTransports.push_back(transport);
             newSessions->push_back(transport->session);
@@ -424,8 +511,14 @@ void NetworkRuntime::Impl::Summary() {
     const auto now = Clock::now();
     if (now - lastSummary < std::chrono::seconds(5)) return;
     lastSummary = now;
-    const auto rejected = tunnel.TakeOverflows() + reinject.TakeOverflows();
-    if (rejected) logger->log(LOGGER_LEVEL_WARNING, "send_pool_full rejected_submissions=" + std::to_string(rejected));
+    const auto tunnelSends = tunnel.TakeCounters();
+    const auto reinjections = reinject.TakeCounters();
+    const auto rejected = tunnelSends.overflowSubmissions + reinjections.overflowSubmissions;
+    if (rejected) logger->log(LOGGER_LEVEL_WARNING, "send_pool_full rejected_submissions=" + std::to_string(rejected) +
+        " rejected_packets=" + std::to_string(tunnelSends.overflowPackets + reinjections.overflowPackets));
+    const auto failed = tunnelSends.failedSubmissions + reinjections.failedSubmissions;
+    if (failed) logger->log(LOGGER_LEVEL_WARNING, "send_failures failed_submissions=" + std::to_string(failed) +
+        " failed_packets=" + std::to_string(tunnelSends.failedPackets + reinjections.failedPackets));
     const auto ownerFailures = directory.TakeCapacityFailures();
     if (ownerFailures) logger->log(LOGGER_LEVEL_WARNING, "socket_owner_capacity count=" + std::to_string(ownerFailures));
     for (const auto& entry : dropSamples)
@@ -444,9 +537,27 @@ void NetworkRuntime::Impl::Summary() {
     };
     queueDelay(networkCommands, "NETWORK_COMMAND"); queueDelay(classifierCommands, "CLASSIFIER");
     queueDelay(windowsCommands, "WINDOWS"); queueDelay(socketCommands, "SOCKET_COMMAND");
+    const auto logDelay = [&](const char* direction, PacketDelays& counters) {
+        if (!counters.samples && !counters.waited) return;
+        logger->logLazy(counters.over50 || counters.waitedOver100 ? LOGGER_LEVEL_WARNING : LOGGER_LEVEL_INFO, [&] {
+            return std::string("tunnel_packet_delay direction=") + direction +
+                " submitted=" + std::to_string(counters.samples) +
+                " max_us=" + std::to_string(counters.maxMicros) +
+                " over_50ms=" + std::to_string(counters.over50) +
+                " waited_for_classification=" + std::to_string(counters.waited) +
+                " waited_max_us=" + std::to_string(counters.waitedMaxMicros) +
+                " waited_over_100ms=" + std::to_string(counters.waitedOver100);
+        });
+        counters = {};
+    };
+    logDelay("outbound", outboundDelay);
+    logDelay("inbound", inboundDelay);
     logger->logLazy(LOGGER_LEVEL_DEBUG, [&] {
         return "runtime_counters captured=" + std::to_string(captured.exchange(0)) +
-            " direct=" + std::to_string(sentDirect.exchange(0)) + " tunnel=" + std::to_string(sentTunnel.exchange(0)) +
+            " direct=" + std::to_string(reinjections.directCompleted) +
+            " direct_selected=" + std::to_string(reinjections.directSelected) +
+            " direct_submitted=" + std::to_string(reinjections.directSubmitted) +
+            " tunnel=" + std::to_string(sentTunnel.exchange(0)) +
             " deferred=" + std::to_string(deferred.exchange(0)) + " dropped=" + std::to_string(dropped.exchange(0));
     });
     logger->flushWarnings();
@@ -687,12 +798,13 @@ void NetworkRuntime::Impl::DrainReady() {
     }
 }
 
-void NetworkRuntime::Impl::Defer(const uint8_t* bytes, size_t size, const WINDIVERT_ADDRESS& address, const PacketView& view) {
+void NetworkRuntime::Impl::Defer(const uint8_t* bytes, size_t size, const WINDIVERT_ADDRESS& address,
+    const PacketView& view, AsyncTunnelSender::Timing timing) {
     if (pendingPackets >= 1024 || size > 4 * 1024 * 1024 - pendingBytes) {Drop("owner_queue_full"); return;}
     const auto key = FlowKey::From(view.tuple);
     auto [position, created] = waiting.try_emplace(key);
     auto& group = position->second;
-    group.packets.push_back({buffers.Copy(bytes, size), address, view, Clock::now()});
+    group.packets.push_back({buffers.Copy(bytes, size), address, view, Clock::now(), timing.received, timing.waitedForRoute});
     ++pendingPackets; pendingBytes += size; ++deferred;
     if (created) {
         waitingPorts.emplace(PortKey(view.tuple), key);
@@ -758,7 +870,9 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     if (route.kind == FlowRoute::Kind::Direct) {
         if (route.translatedIp) TranslateDirect(bytes, packet.view, address, route.translatedIp, false, dirty);
         else if (dirty) WinDivertHelperCalcChecksums(bytes, static_cast<UINT>(packet.view.length), &address, 0);
-        reinject.Send(network, bytes, packet.view.length, &address, 1); ++sentDirect; return;
+        const AsyncTunnelSender::Timing timing{packet.captured, packet.waitedForRoute};
+        reinject.Send(network, bytes, packet.view.length, &address, 1, packet.fromTunnel ? &timing : nullptr, true);
+        return;
     }
     const auto* server = config->ById(route.serverId);
     if (route.kind != FlowRoute::Kind::Tunnel || !server) {Drop("route_server_unavailable"); return;}
@@ -775,16 +889,24 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     }
     if (packet.view.length > 65535) {Drop("tunnel_packet_too_large"); return;}
     auto work = packet.bytes.use_count() == 1 ? packet.bytes : buffers.Copy(bytes, packet.view.length);
-    Transmit(work->data(), packet.view, address, route, dirty, *server, ready->second);
+    Transmit(work->data(), packet.view, address, route, dirty, *server, ready->second,
+        {packet.captured, packet.waitedForRoute});
 }
 
 void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const WINDIVERT_ADDRESS& address, const FlowRoute& route,
-    bool dirty, const Server& server, const TunnelRouteCache::Route& ready) {
+    bool dirty, const Server& server, const TunnelRouteCache::Route& ready, AsyncTunnelSender::Timing timing) {
+    if (config->fullRoutingServerId && route.serverId != config->fullRoutingServerId &&
+        !diagnostics.MatchesForcedFlow(view.tuple, route.serverId)) {
+        Drop("full_routing_wrong_server");
+        return;
+    }
     if (route.translatedIp) {Write32(work + 16, route.translatedIp); dirty = true;}
     DiagnosticSession::PacketOptions options;
     if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(view.tuple))
         options = diagnostics.Options(view.tuple, server.transport->id, work, view.length);
     if (!options.preserveMss) dirty |= ClampMss(work, view, config->mss);
+    const auto& transport = server.transport;
+    auto state = transport->session->Snapshot();
     if (options.dontFragment) {
         if (view.length + 36 > ready.mtu) {
             diagnostics.RejectBeforeSend(options.session);
@@ -797,12 +919,12 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4);
         if (ready.mtu > overhead) dirty |= ClampMss(work, view, static_cast<uint16_t>((std::min)(uint32_t(config->mss), ready.mtu - overhead)));
     }
-    const auto& transport = server.transport;
-    auto state = transport->session->Snapshot();
     if (!state || !state->addresses.count(view.tuple.localIp)) {
         transport->session->RequestAddress(view.tuple.localIp);
         if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
-        sessionWaiting.push_back({{buffers.Copy(work, view.length), address, view, Clock::now()}, route, dirty}); sessionWaitingBytes += view.length;
+        sessionWaiting.push_back({{buffers.Copy(work, view.length), address, view, Clock::now(),
+            timing.received, timing.waitedForRoute}, route, dirty});
+        sessionWaitingBytes += view.length;
         return;
     }
     if (options.probe.run) diagnostics.load.Record(miga::diagnostics::LoadCounters::Selected, options.probe);
@@ -812,19 +934,20 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         for (auto& value : values) {value.Outbound = 1; value.IPChecksum = 1; value.UDPChecksum = 1;}
         return values;
     }();
-    const auto sendBatch = [&](const uint8_t* data, size_t bytes, size_t count) {
+    const auto sendBatch = [&](const uint8_t* data, size_t bytes, size_t count, bool last) {
+        const auto* sample = last && timing.received != Clock::time_point{} ? &timing : nullptr;
         if (options.session) {
             diagnostics.Submitted(options.session);
             return tunnel.SendObserved(network, data, bytes, addresses.data(), count,
                 [this, id = options.session, sequence = options.sequence, probe = options.probe](bool success) {
                     diagnostics.Sent(id, success, sequence);
                     if (probe.run) diagnostics.load.Record(miga::diagnostics::LoadCounters::WireSent, probe, success);
-                });
+                }, sample);
         }
-        return tunnel.Send(network, data, bytes, addresses.data(), count);
+        return tunnel.Send(network, data, bytes, addresses.data(), count, sample);
     };
     if (state) {
-        const auto transmit = [&](uint8_t* packet, size_t length) {
+        const auto transmit = [&](uint8_t* packet, size_t length, bool lastInner) {
             if (!miga::v2::TranslateAddress(packet, length, view.tuple.localIp, state->addresses.at(view.tuple.localIp), true)) return false;
             const size_t maximumPayload = ready.mtu > 28 ? ready.mtu - 28 : 0;
             const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload));
@@ -832,7 +955,9 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
                 return miga::v2::EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
                     packet, length, output, available, maximumPayload);
             }, ready.path.source, transport->destination, transport->localPort, state->port, ++packetId,
-                ready.mtu, sendBatch, options.dontFragment);
+                ready.mtu, [&](const uint8_t* data, size_t bytes, size_t count, bool lastOuter) {
+                    return sendBatch(data, bytes, count, lastInner && lastOuter);
+                }, options.dontFragment);
         };
         if (view.length > miga::v2::MaxInner) {
             std::vector<miga::v2::Bytes> fragments; miga::v2::Bytes icmp;
@@ -841,8 +966,12 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
                 auto reply = address; reply.Outbound = 0; reply.IPChecksum = 1;
                 reinject.Send(network, icmp.data(), icmp.size(), &reply, 1); return;
             }
-            for (auto& fragment : fragments) if (!transmit(fragment.data(), fragment.size())) {Drop("v2_send_failed"); return;}
-        } else if (!transmit(work, view.length)) {Drop("v2_send_failed"); return;}
+            for (auto& fragment : fragments) {
+                if (!transmit(fragment.data(), fragment.size(), &fragment == &fragments.back())) {
+                    Drop("v2_send_failed"); return;
+                }
+            }
+        } else if (!transmit(work, view.length, true)) {Drop("v2_send_failed"); return;}
         transport->session->MarkActivity();
     }
     ++sentTunnel;
@@ -862,17 +991,19 @@ void NetworkRuntime::Impl::DrainSessions() {
     }
 }
 
-void NetworkRuntime::Impl::SendCaptured(uint8_t* bytes, const PacketView& view, const WINDIVERT_ADDRESS& address, const FlowRoute& route) {
+void NetworkRuntime::Impl::SendCaptured(uint8_t* bytes, const PacketView& view, const WINDIVERT_ADDRESS& address,
+    const FlowRoute& route, AsyncTunnelSender::Timing timing) {
     const auto* server = config->ById(route.serverId);
     if (route.kind != FlowRoute::Kind::Tunnel || !server) {Drop("route_server_unavailable"); return;}
     if (view.length > 65535) {Drop("tunnel_packet_too_large"); return;}
     auto ready = routes.find(route.serverId);
     if (ready != routes.end() && ready->second.mtu && ready->second.revision == windowsRoutes.Revision() &&
-        !routePendingServers.count(route.serverId)) Transmit(bytes, view, address, route, false, *server, ready->second);
-    else Send({buffers.Copy(bytes, view.length), address, view, Clock::now()}, route, false);
+        !routePendingServers.count(route.serverId)) Transmit(bytes, view, address, route, false, *server, ready->second, timing);
+    else Send({buffers.Copy(bytes, view.length), address, view, Clock::now(), timing.received, timing.waitedForRoute}, route, false);
 }
 
-void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, PacketView view) {
+void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, PacketView view,
+    Clock::time_point capturedAt) {
     const Server* remote = nullptr;
     if (view.tuple.protocol == 17) {
         const auto found = config->inboundPorts.find(view.tuple.remotePort);
@@ -885,7 +1016,7 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     }
     if (!remote) {
         if (syntheticDns.Port() && view.tuple.protocol == 17 && view.tuple.remotePort == syntheticDns.Port()) {
-            SyntheticResponse(bytes, address, view, 0);
+            SyntheticResponse(bytes, address, view, 0, capturedAt);
             return;
         }
         if (config->fullRoutingServerId && !Local(view.tuple.localIp)) {
@@ -902,9 +1033,11 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         if (auto original = flows.Inbound(view, address.Timestamp, 0, Clock::now(), config->dnsResolverEnabled)) {
             TranslateDirect(bytes, view, address, *original, true);
         }
-        reinject.Send(network, bytes, size, &address, 1); ++sentDirect; return;
+        reinject.Send(network, bytes, size, &address, 1, nullptr, true); return;
     }
-    if (config->fullRoutingServerId && remote->transport->id != config->fullRoutingServerId) {
+    const auto serverId = remote->transport->id;
+    const bool secondaryInFullRouting = config->fullRoutingServerId && serverId != config->fullRoutingServerId;
+    if (secondaryInFullRouting && !diagnostics.enabled.load(std::memory_order_relaxed)) {
         Drop("full_routing_wrong_server");
         return;
     }
@@ -914,7 +1047,11 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     const auto decodedState = remote->transport->session->Snapshot();
     {
         const auto& state = decodedState;
-        if (!state || !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2)) {Drop("v2_invalid_payload"); return;}
+        if (!state || view.tuple.localPort != state->port ||
+            !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2)) {
+            Drop("v2_invalid_payload");
+            return;
+        }
         inner = decryptedV2.data();
         if (decryptedV2.size() < 20 || (inner[0] >> 4) != 4) {Drop("v2_invalid_response"); return;}
         const auto virtualIp = miga::v2::Get32(inner + 16);
@@ -928,18 +1065,21 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         miga::v2::Bytes identity; miga::v2::Put64(identity, uint64_t(remote->transport->id));
         identity.insert(identity.end(), state->session.begin(), state->session.end()); miga::v2::Put64(identity, state->generation);
         const std::string context(reinterpret_cast<const char*>(identity.data()), identity.size());
-        const auto result = innerReassembler.Add(inner, innerLength, innerReassembled, context);
+        const auto result = innerReassembler.Add(inner, innerLength, innerReassembled, context, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
         if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("v2_fragment_invalid"); return;}
         inner = innerReassembled.data(); innerLength = innerReassembled.size();
     }
     PacketView decoded;
     if (!decoded.Read(inner, innerLength)) {Drop("invalid_inner_packet"); return;}
-    if (syntheticDns.Port() && decoded.tuple.protocol == 17 && decoded.tuple.remotePort == syntheticDns.Port()) {
-        SyntheticResponse(inner, address, decoded, remote->transport->id);
+    if (secondaryInFullRouting && !diagnostics.MatchesForcedFlow(decoded.IncomingTuple(), serverId)) {
+        Drop("full_routing_wrong_server");
         return;
     }
-    const auto serverId = remote->transport->id;
+    if (syntheticDns.Port() && decoded.tuple.protocol == 17 && decoded.tuple.remotePort == syntheticDns.Port()) {
+        SyntheticResponse(inner, address, decoded, remote->transport->id, capturedAt);
+        return;
+    }
     const auto now = Clock::now();
     const bool legacyDnsResponse = !config->fullRoutingServerId && decoded.tuple.protocol == 17 && decoded.tuple.localPort == 53;
     const auto original = legacyDnsResponse ? flows.Reverse(decoded.IncomingTuple(), serverId, address.Timestamp, now)
@@ -960,7 +1100,7 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         ClampMss(inner, decoded, maximum);
     }
     if (legacyDnsResponse) {
-        Packet packet{buffers.Copy(inner, decoded.length), address, decoded, Clock::now()};
+        Packet packet{buffers.Copy(inner, decoded.length), address, decoded, Clock::now(), capturedAt, false, true};
             if (!classifierCommands.TryPush([this, packet = std::move(packet), serverId]() mutable {
             auto active = published.load();
             if (!active || active->fullRoutingServerId || !active->ById(serverId)) return;
@@ -974,21 +1114,21 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         return;
     }
     WinDivertHelperCalcChecksums(inner, static_cast<UINT>(decoded.length), &address, 0);
+    const AsyncTunnelSender::Timing timing{capturedAt, false};
     miga::diagnostics::Probe loadProbe;
     if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(decoded.IncomingTuple()) &&
         diagnostics.load.enabled.load(std::memory_order_relaxed) && miga::diagnostics::ReadProbePacket(inner, decoded.length, loadProbe)) {
         diagnostics.load.Record(miga::diagnostics::LoadCounters::ClientReceived, loadProbe);
         reinject.SendObserved(network, inner, decoded.length, &address, 1, [this, loadProbe](bool success) {
             diagnostics.load.Record(miga::diagnostics::LoadCounters::Reinject, loadProbe, success);
-        });
-    } else reinject.Send(network, inner, decoded.length, &address, 1);
-    ++sentDirect;
+        }, &timing, true);
+    } else reinject.Send(network, inner, decoded.length, &address, 1, &timing, true);
 }
 
-void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address) {
+void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, Clock::time_point capturedAt) {
     ++captured;
     if (size >= 20 && (bytes[0] >> 4) == 4 && (Read16(bytes + 6) & 0x3fff) && (bytes[9] == 6 || bytes[9] == 17)) {
-        const auto result = reassembler.Add(bytes, size, reassembledV2);
+        const auto result = reassembler.Add(bytes, size, reassembledV2, {}, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("ipv4_fragment_invalid"); return;}
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
         bytes = reassembledV2.data(); size = reassembledV2.size();
@@ -1007,16 +1147,14 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT
         const auto tuple = address.Outbound && view.tuple.remotePort == BootstrapDnsPort ? view.tuple : view.IncomingTuple();
         const auto active = bootstrapDnsTuple.load(std::memory_order_acquire);
         if (active && tuple.remotePort == BootstrapDnsPort && BootstrapDnsKey(tuple) == active) {
-            reinject.Send(network, bytes, view.length, &address, 1);
-            if (address.Outbound) ++sentDirect;
+            reinject.Send(network, bytes, view.length, &address, 1, nullptr, address.Outbound);
             return;
         }
     }
     if (view.tuple.protocol == 17 && !(address.Outbound && SyntheticAddress(view.tuple.remoteIp))) {
         const auto tuple = address.Outbound ? view.tuple : view.IncomingTuple();
         if (diagnostics.DirectProbeMatches(tuple)) {
-            reinject.Send(network, bytes, size, &address, 1);
-            if (address.Outbound) ++sentDirect;
+            reinject.Send(network, bytes, size, &address, 1, nullptr, address.Outbound);
             return;
         }
         const auto matches = [&](const auto& session) {
@@ -1037,21 +1175,25 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT
             }
         }
     }
-    if (!address.Outbound) {Inbound(bytes, size, address, view); return;}
-    Outbound(bytes, address, view, true);
+    if (!address.Outbound) {Inbound(bytes, size, address, view, capturedAt); return;}
+    Outbound(bytes, address, view, true, capturedAt);
 }
 
 void NetworkRuntime::Impl::SyntheticResponse(uint8_t* bytes, const WINDIVERT_ADDRESS& address, const PacketView& view,
-    size_t server) {
+    size_t server, Clock::time_point capturedAt) {
     if (!config->dnsResolverEnabled) return;
     auto current = config;
-    Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now()};
+    Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now(), capturedAt};
     if (!classifierCommands.TryPush([this, packet = std::move(packet), current, server] {
         const auto active = published.load();
         if (active != current) return;
         SyntheticDnsResolver::Outputs output;
         uint32_t wakeAddress = 0;
         syntheticDns.Response(packet, server, *current, buffers, Clock::now(), output, wakeAddress);
+        if (server && !output.empty()) {
+            output.back().packet.captured = packet.captured;
+            output.back().packet.fromTunnel = true;
+        }
         if (output.empty() && !wakeAddress) return;
         networkCommands.Push([this, current, output = std::move(output), wakeAddress] {
             if (prepared || config != current) return;
@@ -1066,12 +1208,13 @@ void NetworkRuntime::Impl::RetrySynthetic(uint32_t ip) {
         if (key.dstIp == ip && !group.readyGeneration) Request(key);
 }
 
-void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view, bool allowSyntheticDns) {
+void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view,
+    bool allowSyntheticDns, Clock::time_point capturedAt, bool waitedForRoute) {
     const bool synthetic = SyntheticAddress(view.tuple.remoteIp);
     if (synthetic && !config->dnsResolverEnabled) {Drop("synthetic_dns_disabled"); return;}
     if (allowSyntheticDns && config->dnsResolverEnabled && !synthetic && view.tuple.protocol == 17 && view.tuple.remotePort == 53) {
         auto current = config;
-        Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now()};
+        Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now(), capturedAt, !config->fullRoutingServerId};
         if (!classifierCommands.TryPush([this, packet = std::move(packet), current] {
             const auto active = published.load();
             if (active != current) return;
@@ -1084,7 +1227,7 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
             if (handled && output.empty()) return;
             networkCommands.Push([this, packet, current, handled, output = std::move(output)] {
                 if (prepared || config != current) return;
-                if (!handled) Outbound(packet.bytes->data(), packet.address, packet.view, false);
+                if (!handled) Outbound(packet.bytes->data(), packet.address, packet.view, false, packet.captured, packet.waitedForRoute);
                 else for (const auto& item : output) Send(item.packet, item.route, true);
             });
         })) Drop("synthetic_dns_queue_full");
@@ -1099,27 +1242,30 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
             PrivateIpv4(view.tuple.remoteIp) &&
             (config->fullRoutingServerId || config->hasDomainRules || !config->processes.empty());
         if (!privateDns) {
-            reinject.Send(network, bytes, view.length, &address, 1); ++sentDirect; return;
+            reinject.Send(network, bytes, view.length, &address, 1, nullptr, true); return;
         }
         if (config->fullRoutingServerId) {
             DnsMessage message;
             if (!message.Read(bytes, view) || message.response) {
-                reinject.Send(network, bytes, view.length, &address, 1); ++sentDirect; return;
+                reinject.Send(network, bytes, view.length, &address, 1, nullptr, true); return;
             }
         }
     }
     if (config->fullRoutingServerId && !synthetic) {
-        const FlowRoute route{FlowRoute::Kind::Tunnel, config->fullRoutingServerId, 0};
+        FlowRoute route{FlowRoute::Kind::Tunnel, config->fullRoutingServerId, 0};
         if (diagnostics.enabled.load(std::memory_order_relaxed)) {
             const auto owner = directory.Find(view.tuple, address.Timestamp, view.syn, Clock::now());
-            if (owner && diagnostics.Selected(owner->owner->process))
-                diagnostics.Observe(view.tuple, owner->owner->process, route, "full_routing");
+            if (owner && diagnostics.Selected(owner->owner->process)) {
+                const auto& process = owner->owner->process;
+                const bool forced = diagnostics.TracksPort(view.tuple) && diagnostics.Route(process, route, &view.tuple);
+                diagnostics.Observe(view.tuple, process, route, forced ? "diagnostic_override" : "full_routing");
+            }
             if (diagnostics.TracksPort(view.tuple) && diagnostics.RejectFallback(view.tuple, route)) {
                 Drop("diagnostic_route_unconfirmed");
                 return;
             }
         }
-        SendCaptured(bytes, view, address, route);
+        SendCaptured(bytes, view, address, route, {capturedAt, waitedForRoute});
         return;
     }
     auto result = flows.Lookup(view, address.Timestamp, Clock::now());
@@ -1145,11 +1291,11 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
             if (result.route.translatedIp) {
                 TranslateDirect(bytes, view, address, result.route.translatedIp, false);
             }
-            reinject.Send(network, bytes, view.length, &address, 1); ++sentDirect;
-        } else SendCaptured(bytes, view, address, result.route);
+            reinject.Send(network, bytes, view.length, &address, 1, nullptr, true);
+        } else SendCaptured(bytes, view, address, result.route, {capturedAt, waitedForRoute});
         return;
     }
-    Defer(bytes, view.length, address, view);
+    Defer(bytes, view.length, address, view, {capturedAt, waitedForRoute || result.action != FlowTable::Action::Send});
 }
 
 bool NetworkRuntime::Impl::Issue(Receive& receive) {
@@ -1160,7 +1306,10 @@ bool NetworkRuntime::Impl::Issue(Receive& receive) {
     receive.addressLength = static_cast<UINT>(sizeof(receive.addresses));
     receive.length = 0; receive.ready = receive.pending = false;
     if (api.receive(network, receive.data.data(), static_cast<UINT>(receive.data.size()), &receive.length,
-        0, receive.addresses.data(), &receive.addressLength, &receive.operation)) receive.ready = true;
+        0, receive.addresses.data(), &receive.addressLength, &receive.operation)) {
+        receive.observed = Clock::now();
+        receive.ready = true;
+    }
     else if (GetLastError() == ERROR_IO_PENDING) receive.pending = true;
     else {ReceiveError("network_receive_failed"); return false;}
     return true;
@@ -1222,6 +1371,8 @@ void NetworkRuntime::Impl::NetworkLoop() {
     std::array<Receive, 2> receive;
     size_t index = 0;
     if (!Issue(receive[index])) {Halt(); return;}
+    size_t consecutiveBatchErrors = 0;
+    uint64_t totalBatchErrors = 0;
     while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         tunnel.Reap(); reinject.Reap();
         std::function<void()> command;
@@ -1240,8 +1391,27 @@ void NetworkRuntime::Impl::NetworkLoop() {
         auto& current = receive[index];
         if (current.pending && WaitForSingleObject(current.operation.hEvent, 0) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
-            if (!api.result(network, &current.operation, &bytes, FALSE)) {ReceiveError("network_receive_failed"); break;}
-            current.length = bytes; current.pending = false; current.ready = true;
+            if (!api.result(network, &current.operation, &bytes, FALSE)) {
+                const auto error = GetLastError();
+                if (error == ERROR_IO_INCOMPLETE) {
+                    ResetEvent(current.operation.hEvent);
+                } else {
+                    current.pending = false;
+                    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT &&
+                        (error == ERROR_OPERATION_ABORTED || error == ERROR_NO_DATA)) {
+                        break;
+                    } else if (error == ERROR_INSUFFICIENT_BUFFER) {
+                        Error("network_receive_failed", error);
+                        break;
+                    } else {
+                        Error("network_receive_failed", error);
+                        break;
+                    }
+                }
+            } else {
+                current.observed = Clock::now();
+                current.length = bytes; current.pending = false; current.ready = true;
+            }
         }
         if (current.ready && !prepared) {
             const auto filled = index;
@@ -1249,19 +1419,60 @@ void NetworkRuntime::Impl::NetworkLoop() {
             if (!Issue(receive[index])) break;
             auto& batch = receive[filled];
             batch.ready = false;
-            const auto begin = Clock::now();
-            reinject.BeginBatch(); tunnel.BeginBatch();
+            const auto began = Clock::now();
+            BatchScope senders(reinject, tunnel, logger);
+
+            const auto addressBytes = size_t(batch.addressLength);
+            const auto dataBytes = size_t(batch.length);
+            const auto addressCount = addressBytes / sizeof(WINDIVERT_ADDRESS);
+            size_t parsed = 0;
+            const char* invalid = nullptr;
+            if (addressBytes > sizeof(batch.addresses)) invalid = "address_length";
+            else if (addressBytes % sizeof(WINDIVERT_ADDRESS)) invalid = "address_alignment";
+            else if (addressBytes == 0 && dataBytes != 0) invalid = "missing_addresses";
+            else if (addressBytes != 0 && dataBytes == 0) invalid = "empty_payload";
+            else if (dataBytes > batch.data.size()) invalid = "payload_overrun";
+            else {
+                size_t offset = 0;
+                while (parsed < addressCount) {
+                    const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
+                    if (!length) {invalid = "packet_length"; break;}
+                    offset += length;
+                    ++parsed;
+                }
+                if (!invalid && offset != dataBytes) invalid = "length_sum";
+            }
+
             size_t offset = 0;
-            if (batch.addressLength > sizeof(batch.addresses) || batch.addressLength % sizeof(WINDIVERT_ADDRESS)) {
-                Error("network_batch_invalid", ERROR_INVALID_DATA); break;
+            for (size_t i = 0; i < parsed; ++i) {
+                const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
+                PacketReceived(batch.data.data() + offset, length, batch.addresses[i], batch.observed);
+                offset += length;
             }
-            for (size_t i = 0; i < batch.addressLength / sizeof(WINDIVERT_ADDRESS); ++i) {
-                const auto length = Ipv4BatchPacketLength(batch.data.data(), batch.length, offset);
-                if (!length) {Error("network_batch_invalid", ERROR_INVALID_DATA); break;}
-                PacketReceived(batch.data.data() + offset, length, batch.addresses[i]); offset += length;
+
+            if (invalid) {
+                ++consecutiveBatchErrors;
+                ++totalBatchErrors;
+                if (consecutiveBatchErrors == 1) {
+                    logger->log(LOGGER_LEVEL_ERROR,
+                        "network_batch_invalid addresses=" + std::to_string(addressCount) +
+                        " parsed=" + std::to_string(parsed) +
+                        " dropped=" + std::to_string(addressCount - parsed) +
+                        " reason=" + invalid);
+                }
+                senders.Finish();
+                if (consecutiveBatchErrors >= MaximumConsecutiveBatchErrors) {
+                    logger->log(LOGGER_LEVEL_ERROR,
+                        "network_batch_unusable consecutive=" + std::to_string(consecutiveBatchErrors) +
+                        " total=" + std::to_string(totalBatchErrors));
+                    Halt();
+                    break;
+                }
+                continue;
             }
-            tunnel.EndBatch(); reinject.EndBatch();
-            logger->recordDelay(NetworkWarning::BatchProcessing, begin);
+            consecutiveBatchErrors = 0;
+            senders.Finish();
+            logger->recordDelay(NetworkWarning::BatchProcessing, began);
             continue;
         }
         const auto now = Clock::now();
@@ -1291,8 +1502,9 @@ bool NetworkRuntime::Impl::Start() {
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
     winsock = true;
-    captured.store(0); sentDirect.store(0); sentTunnel.store(0); deferred.store(0); dropped.store(0);
+    captured.store(0); sentTunnel.store(0); deferred.store(0); dropped.store(0);
     dnsObservationsLost = 0; lastSummary = Clock::now();
+    outboundDelay = {}; inboundDelay = {};
     ResetEvent(stop);
     networkCommands.Reset(); classifierCommands.Reset(); windowsCommands.Reset(); socketCommands.Reset();
     if (windowsRoutes.Start() != NO_ERROR || !reinject.Reset() || !tunnel.Reset()) return false;
@@ -1336,8 +1548,15 @@ bool NetworkRuntime::Impl::Start() {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers)
             if (server.rules.profileId == profile && server.transport->session)
-                return server.transport->session->Status();
-        return std::string();
+            {
+                const auto& session = server.transport->session;
+                const auto refusal = session->LastRefusal();
+                return ProtocolProfiles::ProfileStatus{
+                    session->Status(),
+                    refusal.present ? std::string(miga::v2::BusyReasonName(refusal.reason)) : std::string(),
+                    refusal.present ? refusal.nextRetryMs : 0};
+            }
+        return ProtocolProfiles::ProfileStatus{};
     }, [this](const std::string& profile) {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers) {
@@ -1351,6 +1570,15 @@ bool NetworkRuntime::Impl::Start() {
                 {"port", miga::v2::Get16(bytes.data())},
                 {"fingerprint", miga::v2::Base64(bytes.data() + 2, 32)},
                 {"ticket", miga::v2::Base64(bytes.data() + 34, 32)}}.dump();
+        }
+        return std::string();
+    }, [this](const std::string& profile, const std::string& action) {
+        const auto active = published.load();
+        if (active) for (const auto& server : active->servers) {
+            const auto& session = server.transport->session;
+            if (server.rules.profileId != profile || !session) continue;
+            if (action.empty()) return session->CompatibilityAction();
+            if (session->RequestCompatibility(action == "try_legacy")) return std::string("accepted");
         }
         return std::string();
     });
@@ -1412,13 +1640,15 @@ void NetworkRuntime::Impl::Stop() {
     if (active) logger->log(LOGGER_LEVEL_INFO, "network_runtime_stopped");
 }
 
-bool NetworkRuntime::Impl::Reload(const std::string& path) {
+bool NetworkRuntime::Impl::Reload(const std::string& path, std::string* revision) {
     if (!running.load()) return false;
     auto completion = std::make_shared<std::promise<bool>>();
     auto future = completion->get_future();
-    if (!classifierCommands.TryPush([this, path, completion] {
+    auto loadedRevision = std::make_shared<std::string>();
+    if (!classifierCommands.TryPush([this, path, completion, loadedRevision] {
         ConfigManager next(logger);
         if (!next.Load(path)) {completion->set_value(false); return;}
+        *loadedRevision = next.GetRevision();
         auto servers = next.GetServers(); const auto mss = next.GetTunnelMaxMss(); const auto level = next.GetLogLevel();
         auto previous = published.load();
         auto fullProfileId = next.GetFullRoutingProfileId();
@@ -1440,5 +1670,9 @@ bool NetworkRuntime::Impl::Reload(const std::string& path) {
         })) completion->set_value(false);
     })) return false;
     completion.reset();
-    try {return future.get();} catch (...) {return false;}
+    try {
+        if (!future.get()) return false;
+        if (revision) *revision = std::move(*loadedRevision);
+        return true;
+    } catch (...) { return false; }
 }

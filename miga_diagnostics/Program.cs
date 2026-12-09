@@ -1,4 +1,4 @@
-﻿using System.Buffers.Binary;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
@@ -76,7 +76,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(TimeSpan.FromSeconds(8));
             await writer!.WriteLineAsync(command.ToJsonString().AsMemory(), timeout.Token);
-            var line = await reader!.ReadLineAsync(timeout.Token) ?? throw new IOException("Служба закрыла канал диагностики.");
+            var line = await reader!.ReadLineAsync(timeout.Token) ?? throw new IOException("Локальная служба закрыла канал диагностики.");
             return JsonNode.Parse(line)!.AsObject();
         }
         finally { localGate.Release(); }
@@ -115,7 +115,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
         }
         catch (Exception error) when (error is not OperationCanceledException || !cancellation.IsCancellationRequested)
         {
-            if (directPing) Result("direct_ping", "unavailable", "Не удалось подключиться к локальной службе MIGA для подтверждения прямого маршрута.");
+            if (directPing) Result("direct_ping", "unavailable", "Не удалось подключиться к локальной локальной службе для подтверждения прямого маршрута.");
             if (otherSteps.Length > 0) Result("route_confirmation", "failed", error.Message);
         }
 
@@ -154,7 +154,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
         {
             cancellation.ThrowIfCancellationRequested();
             Program.Output(new {kind = "progress", step});
-            if (!routeReady) {Result(step, "skipped", "Служба не подтвердила маршрут экземпляра процесса до открытия тестовых сокетов."); continue;}
+            if (!routeReady) {Result(step, "skipped", "Локальная служба не подтвердила маршрут экземпляра процесса до открытия тестовых сокетов."); continue;}
             if (step is not "capture" and not "route" && (localOnly || prepared["ok"]?.GetValue<bool>() != true))
             {Result(step, "skipped", "Для серверной проверки требуется подключённая сессия и доступ к диагностике сервера."); continue;}
             if (rules && config["target_pid"]?.GetValue<int>() is > 0 && step is not "capture" and not "route")
@@ -278,7 +278,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
     {
         var response = await Local(request);
         if (response["ok"]?.GetValue<bool>() != true)
-            throw new IOException("Служба не подтвердила начало наблюдения.");
+            throw new IOException("Локальная служба не подтвердила начало наблюдения.");
     }
 
     internal static bool MatchesObservedRoute(JsonNode? flow, bool rules, ulong? selectedServerId)
@@ -383,7 +383,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
         {
             using var socket = await Bind(17); var port = ((IPEndPoint)socket.LocalEndPoint!).Port;
             var options = await Local(new JsonObject {["command"] = "options", ["mss"] = true, ["probe_port"] = port});
-            if (options["ok"]?.GetValue<bool>() != true) throw new IOException("Служба не подтвердила режим DF для пробы.");
+            if (options["ok"]?.GetValue<bool>() != true) throw new IOException("Локальная служба не подтвердила режим DF для пробы.");
             try
             {
                 var ip = Text(prepared, "stun_ip");

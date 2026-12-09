@@ -37,7 +37,11 @@ try {
      foreach ($header in Get-ChildItem -LiteralPath $verifiedHeaders -Filter '*.h' -File -Recurse) {
       $relative = $header.FullName.Substring($source.Length + 1)
       $publicHeader = Join-Path $PSScriptRoot $relative
-      if (!(Test-Path -LiteralPath $publicHeader) -or (Get-FileHash -LiteralPath $header.FullName).Hash -ne (Get-FileHash -LiteralPath $publicHeader).Hash) {
+      if (!(Test-Path -LiteralPath $publicHeader -PathType Leaf)) { throw ('Public dependency header missing: ' + $relative) }
+      $byteEncoding = [Text.Encoding]::GetEncoding(28591)
+      $expectedHeader = $byteEncoding.GetString([IO.File]::ReadAllBytes($header.FullName)) -replace '\r\n', ([string][char]10)
+      $actualHeader = $byteEncoding.GetString([IO.File]::ReadAllBytes($publicHeader)) -replace '\r\n', ([string][char]10)
+      if ($expectedHeader -cne $actualHeader) {
        throw ('Public dependency header differs from pinned archive: ' + $relative)
       }
      }
