@@ -19,9 +19,11 @@ struct Pending {
 static std::map<OVERLAPPED*, Pending> pending;
 static int mode = 0;
 static DWORD completionError = 0;
+static const void* lastPayload = nullptr;
 extern "C" BOOL WinDivertSendEx(HANDLE, const VOID* data, UINT size, UINT* sent, UINT64,
     const WINDIVERT_ADDRESS* address, UINT addressSize, LPOVERLAPPED operation) {
     Check(addressSize >= sizeof(WINDIVERT_ADDRESS) && addressSize <= 64 * sizeof(WINDIVERT_ADDRESS), "async address count");
+    lastPayload = data;
     if (mode == 1) { *sent = size; return TRUE; }
     if (mode == 2) { SetLastError(ERROR_INVALID_DATA); return FALSE; }
     const auto* bytes = static_cast<const uint8_t*>(data);
@@ -65,7 +67,7 @@ static void DatagramTests() {
             size_t fragmentCount = 0;
             std::vector<uint8_t> expectedWire;
             Check(builder.Build(payload.data(), payload.size(), source, destination, 40000, 54321, 65535, mtu,
-                [&](const uint8_t* batch, size_t length, size_t count) {
+                [&](const uint8_t* batch, size_t length, size_t count, bool last) {
                     expectedWire.insert(expectedWire.end(), batch, batch + length);
                     Check(count > 0 && count <= 64, "fragment batch bounded");
                     size_t offset = 0;
@@ -86,6 +88,7 @@ static void DatagramTests() {
                         ++fragmentCount;
                     }
                     Check(offset == length, "batch trailing bytes");
+                    Check(last == (udp.size() == payload.size() + 8), "only the final fragment batch is marked");
                     return true;
                 }), "datagram built");
             Check(fragmentCount > 0 && udp.size() == size + 8, "reassembled length");
@@ -105,7 +108,7 @@ static void DatagramTests() {
                 std::copy(payload.begin(), payload.end(), output);
                 return payload.size();
             }, source, destination, 40000, 54321, 65535, mtu,
-                [&](const uint8_t* batch, size_t length, size_t) {
+                [&](const uint8_t* batch, size_t length, size_t, bool) {
                     if (payload.size() + 28 <= mtu) Check(filled == batch + 28, "writer uses final datagram memory");
                     generatedWire.insert(generatedWire.end(), batch, batch + length);
                     return true;
@@ -114,7 +117,7 @@ static void DatagramTests() {
         }
     }
     uint8_t payload = 1;
-    auto reject = [](const uint8_t*, size_t, size_t) -> bool { throw std::runtime_error("invalid datagram submitted"); };
+    auto reject = [](const uint8_t*, size_t, size_t, bool) -> bool { throw std::runtime_error("invalid datagram submitted"); };
     Check(!builder.Build(&payload, 0, source, destination, 1, 2, 0, 1500, reject), "empty rejected");
     Check(!builder.Build(&payload, 65508, source, destination, 1, 2, 0, 1500, reject), "oversize rejected");
     Check(!builder.Build(nullptr, 1, source, destination, 1, 2, 0, 1500, reject), "null rejected");
@@ -123,11 +126,12 @@ static void DatagramTests() {
     Check(!builder.BuildGenerated(1, [](uint8_t*, size_t) { return size_t(2); }, source, destination, 1, 2, 0, 1500, reject), "writer overflow length rejected");
     size_t calls = 0;
     Check(!builder.Build(&payload, 1, source, destination, 1, 2, 0, 1500,
-        [&](const uint8_t*, size_t, size_t) { ++calls; return false; }), "send failure propagated");
+        [&](const uint8_t*, size_t, size_t, bool) { ++calls; return false; }), "send failure propagated");
     Check(calls == 1, "no retry duplicates");
     std::vector<uint8_t> maximum(1472);
     Check(builder.Build(maximum.data(), maximum.size(), source, destination, 1, 2, 0, 1500,
-        [](const uint8_t* ip, size_t length, size_t count) {
+        [](const uint8_t* ip, size_t length, size_t count, bool last) {
+            Check(last, "unfragmented datagram marks its only submission as final");
             InternetChecksum checksum;
             checksum.Add(ip, 20);
             return length == 1500 && count == 1 && Read16(ip + 6) == 0x4000 && checksum.Value() == 0;
@@ -252,7 +256,9 @@ static void AsyncTests() {
     const auto before = std::chrono::steady_clock::now();
     Check(!sender.Send(handle, data.data(), data.size(), &address, 1), "full pool refuses without waiting");
     Check(std::chrono::steady_clock::now() - before < std::chrono::seconds(1), "bounded submission latency");
-    Check(sender.TakeOverflows() == 1 && sender.TakeOverflows() == 0, "overflow aggregated once");
+    const auto overflow = sender.TakeCounters();
+    Check(overflow.overflowSubmissions == 1 && overflow.overflowPackets == 1 &&
+        sender.TakeCounters().overflowSubmissions == 0, "overflow aggregated once");
     SetEvent(std::next(pending.begin(), 7)->first->hEvent);
     Check(sender.Send(handle, data.data(), data.size(), &address, 1), "reuse any completed slot");
     Check(pending.size() == 32, "slot reuse remains bounded");
@@ -268,12 +274,67 @@ static void AsyncTests() {
     Check(errors.back() == completionError && pending.empty(), "asynchronous error recorded");
     completionError = 0;
 }
+static void BatchCountersAndReuse() {
+    AsyncTunnelSender sender;
+    sender.SetApi({&WinDivertSendEx, &Result, &Cancel});
+    Check(sender.Reset(), "batch counters sender reset");
+    const HANDLE handle = reinterpret_cast<HANDLE>(1);
+    std::vector<uint8_t> data(100, 42);
+    WINDIVERT_ADDRESS address{};
+    auto packet = [&](bool direct) { return sender.Send(handle, data.data(), data.size(), &address, 1, nullptr, direct); };
+    auto batch = [&] {
+        sender.BeginBatch();
+        Check(packet(true) && packet(false) && packet(true), "batch enqueues three packets");
+        return sender.EndBatch();
+    };
+
+    mode = 1;
+    std::array<const void*, 33> buffers{};
+    for (auto& buffer : buffers) {
+        Check(batch(), "warmed batch succeeds");
+        Check(std::find(buffers.begin(), buffers.end(), lastPayload) == buffers.end(), "warmed batch uses a distinct reserved buffer");
+        buffer = lastPayload;
+    }
+    for (auto buffer : buffers) {
+        Check(batch(), "recycled batch succeeds");
+        Check(lastPayload == buffer, "batch reuses its reserved buffer after a full rotation");
+    }
+    auto counters = sender.TakeCounters();
+    Check(counters.directSelected == 132 && counters.directSubmitted == 132 && counters.directCompleted == 132 &&
+        counters.failedPackets == 0, "immediate success counts only selected direct packets");
+
+    mode = 0;
+    for (int i = 0; i < 32; ++i) Check(batch(), "fill pool with batches");
+    counters = sender.TakeCounters();
+    Check(counters.directSelected == 64 && counters.directSubmitted == 64 && counters.directCompleted == 0,
+        "pending batches do not count as completed");
+    Check(!batch(), "full pool rejects a batch");
+    counters = sender.TakeCounters();
+    Check(counters.directSelected == 2 && counters.directSubmitted == 0 && counters.directCompleted == 0 &&
+        counters.failedSubmissions == 1 && counters.failedPackets == 3 &&
+        counters.overflowSubmissions == 1 && counters.overflowPackets == 3, "rejected batch counts submissions and packets separately");
+
+    completionError = ERROR_NETWORK_UNREACHABLE;
+    SetEvent(pending.begin()->first->hEvent);
+    sender.Reap();
+    completionError = 0;
+    SetEvent(pending.begin()->first->hEvent);
+    sender.Reap();
+    Check(batch(), "fresh batch uses freed slot after rejection");
+    sender.RequestStop();
+    sender.Drain();
+    counters = sender.TakeCounters();
+    Check(counters.directCompleted == 2 && counters.failedSubmissions == 32 && counters.failedPackets == 96,
+        "failed or cancelled batches do not count as successful reinjections");
+}
+
 int main() {
     try {
         DatagramTests();
         AsyncTests();
         BatchTests();
         BatchExceptionTests();
+        BatchCountersAndReuse();
         TunnelRouteCache routes;
         Check(routes.Start() == NO_ERROR, "route notifications subscribe");
         TunnelRouteCache::Route route;

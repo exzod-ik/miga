@@ -41,11 +41,11 @@ namespace MIGA_Agent.Services
         {
             string? servicePath = GetServiceExecutablePath("MigaClient");
             if (string.IsNullOrEmpty(servicePath))
-                throw new InvalidOperationException("Служба MigaClient не установлена. Пожалуйста, переустановите приложение.");
+                throw new InvalidOperationException("Локальная служба не установлена. Пожалуйста, переустановите приложение.");
 
             string? directory = Path.GetDirectoryName(servicePath);
             if (string.IsNullOrEmpty(directory))
-                throw new InvalidOperationException("Не удалось определить директорию службы MigaClient.");
+                throw new InvalidOperationException("Не удалось определить директорию локальной службы.");
 
             return Path.Combine(directory, "config.json");
         }
@@ -95,17 +95,7 @@ namespace MIGA_Agent.Services
             return null;
         }
 
-        public async Task<ClientConfig> LoadAsync()
-        {
-            var path = Path.GetFullPath(ConfigFilePath);
-            var snapshot = await ReadSnapshotAsync(path);
-            if (snapshot.Revision == null || snapshot.RequiresMigration)
-            {
-                if (await SaveAsync(path, snapshot.Config, expected: snapshot) == null)
-                    throw new IOException("Конфигурация изменилась при чтении. Откройте её повторно.");
-            }
-            return snapshot.Config;
-        }
+        public async Task<ClientConfig> LoadAsync() => (await ReadSnapshotAsync()).Config;
 
         public Task<ClientConfigSnapshot> ReadSnapshotAsync() => ReadSnapshotAsync(Path.GetFullPath(ConfigFilePath));
 
@@ -165,6 +155,8 @@ namespace MIGA_Agent.Services
             {
                 try
                 {
+                    using var writeLock = new FileStream(path + ".write-lock", FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
                     string? revision = expected == null ? null : Revision(await ReadConfigBytesAsync(path));
                     if (expected != null && revision != expected.Revision) return false;
                     bool exists = expected == null ? File.Exists(path) : revision != null;

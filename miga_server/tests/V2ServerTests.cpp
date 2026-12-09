@@ -236,10 +236,6 @@ exit 0
             impl.subnet = 0x0a400000;
             impl.tun = tun[0];
             impl.maxSessions = 2;
-            {
-                const V2Server::Impl::Socket fresh;
-                assert(fresh.dataCounter.load() == 1);
-            }
             assert(impl.diagnostics.Configure({{"port", 0}}) && impl.diagnostics.Start());
             for (int i = 0; i < 100 && impl.diagnostics.Authorize(1).empty(); ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -352,20 +348,30 @@ exit 0
             assert(impl.store.ReservePort(occupiedPort) && impl.store.ReleasePort(occupiedPort));
             assert(BindPort(occupiedPort) < 0 && errno == EADDRINUSE);
             close(occupied);
+            impl.adminPath = path + "/admin.sock";
+            impl.admin = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            sockaddr_un probeAdmin{};
+            probeAdmin.sun_family = AF_UNIX;
+            assert(impl.admin >= 0 && impl.adminPath.size() < sizeof(probeAdmin.sun_path));
+            std::strcpy(probeAdmin.sun_path, impl.adminPath.c_str());
+            assert(bind(impl.admin, reinterpret_cast<const sockaddr *>(&probeAdmin), sizeof(probeAdmin)) == 0);
+            assert(listen(impl.admin, 8) == 0);
+            const auto expired = impl.PrepareProbe();
+            Bytes expiredId;
+            assert(Unbase64(expired.at("id"), expiredId) && expiredId.size() == Id{}.size());
+            Id expiredProbe{};
+            std::copy(expiredId.begin(), expiredId.end(), expiredProbe.begin());
+            impl.probeTickets.at(expiredProbe).expires = Clock::now();
+            impl.ExpireProbes(Clock::now());
+            assert(impl.probeTickets.empty());
             std::atomic<bool> running{true};
             std::thread thread([&] { impl.Run(running); });
 
             Client pinger(Invitation{}, impl.portStart);
-            Bytes request(24, 0);
-            std::memcpy(request.data(), "MIGAPNG1", 8);
-            Random(request.data() + 8, 16);
-            Bytes reply;
-            assert(Send(pinger.control, pinger.server, request) && pinger.Receive(reply));
-            assert(reply.size() == request.size() && std::memcmp(reply.data(), "MIGAPNG2", 8) == 0 &&
-                   std::equal(reply.begin() + 8, reply.end(), request.begin() + 8));
-            assert(Send(pinger.control, pinger.server, reply) && !pinger.Receive(reply, 100));
-            request.pop_back();
-            assert(Send(pinger.control, pinger.server, request) && !pinger.Receive(reply, 100));
+            Bytes legacyProbe(24, 0), legacyReply;
+            std::memcpy(legacyProbe.data(), "MIGAPNG1", 8);
+            Random(legacyProbe.data() + 8, 16);
+            assert(Send(pinger.control, pinger.server, legacyProbe) && !pinger.Receive(legacyReply, 100));
 
             Client wrong(invitation, controlPort);
             assert(wrong.Start(false));
@@ -460,6 +466,41 @@ exit 0
             Client full(secondInvitation, controlPort);
             assert(full.Start());
             assert(!full.Receive(response, 150));
+
+            const auto fullSnapshot = std::atomic_load(&impl.dataSnapshot);
+            assert(fullSnapshot->sockets.size() == 2);
+            const int probeControl = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            assert(probeControl >= 0 &&
+                   connect(probeControl, reinterpret_cast<const sockaddr *>(&probeAdmin), sizeof(probeAdmin)) == 0);
+            const auto prepare = Json{{"scope", "udp_probe"}, {"operation", "prepare"}}.dump();
+            assert(send(probeControl, prepare.data(), prepare.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(prepare.size()));
+            pollfd probeAdminReady{probeControl, POLLIN, 0};
+            assert(poll(&probeAdminReady, 1, 2000) == 1);
+            std::array<char, 4096> ticketData{};
+            const auto ticketSize = recv(probeControl, ticketData.data(), ticketData.size(), 0);
+            close(probeControl);
+            assert(ticketSize > 0);
+            const auto ticket = Json::parse(ticketData.data(), ticketData.data() + ticketSize);
+            Bytes id, keyBytes;
+            assert(ticket.at("port") == impl.portStart && Unbase64(ticket.at("id"), id) && id.size() == Id{}.size() &&
+                   Unbase64(ticket.at("key"), keyBytes) && keyBytes.size() == Key{}.size());
+            Key key{};
+            std::copy(keyBytes.begin(), keyBytes.end(), key.begin());
+            Bytes request(512);
+            const auto bodySize = request.size() - ProbeTagSize;
+            Random(request.data(), bodySize);
+            std::copy(id.begin(), id.end(), request.begin());
+            const auto requestTag = ProbeTag(key, 0, request.data(), bodySize);
+            std::copy(requestTag.begin(), requestTag.end(), request.begin() + bodySize);
+            Bytes reply;
+            request.back() ^= 1;
+            assert(Send(pinger.control, pinger.server, request) && !pinger.Receive(reply, 100));
+            request.back() ^= 1;
+            assert(Send(pinger.control, pinger.server, request) && pinger.Receive(reply) && reply.size() == request.size());
+            const auto responseTag = ProbeTag(key, 1, reply.data(), bodySize, &requestTag);
+            assert(std::equal(responseTag.begin(), responseTag.end(), reply.begin() + bodySize));
+            assert(Send(pinger.control, pinger.server, request) && !pinger.Receive(reply, 100));
+            assert(std::atomic_load(&impl.dataSnapshot) == fullSnapshot);
             assert(other.SendData(virtualIp));
             assert(poll(&ready, 1, 150) == 0);
             assert(other.SendData(otherVirtual));
@@ -541,6 +582,7 @@ exit 0
             assert(poll(&ready, 1, 150) == 0);
             running = false;
             thread.join();
+            assert(impl.sessions.size() == 2 && impl.probeTickets.empty());
             size_t cachedForClient = 0;
             for (const auto &entry : impl.busyReplies)
                 if (entry.first.first == invitation.clientId)

@@ -43,7 +43,7 @@
                 assert(miga::v2::EncryptData(session->keys.dataS2C, session->keys.prefixS2C, input.data(), input.size(), payload));
                 TunnelDatagram wrapper;
                 assert(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336401), htonl(localIp), 20001, 60001, 1, 1500,
-                    [&](const uint8_t* data, size_t length, size_t count) {
+                    [&](const uint8_t* data, size_t length, size_t count, bool) {
                         assert(count == 1);
                         input.assign(data, data + length);
                         return true;

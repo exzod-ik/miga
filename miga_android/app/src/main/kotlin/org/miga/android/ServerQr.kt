@@ -4,7 +4,10 @@ import org.json.JSONObject
 import java.io.InputStream
 import java.util.Base64
 
-internal data class ServerQr(val address: String, val firstPort: Int, val lastPort: Int, val invitation: String, val publicKey: String, val clientId: String)
+internal data class ServerQr(
+    val address: String, val firstPort: Int, val lastPort: Int, val invitation: String,
+    val publicKey: String, val clientId: String, val protocol: String? = null,
+)
 
 internal fun readInvitationFile(input: InputStream): ServerQr {
     val bytes = ByteArray(16384 + 1)
@@ -31,7 +34,8 @@ internal fun parseServerQr(text: String): ServerQr {
     val root = invitationFields(text)
     val ports = root.getJSONArray("ports")
     val endpoint = SessionValidator.endpoint(root.getString("host"), ports.getInt(0).toString(), ports.getInt(1).toString())
-    return ServerQr(endpoint.first, endpoint.second, endpoint.third, text, root.getString("server_key"), root.getString("client_id"))
+    return ServerQr(endpoint.first, endpoint.second, endpoint.third, text,
+        root.getString("server_key"), root.getString("client_id"), root.opt("protocol") as? String)
 }
 
 private fun invitationFields(text: String): JSONObject {
@@ -41,7 +45,10 @@ private fun invitationFields(text: String): JSONObject {
     val bytes = Base64.getUrlDecoder().decode(encoded)
     require(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) == encoded) { "Неверное приглашение" }
     val root = JSONObject(bytes.toString(Charsets.UTF_8))
-    require(root.keys().asSequence().toSet() == setOf("v", "host", "ports", "server_key", "server_secret", "client_id", "client_secret") && root.get("v") == 2) { "Неверный формат приглашения" }
+    val fields = root.keys().asSequence().toSet()
+    require(fields - "protocol" == setOf("v", "host", "ports", "server_key", "server_secret", "client_id", "client_secret") &&
+        root.get("v") == 2) { "Неверный формат приглашения" }
+    require(!root.has("protocol") || root.get("protocol") in setOf("2.0", "2.1")) { "Неподдерживаемая версия протокола" }
     for ((field, size) in listOf("server_key" to 32, "server_secret" to 32, "client_id" to 16, "client_secret" to 32)) {
         val value = root.getString(field)
         val decoded = Base64.getUrlDecoder().decode(value)

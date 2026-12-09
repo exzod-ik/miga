@@ -42,6 +42,7 @@ struct SessionSnapshot {
     uint64_t generation = 0;
     bool dataProbeSupported = false;
     ControlVersion version = ControlVersion::V20;
+    bool upgraded = false;
 #ifdef __ANDROID__
     std::shared_ptr<AndroidSendActivity> sendActivity;
 #endif
@@ -68,6 +69,7 @@ public:
     void Stop();
     std::shared_ptr<const SessionSnapshot> Snapshot() const;
     std::string Status() const;
+    bool HasNegotiatedUpgrade() const { return protocolUpgraded_.load(); }
     Refusal LastRefusal() const;
     bool MayTryLegacy() const;
     bool RequestAddress(uint32_t localAddress);
@@ -129,6 +131,8 @@ private:
     std::atomic<State> state_{State::Connecting};
     Invitation invitation_;
     std::atomic<LoginMode> loginMode_;
+    bool upgradingProtocol_ = false;
+    std::atomic<bool> protocolUpgraded_{false};
     enum class BootstrapAvailability { Unchecked, Unavailable, VersionedReply };
     std::atomic<BootstrapAvailability> bootstrapAvailability_{BootstrapAvailability::Unchecked};
 #ifdef _WIN32

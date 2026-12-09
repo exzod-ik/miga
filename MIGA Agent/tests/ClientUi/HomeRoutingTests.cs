@@ -24,6 +24,7 @@ internal static class HomeRoutingTests
         resources.Add(pages);
         try
         {
+            await CheckStartupSessionAsync(directory);
             await CheckCardAsync(directory, 0);
             await CheckCardAsync(directory, 1);
             await CheckSwitchAndRulesAsync(directory);
@@ -34,6 +35,38 @@ internal static class HomeRoutingTests
             resources.Remove(pages);
             resources.Remove(fluent);
         }
+    }
+
+    private static async Task CheckStartupSessionAsync(string directory)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, "home-startup.json"));
+        var profile = Profile('a', "First");
+        await storage.SaveAsync(new ClientConfig { PrimaryProfileId = profile.ProfileId!, Servers = [profile] });
+        var query = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string state = "ready";
+        var profiles = new Profiles(id =>
+        {
+            if (query.TrySetResult(id)) return reply.Task;
+            return Task.FromResult(state);
+        });
+        var model = new MainViewModel(new SimulatedRuntime(ServiceControllerStatus.Running), storage,
+            DispatchProxy.Create<IDialogService, TestDialogs>(), profiles);
+        try
+        {
+            Check(await query.Task.WaitAsync(TimeSpan.FromSeconds(5)) == profile.ProfileId,
+                "startup did not query the active profile without a window timer");
+            Check(model.HomeDisplaySessionText == "Проверка состояния…" && !model.HomeSessionConfirmed,
+                "pending startup query did not show status checking");
+        }
+        finally { reply.TrySetResult("ready"); }
+        await model.Initialization;
+        Check(model.HomeSessionConfirmed && model.HomeDisplaySessionText.StartsWith("Подключено", StringComparison.Ordinal),
+            "startup did not display the existing ready session");
+
+        state = "connecting";
+        await model.RefreshHomeAsync();
+        Check(model.HomeDisplaySessionText == "Подключение…", "a connecting session did not show connecting");
     }
 
     private static async Task CheckCorruptHomeConfigAsync(string directory)
@@ -47,9 +80,10 @@ internal static class HomeRoutingTests
         await model.Initialization;
         await File.WriteAllTextAsync(path, "{ invalid config");
         await model.HomeToggleCommand.ExecuteAsync(null);
-        Check(!await model.ChooseHomeProfileAsync(model.HomeProfiles.Last()), "corrupt file was replaced from Home");
-        Check(errors.Count == 2 && errors.All(error => error.Contains("некорректный JSON")) &&
-            (await File.ReadAllTextAsync(path)) == "{ invalid config", "Home did not handle corrupt config without overwriting it");
+        Check(await model.ChooseHomeProfileAsync(model.HomeProfiles.Last()), "editing a profile unexpectedly accessed the disk");
+        Check(!await model.SaveAndApplyConfigurationAsync() && errors.Count == 2 &&
+            errors.All(error => error.Contains("некорректный JSON")) &&
+            (await File.ReadAllTextAsync(path)) == "{ invalid config", "Home overwrote a corrupt config");
         Check(LocalServiceManager.MatchesReceipt("abcd\n42:3", "ABCD", 42) &&
             !LocalServiceManager.MatchesReceipt("abcd\n41:3", "ABCD", 42) &&
             !LocalServiceManager.MatchesReceipt("abcd\n42:0", "ABCD", 42),
@@ -83,7 +117,9 @@ internal static class HomeRoutingTests
                 Check(HitWithin(window, circle, point), "circle only responds near its label");
             Check(Keyboard.Focus(circle) == circle, "circle cannot receive keyboard focus");
             await LayoutAsync(window);
-            Check(((Border)circle.Template.FindName("ActionFocus", circle)).IsVisible, "keyboard focus is not drawn");
+            Check(circle.Template.FindName("ActionFocus", circle) is null &&
+                ReferenceEquals(circle.FocusVisualStyle, window.FindResource("KeyboardFocusMarker")),
+                "circle should use the shared focus marker without adding a focus ring");
             var card = (ComboBox)window.FindName("HomeProfileBox");
             if (count == 0) Check(!card.IsVisible, "empty home has a profile card");
             else
@@ -130,19 +166,22 @@ internal static class HomeRoutingTests
             card.IsDropDownOpen = false;
             await WaitUntilAsync(() => model.HomePrimary?.ProfileId == second.ProfileId && model.CanInteractWithConfiguration);
             var choice = await storage.LoadAsync();
-            Check(choice.PrimaryProfileId == second.ProfileId && choice.RoutingMode == "split" && service.Requests.Count == 0,
-                "profile selection was not persisted or interrupted a split session");
+            Check(choice.PrimaryProfileId == first.ProfileId && choice.RoutingMode == "split" && service.Requests.Count == 0,
+                "profile selection updated the running configuration");
 
             var toggle = (ToggleButton)window.FindName("HomeSplitSwitch");
             var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             service.NextReceipt = allow;
             ClickToggle(toggle, false);
+            Check(toggle.IsChecked == false && service.Requests.Count == 0 && model.HomeSelectionPending,
+                "switching the mode did not stage the change");
+            var apply = model.SaveAndApplyConfigurationAsync();
             await WaitUntilAsync(() => service.Requests.Count == 1);
-            Check(toggle.IsChecked == true && !model.HomeSessionConfirmed && model.HomeSessionText.Contains("Применяем", StringComparison.Ordinal),
-                "pending switch presented an active full route before receipt");
-            Check(messages.Questions == 0, "hot switching asked for a redundant confirmation");
+            Check(!model.HomeSessionConfirmed && model.HomeSessionText.Contains("Применяем", StringComparison.Ordinal),
+                "pending apply presented a confirmed session before receipt");
+            Check(messages.Questions == 0, "switching asked for a redundant confirmation");
             allow.TrySetResult();
-            await WaitUntilAsync(() => model.CanInteractWithConfiguration);
+            Check(await apply, "the running service did not accept full routing");
             var full = await storage.LoadAsync();
             Check(toggle.IsChecked == false && full.RoutingMode == "full" && full.FullRoutingProfileId == second.ProfileId &&
                 full.Servers[0].RedirectIps.SequenceEqual(first.RedirectIps) && full.Servers[1].RedirectProcesses.SequenceEqual(second.RedirectProcesses),
@@ -151,14 +190,13 @@ internal static class HomeRoutingTests
 
             service.FailNext = true;
             ClickToggle(toggle, true);
-            await WaitUntilAsync(() => service.Requests.Count == 3 && model.CanInteractWithConfiguration);
+            Check(!await model.SaveAndApplyConfigurationAsync() && service.Requests.Count == 3, "reload failure was not surfaced");
             var restored = await storage.LoadAsync();
-            Check(toggle.IsChecked == false && !model.ExchangeNeedsReload && restored.RoutingMode == "full" &&
+            Check(toggle.IsChecked == true && model.HasUnsavedChanges && !model.ExchangeNeedsReload && restored.RoutingMode == "full" &&
                 service.Requests[1] == "split" && service.Requests[2] == "full" && messages.Warnings.Count != 0,
                 "failed apply did not restore the previous disk and runtime mode");
 
-            ClickToggle(toggle, true);
-            await WaitUntilAsync(() => service.Requests.Count == 4 && model.CanInteractWithConfiguration);
+            Check(await model.SaveAndApplyConfigurationAsync() && service.Requests.Count == 4, "the retained split edit was not retried");
             var split = await storage.LoadAsync();
             var reopened = new MainViewModel(service, storage, dialogs, new Profiles());
             await reopened.Initialization;
@@ -256,10 +294,24 @@ internal static class HomeRoutingTests
         public TaskCompletionSource? NextReceipt { get; set; }
         public bool FailNext { get; set; }
         public ServiceControllerStatus? GetStatus() => status;
-        public void Start() => throw new InvalidOperationException("hot switch restarted service");
-        public void Stop() => throw new InvalidOperationException("hot switch stopped service");
+        public void Start() => status = ServiceControllerStatus.Running;
+        public void Stop() => status = ServiceControllerStatus.Stopped;
         public void ReloadConfig() => throw new InvalidOperationException("reload did not request revision confirmation");
-        public async Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token)
+
+        public async Task<bool> HasAppliedConfigurationAsync(string configPath, string revision)
+        {
+            try
+            {
+                await AwaitReceiptAsync(configPath, revision, CancellationToken.None);
+                return status == ServiceControllerStatus.Running;
+            }
+            catch (OperationCanceledException) { return false; }
+        }
+
+        public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token) =>
+            AwaitReceiptAsync(configPath, revision, token);
+
+        private async Task AwaitReceiptAsync(string configPath, string revision, CancellationToken token)
         {
             var snapshot = await new ClientConfigService(configPath).ReadSnapshotAsync();
             Check(snapshot.Revision == revision, "requested revision does not match the saved bytes");
@@ -275,9 +327,9 @@ internal static class HomeRoutingTests
         }
     }
 
-    private sealed class Profiles : IClientProfileAccess
+    private sealed class Profiles(Func<string, Task<string>>? readStatus = null) : IClientProfileAccess
     {
-        public Task<string> GetStatusAsync(string profileId) => Task.FromResult("ready");
+        public Task<string> GetStatusAsync(string profileId) => readStatus?.Invoke(profileId) ?? Task.FromResult("ready");
         public Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles) => throw new InvalidOperationException();
     }
 }

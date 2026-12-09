@@ -1,7 +1,68 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <SolidColorBrush x:Key="MigaBrandBrush" Color="#008CFF"/>
+    <SolidColorBrush x:Key="MigaIconHoverBrush" Color="#261674C5"/>
+    <Style x:Key="KeyboardFocusMarker" TargetType="Control">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Control">
+                    <Border Width="12" Height="2" CornerRadius="1" Margin="0,3,0,0"
+                            HorizontalAlignment="Center" VerticalAlignment="Top"
+                            Background="{DynamicResource FocusStrokeColorOuterBrush}"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="RefreshButtonStyle" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocusMarker}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FontSize" Value="16"/>
+        <Setter Property="Width" Value="28"/>
+        <Setter Property="Height" Value="24"/>
+        <Setter Property="MinWidth" Value="0"/>
+        <Setter Property="MinHeight" Value="0"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="RefreshSurface" Background="Transparent" CornerRadius="4">
+                        <Viewbox x:Name="RefreshIconFrame" Width="{TemplateBinding FontSize}" Height="{TemplateBinding FontSize}"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Grid Width="16" Height="16">
+                                <Path Stretch="Uniform" Stroke="{TemplateBinding Foreground}"
+                                      StrokeThickness="1.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                      Data="M 13,5 A 6,6 0 1 0 14,10 M 13,1 L 13,5 L 9,5"/>
+                            </Grid>
+                        </Viewbox>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                                <Condition Property="IsEnabled" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="RefreshSurface" Property="Background" Value="{DynamicResource MigaIconHoverBrush}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource MigaBrandBrush}"/>
+                        </MultiTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Cursor" Value="Arrow"/>
+                            <Setter Property="Foreground" Value="{DynamicResource TextFillColorDisabledBrush}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="CompactRefreshButtonStyle" TargetType="Button" BasedOn="{StaticResource RefreshButtonStyle}">
+        <Setter Property="Width" Value="18"/>
+        <Setter Property="Height" Value="16"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Margin" Value="3,0,0,0"/>
+    </Style>
     <Style x:Key="MigaPageChoice" TargetType="RadioButton">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocusMarker}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
         <Setter Property="Padding" Value="8,4,8,7"/>
         <Setter Property="HorizontalContentAlignment" Value="Center"/>
@@ -19,9 +80,6 @@
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="PageSurface" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
-                        </Trigger>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="PageSurface" Property="BorderBrush" Value="{DynamicResource FocusStrokeColorOuterBrush}"/>
                         </Trigger>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Underline" Property="Visibility" Value="Visible"/>
@@ -41,6 +99,7 @@
         <Setter Property="Margin" Value="0,4,0,0"/>
     </Style>
     <Style TargetType="TabItem">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocusMarker}"/>
         <Setter Property="Padding" Value="9,5"/>
         <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
         <Setter Property="Template">

@@ -24,18 +24,15 @@ namespace MIGA_Agent.ViewModels
         private readonly IDialogService _dialogService;
         private const string PendingInvitationsStatus = "Туннели отключены до применения настроек. Добавьте приглашения для остальных включённых подключений или отключите их.";
 
-        /// <summary>Перезапуск локальной службы с предупреждением (реализует MainViewModel).</summary>
-        private readonly Func<Task<bool>> _reloadLocalServiceAsync;
-
-        /// <summary>Сохранение всего клиентского конфига (реализует MainViewModel).</summary>
-        private readonly Func<Task<bool>> _persistConfigAsync;
+        private readonly Func<ServerTabViewModel, string, Task> _stageInvitation;
+        private readonly Action<string, JsonElement> _stagePortUpdate;
 
         [RelayCommand]
         private void OpenDiagnostics()
         {
             try
             {
-                var window = new DiagnosticsWindow(ServerIp, ProfileId) {Owner = Application.Current.MainWindow};
+                var window = new DiagnosticsWindow([this], this) {Owner = Application.Current.MainWindow};
                 window.Show();
             }
             catch (Exception error) { _dialogService.ShowError($"Не удалось открыть профиль диагностики: {error.Message}"); }
@@ -54,13 +51,13 @@ namespace MIGA_Agent.ViewModels
                     throw new InvalidDataException("Файл приглашения слишком большой.");
                 var value = (await File.ReadAllTextAsync(dialog.FileName)).Trim();
                 if (Path.GetExtension(dialog.FileName).Equals(".miga-ports", StringComparison.OrdinalIgnoreCase))
-                    await ApplyControlPortUpdateAsync(value);
+                    StageControlPortUpdate(value);
                 else
                     await ApplyInvitationAsync(value);
             }
             catch (Exception error)
             {
-                _dialogService.ShowError(error is InvalidDataException ? error.Message : "Не удалось импортировать приглашение. Проверьте доступность службы и права администратора.");
+                _dialogService.ShowError(error is InvalidDataException ? error.Message : "Не удалось импортировать приглашение. Проверьте доступность локальной службы и права администратора.");
             }
             finally { IsBusy = false; }
         }
@@ -77,34 +74,18 @@ namespace MIGA_Agent.ViewModels
             finally { IsBusy = false; }
         }
 
-        public async Task ApplyInvitationAsync(string value)
+        public Task ApplyInvitationAsync(string value) => _stageInvitation(this, value);
+
+        internal void SetInvitationForEditing(string id, ProtocolV2Invitation invitation)
         {
-            var invitation = ProtocolV2Invitation.Parse(value);
-            await ProtocolV2ProfileService.EnsureReadyAsync(_localService);
-            var id = await new ProtocolV2ProfileService().ImportAsync(value.Trim());
             ProfileId = id;
+            _protocol = invitation.Protocol;
             RequiresInvitation = false;
-            ConnectionStatus = "Проверка туннеля…";
+            ConnectionStatus = "Приглашение будет добавлено после применения изменений.";
             ServerIp = invitation.Host;
             ControlPortsStart = invitation.FirstPort;
             ControlPortsEnd = invitation.LastPort;
             MarkDirty();
-            if (!await _persistConfigAsync())
-            {
-                ConnectionStatus = "Приглашение импортировано. Завершите настройку полного режима и примените конфигурацию.";
-                return;
-            }
-            try { await Task.Run(_localService.ReloadConfig); }
-            catch
-            {
-                ConnectionStatus = "Приглашение сохранено. Не удалось перезагрузить службу; запустите её повторно.";
-                return;
-            }
-            var config = await new ClientConfigService().LoadAsync();
-            if (config.Servers.Any(server => server.Enabled && server.RequiresInvitation))
-                ConnectionStatus = PendingInvitationsStatus;
-            else
-                await RefreshProtocolV2StatusAsync();
         }
 
         [RelayCommand]
@@ -146,10 +127,10 @@ namespace MIGA_Agent.ViewModels
             if (serviceStatus != System.ServiceProcess.ServiceControllerStatus.Running)
             {
                 ConnectionStatus = serviceStatus == null
-                    ? "Не удалось получить состояние службы MigaClient. Проверьте установку и права администратора."
+                    ? "Не удалось получить состояние локальной службы. Проверьте установку и права администратора."
                     : serviceStatus == System.ServiceProcess.ServiceControllerStatus.StartPending
-                        ? "Служба MigaClient запускается. Повторите проверку подключения."
-                        : "Служба MigaClient не запущена. Нажмите «Запустить».";
+                        ? "Локальная служба запускается. Повторите проверку подключения."
+                        : "Локальная служба не запущена. Нажмите «Запустить».";
                 return;
             }
             ClientConfig config;
@@ -179,11 +160,11 @@ namespace MIGA_Agent.ViewModels
             }
             catch (ProfileNotPublishedException)
             {
-                ConnectionStatus = "Ожидаем применения профиля службой.";
+                ConnectionStatus = "Ожидаем, пока локальная служба применит настройки подключения.";
             }
             catch
             {
-                ConnectionStatus = "Не удалось проверить подключение. Проверьте службу и права администратора.";
+                ConnectionStatus = "Не удалось проверить подключение. Проверьте локальную службу и права администратора.";
             }
         }
 
@@ -211,23 +192,24 @@ namespace MIGA_Agent.ViewModels
             nameof(ControlPortsEnd)
         };
 
+        internal static bool IsConfigurationProperty(string? name) => name != null && ConfigProperties.Contains(name);
+
         public ServerTabViewModel(
             ILocalServiceManager localService,
             IDialogService dialogService,
-            Func<Task<bool>> reloadLocalServiceAsync,
-            Func<Task<bool>> persistConfigAsync)
+            Func<ServerTabViewModel, string, Task> stageInvitation, Action<string, JsonElement> stagePortUpdate)
         {
             _localService = localService;
             _dialogService = dialogService;
-            _reloadLocalServiceAsync = reloadLocalServiceAsync;
-            _persistConfigAsync = persistConfigAsync;
+            _stageInvitation = stageInvitation;
+            _stagePortUpdate = stagePortUpdate;
 
             LogLevels = new List<string> { "none", "error", "warning", "info", "debug" };
 
             PropertyChanged += OnSelfPropertyChanged;
-            RedirectProcesses.CollectionChanged += (_, _) => MarkDirty();
-            RedirectIps.CollectionChanged += (_, _) => MarkDirty();
-            RedirectDomains.CollectionChanged += (_, _) => MarkDirty();
+            RedirectProcesses.CollectionChanged += (_, _) => OnRulesChanged();
+            RedirectIps.CollectionChanged += (_, _) => OnRulesChanged();
+            RedirectDomains.CollectionChanged += (_, _) => OnRulesChanged();
         }
 
         // ========== Публичные свойства ==========
@@ -247,10 +229,15 @@ namespace MIGA_Agent.ViewModels
         [ObservableProperty]
         private string? _profileId;
 
+        private ServerProtocol _protocol;
+
+        internal void ObserveNegotiatedProtocol() => _protocol = ServerProtocol.V21;
         public string? SharedId { get; private set; }
+        internal string? CredentialId { get; set; }
+        internal string? StoredCredentialId => CredentialId ?? ProfileId;
         private List<string>? _packageImportSources;
 
-        public string InvitationMenuTitle => RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Настроить" : "Изменить приглашение";
+        public string InvitationMenuTitle => RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Добавить приглашение" : "Изменить приглашение";
         public bool CanShareProfile => RequiresInvitation || !string.IsNullOrWhiteSpace(ProfileId);
         public bool CanUseForFullRouting => Enabled && !RequiresInvitation && !string.IsNullOrWhiteSpace(ProfileId);
 
@@ -299,7 +286,7 @@ namespace MIGA_Agent.ViewModels
             if (_suppressDirty)
                 return;
 
-            if (e.PropertyName != null && ConfigProperties.Contains(e.PropertyName))
+            if (IsConfigurationProperty(e.PropertyName))
                 MarkDirty();
         }
 
@@ -336,8 +323,10 @@ namespace MIGA_Agent.ViewModels
             _suppressDirty = true;
             try
             {
+                _protocol = entry.Protocol;
                 Enabled = entry.Enabled;
                 ProfileId = entry.ProfileId;
+                CredentialId = entry.CredentialId;
                 SharedId = entry.SharedId;
                 _packageImportSources = entry.PackageImportSources?.ToList();
                 RequiresInvitation = entry.RequiresInvitation;
@@ -359,20 +348,29 @@ namespace MIGA_Agent.ViewModels
             MarkClean();
         }
 
-        public ServerEntry ToServerEntry() => new()
+        internal long RulesVersion { get; private set; }
+
+        private void OnRulesChanged()
         {
-            Protocol = 2,
+            RulesVersion++;
+            MarkDirty();
+        }
+
+        public ServerEntry ToServerEntry(bool includeRules = true) => new()
+        {
+            Protocol = _protocol,
             Enabled = Enabled,
             ProfileId = ProfileId,
+            CredentialId = CredentialId,
             SharedId = SharedId,
             PackageImportSources = _packageImportSources?.ToList(),
             RequiresInvitation = RequiresInvitation,
             ConnectionName = ConnectionName,
             ServerIp = ServerIp,
             ControlPorts = new PortRange { Start = ControlPortsStart, End = ControlPortsEnd },
-            RedirectProcesses = RedirectProcesses.Select(i => i.Value).ToList(),
-            RedirectIps = RedirectIps.Select(i => i.Value).ToList(),
-            RedirectDomains = RedirectDomains.Select(i => i.Value).ToList()
+            RedirectProcesses = includeRules ? RedirectProcesses.Select(i => i.Value).ToList() : [],
+            RedirectIps = includeRules ? RedirectIps.Select(i => i.Value).ToList() : [],
+            RedirectDomains = includeRules ? RedirectDomains.Select(i => i.Value).ToList() : []
         };
 
         private static void SetItems(ObservableCollection<RedirectItemViewModel> target, IEnumerable<string> values)

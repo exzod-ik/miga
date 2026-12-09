@@ -7,8 +7,6 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import java.io.File
 import java.security.KeyStore
@@ -27,30 +25,29 @@ enum class ThemeChoice {
     }
 }
 
-class ThemePreference(private val context: Context) {
-    private val key = stringPreferencesKey("theme")
-    val choice: Flow<ThemeChoice> = context.settingsDataStore.data.map { preferences ->
-        ThemeChoice.fromStored(preferences[key])
-    }
-    suspend fun save(choice: ThemeChoice) { context.settingsDataStore.edit { it[key] = choice.name } }
-}
-
 class DataStoreSettings(private val context: Context) : SettingsStore {
     private val document = stringPreferencesKey("document")
     private val fullEnabled = booleanPreferencesKey("full_enabled")
     private val fullProfile = stringPreferencesKey("full_profile")
     private val fullStrict = booleanPreferencesKey("full_strict")
+    private val themeKey = stringPreferencesKey("theme")
     override suspend fun read(): StoredSettings {
         val preferences = context.settingsDataStore.data.first()
         return StoredSettings(preferences[document], FullPreferences(preferences[fullEnabled] ?: false,
-            preferences[fullProfile], preferences[fullStrict] ?: false))
+            preferences[fullProfile], preferences[fullStrict] ?: false), ThemeChoice.fromStored(preferences[themeKey]))
     }
-    override suspend fun write(document: String, full: FullPreferences) {
+    internal suspend fun writeTheme(theme: ThemeChoice) {
+        context.settingsDataStore.edit { it[themeKey] = theme.name }
+    }
+
+    override suspend fun write(document: String, full: FullPreferences) = write(document, full, null)
+    override suspend fun write(document: String, full: FullPreferences, theme: ThemeChoice?) {
         context.settingsDataStore.edit {
             it[this.document] = document
             it[fullEnabled] = full.enabled
             if (full.profileId == null) it.remove(fullProfile) else it[fullProfile] = full.profileId
             it[fullStrict] = full.strict
+            if (theme != null) it[themeKey] = theme.name
         }
     }
 }

@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using MIGA_Agent.ViewModels;
 using MIGA_Agent.Services;
 using MIGA_Agent.Views.Dialogs;
@@ -16,9 +17,8 @@ public partial class RoutingEditor : UserControl
     private IReadOnlyList<RedirectItemViewModel> _all = [];
     private RuleRow[] _visible = [];
     private bool _loading;
+    private bool _editingList;
     private string? _requestedProfile;
-
-    internal IDialogService? Dialogs { get; set; }
 
     public RoutingEditor() => InitializeComponent();
 
@@ -59,6 +59,7 @@ public partial class RoutingEditor : UserControl
         ServerBox.SelectedItem = requested ?? (servers.Contains(selected) ? selected :
             servers.Contains(_model?.HomePrimary) ? _model!.HomePrimary : servers.FirstOrDefault());
         _loading = false;
+        if (selected != SelectedServer) ResetInput();
         RefreshRules();
     }
 
@@ -82,7 +83,7 @@ public partial class RoutingEditor : UserControl
     private void ResetInput()
     {
         FindRuleBox.Clear();
-        AddRuleBox.Clear();
+        SetListEditing(false);
         EditorStatus.Text = "";
     }
 
@@ -94,15 +95,15 @@ public partial class RoutingEditor : UserControl
         DomainTab.Content = $"Домены ({server?.RedirectDomains.Count ?? 0})";
         AddressTab.Content = $"IP ({server?.RedirectIps.Count ?? 0})";
         EditorFields.IsEnabled = server != null;
-        if (server is null) EditorStatus.Text = "Добавьте профиль в разделе «Серверы».";
-        BrowseExeButton.Visibility = _kind == RedirectKind.Process ? Visibility.Visible : Visibility.Collapsed;
-        PickButton.Content = _kind == RedirectKind.Process ? "Процессы и приложения…" : "Выбрать из назначенных…";
-        AddHelp.Text = _kind switch
+        if (server is null && EditorStatus.Text.Length == 0)
+            EditorStatus.Text = "Добавьте сервер на вкладке «Мои серверы».";
+        RuleColumnTitle.Text = _kind switch
         {
-            RedirectKind.Process => "Введите имя EXE, например browser.exe. Для списка используйте отдельные строки.",
-            RedirectKind.Domain => "Домен или поддомены через маску *.example.org. Можно вставить список.",
-            _ => "IPv4, CIDR (192.0.2.0/24) или диапазон (192.0.2.1–192.0.2.10). Можно вставить список."
+            RedirectKind.Process => "Приложение",
+            RedirectKind.Domain => "Домен",
+            _ => "IP-адрес или диапазон"
         };
+        RefreshComposer();
         FilterRules();
     }
 
@@ -124,54 +125,108 @@ public partial class RoutingEditor : UserControl
     {
         int selected = _visible.Count(row => row.Selected);
         bool filtered = !string.IsNullOrWhiteSpace(FindRuleBox.Text);
-        bool all = _visible.Length > 0 && selected == _visible.Length;
-        SelectButton.Content = filtered ? all ? "Снять выделение найденных" : "Выбрать найденные" :
-            all ? "Снять выделение" : "Выбрать все";
-        SelectButton.IsEnabled = _visible.Length != 0;
-        EditListButton.IsEnabled = _all.Count != 0;
-        DeleteButton.IsEnabled = selected != 0;
-        DeleteAllButton.Content = $"Удалить все ({_all.Count})";
-        DeleteAllButton.IsEnabled = _all.Count > 0;
-        AddButton.IsEnabled = SelectedServer != null && !string.IsNullOrWhiteSpace(AddRuleBox.Text);
-        RuleCount.Content = $"Правила · в списке {_visible.Length}, выбрано {selected}";
+        SelectAllBox.IsChecked = selected == 0 ? false : selected == _visible.Length ? true : null;
+        SelectAllBox.IsEnabled = _visible.Length != 0;
+        ListMenuButton.IsEnabled = !_editingList && _all.Count != 0;
+        DeleteButton.IsEnabled = !_editingList && selected != 0;
+        SelectionActions.Visibility = selected == 0 ? Visibility.Collapsed : Visibility.Visible;
+        SelectedRuleCount.Text = $"Выбрано {selected}";
+        RuleCount.Text = SelectedServer == null ? "" : filtered ? $"Найдено {_visible.Length} из {_all.Count}" : $"Правил {_all.Count}";
+        EmptyRules.Visibility = SelectedServer != null && _visible.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyRules.Text = filtered ? "Поиск ничего не нашёл" : "Правил пока нет";
+        RefreshAddButton();
     }
+
+    private string RuleInputHelp => _kind switch
+    {
+        RedirectKind.Process => "Одно имя EXE на строку, например browser.exe.",
+        RedirectKind.Domain => "Домен или маска поддоменов, например *.example.org.",
+        _ => "IPv4, CIDR или диапазон, по одному на строку."
+    };
+
+    private void RefreshComposer()
+    {
+        bool applications = _kind == RedirectKind.Process;
+        ComposerTitle.Content = _editingList ? "Редактировать список" : "Новые правила";
+        AddButton.Content = _editingList ? "Готово" : "Добавить правила";
+        AddHelp.Text = RuleInputHelp;
+        CloseEditButton.Visibility = _editingList ? Visibility.Visible : Visibility.Collapsed;
+        PickButton.Visibility = _editingList ? Visibility.Collapsed : Visibility.Visible;
+        PickButton.Content = applications ? "Процессы…" : "Перенести с другого сервера…";
+        PickButton.ToolTip = applications ? "Выбрать из списка приложений и процессов" : null;
+        PickButton.Margin = new Thickness(0, 6, applications ? 3 : 0, 0);
+        BrowseExeButton.Visibility = !_editingList && applications ? Visibility.Visible : Visibility.Collapsed;
+        TransferButton.Visibility = BrowseExeButton.Visibility;
+    }
+
+    private void RefreshAddButton() =>
+        AddButton.IsEnabled = SelectedServer != null && (_editingList || !string.IsNullOrWhiteSpace(AddRuleBox.Text));
 
     private void AddRuleBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (AddButton != null) RefreshControls();
+        if (AddButton != null) RefreshAddButton();
     }
 
     private void RuleSelected_Click(object sender, RoutedEventArgs e) => RefreshControls();
 
-    private void Select_Click(object sender, RoutedEventArgs e)
+    private void SelectAll_Click(object sender, RoutedEventArgs e) => SetVisibleSelection(_visible.Any(row => !row.Selected));
+
+    private void ClearSelection_Click(object sender, RoutedEventArgs e) => SetVisibleSelection(false);
+
+    private void SetVisibleSelection(bool select)
     {
-        bool select = _visible.Any(row => !row.Selected);
         foreach (var row in _visible) row.Selected = select;
         RuleList.Items.Refresh();
         RefreshControls();
     }
 
+    private void ListMenu_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = ListMenuButton.ContextMenu;
+        menu.PlacementTarget = ListMenuButton;
+        menu.IsOpen = true;
+    }
+
     private void EditList_Click(object sender, RoutedEventArgs e)
     {
-        if (SelectedServer is not { } server || _model == null || Dialogs == null) return;
-        string text = _model.GetRoutingRuleList(_kind, server);
-        string error = "";
-        do
-        {
-            var entered = Dialogs.ShowMultiLineInputDialog($"{error}\n{AddHelp.Text}", $"Редактировать · {CategoryName()}", text, "Проверить замену");
-            if (entered == null) return;
-            text = entered;
-            if (_model.ReplaceRoutingRules(_kind, server, text, Confirm, out error))
-            {
-                EditorStatus.Text = error;
-                RefreshRules();
-                return;
-            }
-        } while (error.Length != 0);
+        if (SelectedServer is not { } server) return;
+        SetListEditing(true, _model!.GetRoutingRuleList(_kind, server));
+        EditorStatus.Text = "";
+        AddRuleBox.Focus();
+    }
 
-        bool Confirm(string action, IReadOnlyList<string> changes) => new IssuesDialog("Подтвердите изменение списка",
-            $"Правки для «{server.DisplayName}» будут сохранены в черновике.", changes, action)
-            { Owner = Window.GetWindow(this) }.ShowDialog() == true;
+    private void CloseEdit_Click(object sender, RoutedEventArgs e)
+    {
+        SetListEditing(false);
+        EditorStatus.Text = "";
+        AddRuleBox.Focus();
+    }
+
+    private void SetListEditing(bool editing, string text = "")
+    {
+        _editingList = editing;
+        AddRuleBox.Text = text;
+        RefreshComposer();
+        RefreshControls();
+    }
+
+    private void SaveList()
+    {
+        if (SelectedServer is not { } server) return;
+        bool declined = false;
+        bool Confirm(string action, IReadOnlyList<string> changes)
+        {
+            var dialog = new IssuesDialog("Подтвердите изменение списка",
+                $"Правки для «{server.DisplayName}» будут сохранены при применении изменений.", changes, action)
+                { Owner = Window.GetWindow(this) };
+            declined = dialog.ShowDialog() != true;
+            return !declined;
+        }
+
+        bool replaced = _model!.ReplaceRoutingRules(_kind, server, AddRuleBox.Text, Confirm, out string report);
+        if (replaced || (!declined && report.Length == 0)) SetListEditing(false);
+        if (replaced) RefreshRules();
+        EditorStatus.Text = report;
     }
 
     private void Delete_Click(object sender, RoutedEventArgs e) => DeleteRules(all: false);
@@ -179,14 +234,14 @@ public partial class RoutingEditor : UserControl
 
     private void DeleteRules(bool all)
     {
-        if (SelectedServer is not { } server) return;
+        if (_editingList || SelectedServer is not { } server) return;
         var items = all ? _all : _visible.Where(row => row.Selected).Select(row => row.Item).ToArray();
-        bool Confirm(int count) => MessageBox.Show(Window.GetWindow(this),
+        bool Confirm(int count) => MessageDialog.Confirm(Window.GetWindow(this),
             $"Удалить правил: {count}. Сервер «{server.DisplayName}», категория «{CategoryName()}».",
-            "Удалить правила", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+            "Удалить правила", defaultYes: false);
         int removed = _model!.DeleteServerRoutingRules(_kind, server, items, Confirm);
         if (removed == 0) return;
-        EditorStatus.Text = $"Удалено правил: {removed}. Изменения в черновике.";
+        EditorStatus.Text = $"Удалено правил: {removed}. Примените изменения для сохранения.";
         RefreshRules();
     }
 
@@ -195,7 +250,11 @@ public partial class RoutingEditor : UserControl
         RedirectKind.Process => "Приложения", RedirectKind.Domain => "Домены", _ => "IP"
     };
 
-    private void Add_Click(object sender, RoutedEventArgs e) => AddRules([], AddRuleBox.Text);
+    private void Add_Click(object sender, RoutedEventArgs e)
+    {
+        if (_editingList) SaveList();
+        else AddRules([], AddRuleBox.Text);
+    }
 
     private void BrowseExe_Click(object sender, RoutedEventArgs e)
     {
@@ -225,10 +284,14 @@ public partial class RoutingEditor : UserControl
     private bool ConfirmTransfer(string target, IReadOnlyList<string> rules) => new IssuesDialog("Подтвердите перенос правил",
         $"Перенести указанные правила на «{target}»?", rules, "Подтвердить перенос") { Owner = Window.GetWindow(this) }.ShowDialog() == true;
 
-    private void Pick_Click(object sender, RoutedEventArgs e)
+    private void Pick_Click(object sender, RoutedEventArgs e) => ShowRulePicker(transferOnly: _kind != RedirectKind.Process);
+
+    private void Transfer_Click(object sender, RoutedEventArgs e) => ShowRulePicker(transferOnly: true);
+
+    private void ShowRulePicker(bool transferOnly)
     {
         if (SelectedServer is not { } server) return;
-        var picker = new RoutingAssignmentsWindow(_model!, _kind, initialServer: server) { Owner = Window.GetWindow(this) };
+        var picker = new RoutingAssignmentsWindow(_model!, _kind, server, transferOnly) { Owner = Window.GetWindow(this) };
         if (picker.ShowDialog() != true) return;
         EditorStatus.Text = picker.Report;
         RefreshRules();

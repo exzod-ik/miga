@@ -6,13 +6,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.PersistableBundle
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -21,10 +17,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellationException
@@ -34,16 +31,17 @@ import kotlinx.coroutines.withContext
 
 private class SharedAccess(val invitation: String, val qr: Bitmap)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaViewModel,
-    adding: Boolean = false, externalFile: android.net.Uri? = null,
-    onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {},
-    onAdminInvitation: (AdminInvitation) -> Unit, adminOnly: Boolean = false) {
+    adding: Boolean = false, replacing: ServerProfile? = null, sharing: ServerProfile? = null,
+    externalFile: android.net.Uri? = null, onNewServer: (() -> Unit)? = null,
+    onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf("") }
-    var exporting by remember { mutableStateOf(false) }
+    var tab by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var pack by remember { mutableStateOf<UserPackage?>(null) }
     var qrSource by remember { mutableStateOf(false) }
@@ -51,8 +49,11 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     var pastedInput by remember { mutableStateOf<String?>(null) }
     var pasteError by remember { mutableStateOf("") }
     var accessQr by remember { mutableStateOf<SharedAccess?>(null) }
-    var showShareProfiles by remember { mutableStateOf(false) }
-    val accessProfiles = saved.vpnProfiles
+    val theme by model.theme.collectAsState()
+    fun closeAccess() {
+        accessQr = null
+        onFinish()
+    }
     fun showAccess(profile: ServerProfile) {
         scope.launch {
             busy = true
@@ -67,6 +68,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             finally { busy = false }
         }
     }
+    LaunchedEffect(sharing?.id) { sharing?.let(::showAccess) }
     val saveQr = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
         val image = accessQr?.qr
         if (uri != null && image == null) message = "Откройте QR ещё раз, чтобы сохранить изображение"
@@ -99,12 +101,11 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
         }
     }
     suspend fun recognize(text: String, qr: Boolean = false) {
-        val isAdmin = text.startsWith("miga-admin1:")
-        require(!qr || isAdmin || text.startsWith("miga2:"))
-        if (isAdmin) onAdminInvitation(withContext(Dispatchers.IO) { AdminInvitation.parse(text) })
-        else {
-            require(!adminOnly)
-            pack = withContext(Dispatchers.IO) { UserPackageCodec.parse(text) }
+        require(!qr || text.startsWith("miga2:"))
+        val incoming = withContext(Dispatchers.IO) { UserPackageCodec.parse(text) }
+        if (replacing == null) pack = incoming else {
+            val invitation = requireNotNull(incoming.servers.singleOrNull()?.invitation)
+            model.importInvitation(replacing.id, replacing.name, invitation, onFinish, { message = it })
         }
         message = ""
     }
@@ -123,7 +124,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             recognize(text, qr = image)
         } catch (ex: CancellationException) { throw ex }
         catch (_: com.google.zxing.ReaderException) { message = "На изображении не найден QR-код MIGA." }
-        catch (_: Exception) { message = if (adminOnly) "Нужно административное приглашение MIGA." else "Не удалось распознать данные MIGA. Проверьте содержимое файла." }
+        catch (_: Exception) { message = "Не удалось распознать данные MIGA. Проверьте содержимое файла." }
         finally { busy = false }
     }
     fun showCameraProblem(text: String) {
@@ -136,7 +137,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
                 recognize(withContext(Dispatchers.IO) { decode() }.trim(), qr = true)
                 qrSource = false
             } catch (ex: CancellationException) { throw ex }
-            catch (_: Exception) { showCameraProblem("QR-код VPN или административного приглашения не распознан.") }
+            catch (_: Exception) { showCameraProblem("QR-код VPN-приглашения не распознан.") }
             finally { busy = false }
         }
     }
@@ -159,15 +160,19 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     val qrImage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) readQr { readInvitationQrImage(resolver, uri) }
     }
-    fun saveSettings(ids: Set<String>, onReady: () -> Unit, onFailure: () -> Unit) {
+    fun saveSettings(outgoing: UserPackage) {
         scope.launch {
             busy = true
             try {
-                model.pendingPackageExport = withContext(Dispatchers.IO) { model.exportPackage(ids, emptySet()) }
+                model.pendingPackageExport = withContext(Dispatchers.IO) {
+                    UserPackageCodec.encode(outgoing).also { UserPackageCodec.read(it.inputStream()) }
+                }
                 save.launch("miga-user.miga")
-                onReady()
             } catch (ex: CancellationException) { throw ex }
-            catch (_: Exception) { model.pendingPackageExport = null; onFailure() }
+            catch (_: Exception) {
+                model.pendingPackageExport = null
+                message = "Не удалось подготовить выбранные данные"
+            }
             finally { busy = false }
         }
     }
@@ -180,44 +185,50 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             onFileConsumed()
         }
     }
-    if (adding) {
+    if (sharing != null) {
+        if (!busy && accessQr == null && message.isNotEmpty()) AlertDialog(onDismissRequest = ::closeAccess,
+            title = { Text("Поделиться доступом") }, text = { Text(message) },
+            confirmButton = { TextButton(::closeAccess) { Text("Закрыть") } })
+    } else if (adding) {
         val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        if (adminOnly) Text("Откройте приглашение для телефона. На ПК его можно показать через «Поделиться админкой».")
-        Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
-            Text("Открыть файл")
+        if (onNewServer != null) OutlinedButton(onClick = onNewServer, enabled = !busy, modifier = action) {
+            Text("Новый сервер")
         }
-        OutlinedButton(onClick = { pastedInput = ""; pasteError = "" }, enabled = !busy,
-            modifier = action) { Text("Вставить текст") }
+        Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
+            Text(if (replacing == null) "Приглашение" else "Открыть файл…")
+        }
+        if (replacing != null) OutlinedButton(onClick = { pastedInput = ""; pasteError = "" }, enabled = !busy,
+            modifier = action) { Text("Вставить текст…") }
         OutlinedButton(onClick = { qrError = ""; qrSource = true }, enabled = !busy,
-            modifier = action) { Text("Считать QR-код") }
+            modifier = action) { Text(if (replacing == null) "Добавить по QR" else "QR-код…") }
     } else {
-        VariantPanel { VariantRow("Открыть файл MIGA", "Приглашение или настройки.", "▤", enabled = !busy) {
-            open.launch(arrayOf("*/*"))
-        } }
-        VariantPanel { VariantRow("Считать QR-код", "Камера или изображение", "↔", enabled = !busy) {
-            qrError = ""
-            qrSource = true
-        } }
-        if (accessProfiles.isNotEmpty()) VariantPanel { VariantRow("Поделиться VPN-доступом", enabled = !busy) {
-            val profile = accessProfiles.singleOrNull()
-            if (profile != null) showAccess(profile) else showShareProfiles = true
-        } }
-        if (saved.profiles.isNotEmpty()) VariantPanel { VariantRow("Поделиться настройками", "Один файл без ключей", enabled = !busy) {
-            val onlyProfile = saved.profiles.singleOrNull()
-            if (onlyProfile == null) exporting = true
-            else saveSettings(setOf(onlyProfile.id), {}, { message = "Не удалось экспортировать настройки" })
-        } }
+        PrimaryTabRow(selectedTabIndex = tab, indicator = {
+            TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(tab, matchContentSize = true),
+                color = MaterialTheme.colorScheme.primary)
+        }) {
+            Tab(tab == 0, { tab = 0; message = "" }, text = { Text("Импорт") })
+            Tab(tab == 1, { tab = 1; message = "" }, text = { Text("Экспорт") })
+        }
+        if (tab == 0) Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy && !locked) {
+            Text("Выбрать файл…")
+        } else {
+            val available = remember(saved, theme) { saved.exportablePackage(theme) }
+            var selection by remember(available) { mutableStateOf(available.allSelected()) }
+            ExchangeOptions(available, selection, !busy && !locked) { selection = it }
+            Button(onClick = { saveSettings(available.select(selection)) },
+                enabled = !selection.isEmpty && !busy && !locked) { Text("Выгрузить") }
+        }
     }
 
     if (qrSource) {
         AlertDialog(onDismissRequest = { if (!busy) qrSource = false },
-            title = { Text("Считать QR-код") },
+            title = { Text("Добавить по QR") },
             text = { Column {
                 TextButton(enabled = !busy, onClick = ::scanFromCamera) { Text("С камеры") }
                 TextButton(enabled = !busy, onClick = {
                     qrError = ""
                     qrImage.launch(arrayOf("image/*"))
-                }) { Text("Из изображения") }
+                }) { Text("Изображение QR…") }
                 if (qrError.isNotEmpty()) Text(qrError)
             } },
             confirmButton = { TextButton(enabled = !busy, onClick = { qrSource = false }) { Text("Отмена") } })
@@ -250,27 +261,14 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
                     catch (_: Exception) { pasteError = "Не удалось распознать данные MIGA" }
                     finally { busy = false }
                 }
-            }) { Text("Предпросмотр") } },
+            }) { Text("Продолжить") } },
             dismissButton = { TextButton(enabled = !busy, onClick = { pastedInput = null }) { Text("Отмена") } })
     }
-    if (showShareProfiles) {
-        AlertDialog(onDismissRequest = { showShareProfiles = false },
-            title = { Text("Выберите один VPN-профиль") },
-            text = { LazyColumn(Modifier.heightIn(max = 460.dp)) {
-                items(accessProfiles, key = { it.id }) { profile ->
-                    TextButton(onClick = {
-                        showShareProfiles = false
-                        showAccess(profile)
-                    }, modifier = Modifier.fillMaxWidth()) { Text("${profile.name} · ${profile.address}") }
-                }
-            } },
-            confirmButton = { TextButton(onClick = { showShareProfiles = false }) { Text("Отмена") } })
-    }
     accessQr?.let { shared ->
-        AlertDialog(onDismissRequest = { if (!busy) accessQr = null },
-            title = { Text("QR текущего VPN-доступа") },
+        AlertDialog(onDismissRequest = { if (!busy) closeAccess() },
+            title = { Text("Поделиться доступом") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-                Image(shared.qr.asImageBitmap(), "QR текущего VPN-доступа",
+                Image(shared.qr.asImageBitmap(), "QR-код приглашения",
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f), filterQuality = FilterQuality.None)
                 Text("Копия использует тот же лимит подключений и действует до отзыва общего доступа.")
                 TextButton(enabled = !busy, onClick = {
@@ -286,126 +284,112 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
                     model.pendingPackageExport = shared.invitation.encodeToByteArray()
                     save.launch("miga-vpn.miga")
                 }) { Text("Сохранить файл .miga") }
-            } },
-            confirmButton = { TextButton(enabled = !busy, onClick = { saveQr.launch("miga-vpn-qr.png") }) {
-                Text("Сохранить изображение")
-            } },
-            dismissButton = { TextButton(enabled = !busy, onClick = { accessQr = null }) { Text("Закрыть") } })
-    }
-    if (message.isNotEmpty()) Text(message)
-    if (exporting) {
-        var selected by remember { mutableStateOf(emptySet<String>()) }
-        var error by remember { mutableStateOf("") }
-        AlertDialog(onDismissRequest = { if (!busy) exporting = false },
-            title = { Text("Поделиться настройками") },
-            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-                TextButton(onClick = { selected = saved.profiles.map { it.id }.toSet() }, enabled = !busy) { Text("Выбрать все") }
-                saved.profiles.forEach { profile ->
-                    Option("${profile.name} · ${profile.address}:${profile.firstPort}–${profile.lastPort}",
-                        profile.id in selected, !busy) { checked ->
-                        selected = if (checked) selected + profile.id else selected - profile.id
-                    }
+                TextButton(enabled = !busy, onClick = { saveQr.launch("miga-vpn-qr.png") }) {
+                    Text("Сохранить изображение")
                 }
-                if (error.isNotEmpty()) Text(error)
+                TextButton(enabled = !busy, onClick = ::closeAccess) { Text("Закрыть") }
             } },
-            confirmButton = { TextButton(enabled = selected.isNotEmpty() && !busy, onClick = {
-                saveSettings(selected, { exporting = false }, { error = "Не удалось подготовить выбранные профили" })
-            }) { Text("Сохранить файл") } },
-            dismissButton = { TextButton(enabled = !busy, onClick = { exporting = false }) { Text("Отмена") } })
+            confirmButton = {})
     }
-    pack?.let { incoming ->
-        var replace by remember(incoming) { mutableStateOf(false) }
-        var routing by remember(incoming) { mutableStateOf(saved.profiles.isEmpty() && incoming.routing != null) }
-        var manual by remember(incoming) { mutableStateOf(false) }
-        var suggestions by remember(incoming, saved) { mutableStateOf<Map<String, ImportTarget?>?>(null) }
-        var suggestionsError by remember(incoming, saved) { mutableStateOf("") }
-        var choices by remember(incoming) { mutableStateOf(emptyMap<String, ImportTarget>()) }
-        LaunchedEffect(incoming, saved) {
-            try { suggestions = withContext(Dispatchers.IO) { model.suggestPackageTargets(incoming) } }
-            catch (ex: CancellationException) { throw ex }
-            catch (_: Exception) { suggestionsError = "Не удалось сопоставить профили" }
-        }
-        val targets = if (manual) choices else suggestions
-        val ready = incoming.servers.all { targets?.get(it.id) != null }
-        key(incoming, replace, routing, saved, manual, targets) {
-            var preview by remember { mutableStateOf<PackagePreview?>(null) }
-            var error by remember { mutableStateOf("") }
-            LaunchedEffect(Unit) {
-                if (!ready) return@LaunchedEffect
-                try { preview = withContext(Dispatchers.IO) {
-                    model.previewPackage(incoming, replace, routing, choices.takeIf { manual })
-                } }
-                catch (ex: CancellationException) { throw ex }
-                catch (ex: Exception) { error = ex.message ?: "Не удалось проверить файл" }
-            }
-            AlertDialog(onDismissRequest = { if (!busy) pack = null }, title = { Text("Предпросмотр импорта") },
-                text = { LazyColumn(Modifier.heightIn(max = 480.dp)) {
-                    item {
-                        Text("Сопоставление профилей", style = MaterialTheme.typography.titleMedium)
-                        Column(Modifier.selectableGroup()) {
-                            ImportMode("Автоматически", !manual, !busy) { manual = false }
-                            ImportMode("Вручную", manual, !busy) {
-                                if (!manual && choices.isEmpty()) choices = suggestions.orEmpty().mapNotNull { (id, target) ->
-                                    target?.let { id to it }
-                                }.toMap()
-                                manual = true
-                            }
-                        }
-                        Text("Область применения", style = MaterialTheme.typography.titleMedium)
-                        Column(Modifier.selectableGroup()) {
-                            ImportMode("Дополнить мои настройки", !replace, !busy) { replace = false }
-                            ImportMode("Заменить настройки профилей из файла", replace, !busy) { replace = true }
-                        }
-                        if (!manual && suggestions?.values?.any { it == null } == true)
-                            Text("Есть неоднозначные профили. Выберите цели вручную.")
-                        if (suggestionsError.isNotEmpty()) Text(suggestionsError)
-                    }
-                    items(incoming.servers, key = { it.id }) { source ->
-                        ImportProfileDestination(source, incoming.servers, saved.profiles, targets?.get(source.id),
-                            manual && !busy) { choices = choices + (source.id to it) }
-                    }
-                    item {
-                        Text(when {
-                            !replace -> "При конфликте сохранятся ваши назначения."
-                            incoming.legacy -> "При конфликте заменится только приглашение этого профиля."
-                            else -> "Правила заменятся только у выбранных целевых профилей."
-                        })
-                        incoming.routing?.let { settings ->
-                            val primary = incoming.servers.first { it.id == settings.primary }.name
-                            val mode = if (settings.split) "по правилам" else "полный"
-                            Text("Основной профиль в файле: $primary. Режим: $mode.")
-                            Option("Применить основной профиль и режим из файла", routing, !busy) { routing = it }
-                        } ?: Text("Основной профиль и режим сохранятся.")
-                        if (incoming.servers.any { it.invitation != null }) Text("В файле есть копия клиентского доступа с общим лимитом и отзывом.")
-                        if (error.isNotEmpty()) Text(error)
-                        if (preview == null && error.isEmpty() && (ready || suggestions == null && !manual))
-                            Text("Проверяем изменения…")
-                    }
-                    items(preview?.changes.orEmpty()) { Text(it) }
-                } },
-                confirmButton = { TextButton(enabled = preview != null && !busy && !locked, onClick = {
-                    val p = preview ?: return@TextButton
-                    busy = true
-                    model.applyPackage(p, { busy = false; pack = null; message = "Импорт завершён"; onFinish() },
-                        { busy = false; error = it })
-                }) { Text(if (replace) "Подтвердить замену" else "Применить дополнение") } },
-                dismissButton = { TextButton(enabled = !busy, onClick = { pack = null }) { Text("Отмена") } })
-        }
+    if (sharing == null && message.isNotEmpty()) Text(message)
+    if (adding || tab == 0) pack?.let { incoming ->
+        ImportOptions(incoming, saved, theme, model, busy || locked, embedded = !adding,
+            onSaved = { pack = null; message = "Данные добавлены к изменениям"; onFinish() },
+            onDismiss = { pack = null })
     }
 }
 
 @Composable
-private fun ImportProfileDestination(source: SharedServer, sources: List<SharedServer>, profiles: List<ServerProfile>,
-    target: ImportTarget?, editable: Boolean, onChange: (ImportTarget) -> Unit) {
+private fun ImportOptions(incoming: UserPackage, saved: SavedSettings, theme: ThemeChoice, model: MigaViewModel,
+                          locked: Boolean, embedded: Boolean, onSaved: () -> Unit, onDismiss: () -> Unit) {
+    var selection by remember(incoming) { mutableStateOf(incoming.allSelected()) }
+    val selected = remember(incoming, selection) { incoming.select(selection) }
+    var manual by remember(incoming) { mutableStateOf(emptyMap<String, ImportTarget>()) }
+    var working by remember { mutableStateOf(false) }
+    var error by remember(selected, saved) { mutableStateOf("") }
+    var suggestions by remember(selected, saved) { mutableStateOf<Map<String, ImportTarget?>?>(null) }
+    val targets = suggestions?.mapValues { (id, target) -> manual[id] ?: target }
+    var preview by remember(selected, saved, targets) { mutableStateOf<PackagePreview?>(null) }
+    LaunchedEffect(selected, saved) {
+        if (selection.isEmpty) return@LaunchedEffect
+        try { suggestions = withContext(Dispatchers.IO) { model.suggestPackageTargets(selected) } }
+        catch (ex: CancellationException) { throw ex }
+        catch (ex: Exception) { error = ex.message ?: "Не удалось сопоставить серверы" }
+    }
+    LaunchedEffect(selected, saved, targets) {
+        if (targets == null || targets.values.any { it == null }) return@LaunchedEffect
+        error = ""
+        try {
+            preview = withContext(Dispatchers.IO) {
+                model.previewPackage(selected, false, selection.routing,
+                    targets.mapValues { requireNotNull(it.value) }.takeIf {
+                        selected.servers.any { row -> row.id in manual }
+                    })
+            }
+        }
+        catch (ex: CancellationException) { throw ex }
+        catch (ex: Exception) { error = ex.message ?: "Не удалось проверить файл" }
+    }
+    val enabled = !locked && !working
+    val content: @Composable () -> Unit = {
+        if (!incoming.legacy) ExchangeOptions(incoming, selection, enabled) { selection = it }
+        if (incoming.platform == "windows" && incoming.servers.any { it.apps.isNotEmpty() })
+            Text("Правила для EXE применяются в Windows.")
+        if (selection.settings && incoming.platform == "windows")
+            Text("Из настроек программы Windows переносится тема.")
+        selected.servers.filter { targets?.get(it.id) == null && suggestions != null || it.id in manual }.forEach { row ->
+            ImportDestination(row, saved.profiles, targets?.get(row.id), enabled) { target ->
+                manual = manual + (row.id to target)
+            }
+        }
+        Text("Предпросмотр изменений", style = MaterialTheme.typography.titleMedium)
+        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+        else if (selection.isEmpty) Text("Выберите, что импортировать.")
+        else if (targets?.values?.any { it == null } == true) Text("Укажите, к каким серверам применить данные.")
+        else if (preview == null) Text("Проверяем изменения…")
+        else {
+            val imported = selected.settings?.theme
+            val current = checkNotNull(preview)
+            if (imported != null && imported != theme) Text("Тема: ${themeLabel(theme)} → ${themeLabel(imported)}")
+            current.changes.forEach { Text(it) }
+            if (current.changes.isEmpty() && (imported == null || imported == theme)) Text("Конфигурация не изменится.")
+        }
+    }
+    val save: @Composable () -> Unit = {
+        val current = preview
+        val imported = selected.settings
+        val changed = current != null && (current.before != current.after || imported?.theme?.let { it != theme } == true)
+        Button(onClick = {
+            val plan = preview ?: return@Button
+            working = true
+            val applyMode = selected.routing?.let { targets?.get(it.primary) !is ImportTarget.Skip } == true
+            model.applyPackage(plan, { working = false; onSaved() }, { working = false; error = it },
+                hasImportedMode = applyMode, importedTheme = imported?.theme)
+        }, enabled = enabled && changed) { Text("Сохранить") }
+    }
+    if (embedded) {
+        content()
+        save()
+    } else AlertDialog(onDismissRequest = { if (!working) onDismiss() }, title = { Text("Предпросмотр импорта") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            content()
+        } }, confirmButton = save,
+        dismissButton = { TextButton(onDismiss, enabled = !working) { Text("Отмена") } })
+}
+
+@Composable
+private fun ImportDestination(source: SharedServer, profiles: List<ServerProfile>, target: ImportTarget?,
+                              enabled: Boolean, onChange: (ImportTarget) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     val label = when (target) {
-        is ImportTarget.Local -> profiles.firstOrNull { it.id == target.id }?.name ?: "Цель недоступна"
-        is ImportTarget.New -> "Новый профиль · " + sources.first { it.id == target.id }.name
-        null -> "Выберите цель"
+        is ImportTarget.Local -> profiles.firstOrNull { it.id == target.id }?.name ?: "Сервер недоступен"
+        is ImportTarget.New -> "Добавить сервер"
+        is ImportTarget.Skip -> "Пропустить"
+        null -> "Выбрать сервер"
     }
-    Text("${source.name} · ${source.host}:${source.first}–${source.last}")
-    if (!editable) Text("→ $label") else Box {
-        OutlinedButton(onClick = { expanded = true }) { Text(label) }
+    Text("${source.name} · ${source.host}")
+    Box {
+        OutlinedButton(onClick = { expanded = true }, enabled = enabled) { Text(label) }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             profiles.forEach { profile ->
                 DropdownMenuItem(text = { Text("${profile.name} · ${profile.address}") }, onClick = {
@@ -413,24 +397,63 @@ private fun ImportProfileDestination(source: SharedServer, sources: List<SharedS
                     expanded = false
                 })
             }
-            sources.forEach { row ->
-                DropdownMenuItem(text = { Text("Новый профиль · ${row.name}") }, onClick = {
-                    onChange(ImportTarget.New(row.id))
-                    expanded = false
-                })
-            }
+            DropdownMenuItem(text = { Text(if (source.routesOnly) "Пропустить" else "Добавить сервер") }, onClick = {
+                onChange(if (source.routesOnly) ImportTarget.Skip(source.id) else ImportTarget.New(source.id))
+                expanded = false
+            })
         }
     }
 }
 
 @Composable
-private fun ImportMode(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
-        .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        RadioButton(selected = selected, onClick = null, enabled = enabled)
-        Text(label)
+private fun ExchangeOptions(pack: UserPackage, selection: PackageSelection, enabled: Boolean,
+                            onChange: (PackageSelection) -> Unit) {
+    val all = remember(pack) { pack.allSelected() }
+    val rules = remember(pack) { pack.selectableRules().groupBy { it.server } }
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        TextButton({ onChange(all) }, enabled = enabled && selection != all) { Text("Выбрать всё") }
+        TextButton({ onChange(PackageSelection()) }, enabled = enabled && !selection.isEmpty) { Text("Снять всё") }
     }
+    if (all.settings) Option("Настройки программы", selection.settings, enabled) {
+        onChange(selection.copy(settings = it))
+    }
+    if (all.servers.isNotEmpty()) {
+        Option("Серверы", selection.servers == all.servers, enabled) {
+            onChange(selection.copy(servers = if (it) all.servers else emptySet()))
+        }
+        Column(Modifier.padding(start = 16.dp)) {
+            pack.servers.filterNot { it.routesOnly }.forEach { row ->
+                Option("${row.name} · ${row.host}", row.id in selection.servers, enabled) {
+                    onChange(selection.copy(servers = if (it) selection.servers + row.id else selection.servers - row.id))
+                }
+            }
+        }
+    }
+    if (all.routing || all.rules.isNotEmpty()) {
+        Option("Маршруты", selection.routing == all.routing && selection.rules == all.rules, enabled) {
+            onChange(selection.copy(routing = it && all.routing, rules = if (it) all.rules else emptySet()))
+        }
+        Column(Modifier.padding(start = 16.dp)) {
+            pack.routing?.let {
+                Option("Режим маршрутизации (полный/раздельный) и основной сервер", selection.routing, enabled) {
+                    onChange(selection.copy(routing = it))
+                }
+            }
+            pack.servers.forEach { row ->
+                rules[row.id].orEmpty().forEach { rule ->
+                    Option("${rule.value} → ${row.name}", rule in selection.rules, enabled) {
+                        onChange(selection.copy(rules = if (it) selection.rules + rule else selection.rules - rule))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun themeLabel(theme: ThemeChoice) = when (theme) {
+    ThemeChoice.SYSTEM -> "системная"
+    ThemeChoice.LIGHT -> "светлая"
+    ThemeChoice.DARK -> "тёмная"
 }
 
 @Composable private fun Option(label: String, checked: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
@@ -438,4 +461,13 @@ private fun ImportMode(label: String, selected: Boolean, enabled: Boolean, onCli
         Checkbox(checked = checked, onCheckedChange = change, enabled = enabled)
         Text(label)
     }
+}
+
+private fun invitationQrBitmap(value: String): Bitmap {
+    val size = 600
+    val matrix = QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, size, size)
+    val pixels = IntArray(size * size) { index ->
+        if (matrix[index % size, index / size]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+    }
+    return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
 }

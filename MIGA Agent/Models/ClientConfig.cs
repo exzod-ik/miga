@@ -10,8 +10,8 @@ namespace MIGA_Agent.Models
     /// </summary>
     public class ClientConfig
     {
-        [JsonPropertyName("protocol")]
-        public int Protocol { get; set; } = 2;
+        [JsonPropertyName("config_version")]
+        public int ConfigVersion { get; set; } = 2;
 
         [JsonPropertyName("log_level")]
         public string LogLevel { get; set; } = "none";
@@ -21,10 +21,6 @@ namespace MIGA_Agent.Models
 
         [JsonPropertyName("dns_resolver_enabled")]
         public bool DnsResolverEnabled { get; set; } = true;
-
-        [JsonPropertyName("keep_split_after_last_profile")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        public bool KeepSplitAfterLastProfile { get; set; }
 
         [JsonPropertyName("routing_mode")]
         public string RoutingMode { get; set; } = "split";

@@ -1,4 +1,4 @@
-﻿using Miga.Diagnostics;
+using Miga.Diagnostics;
 using System.Text.Json.Nodes;
 
 var settings = LoadSettings.Parse(new JsonObject());
@@ -55,17 +55,17 @@ using var echo = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.
 echo.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
 var endpoint = (System.Net.IPEndPoint)echo.LocalEndPoint!;
 type.GetField("prepared", flags)!.SetValue(runner, new JsonObject {["echo_ip"] = "127.0.0.1", ["echo_port"] = endpoint.Port, ["token"] = new string('a', 32)});
+using var captured = new SlowProgressWriter();
+int startSequence = (int)type.GetField("sequence", flags)!.GetValue(runner)!;
 var responder = Task.Run(async () => {
     var buffer = new byte[128];
-    for (int i = 0; i < 2; i++) {
-        var packet = await echo.ReceiveFromAsync(buffer, System.Net.Sockets.SocketFlags.None, new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0), deadline.Token);
-        if (i == 0) {
-            await echo.SendToAsync(buffer.AsMemory(0, packet.ReceivedBytes), System.Net.Sockets.SocketFlags.None, packet.RemoteEndPoint, deadline.Token);
-            await echo.SendToAsync(buffer.AsMemory(0, packet.ReceivedBytes), System.Net.Sockets.SocketFlags.None, packet.RemoteEndPoint, deadline.Token);
-        }
-    }
+    var packet = await echo.ReceiveFromAsync(buffer, System.Net.Sockets.SocketFlags.None, new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0), deadline.Token);
+    int sample = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(16)) - startSequence - 1;
+    await captured.ProgressStarted[sample].Task.WaitAsync(deadline.Token);
+    await echo.SendToAsync(buffer.AsMemory(0, packet.ReceivedBytes), System.Net.Sockets.SocketFlags.None, packet.RemoteEndPoint, deadline.Token);
+    await echo.SendToAsync(buffer.AsMemory(0, packet.ReceivedBytes), System.Net.Sockets.SocketFlags.None, packet.RemoteEndPoint, deadline.Token);
 });
-var savedOutput = Console.Out; var captured = new StringWriter();
+var savedOutput = Console.Out;
 try {
     Console.SetOut(captured);
     await (Task)type.GetMethod("Ping", flags)!.Invoke(runner, [TimeSpan.FromSeconds(2), deadline.Token])!;
@@ -75,4 +75,23 @@ try {
 var resultLine = captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(x => JsonNode.Parse(x)!).Single(x => x["kind"]?.GetValue<string>() == "result");
 var detail = resultLine["detail"]!.GetValue<string>();
 if (!detail.Contains("ответов 1") || !detail.Contains("потеряно 1") || !detail.Contains("дубликатов 1") || resultLine["series"]!.AsArray().Count != 2) throw new Exception("UDP ping loss/duplicate accounting");
-Console.WriteLine("Concurrent local commands and real loopback UDP ping with duplicate and deliberately missing reply passed");
+var rtt = resultLine["series"]!.AsArray().Single(sample => sample?["rtt"] is not null)!["rtt"]!.GetValue<double>();
+if (rtt >= 750) throw new Exception($"Slow progress output inflated the loopback RTT to {rtt:F1} ms");
+Console.WriteLine($"UDP loopback ping with slow output, one duplicate and one missing reply passed (RTT {rtt:F1} ms)");
+
+sealed class SlowProgressWriter : StringWriter
+{
+    private int _sample;
+    public TaskCompletionSource[] ProgressStarted { get; } =
+        [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
+
+    public override void WriteLine(string? value)
+    {
+        if (value?.Contains("\"kind\":\"ping_progress\"") == true)
+        {
+            ProgressStarted[_sample++].SetResult();
+            Thread.Sleep(TimeSpan.FromSeconds(1.5));
+        }
+        base.WriteLine(value);
+    }
+}

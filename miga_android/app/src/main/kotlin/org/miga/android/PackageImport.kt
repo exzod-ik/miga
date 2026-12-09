@@ -12,6 +12,7 @@ internal sealed interface ImportTarget {
     val id: String
     data class Local(override val id: String) : ImportTarget
     data class New(override val id: String) : ImportTarget
+    data class Skip(override val id: String) : ImportTarget
 }
 
 private fun endpoint(profile: ServerProfile, row: SharedServer) =
@@ -44,6 +45,7 @@ private fun autoTargets(old: SavedSettings, pack: UserPackage, invitations: Map<
         val candidates = buckets.firstOrNull { it.isNotEmpty() }.orEmpty()
         val candidate = candidates.singleOrNull()
         val target = when {
+            candidates.isEmpty() && row.routesOnly -> ImportTarget.Skip(row.id)
             candidates.isEmpty() -> ImportTarget.New(row.id)
             candidate == null -> null
             pack.legacy && endpoint(candidate, row) -> ImportTarget.Local(candidate.id)
@@ -73,11 +75,12 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
     }
     require(choices.keys == rows.keys) { "Укажите цель для каждого профиля из файла" }
     val newAnchors = mutableMapOf<String, SharedServer>()
-    val mapping = rows.mapValues { (source, _) ->
+    val mapping = rows.filterKeys { choices[it] !is ImportTarget.Skip }.mapValues { (source, sourceRow) ->
         when (val target = choices.getValue(source)) {
             is ImportTarget.Local -> old.profiles.singleOrNull { it.id == target.id }?.id
                 ?: error("Выбранный локальный профиль больше недоступен")
             is ImportTarget.New -> {
+                require(!sourceRow.routesOnly) { "Для маршрутов нужен существующий сервер" }
                 val row = rows.getValue(target.id)
                 val existing = old.profiles.find { it.id == row.id }
                 val compatible = existing == null || endpoint(existing, row) &&
@@ -91,9 +94,12 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
                 } else require(endpoint(targetProfile, row)) { "Идентификатор нового профиля уже занят" }
                 id
             }
+            is ImportTarget.Skip -> error("Сервер пропущен")
         }
     }
-    val groups = pack.servers.groupBy { mapping.getValue(it.id) }
+    val imported = pack.servers.filter { it.id in mapping }
+    changes += pack.servers.filterNot { it.id in mapping }.map { "Пропустить маршруты для «${it.name}»: сервер не найден" }
+    val groups = imported.groupBy { mapping.getValue(it.id) }
     for ((id, incoming) in groups) {
         val index = profiles.indexOfFirst { it.id == id }
         val target = profiles[index]
@@ -123,14 +129,14 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
     val ip = old.ipv4Rules.toMutableList()
     val domains = old.domainRules.toMutableList()
     val incomingApps = if (pack.platform == "android") {
-        pack.servers.flatMap { row -> row.apps.map { it to mapping.getValue(row.id) } }.distinct()
+        imported.flatMap { row -> row.apps.map { it to mapping.getValue(row.id) } }.distinct()
             .groupBy({ it.first }, { it.second }).mapValues { (app, targets) ->
                 require(targets.size == 1) { "Приложение $app назначено разным целям. Укажите одну целевую запись." }
                 targets.single()
             }
     } else emptyMap()
-    val incomingIp = pack.servers.flatMap { s -> s.ipv4.map { Ipv4Interval.parse(it) to mapping.getValue(s.id) } }.toSet()
-    val incomingDomains = pack.servers.flatMap { s -> s.domains.map { it to mapping.getValue(s.id) } }.toSet()
+    val incomingIp = imported.flatMap { s -> s.ipv4.map { Ipv4Interval.parse(it) to mapping.getValue(s.id) } }.toSet()
+    val incomingDomains = imported.flatMap { s -> s.domains.map { it to mapping.getValue(s.id) } }.toSet()
     for ((rule, owners) in incomingIp.groupBy({ it.first }, { it.second })) {
         require(owners.size == 1) { "IPv4 ${Ipv4Interval.canonical(rule)} назначен разным целям. Укажите одну целевую запись." }
     }
@@ -151,7 +157,7 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
         changes += "Конфликт $key — оставить локальный маршрут"
     }
     val intervals = ip.map { Ipv4Interval.parse(it.expression) to it.profileId }.toMutableList()
-    for (s in pack.servers) {
+    for (s in imported) {
         val id = mapping.getValue(s.id)
         val targetName = profiles.first { it.id == id }.name
         if (pack.platform == "android") for (app in s.apps) {
@@ -176,13 +182,18 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
         }
     }
     var full = old.full
+    pack.settings?.strictFullMode?.let { strict ->
+        if (strict != full.strict) changes += "Строгий режим: ${if (strict) "включить" else "выключить"}"
+        full = full.copy(strict = strict)
+    }
     var active = old.activeProfileId ?: profiles.firstOrNull()?.id
-    if (applyRouting && pack.routing != null) {
+    if (applyRouting && pack.routing?.primary in mapping) {
+        checkNotNull(pack.routing)
         active = mapping.getValue(pack.routing.primary)
         full = full.copy(enabled = !pack.routing.split, profileId = active)
         changes += "Основной сервер «${profiles.first { it.id == active }.name}», режим " +
             if (pack.routing.split) "по правилам" else "полный"
-    }
+    } else if (applyRouting && pack.routing != null) changes += "Пропустить режим маршрутизации: основной сервер не найден"
     if (firstImport && pack.routing == null && pack.servers.size == 1) {
         val server = pack.servers.single()
         if (server.invitation != null && server.apps.isEmpty() && server.domains.isEmpty() && server.ipv4.isEmpty()) {

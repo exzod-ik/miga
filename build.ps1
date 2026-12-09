@@ -1,11 +1,11 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Windows','Client','Admin','Diagnostics','Server','Android','Installer')]
+    [ValidateSet('Windows','Client','Diagnostics','Server','Android','Installer')]
     [string]$Target = 'Windows',
     [ValidateSet('Debug','Release')]
     [string]$Configuration = 'Release',
     [string]$ServerOpenSslRoot = $env:MIGA_SERVER_OPENSSL_ROOT,
-    [string]$WinDivertArchive = (Join-Path $PSScriptRoot 'Build\msi-deps\WinDivert-2.2.2-A.zip')
+    [string]$WinDivertArchive
 )
 $ErrorActionPreference = 'Stop'
 if ($Target -eq 'Installer') {
@@ -34,7 +34,6 @@ try {
     $env:MigaWorkRoot = $work + '\'
     $managed = switch ($Target) {
         Windows { 'MIGA Agent\MIGA Agent.csproj'; 'miga_diagnostics\miga_diagnostics.csproj' }
-        Admin { 'MIGA Admin\MIGA Admin.csproj' }
         Diagnostics { 'miga_diagnostics\miga_diagnostics.csproj' }
     }
     foreach ($project in $managed) {
@@ -60,8 +59,10 @@ try {
                 if ($LASTEXITCODE -ne 0) { Write-Warning "Remote intermediate cleanup failed for build $run." }
             }
         } else {
-            $env:MigaWinDivertDirectory = Join-Path $work 'windivert'
-            & (Join-Path $PSScriptRoot 'dependencies\prepare-windivert.ps1') -Archive $WinDivertArchive -Destination $env:MigaWinDivertDirectory
+            if ($WinDivertArchive) {
+                $env:MigaWinDivertDirectory = Join-Path $work 'windivert'
+                & (Join-Path $PSScriptRoot 'dependencies\prepare-windivert.ps1') -Archive $WinDivertArchive -Destination $env:MigaWinDivertDirectory
+            }
             & (Join-Path $PSScriptRoot 'dependencies\build-windows.ps1') -MSBuild $msbuild
             & $msbuild $project /t:Build @options /m
             if ($LASTEXITCODE -ne 0) { throw "Build failed: $name" }

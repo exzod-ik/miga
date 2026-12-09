@@ -1,0 +1,103 @@
+<UserControl x:Class="MIGA_Agent.Views.ConfigurationExchangePage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="Импорт / Экспорт" FontSize="22" FontWeight="Bold" Margin="0,0,0,12"/>
+        <TabControl x:Name="ExchangeTabs" Grid.Row="1" SelectionChanged="Tabs_SelectionChanged">
+            <TabItem x:Name="ImportTab" Header="Импорт">
+                <DockPanel Margin="14">
+                    <DockPanel DockPanel.Dock="Top" LastChildFill="True" Margin="0,0,0,12">
+                        <Button x:Name="ChooseImportFile" DockPanel.Dock="Left" Content="Выбрать файл…" Click="ChooseImportFile_Click"/>
+                        <TextBlock x:Name="ImportFileName" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                    <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="True">
+                        <Button x:Name="SaveImport" DockPanel.Dock="Right" Content="Импортировать" IsEnabled="False" Click="SaveImport_Click"/>
+                        <TextBlock x:Name="ImportStatus" VerticalAlignment="Center" Margin="0,0,10,0" TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Polite"/>
+                    </DockPanel>
+                    <Grid x:Name="ImportContent" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="3*"/>
+                        </Grid.ColumnDefinitions>
+                        <DockPanel x:Name="ImportSelection" Margin="0,0,14,0">
+                            <TextBlock DockPanel.Dock="Top" Text="Данные из файла" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                            <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                                <Button x:Name="SelectAllImport" Content="Выбрать всё" Click="ImportSelection_Click" Margin="0,0,6,4"/>
+                                <Button x:Name="ClearAllImport" Content="Снять всё" Click="ImportSelection_Click" Margin="0,0,0,4"/>
+                            </WrapPanel>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <StackPanel>
+                                    <CheckBox x:Name="ImportSettings" Content="Настройки программы" Click="ImportOption_Click" Margin="0,0,0,8"/>
+                                    <CheckBox x:Name="ImportAllServers" Content="Серверы" Click="ImportGroup_Click" FontWeight="SemiBold"/>
+                                    <StackPanel x:Name="ImportServers" Margin="20,3,0,8"/>
+                                    <CheckBox x:Name="ImportAllRoutes" Content="Маршруты" Click="ImportGroup_Click" FontWeight="SemiBold"/>
+                                    <StackPanel Margin="20,3,0,0">
+                                        <CheckBox x:Name="ImportRoutingMode" Click="ImportOption_Click">
+                                            <TextBlock Text="Режим маршрутизации (полный/раздельный) и основной сервер" TextWrapping="Wrap"/>
+                                        </CheckBox>
+                                        <StackPanel x:Name="ImportRoutes"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </DockPanel>
+                        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel>
+                                <StackPanel x:Name="ImportMatching"/>
+                                <ItemsControl x:Name="ImportChanges">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="0,0,0,10">
+                                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" Margin="0,0,0,5"/>
+                                                <ItemsControl ItemsSource="{Binding Entries}" Margin="12,0,0,0">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+                </DockPanel>
+            </TabItem>
+            <TabItem x:Name="ExportTab" Header="Экспорт">
+                <DockPanel Margin="14">
+                    <DockPanel DockPanel.Dock="Bottom" LastChildFill="True" Margin="0,10,0,0">
+                        <Button x:Name="SaveExport" DockPanel.Dock="Right" Content="Выгрузить" IsEnabled="False" Click="SaveExport_Click"/>
+                        <TextBlock x:Name="ExportStatus" Margin="0,0,10,0" VerticalAlignment="Center" TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Polite"/>
+                    </DockPanel>
+                    <WrapPanel x:Name="ExportSelectionActions" DockPanel.Dock="Top" Margin="0,0,0,6" IsEnabled="False">
+                        <Button x:Name="SelectAllExport" Content="Выбрать всё" Click="ExportSelection_Click" Margin="0,0,6,4"/>
+                        <Button x:Name="ClearAllExport" Content="Снять всё" Click="ExportSelection_Click" Margin="0,0,0,4"/>
+                    </WrapPanel>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel>
+                            <CheckBox x:Name="ExportSettings" Content="Настройки программы" IsChecked="True"
+                                      Checked="ExportOptionChanged" Unchecked="ExportOptionChanged" Margin="0,0,0,10"/>
+                            <CheckBox x:Name="ExportAllServers" Content="Серверы" Click="ExportAllServers_Click" FontWeight="SemiBold"/>
+                            <StackPanel x:Name="ExportServers" Margin="22,3,0,10"/>
+                            <CheckBox x:Name="ExportAllRoutes" Content="Маршруты" Click="ExportAllRoutes_Click" FontWeight="SemiBold"/>
+                            <StackPanel Margin="22,3,0,0">
+                                <CheckBox x:Name="ExportRoutingMode" IsChecked="True"
+                                          Checked="ExportOptionChanged" Unchecked="ExportOptionChanged">
+                                    <TextBlock Text="Режим маршрутизации (полный/раздельный) и основной сервер" TextWrapping="Wrap"/>
+                                </CheckBox>
+                                <StackPanel x:Name="ExportRoutes"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</UserControl>

@@ -11,7 +11,7 @@ namespace MIGA_Agent.Models
     public class ServerEntry
     {
         [JsonPropertyName("protocol")]
-        public int Protocol { get; set; } = 2;
+        public ServerProtocol Protocol { get; set; }
 
         [JsonPropertyName("enabled")]
         public bool Enabled { get; set; } = true;
@@ -19,6 +19,13 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("profile_id")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? ProfileId { get; set; }
+
+        [JsonPropertyName("credential_id")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CredentialId { get; set; }
+
+        [JsonIgnore]
+        internal string? StoredCredentialId => CredentialId ?? ProfileId;
 
         [JsonPropertyName("requires_invitation")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

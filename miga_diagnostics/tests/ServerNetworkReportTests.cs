@@ -1,4 +1,4 @@
-﻿using Miga.Diagnostics;
+using Miga.Diagnostics;
 using System.Text.Json.Nodes;
 
 static void Check(bool condition) {if (!condition) throw new Exception("Report assertion failed");}
@@ -14,12 +14,12 @@ response["network"]!["delta"]!["driver/pkts rx OOB/0"] = 0;
 response["network"]!["delta"]!["softnet/cpu0/time_squeeze"] = 0;
 Check(ServerNetworkReport.Format(response).Status == "info");
 response["network"]!["delta"]!["socket/drops"] = null;
-Check(ServerNetworkReport.Format(response).Detail.Contains("Отброшено сокетом MIGA: нет данных"));
+Check(ServerNetworkReport.Format(response).Detail.Contains("Отброшено сокетом службы: нет данных"));
 Check(ServerNetworkReport.Format(new JsonObject { ["ok"] = false }).Status == "unavailable");
 Check(ServerNetworkReport.Format(JsonNode.Parse("""{"ok":true,"network":{"delta":{}}}""")!.AsObject()).Status == "unavailable");
 var begin = JsonNode.Parse("""{"ok":true,"network":{"interface":"test","elapsed_ms":1000,"delta":{"socket/drops":100}}}""")!.AsObject();
 var end = JsonNode.Parse("""{"ok":true,"network":{"interface":"test","elapsed_ms":31000,"delta":{"socket/drops":107}}}""")!.AsObject();
-Check(ServerNetworkReport.FormatInterval(begin, end).Contains("Отброшено сокетом MIGA: 7."));
+Check(ServerNetworkReport.FormatInterval(begin, end).Contains("Отброшено сокетом службы: 7."));
 end["network"]!["delta"]!["socket/drops"] = 3;
-Check(ServerNetworkReport.FormatInterval(begin, end).Contains("Отброшено сокетом MIGA: нет данных"));
+Check(ServerNetworkReport.FormatInterval(begin, end).Contains("Отброшено сокетом службы: нет данных"));
 Console.WriteLine("ServerNetworkReport tests passed");

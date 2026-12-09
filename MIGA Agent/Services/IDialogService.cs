@@ -45,12 +45,7 @@ namespace MIGA_Agent.Services
         /// <summary>
         /// Показать диалог ввода текста
         /// </summary>
-        string? ShowInputDialog(string prompt, string title = "Ввод", string defaultValue = "");
-
-        /// <summary>
-        /// Показать диалог многострочного ввода текста
-        /// </summary>
-        string? ShowMultiLineInputDialog(string prompt, string title, string defaultValue = "", string acceptLabel = "OK");
+        string? ShowInputDialog(string prompt, string title = "Ввод", string defaultValue = "", string acceptLabel = "OK");
 
         /// <summary>
         /// Показать "липкое" уведомление

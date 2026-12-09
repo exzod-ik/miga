@@ -4,8 +4,37 @@ public sealed record RoutingAssignment(string Value, string Servers);
 
 public partial class MainViewModel
 {
-    public IReadOnlyList<RoutingAssignment> GetRoutingAssignments(RedirectKind kind) =>
-        IndexRoutingAssignments(kind)
+    private bool _hadRoutingRules;
+
+    private bool HasRoutingRules => SavedClientProfiles.Any(tab =>
+        tab.RedirectProcesses.Count > 0 || tab.RedirectDomains.Count > 0 || tab.RedirectIps.Count > 0);
+
+    private void RefreshEditedRouting(bool offerSplit)
+    {
+        bool hasRules = HasRoutingRules;
+        bool firstRule = hasRules && !_hadRoutingRules;
+        _hadRoutingRules = hasRules;
+        var primary = HomePrimary;
+        bool fullAvailable = primary != null && !Servers.Any(tab => tab.Enabled && tab.RequiresInvitation) &&
+            HomeProfiles.Count(tab => tab.ProfileId == primary.ProfileId) == 1;
+
+        if (!hasRules || IsFullRouting && FullRoutingServer?.CanUseForFullRouting != true)
+        {
+            bool full = fullAvailable && (!hasRules || IsFullRouting);
+            if (RoutingMode != (full ? "full" : "split") || full && FullRoutingServer != primary)
+                SetRoutingSelection(primary, full);
+        }
+        if (offerSplit && firstRule && fullAvailable)
+        {
+            bool split = _dialogService.ShowYesNo("Добавлено первое правило маршрутизации. Включить раздельное туннелирование?", "Маршрутизация");
+            SetRoutingSelection(primary, full: !split);
+        }
+
+        NotifyHomeStatus();
+    }
+
+    public IReadOnlyList<RoutingAssignment> GetRoutingAssignments(RedirectKind kind, ServerTabViewModel? excludeServer = null) =>
+        IndexRoutingAssignments(kind, excludeServer)
             .Select(entry => new RoutingAssignment(entry.Key,
                 string.Join(", ", entry.Value.Select(owner => owner.Server).Distinct().Select(RoutingServerLabel))))
             .ToList();
@@ -16,7 +45,7 @@ public partial class MainViewModel
         if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning || Servers.Any(server => server.IsBusy) ||
             !Servers.Contains(target) || !target.CanShareProfile)
         {
-            report = "Выберите сохранённый профиль для редактирования правил.";
+            report = "Выберите сохранённый сервер для редактирования правил.";
             return false;
         }
 
@@ -206,7 +235,8 @@ public partial class MainViewModel
         {
             _editingRoutingBatch = false;
             RecalculateConflicts();
-            PersistPreparedDraft();
+            RefreshEditedRouting(offerSplit: true);
+            UpdatePendingEdits();
         }
     }
 
@@ -218,11 +248,13 @@ public partial class MainViewModel
         return $"{server.TabTitle} · вкладка {Servers.IndexOf(server) + 1}";
     }
 
-    private Dictionary<string, List<(ServerTabViewModel Server, int Index)>> IndexRoutingAssignments(RedirectKind kind)
+    private Dictionary<string, List<(ServerTabViewModel Server, int Index)>> IndexRoutingAssignments(
+        RedirectKind kind, ServerTabViewModel? excludeServer = null)
     {
         var index = new Dictionary<string, List<(ServerTabViewModel, int)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var server in Servers)
         {
+            if (server == excludeServer) continue;
             var items = ItemsOf(server, kind);
             for (int i = 0; i < items.Count; i++)
             {

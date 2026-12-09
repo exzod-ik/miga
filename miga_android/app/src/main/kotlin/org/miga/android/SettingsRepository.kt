@@ -28,6 +28,7 @@ data class ServerProfile(
     val lastPort: Int,
     val secretRef: String,
     val requiresInvitation: Boolean = false,
+    val enabled: Boolean = true,
 )
 
 enum class CaptureMode { ASSIGNED_APPS, PUBLIC_IPV4_RULES, FULL_PUBLIC_IPV4 }
@@ -36,7 +37,7 @@ data class SavedIpv4Rule(val id: String, val profileId: String, val expression: 
 data class SavedDomainRule(val id: String, val profileId: String, val pattern: String)
 
 data class SavedSettings(
-    val schemaVersion: Int = 6,
+    val schemaVersion: Int = 7,
     val profiles: List<ServerProfile> = emptyList(),
     val activeProfileId: String? = null,
     val assignments: Map<String, String> = emptyMap(),
@@ -47,7 +48,8 @@ data class SavedSettings(
     val full: FullPreferences = FullPreferences(),
 ) {
     val vpnProfiles get() = profiles.filterNot { it.requiresInvitation }
-    val primaryVpnProfile get() = vpnProfiles.let { available ->
+    val enabledVpnProfiles get() = vpnProfiles.filter { it.enabled }
+    val primaryVpnProfile get() = enabledVpnProfiles.let { available ->
         available.find { it.id == full.profileId } ?: available.find { it.id == activeProfileId } ?: available.firstOrNull()
     }
     val selectedPackages: Set<String> get() = assignments.keys
@@ -58,6 +60,12 @@ internal fun SavedSettings.sameRoutes(other: SavedSettings): Boolean =
         ipv4Rules.map { it.profileId to Ipv4Interval.parse(it.expression) }.toSet() ==
         other.ipv4Rules.map { it.profileId to Ipv4Interval.parse(it.expression) }.toSet() &&
         domainRules.map { it.profileId to it.pattern }.toSet() == other.domainRules.map { it.profileId to it.pattern }.toSet()
+
+internal fun SavedSettings.hasRoutingRules(directAvailable: Boolean): Boolean {
+    val enabled = profiles.filter { it.enabled }.mapTo(HashSet()) { it.id }
+    return assignments.values.any { it in enabled } || directAvailable &&
+        (ipv4Rules.any { it.profileId in enabled } || domainRules.any { it.profileId in enabled })
+}
 
 internal fun SavedSettings.withRoutesFrom(other: SavedSettings) = copy(assignments = other.assignments,
     ipv4Rules = other.ipv4Rules, domainRules = other.domainRules, dnsProfileId = other.dnsProfileId)
@@ -79,7 +87,8 @@ data class InvitationSecret(val invitation: String)
 
 data class FullPreferences(val enabled: Boolean = false, val profileId: String? = null, val strict: Boolean = false)
 
-data class StoredSettings(val document: String?, val full: FullPreferences = FullPreferences()) {
+data class StoredSettings(val document: String?, val full: FullPreferences = FullPreferences(),
+                          val theme: ThemeChoice = ThemeChoice.SYSTEM) {
     fun decode(): SavedSettings {
         val settings = SettingsCodec.decode(document)
         return settings.copy(full = full.copy(profileId = full.profileId?.takeIf { id -> settings.profiles.any { it.id == id } }))
@@ -89,6 +98,7 @@ data class StoredSettings(val document: String?, val full: FullPreferences = Ful
 interface SettingsStore {
     suspend fun read(): StoredSettings
     suspend fun write(document: String, full: FullPreferences)
+    suspend fun write(document: String, full: FullPreferences, theme: ThemeChoice?) = write(document, full)
 }
 
 interface SecretStore {
@@ -116,6 +126,7 @@ object SettingsCodec {
                 out.writeInt(profile.lastPort)
                 out.writeUTF(profile.secretRef)
                 out.writeBoolean(profile.requiresInvitation)
+                out.writeBoolean(profile.enabled)
             }
             out.writeBoolean(settings.activeProfileId != null)
             settings.activeProfileId?.let(out::writeUTF)
@@ -145,12 +156,12 @@ object SettingsCodec {
             if (bytes.size > 1_000_000) throw SettingsCorrupt("Settings are too large")
             val input = DataInputStream(ByteArrayInputStream(bytes))
             val version = input.readInt()
-            if (version !in 1..6) throw SettingsCorrupt("Unsupported settings version $version; settings were kept")
+            if (version !in 1..7) throw SettingsCorrupt("Unsupported settings version $version; settings were kept")
             val count = input.readInt()
             if (count !in 0..100) throw SettingsCorrupt("Invalid profile count")
             val profiles = List(count) {
                 ServerProfile(input.readUTF(), input.readUTF(), input.readUTF(), input.readInt(), input.readInt(), input.readUTF(),
-                    if (version >= 6) input.readBoolean() else version < 5)
+                    if (version >= 6) input.readBoolean() else version < 5, if (version >= 7) input.readBoolean() else true)
             }
             val active = if (input.readBoolean()) input.readUTF() else null
             val selectedCount = input.readInt()
@@ -185,7 +196,7 @@ object SettingsCodec {
                 .distinctBy { Ipv4Interval.parse(it.expression) }
             val normalizedDomains = domains.map { it.copy(pattern = DomainNames.pattern(it.pattern)) }
                 .distinctBy { it.pattern }
-            return SavedSettings(6, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains).also(::validate)
+            return SavedSettings(7, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains).also(::validate)
         } catch (ex: SettingsCorrupt) {
             throw ex
         } catch (_: Exception) {
@@ -194,7 +205,7 @@ object SettingsCodec {
     }
 
     fun validate(settings: SavedSettings) {
-        if (settings.schemaVersion != 6 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
+        if (settings.schemaVersion != 7 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
         if (settings.profiles.size > 100 || settings.profiles.map { it.id }.toSet().size != settings.profiles.size ||
             settings.profiles.map { it.secretRef }.toSet().size != settings.profiles.size) throw SettingsCorrupt("Invalid profiles")
         settings.profiles.forEach {
@@ -285,7 +296,8 @@ class SettingsRepository(
         }
         val newRef = if (replacement != null) UUID.randomUUID().toString() else existing!!.secretRef
         val profile = ServerProfile(existing?.id ?: deviceRequest ?: UUID.randomUUID().toString(), name.trim(), endpoint.first,
-            endpoint.second, endpoint.third, newRef, existing?.requiresInvitation == true && replacement == null)
+            endpoint.second, endpoint.third, newRef, existing?.requiresInvitation == true && replacement == null,
+            existing?.enabled ?: true)
         val profiles = if (existing == null) old.profiles + profile else old.profiles.map { if (it.id == id) profile else it }
         val updated = old.copy(profiles = profiles, activeProfileId = old.activeProfileId ?: profile.id,
             full = when {
@@ -389,8 +401,13 @@ class SettingsRepository(
 
     internal suspend fun configureRouting(profileId: String?, full: Boolean) = mutate { old ->
         require(!full || profileId != null) { "Добавьте VPN-сервер" }
-        require(profileId == null || old.vpnProfiles.any { it.id == profileId }) { "Профиль недоступен" }
+        require(profileId == null || old.enabledVpnProfiles.any { it.id == profileId }) { "Сервер недоступен" }
         old.copy(full = old.full.copy(enabled = full, profileId = profileId))
+    }
+
+    internal suspend fun setServerEnabled(id: String, enabled: Boolean) = mutate { old ->
+        require(old.profiles.any { it.id == id }) { "Сервер удалён" }
+        old.copy(profiles = old.profiles.map { if (it.id == id) it.copy(enabled = enabled) else it })
     }
 
     internal suspend fun confirmMode(installed: FullPreferences) = mutate(allowDuringSession = true) {
@@ -580,8 +597,9 @@ class SettingsRepository(
         planImport(stored.decode(), pack, replace, routing, stored.document == null, targets) { secretStore.get(it) }
     }
 
-    internal suspend fun applyPackage(preview: PackagePreview): SavedSettings = mutex.withLock {
-        requireDisconnected()
+    internal suspend fun applyPackage(preview: PackagePreview, allowDuringSession: Boolean = false,
+                                      theme: ThemeChoice? = null): SavedSettings = mutex.withLock {
+        if (!allowDuringSession) requireDisconnected()
         check(settingsStore.read().decode() == preview.before) { "Настройки изменились. Повторите предпросмотр." }
         val updated = preview.after
         val document = SettingsCodec.encode(updated)
@@ -593,19 +611,21 @@ class SettingsRepository(
             }
             try {
                 for ((ref, value) in preview.secrets) {
-                    staged += ref
-                    secretStore.put(ref, value)
+                    if (runCatching { secretStore.get(ref) }.getOrNull() != value) {
+                        staged += ref
+                        secretStore.put(ref, value)
+                    }
                 }
             } catch (ex: Exception) {
                 discard(staged)
                 throw ex
             }
             try {
-                settingsStore.write(document, updated.full)
+                settingsStore.write(document, updated.full, theme)
             } catch (ex: Exception) {
-                val stored = runCatching { settingsStore.read().decode() }.getOrNull()
-                if (stored != updated) {
-                    if (stored == preview.before) discard(staged)
+                val stored = runCatching { settingsStore.read().let { it.decode() to it.theme } }.getOrNull()
+                if (stored?.first != updated || theme != null && stored.second != theme) {
+                    if (stored?.first == preview.before) discard(staged)
                     throw ex
                 }
             }
@@ -635,20 +655,24 @@ class SettingsRepository(
                 strictFullMode = saved.full.strict, source = saved)
         }
         // App-only routing must leave unassigned UIDs on their physical network.
-        val mode = if (directAvailable && (saved.ipv4Rules.isNotEmpty() || saved.domainRules.isNotEmpty()))
+        val disabled = saved.profiles.filterNot { it.enabled }.mapTo(HashSet()) { it.id }
+        val assignments = saved.assignments.filterValues { it !in disabled }
+        val ipRules = saved.ipv4Rules.filter { it.profileId !in disabled }
+        val domainRules = saved.domainRules.filter { it.profileId !in disabled }
+        val mode = if (directAvailable && (ipRules.isNotEmpty() || domainRules.isNotEmpty()))
             CaptureMode.PUBLIC_IPV4_RULES else CaptureMode.ASSIGNED_APPS
         if (mode == CaptureMode.ASSIGNED_APPS)
-            require(saved.assignments.isNotEmpty()) { "Choose at least one application" }
-        else require(saved.assignments.isNotEmpty() || saved.ipv4Rules.isNotEmpty() || saved.domainRules.isNotEmpty()) {
+            require(assignments.isNotEmpty()) { "Choose at least one application" }
+        else require(assignments.isNotEmpty() || ipRules.isNotEmpty() || domainRules.isNotEmpty()) {
             "Choose an application or add an IPv4 or domain rule before public capture"
         }
-        val activeAssignments = saved.assignments.filterKeys { it in availablePackages }
+        val activeAssignments = assignments.filterKeys { it in availablePackages }
         if (mode == CaptureMode.ASSIGNED_APPS) require(activeAssignments.isNotEmpty()) {
             "Ни одно из выбранных приложений не установлено. Правила сохранены."
         }
         val needed = activeAssignments.values.toSet() +
             if (mode == CaptureMode.PUBLIC_IPV4_RULES)
-                saved.ipv4Rules.map { it.profileId } + saved.domainRules.map { it.profileId }
+                ipRules.map { it.profileId } + domainRules.map { it.profileId }
             else emptySet()
         val required = saved.profiles.filter { it.id in needed }
         val pending = required.filter { it.requiresInvitation }
@@ -659,10 +683,10 @@ class SettingsRepository(
             profile.id to SessionValidator.server(profile, secretStore.get(profile.secretRef))
         }
         val rules = if (mode == CaptureMode.PUBLIC_IPV4_RULES)
-            saved.ipv4Rules.map { StaticIpv4Rule(it.id, it.profileId, Ipv4Interval.parse(it.expression)) }
+            ipRules.map { StaticIpv4Rule(it.id, it.profileId, Ipv4Interval.parse(it.expression)) }
         else emptyList()
         val domains = if (mode == CaptureMode.PUBLIC_IPV4_RULES)
-            saved.domainRules.map { DomainRule(it.id, it.profileId, it.pattern) }
+            domainRules.map { DomainRule(it.id, it.profileId, it.pattern) }
         else emptyList()
         SessionSettings(profiles, activeAssignments, captureMode = mode,
             ipv4Rules = rules, domainRules = domains, source = saved)

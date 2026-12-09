@@ -102,7 +102,7 @@ timeout() {
         updater = (SOURCE / 'update-v2.py').read_text(encoding='utf8')
         self.assertNotIn('--sntp', installer)
         self.assertNotIn('--sntp', updater)
-        agent = (SOURCE.parent / 'MIGA Admin/ManagedServerViewModel.cs').read_text(encoding='utf8')
+        agent = (SOURCE.parent / 'MIGA Agent/Administration/ManagedServerViewModel.cs').read_text(encoding='utf8')
         self.assertIn('bash prepare-dependencies.sh && python3 update-v2.py', agent)
 
 

@@ -16,11 +16,10 @@ public partial class MainViewModel
     private string PrimaryProfileId => SplitPrimaryServer?.CanUseForFullRouting == true ? SplitPrimaryServer.ProfileId! : "";
     private readonly IClientProfileAccess _profileAccess;
     private ServiceControllerStatus? _localState;
+    private string? _runningRoutingMode;
     private bool _homePolling;
     private bool _homeBusy;
-    private bool _homeApplyingRouting;
     private bool _applyingConfiguration;
-    private bool _importingNewProfile;
     private long _homeSequence;
     private string? _homeSessionState;
     private string? _homeCompatibilityAction;
@@ -29,21 +28,24 @@ public partial class MainViewModel
     public string HomeCompatibilityText => _homeCompatibilityAction == "reset_challenge"
         ? "Попробовать защищённый вход" : "Попробовать совместимый вход";
     public bool HomeShowCompatibility => _homeCompatibilityAction != null && _localState == ServiceControllerStatus.Running &&
-        !_exchangeNeedsReload && !HomeSelectionPending;
+        !_exchangeNeedsReload && !HomeSelectionPending && !ReconnectRequired;
     private int _unpublishedSessionPolls;
 
     public IEnumerable<ServerTabViewModel> HomeProfiles => Servers.Where(server => server.CanUseForFullRouting).ToArray();
-    public bool CanInteractWithConfiguration => !_importingNewProfile && !_homeBusy && !_exchangeBusy && !_applyingConfiguration;
+    public bool CanInteractWithConfiguration => !_homeBusy && !_exchangeBusy && !_applyingConfiguration;
     public IEnumerable<ServerTabViewModel> SavedClientProfiles => Servers.Where(tab => tab.RequiresInvitation || !string.IsNullOrWhiteSpace(tab.ProfileId));
     public bool HasSavedClientProfiles => SavedClientProfiles.Any();
     public bool HomeHasMultipleProfiles => HomeProfiles.Skip(1).Any();
-    public bool HomeSplitEnabled => _savedRoutingMode == "split";
+    public bool HomeSplitEnabled => RoutingMode == "split" && HasRoutingRules && HomeHasProfiles;
+    public bool CanToggleHomeSplit => CanInteractWithConfiguration && !_serviceTransitionInProgress &&
+        !Servers.Any(server => server.IsBusy) && HasRoutingRules && HomeHasProfiles;
     public bool CanAssignRoutes => HomeHasProfiles && CanEditRules;
     public bool HomeSessionConfirmed => _localState == ServiceControllerStatus.Running && !_exchangeNeedsReload &&
-        !_homeApplyingRouting && !_applyingConfiguration && !HomeSelectionPending && _homeSessionState == "ready";
+        !_applyingConfiguration && !HomeSelectionPending && !ReconnectRequired && _homeSessionState == "ready";
     public bool HomeHasProfiles => HomeProfiles.Any();
     public bool HomeNeedsProfile => !HomeHasProfiles;
     public bool HomeShowTunnelAction => !HomeNeedsProfile;
+    public bool ReconnectRequired => RoutingMode != (_localState == ServiceControllerStatus.Running ? _runningRoutingMode ?? _savedRoutingMode : _savedRoutingMode);
     public bool HomeSelectionPending => RoutingMode != _savedRoutingMode ||
         (IsFullRouting ? FullRoutingProfileId != _savedFullRoutingProfileId : PrimaryProfileId != _savedPrimaryProfileId);
     public string HomeRoutingLabel => !HomeSplitEnabled ? "Полный режим" : "Раздельное перенаправление";
@@ -74,26 +76,26 @@ public partial class MainViewModel
         get
         {
             if (HomeSessionConfirmed)
-                return HomeSplitEnabled ? "Подключено · Трафик по правилам" : "Подключено · " + HomePrimary?.DisplayName;
+                return _savedRoutingMode == "split" ? "Подключено · Трафик по правилам" : "Подключено · " + HomePrimary?.DisplayName;
             if (_localState == ServiceControllerStatus.Stopped && !_serviceTransitionInProgress) return "Не подключено";
             return HomeSessionText switch
             {
-                "Запускается…" or "Ожидаем ответа сервера" or "Проверяем состояние сессии…" => "Подключение…",
+                "Запускается…" or "Ожидаем ответа сервера" => "Подключение…",
                 var status => status
             };
         }
     }
 
     public string HomeSessionText =>
-        _homeApplyingRouting ? "Применяем режим туннелирования…" :
         _applyingConfiguration ? "Применяем изменения…" :
-        HomeNeedsProfile ? "Добавьте приглашение для подключения" :
+        HomeNeedsProfile ? "Добавьте сервер для подключения" :
         ServiceStatus is "Запускается…" or "Останавливается…" ? ServiceStatus :
         _localState == ServiceControllerStatus.Stopped ? "Не подключено" :
         _localState != ServiceControllerStatus.Running ? "Подключение недоступно" :
         _exchangeNeedsReload ? "Настройки сохранены. Примените их к текущему подключению." :
+        ReconnectRequired ? "Переподключение после применения изменений" :
         HomeSelectionPending ? "Настройки туннелирования ожидают применения" :
-        HomePrimary is null ? "Нет включённых профилей" :
+        HomePrimary is null ? "Нет включённых серверов" :
         _homeBusyText is not null ? _homeBusyText :
         _homeSessionState switch
         {
@@ -103,7 +105,7 @@ public partial class MainViewModel
             "unavailable" => "Сервер не подтвердил сессию",
             "partial" => "Часть маршрутов недоступна",
             "error" => "Не удалось проверить сессию",
-            _ => "Проверяем состояние сессии…"
+            _ => "Проверка состояния…"
         };
 
     partial void OnSplitPrimaryServerChanged(ServerTabViewModel? value) => NotifyClientSettingsChanged();
@@ -114,6 +116,7 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(HomeProfiles));
         OnPropertyChanged(nameof(SavedClientProfiles));
         OnPropertyChanged(nameof(HasSavedClientProfiles));
+        OnPropertyChanged(nameof(CanEditRules));
         OnPropertyChanged(nameof(HomeHasProfiles));
         OnPropertyChanged(nameof(HomeHasMultipleProfiles));
         HomeSelectionChanged();
@@ -122,10 +125,6 @@ public partial class MainViewModel
     private void HomeSelectionChanged()
     {
         ++_homeSequence;
-        _homeSessionState = null;
-        _homeBusyText = null;
-        _homeCompatibilityAction = null;
-        _unpublishedSessionPolls = 0;
         OnPropertyChanged(nameof(HomePrimary));
         OnPropertyChanged(nameof(HomeSelectionPending));
         OnPropertyChanged(nameof(HomeRoutingLabel));
@@ -134,10 +133,21 @@ public partial class MainViewModel
         NotifyHomeStatus();
     }
 
+    private void ResetHomeSessionStatus()
+    {
+        ++_homeSequence;
+        _homeSessionState = null;
+        _homeBusyText = null;
+        _homeCompatibilityAction = null;
+        _unpublishedSessionPolls = 0;
+    }
+
     private void NotifyHomeStatus()
     {
         OnPropertyChanged(nameof(CanInteractWithConfiguration));
-        OnPropertyChanged(nameof(HomeShowApply));
+        OnPropertyChanged(nameof(CanToggleHomeSplit));
+        OnPropertyChanged(nameof(ReconnectRequired));
+        OnPropertyChanged(nameof(HomeSplitEnabled));
         OnPropertyChanged(nameof(ExchangeNeedsReload));
         OnPropertyChanged(nameof(HomeNeedsProfile));
         OnPropertyChanged(nameof(HomeShowTunnelAction));
@@ -149,6 +159,7 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(HomeCompatibilityText));
         HomeCompatibilityCommand.NotifyCanExecuteChanged();
         HomeToggleCommand.NotifyCanExecuteChanged();
+        ApplyConfigurationCommand.NotifyCanExecuteChanged();
     }
 
     public async Task RefreshHomeAsync()
@@ -165,7 +176,7 @@ public partial class MainViewModel
 
     private async Task RefreshHomeSessionAsync()
     {
-        if (_localState != ServiceControllerStatus.Running || _serviceTransitionInProgress || _homeApplyingRouting || _exchangeNeedsReload || HomeSelectionPending ||
+        if (_localState != ServiceControllerStatus.Running || _serviceTransitionInProgress || _exchangeNeedsReload || HomeSelectionPending || ReconnectRequired ||
             HomePrimary?.ProfileId is not { } id) return;
 
         long sequence = ++_homeSequence;
@@ -187,15 +198,16 @@ public partial class MainViewModel
         var states = statuses.Select(status => status.State).ToArray();
         if (states.Contains("unpublished"))
         {
-            string unpublished = ++_unpublishedSessionPolls < 3 ? "connecting" : "error";
-            for (int index = 0; index < states.Length; index++)
-                if (states[index] == "unpublished") states[index] = unpublished;
+            if (++_unpublishedSessionPolls >= 3)
+                for (int index = 0; index < states.Length; index++)
+                    if (states[index] == "unpublished") states[index] = "error";
         }
         else _unpublishedSessionPolls = 0;
         _homeSessionState = states.All(state => state == "ready") ? "ready" :
             states.Contains("ready") && states.Any(state => state is "unavailable" or "error") ? "partial" :
             states.Contains("connecting") ? "connecting" :
             states.Contains("recovering") ? "recovering" :
+            states.Contains("unpublished") ? "unpublished" :
             states.Contains("unavailable") ? "unavailable" : "error";
 
         async Task<ProfileSessionStatus> ReadStateAsync(string profileId)
@@ -227,7 +239,7 @@ public partial class MainViewModel
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or InvalidDataException)
         {
-            _dialogService.ShowError("Не удалось передать действие службе MIGA.");
+            _dialogService.ShowError("Не удалось передать действие локальной службе.");
         }
         finally
         {
@@ -254,18 +266,17 @@ public partial class MainViewModel
                 await StopLocalServiceAsync();
                 return;
             }
-            if (IsFullRouting && FullRoutingServer?.CanUseForFullRouting != true) FullRoutingServer = HomePrimary;
-            if (HasPreparedChanges || HasUnsavedChanges)
+            if (HasClientEdits || _exchangeNeedsReload)
             {
-                if (!await CommitPreparedConfigurationAsync(starting: true)) return;
+                _dialogService.ShowWarning("Перед подключением нажмите «Применить изменения».");
+                return;
             }
-            else
-            {
-                var snapshot = await _configService.ReadSnapshotAsync();
-                if (snapshot.Revision == null || _effectiveConfig is not { } effective || !SameConfig(effective, snapshot.Config))
-                    throw new IOException("Конфигурация изменилась. Откройте MIGA заново перед подключением.");
-                if (!await StartLocalServiceAsync(snapshot.Revision)) return;
-            }
+            var snapshot = await _configService.ReadSnapshotAsync();
+            ObserveNegotiatedProtocols(snapshot.Config);
+            if (snapshot.Revision == null || _effectiveConfig is not { } effective || !SameConfig(effective, snapshot.Config))
+                throw new IOException("Конфигурация изменилась. Откройте MIGA заново перед подключением.");
+            if (!await StartLocalServiceAsync(snapshot.Revision)) return;
+            _runningRoutingMode = snapshot.Config.RoutingMode;
             await RefreshHomeSessionAsync();
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or InvalidDataException)
@@ -279,172 +290,37 @@ public partial class MainViewModel
         }
     }
 
-    internal Task<bool> ChooseHomeProfileAsync(ServerTabViewModel profile) => SaveHomeRoutingAsync(profile, !HomeSplitEnabled);
+    internal Task<bool> ChooseHomeProfileAsync(ServerTabViewModel profile) =>
+        Task.FromResult(EditHomeRouting(profile, IsFullRouting));
 
-    internal Task<bool> SetHomeSplitAsync(bool split) => SaveHomeRoutingAsync(HomePrimary, full: !split);
+    internal Task<bool> SetHomeSplitAsync(bool split) =>
+        Task.FromResult((!split || CanToggleHomeSplit) && EditHomeRouting(HomePrimary, full: !split));
 
-    private async Task<bool> SaveHomeRoutingAsync(ServerTabViewModel? profile, bool full)
+    private bool EditHomeRouting(ServerTabViewModel? profile, bool full)
     {
         if (!CanInteractWithConfiguration || _serviceTransitionInProgress || ApplyConfigurationCommand.IsRunning ||
             Servers.Any(server => server.IsBusy) || profile?.CanUseForFullRouting != true || !Servers.Contains(profile)) return false;
-        if (HomeSelectionPending)
-        {
-            _dialogService.ShowWarning("Сначала примените текущие изменения режима и основного профиля.");
-            return false;
-        }
+        SetRoutingSelection(profile, full);
+        return true;
+    }
 
-        _homeBusy = true;
-        NotifyHomeStatus();
-        try
-        {
-            var snapshot = await _configService.ReadSnapshotAsync();
-            if (_exchangeNeedsReload || _effectiveConfig is { } current && !SameConfig(current, snapshot.Config))
-            {
-                _dialogService.ShowWarning("Сначала примените изменения состава профилей или откройте MIGA заново.");
-                return false;
-            }
-            var config = snapshot.Config;
-            string id = profile.ProfileId!;
-            if (!config.Servers.Any(server => server.Enabled && !server.RequiresInvitation && server.ProfileId == id))
-            {
-                _dialogService.ShowWarning("Сначала сохраните включённый VPN-профиль.");
-                return false;
-            }
-            if (config.RoutingMode != _savedRoutingMode || config.FullRoutingProfileId != _savedFullRoutingProfileId ||
-                config.PrimaryProfileId != _savedPrimaryProfileId)
-                throw new IOException("Параметры туннеля были изменены. Откройте MIGA заново.");
-            string nextMode = full ? "full" : "split";
-            string nextFull = full ? id : "";
-            bool changesTraffic = config.RoutingMode != nextMode || config.FullRoutingProfileId != nextFull;
-            await UpdateServiceStatusAsync(reportError: false);
-            bool running = _localState == ServiceControllerStatus.Running;
-            if (_localState is ServiceControllerStatus.StartPending or ServiceControllerStatus.StopPending) return false;
-            string oldMode = config.RoutingMode;
-            string oldFull = config.FullRoutingProfileId;
-            string oldPrimary = config.PrimaryProfileId;
-            bool confirmAtRuntime = running && changesTraffic;
-            if (changesTraffic && _localState is not (ServiceControllerStatus.Running or ServiceControllerStatus.Stopped))
-            {
-                _dialogService.ShowWarning("Состояние службы неизвестно. Обновите статус и повторите действие.");
-                return false;
-            }
-            if (confirmAtRuntime)
-            {
-                _homeApplyingRouting = true;
-                NotifyHomeStatus();
-            }
-
-            config.RoutingMode = nextMode;
-            config.FullRoutingProfileId = nextFull;
-            config.PrimaryProfileId = id;
-            string revision = await _configService.TrySaveWithRevisionAsync(config, snapshot) ??
-                throw new IOException("Конфигурация изменилась. Повторите выбор.");
-
-            if (confirmAtRuntime)
-            {
-                _exchangeNeedsReload = true;
-                var written = new ClientConfigSnapshot(config, revision, false);
-                if (!await ReloadLocalServiceAsync(expectedRevision: revision, reportOutcome: false))
-                {
-                    config.RoutingMode = oldMode;
-                    config.FullRoutingProfileId = oldFull;
-                    config.PrimaryProfileId = oldPrimary;
-                    string oldRevision = await _configService.TrySaveWithRevisionAsync(config, written) ??
-                        throw new IOException("Настройки изменены другим процессом. Откройте MIGA заново.");
-                    _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: oldRevision, reportOutcome: false);
-                    _dialogService.ShowWarning(_exchangeNeedsReload
-                        ? "Прежний режим восстановлен в настройках. Служба пока не подтвердила его применение."
-                        : "Смена режима не подтверждена. Сохранён прежний режим.");
-                    return false;
-                }
-                _exchangeNeedsReload = false;
-            }
-            AcceptActiveConfig(config);
-            FullRoutingServer = full ? profile : null;
-            SplitPrimaryServer = profile;
-            RoutingMode = nextMode;
-            HomeSelectionChanged();
-
-            return true;
-        }
-        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or InvalidDataException)
-        {
-            _dialogService.ShowError(error.Message, "Настройки туннеля");
-            return false;
-        }
-        finally
-        {
-            _homeApplyingRouting = false;
-            _homeBusy = false;
-            NotifyHomeStatus();
-            await RefreshHomeAsync();
-        }
+    private void SetRoutingSelection(ServerTabViewModel? profile, bool full)
+    {
+        FullRoutingServer = full ? profile : null;
+        SplitPrimaryServer = profile;
+        RoutingMode = full ? "full" : "split";
     }
 
     public async Task AddInvitationAsync(string value)
     {
-        if (_importingNewProfile || _homeBusy || ApplyConfigurationCommand.IsRunning || _serviceTransitionInProgress ||
-            Servers.Any(server => server.IsBusy))
-        {
-            _dialogService.ShowWarning("Дождитесь завершения текущей операции и повторите импорт.");
-            return;
-        }
-
         value = value.Trim();
         var invitation = ProtocolV2Invitation.Parse(value);
-        _importingNewProfile = true;
-        NotifyHomeStatus();
-        try
-        {
-            string prompt = $"Добавить профиль «{invitation.Host}» ({invitation.FirstPort}–{invitation.LastPort})?";
-            if (HasUnsavedChanges) prompt += "\nТекущие изменения настроек тоже будут сохранены.";
-            if (!_dialogService.ShowYesNo(prompt,
-                    "Импорт приглашения MIGA")) return;
-
-            var knownProfiles = Servers.Select(server => server.ProfileId).OfType<string>().Distinct().ToArray();
-            var id = await _profileAccess.ImportNewAsync(value, knownProfiles);
-            var existing = Servers.FirstOrDefault(server => server.ProfileId == id);
-            if (existing != null)
-            {
-                SelectedServer = existing;
-                _dialogService.ShowInfo("Этот профиль уже добавлен. Для другого диапазона используйте обновление профиля.");
-                return;
-            }
-
-            var previous = SelectedServer;
-            var tab = CreateServerTab();
-            tab.LoadFrom(new ServerEntry
-            {
-                ProfileId = id,
-                ServerIp = invitation.Host,
-                ConnectionName = invitation.Host,
-                ControlPorts = new PortRange { Start = invitation.FirstPort, End = invitation.LastPort }
-            });
-            Servers.Add(tab);
-            SelectedServer = tab;
-            bool saved = false;
-            try
-            {
-                saved = await SaveValidatedConfigAsync(tab);
-                if (!saved) return;
-            }
-            finally
-            {
-                if (!saved)
-                {
-                    UnhookTabHandlers(tab);
-                    Servers.Remove(tab);
-                    SelectedServer = previous;
-                }
-            }
-            await ReloadLocalServiceAsync(quietWhenStopped: true);
-            await RefreshHomeAsync();
-        }
-        finally
-        {
-            _importingNewProfile = false;
-            NotifyHomeStatus();
-        }
+        if (!_dialogService.ShowYesNo($"Добавить сервер «{invitation.Host}» ({invitation.FirstPort}–{invitation.LastPort})?",
+            "Импорт приглашения MIGA")) return;
+        var context = await ReadExchangeAsync();
+        var plan = await UserPackageExchange.PlanDeviceInvitationAsync(context.Current, value, invitation.Host, ReadExchangeAccessAsync);
+        if (plan != null)
+            await StageExchangeAsync(context, plan);
     }
 
     private static string BusyStatusText(ProfileSessionStatus status)

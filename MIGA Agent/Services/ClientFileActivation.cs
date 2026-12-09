@@ -2,12 +2,17 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace MIGA_Agent.Services;
 
 internal static class ClientFileActivation
 {
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint TokenQuery = 0x0008;
     private static readonly string PipeName = GetPipeName();
 
     private static string GetPipeName()
@@ -71,7 +76,7 @@ internal static class ClientFileActivation
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Anonymous);
         await pipe.ConnectAsync(timeout.Token);
-        InvitationHandoff.VerifyActivationPeer(pipe.SafePipeHandle, server: true);
+        VerifyActivationPeer(pipe.SafePipeHandle, server: true);
         byte[] header = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(header, bytes.Length);
         await pipe.WriteAsync(header, timeout.Token);
@@ -91,7 +96,7 @@ internal static class ClientFileActivation
                 using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(stopping);
-                InvitationHandoff.VerifyActivationPeer(pipe.SafePipeHandle, server: false);
+                VerifyActivationPeer(pipe.SafePipeHandle, server: false);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
                 timeout.CancelAfter(TimeSpan.FromSeconds(5));
                 byte[] header = new byte[4];
@@ -114,4 +119,53 @@ internal static class ClientFileActivation
                 await open(payload);
         }
     }
+
+    private static void VerifyActivationPeer(SafePipeHandle pipe, bool server)
+    {
+        uint peer;
+        bool verified = server ? GetNamedPipeServerProcessId(pipe, out peer) : GetNamedPipeClientProcessId(pipe, out peer);
+        if (!verified) throw new IOException("Не удалось проверить процесс MIGA.");
+        VerifyPeer(peer, Environment.ProcessPath ?? throw new IOException("Не удалось найти MIGA."));
+    }
+
+    private static void VerifyPeer(uint processId, string executable)
+    {
+        using var process = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        using var current = Process.GetCurrentProcess();
+        var image = new StringBuilder(32768);
+        int length = image.Capacity;
+        if (process.IsInvalid || !ProcessIdToSessionId(processId, out uint sessionId) || sessionId != current.SessionId ||
+            !QueryFullProcessImageName(process, 0, image, ref length) ||
+            !string.Equals(Path.GetFullPath(image.ToString()), Path.GetFullPath(executable), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Процесс MIGA не прошёл проверку.");
+        if (!OpenProcessToken(process, TokenQuery, out var token)) throw new IOException("Не удалось проверить владельца приложения.");
+        using (token)
+        using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+        using (var own = WindowsIdentity.GetCurrent())
+            if (identity.User is not { } peer || own.User is not { } currentUser || !peer.Equals(currentUser))
+                throw new IOException("Приложение запущено другим пользователем.");
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder executable, ref int length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
 }

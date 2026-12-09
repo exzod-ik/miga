@@ -12,12 +12,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-internal val MigaBlue = Color(0xFF008CFF)
+internal fun ColorScheme.withMigaBrand(dark: Boolean): ColorScheme {
+    val accent = if (dark) Color(0xFF008CFF) else Color(0xFF1674C5)
+    val onAccent = if (dark) Color.Black else Color.White
+    return copy(
+        primary = accent,
+        onPrimary = onAccent,
+        secondaryContainer = if (dark) accent else Color(0xFFADD4F3),
+        onSecondaryContainer = if (dark) onAccent else onSurface,
+        surfaceVariant = if (dark) surfaceContainer else surfaceVariant,
+    )
+}
 
 @Composable
 internal fun VariantPrimaryButton(label: String, onClick: () -> Unit,
@@ -48,6 +59,7 @@ internal fun VariantRow(
     enabled: Boolean = true,
     destructive: Boolean = false,
     labelStyle: TextStyle? = null,
+    leadingIcon: Int? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -55,6 +67,8 @@ internal fun VariantRow(
     Row(Modifier.fillMaxWidth().then(click).heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (symbol != null && LocalDensity.current.fontScale < 1.75f) Text(symbol, color = colors.primary, style = MaterialTheme.typography.titleLarge)
+        if (leadingIcon != null) Icon(painterResource(leadingIcon), contentDescription = null,
+            tint = if (enabled) colors.primary else colors.onSurfaceVariant, modifier = Modifier.size(20.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             val tint = when {
                 !enabled -> colors.onSurface.copy(alpha = .48f)

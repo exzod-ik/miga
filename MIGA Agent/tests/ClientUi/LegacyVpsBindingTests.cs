@@ -27,7 +27,7 @@ internal static class LegacyVpsBindingTests
         var first = await OpenAsync((await config.LoadAsync()).Single());
         Check(first.Model.ShowSavedSshPassword && !first.Model.CanManageInstalled &&
             first.Model.DynamicDemoButtonText == "Подтвердить привязку", "legacy row did not allow read-only confirmation");
-        await first.Model.RefreshServerDemoStatusCommand.ExecuteAsync(null);
+        await first.Model.CheckCardStatusCommand.ExecuteAsync(null);
         Check(first.Model.AcceptedManagement == null, "second inspect silently trusted a legacy observation");
         first.Prompt.Accept = false;
         await first.Model.DynamicDemoCommand.ExecuteAsync(null);
@@ -42,14 +42,14 @@ internal static class LegacyVpsBindingTests
         Check(reopened.Model.CanManageInstalled && reopened.Transport.Inspects == 1 && reopened.Prompt.Confirmations == 0,
             "accepted installation was not recognized automatically after reopening");
         reopened.Transport.VpnFingerprint = OtherVpnKey;
-        await reopened.Model.RefreshServerDemoStatusCommand.ExecuteAsync(null);
+        await reopened.Model.CheckCardStatusCommand.ExecuteAsync(null);
         CheckUntrusted(reopened.Model, "key change during an existing session");
         var changed = await ReopenAsync(Entry(reopened.Model), vpn: OtherVpnKey);
         CheckUntrusted(changed.Model, "changed MIGA key after reopening");
 
         var fresh = await OpenAsync(new("NewYork", Host, "root", SshCredentialId: credential));
         CheckUntrusted(fresh.Model, "new or re-added row with the same SSH pin");
-        await fresh.Model.RefreshServerDemoStatusCommand.ExecuteAsync(null);
+        await fresh.Model.CheckCardStatusCommand.ExecuteAsync(null);
         CheckUntrusted(fresh.Model, "second inspect on a new row");
         var freshAgain = await ReopenAsync(Entry(fresh.Model));
         CheckUntrusted(freshAgain.Model, "fresh observation after reopening");
@@ -112,7 +112,7 @@ internal static class LegacyVpsBindingTests
 
     private static ManagedServerEntry Entry(ManagedServerViewModel model) =>
         new(model.ConnectionName, model.ServerIp, model.ServerSshUser, model.VerifiedManagement, model.SshCredentialId,
-            model.AcceptedManagement, model.AdminGrant, model.ManagementInspectionOnly);
+            model.AcceptedManagement, model.ManagementInspectionOnly);
 
     private static void CheckUntrusted(ManagedServerViewModel model, string scenario) =>
         Check(!model.CanManageInstalled && model.AcceptedManagement == null && model.ManagementInspectionOnly &&

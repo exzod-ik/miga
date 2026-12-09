@@ -92,17 +92,29 @@ internal static class BoundVpsSshTests
                 (host, port, key) => host == accepted.SshHost && port == accepted.SshPort && key == accepted.SshFingerprint);
             string Digest(string hex) => hex + "  /usr/local/miga_server\n";
             transport.ReadDigest = () => Task.FromResult(Digest(new string('0', 64)));
-            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Обновить MIGA" &&
-                server.AcceptedManagement == accepted && server.VerifiedManagement == accepted,
+            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Обновить службу" &&
+                server.AcceptedManagement == accepted && server.VerifiedManagement == accepted &&
+                server.CardStatus == "Управление доступно\nВерсия службы 1.3.0.1. В комплекте другая сборка.",
                 "a bound running VPS with another build did not offer an update");
 
             string installedDigest = Digest(Convert.ToHexString(SHA256.HashData(fixture)));
             transport.ReadDigest = () => Task.FromResult(installedDigest);
             Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Остановить" &&
-                transport.Connections == 1, "after the installed build changed, refresh did not show the running state");
+                transport.Connections == 1 && server.CardStatus == "Управление доступно\nСлужба 1.3.0.1 работает",
+                "after the installed build changed, refresh did not show the running state");
+
+            transport.Inspection = JsonSerializer.Serialize(new
+            {
+                status = "installed", active = false, version = "1.3.0.1",
+                server_fingerprint = accepted.VpnFingerprint
+            });
+            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Запустить" &&
+                server.CardStatus == "Управление доступно\nСлужба 1.3.0.1 остановлена",
+                "a stopped service did not show its status");
 
             transport.ReadDigest = () => Task.FromResult("invalid digest");
-            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Повторить проверку",
+            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Повторить проверку" &&
+                server.CardStatus == "Управление доступно\nНе удалось проверить сборку",
                 "a build verification failure appeared as a confirmed build");
 
             var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -112,7 +124,7 @@ internal static class BoundVpsSshTests
             await reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
             current = false;
             digest.SetResult(installedDigest);
-            Check(await refresh == Result.BindingChanged && commands == 3 && server.AcceptedManagement == accepted &&
+            Check(await refresh == Result.BindingChanged && commands == 4 && server.AcceptedManagement == accepted &&
                 server.DynamicDemoButtonText != "Остановить", "an old digest check applied after leaving the VPS");
         }
         finally { File.Delete(binary); }

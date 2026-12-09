@@ -49,8 +49,19 @@ void Invitations() {
     Invitation decoded;
     const auto invitation = FormatInvitation(value);
     Require(ParseInvitation(invitation, decoded), "valid seven-field invitation rejected");
-    Require(decoded.host == value.host && decoded.clientSecret == value.clientSecret, "invitation content changed");
+    Require(decoded.host == value.host && decoded.clientSecret == value.clientSecret && !decoded.controlVersion, "legacy invitation content changed");
+    for (auto version : {ControlVersion::V20, ControlVersion::V21}) {
+        value.controlVersion = version;
+        Require(ParseInvitation(FormatInvitation(value), decoded) && decoded.controlVersion == version &&
+            decoded.clientSecret == value.clientSecret, "invitation protocol did not round-trip");
+    }
     Bytes json; Require(Unbase64(invitation.substr(6), json), "base64 decode");
+    for (const auto* invalid : {"\"protocol\":\"2.2\"", "\"protocol\":2", "\"unrelated\":\"2.1\""}) {
+        std::string extended(json.begin(), json.end());
+        extended.insert(1, std::string(invalid) + ",");
+        Require(!ParseInvitation("miga2:" + Base64(reinterpret_cast<const uint8_t*>(extended.data()), extended.size()), decoded),
+            "unsupported invitation extension accepted");
+    }
     std::string duplicate(json.begin(), json.end()); duplicate.insert(1, "\"v\":2,");
     const auto duplicateEncoded = "miga2:" + Base64(reinterpret_cast<const uint8_t*>(duplicate.data()), duplicate.size());
     Require(!ParseInvitation(duplicateEncoded, decoded), "duplicate JSON field accepted");
@@ -250,6 +261,21 @@ void ControlVersions() {
     Message received;
     Require(DecodeMessage(legacy, received) && received.version == ControlVersion::V20 &&
         received.operation == Operation::Hello && received.request == id && received.body == body, "legacy decode");
+    Message helloReply{Operation::HelloReply, id, body};
+    const auto offerKey = KeyFrom(17);
+    helloReply.extension = EncodeProtocolOffer(helloReply, offerKey, {Revision20, Revision21, 0x0300});
+    auto framed = EncodeMessage(helloReply);
+    framed.resize(framed.size() + 12, 0xaa);
+    Require(DecodeMessage(framed, received) && received.body == body &&
+        OffersProtocol(received, offerKey, Revision21) && OffersProtocol(received, offerKey, 0x0300),
+        "authenticated offer was not decoded with the legacy body intact");
+    received.extension[10] ^= 1;
+    Require(!OffersProtocol(received, offerKey, Revision21), "modified protocol offer was accepted");
+    helloReply.extension = EncodeProtocolOffer(helloReply, offerKey, {Revision20, 0x0300});
+    Require(!OffersProtocol(helloReply, offerKey, Revision21), "a missing intermediate version was assumed");
+    helloReply.extension.clear();
+    Require(DecodeMessage(EncodeMessage(helloReply), received) && !OffersProtocol(received, offerKey, Revision21),
+        "old hello reply inherited a version offer");
     const auto extended = EncodeMessage({Operation::Bootstrap, id, body, ControlVersion::V21});
     Require(extended.size() == legacy.size() && extended[0] == 2 && extended[1] == 1 &&
         DecodeMessage(extended, received) && received.version == ControlVersion::V21 &&

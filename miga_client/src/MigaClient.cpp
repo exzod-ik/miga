@@ -1,5 +1,6 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
+#include "ProtocolProfiles.h"
 #include <chrono>
 #include <fstream>
 
@@ -9,10 +10,11 @@ namespace {
 constexpr wchar_t appliedConfig[] = L"config.applied.sha256";
 constexpr wchar_t temporaryReceipt[] = L"config.applied.sha256.tmp";
 
-bool RecordAppliedConfig(const std::string& revision) {
+bool RecordAppliedConfig(const std::string& revision, bool fullRouting) {
     std::ofstream receipt(temporaryReceipt, std::ios::binary | std::ios::trunc);
     static unsigned long long sequence = 0;
-    receipt << revision << '\n' << GetCurrentProcessId() << ':' << ++sequence;
+    receipt << revision << '\n' << GetCurrentProcessId() << ':' << ++sequence
+        << "\nrouting_mode=" << (fullRouting ? "full" : "split");
     receipt.close();
     if (receipt && MoveFileExW(temporaryReceipt, appliedConfig, MOVEFILE_REPLACE_EXISTING))
         return true;
@@ -75,7 +77,7 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
         m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
     }
     DWORD result = ERROR_SUCCESS;
-    if (!RecordAppliedConfig(m_Config.GetRevision())) {
+    if (!RecordAppliedConfig(m_Config.GetRevision(), m_NetworkRuntime.IsFullRouting())) {
         m_Logger.log(LOGGER_LEVEL_ERROR, "config_receipt_write_failed");
         result = ERROR_WRITE_FAULT;
     } else if (!m_NetworkRuntime.IsRunning()) {
@@ -90,6 +92,10 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
                 m_ReloadConfigRequested = false;
                 lock.unlock();
                 ReloadConfig();
+                lock.lock();
+            } else if (!m_StopRequested) {
+                lock.unlock();
+                RememberNegotiatedProtocols();
                 lock.lock();
             }
         }
@@ -127,6 +133,13 @@ void CMigaClient::RequestReloadConfig() {
     m_ServiceWake.notify_one();
 }
 
+void CMigaClient::RememberNegotiatedProtocols() {
+    for (const auto& profile : m_NetworkRuntime.NegotiatedProfiles()) {
+        if (m_RememberedNegotiations.count(profile) == 0 && ProtocolProfiles::RememberNegotiatedV21(profile))
+            m_RememberedNegotiations.insert(profile);
+    }
+}
+
 void CMigaClient::ReloadConfig() {
     m_Logger.log(LOGGER_LEVEL_INFO, "config_reloading");
     std::string revision;
@@ -138,7 +151,7 @@ void CMigaClient::ReloadConfig() {
         const auto error = GetLastError();
         m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
     }
-    if (!RecordAppliedConfig(revision)) m_Logger.log(LOGGER_LEVEL_ERROR, "config_receipt_write_failed");
+    if (!RecordAppliedConfig(revision, m_NetworkRuntime.IsFullRouting())) m_Logger.log(LOGGER_LEVEL_ERROR, "config_receipt_write_failed");
     m_Logger.log(LOGGER_LEVEL_INFO, "config_reloaded");
 }
 extern CMigaClient* g_Client;

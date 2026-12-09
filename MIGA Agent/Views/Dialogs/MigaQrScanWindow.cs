@@ -12,7 +12,7 @@ internal sealed class MigaQrScanWindow : Window
     private string? payload;
     private CancellationTokenSource? scan;
 
-    internal MigaQrScanWindow(Window owner, bool startCamera = false)
+    internal MigaQrScanWindow(Window owner)
     {
         Owner = owner;
         Title = "Считать QR-код";
@@ -25,7 +25,7 @@ internal sealed class MigaQrScanWindow : Window
         var body = new StackPanel { Margin = new Thickness(18) };
         body.Children.Add(new TextBlock
         {
-            Text = "Наведите камеру на VPN- или административное приглашение MIGA либо откройте изображение QR-кода.",
+            Text = "Наведите камеру на QR-код VPN-приглашения MIGA либо откройте изображение QR-кода.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10)
         });
         var image = new Image { Height = 235, Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
@@ -77,7 +77,6 @@ internal sealed class MigaQrScanWindow : Window
             }
         }
         camera.Click += async (_, _) => await ScanAsync();
-        if (startCamera) Loaded += async (_, _) => await ScanAsync();
         file.Click += async (_, _) =>
         {
             var picker = new OpenFileDialog

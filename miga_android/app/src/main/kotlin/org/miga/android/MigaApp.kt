@@ -9,7 +9,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -33,7 +32,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
@@ -48,15 +46,15 @@ internal fun editsLocked(phase: Phase) = phase in activePhases || phase in
     setOf(Phase.PREPARING, Phase.STARTING, Phase.STOPPING)
 internal fun tunnelOn(phase: Phase) = phase in activePhases
 
-private enum class Page { TUNNEL, SERVERS, VPS, TRANSFER, ROUTES, SETTINGS, DIAGNOSTICS, ABOUT }
+private enum class Page { TUNNEL, PRIMARY_SERVER, SERVERS, SERVER_DETAILS, VPS, TRANSFER, ROUTES, SETTINGS, DIAGNOSTICS, ABOUT }
 internal enum class RouteTab { APPS, DOMAINS, IP }
-internal enum class Editor { NONE, ADD, ADMIN_ADD, ADMIN_JOIN, ADMIN_VPS, SERVER, IP, DOMAIN }
+internal enum class Editor { NONE, ADD, SERVER, IP, DOMAIN }
 
 @Composable
 internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvailable: Boolean,
-            onStart: () -> Unit, onStop: () -> Unit, onReconfigure: (FullPreferences?) -> Unit, onDeleteConnection: (String, Boolean) -> Unit, applying: Boolean, applyError: String, onRoutesVisible: (Boolean) -> Unit,
+            onStart: () -> Unit, onStop: () -> Unit, onApply: (Boolean) -> Unit, onExit: () -> Unit,
+            onDeleteConnection: (String, Boolean) -> Unit, applying: Boolean, applyError: String, onRoutesVisible: (Boolean) -> Unit,
             onThemeApplied: (dark: Boolean) -> Unit,
-            modeChangeFrom: SavedSettings? = null,
             externalFile: android.net.Uri? = null, onFileConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -64,8 +62,10 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     val applied by VpnState.applied.collectAsStateWithLifecycle()
     val status by model.status.collectAsStateWithLifecycle()
     val message by model.message.collectAsStateWithLifecycle()
-    val themePreference = remember { ThemePreference(context.applicationContext) }
-    val theme by themePreference.choice.collectAsState(initial = ThemeChoice.SYSTEM)
+    val theme by model.theme.collectAsStateWithLifecycle()
+    val dirty by model.dirty.collectAsStateWithLifecycle()
+    val splitPrompt by model.splitPrompt.collectAsStateWithLifecycle()
+    var exitPrompt by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val dark = when (theme) {
         ThemeChoice.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
@@ -78,44 +78,18 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         android.os.Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(context)
         dark -> darkColorScheme()
         else -> lightColorScheme()
-    }
+    }.withMigaBrand(dark)
     var openedProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var pageName by rememberSaveable { mutableStateOf(Page.TUNNEL.name) }
     var settingsReturnPage by rememberSaveable { mutableStateOf(Page.SERVERS.name) }
     var editorName by rememberSaveable { mutableStateOf(Editor.NONE.name) }
     var sshVpsId by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingAdminId by rememberSaveable { mutableStateOf<String?>(null) }
-    var openedAdminId by rememberSaveable { mutableStateOf<String?>(null) }
-    fun startAdmin(invitation: AdminInvitation) {
-        model.incomingAdminInvitation = invitation
-        onFileConsumed()
-        pendingAdminId = null
-        pageName = Page.VPS.name
-        editorName = Editor.ADMIN_JOIN.name
-    }
-    fun openAdmin(profile: AdminProfile) {
-        openedAdminId = profile.endpoint.installation
-        model.incomingAdminInvitation = null
-        pendingAdminId = null
-        pageName = Page.VPS.name
-        editorName = Editor.ADMIN_VPS.name
-    }
-    fun resumeAdmin(request: PendingAdminRequest) {
-        model.incomingAdminInvitation = null
-        pendingAdminId = request.endpoint.installation
-        editorName = Editor.ADMIN_JOIN.name
-    }
-    fun exitAdmin() {
-        model.incomingAdminInvitation = null
-        pendingAdminId = null
-        sshVpsId = null
-        openedAdminId = null
-        pageName = Page.VPS.name
-        editorName = Editor.NONE.name
-    }
+    var newSshServer by remember { mutableStateOf(false) }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var serverDetailsId by rememberSaveable { mutableStateOf<String?>(null) }
     var routeTabName by rememberSaveable { mutableStateOf(RouteTab.APPS.name) }
     var routeProfile by rememberSaveable { mutableStateOf<String?>(null) }
+    var routeProfileChosen by rememberSaveable { mutableStateOf(false) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     var assignedOnly by rememberSaveable { mutableStateOf(false) }
@@ -134,8 +108,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     val startFailed = stringResource(R.string.state_unavailable)
     val githubOpenFailed = stringResource(R.string.github_open_failed)
     val page = Page.valueOf(pageName)
-    val editor = Editor.valueOf(editorName)
+    val editor = Editor.entries.firstOrNull { it.name == editorName } ?: Editor.NONE
     val locked = editsLocked(status.phase)
+    val selectedServer = saved?.profiles?.firstOrNull { it.id == serverDetailsId }
+    LaunchedEffect(page, selectedServer?.id, saved != null) {
+        if (page == Page.SERVER_DETAILS && saved != null && selectedServer == null) pageName = Page.SERVERS.name
+    }
     LaunchedEffect(externalFile) {
         if (externalFile != null) {
             pageName = Page.SERVERS.name
@@ -153,41 +131,69 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     BackHandler(enabled = editor == Editor.NONE && page == Page.VPS && sshVpsId == null) {
         pageName = Page.SERVERS.name
     }
+    BackHandler(enabled = editor == Editor.NONE && page in setOf(Page.PRIMARY_SERVER, Page.SERVER_DETAILS)) {
+        pageName = if (page == Page.PRIMARY_SERVER) Page.TUNNEL.name else Page.SERVERS.name
+    }
+    BackHandler(enabled = dirty && editor == Editor.NONE && page in listOf(Page.TUNNEL, Page.SERVERS, Page.ROUTES, Page.TRANSFER)) {
+        if (!applying) exitPrompt = true
+    }
     LaunchedEffect(message) { if (message.isNotBlank() && message != "Loading settings") snack.showSnackbar(message) }
     LaunchedEffect(status.phase, status.message) {
         if (status.phase == Phase.UNAVAILABLE) snack.showSnackbar(startFailed)
     }
     MaterialTheme(colorScheme = colors) {
+        if (exitPrompt) AlertDialog(onDismissRequest = { exitPrompt = false },
+            title = { Text("Применить изменения перед выходом?") },
+            confirmButton = { TextButton({ exitPrompt = false; onApply(true) }) { Text("Применить") } },
+            dismissButton = {
+                Row {
+                    TextButton({ exitPrompt = false; onExit() }) { Text("Выйти без сохранения") }
+                    TextButton({ exitPrompt = false }) { Text("Отмена") }
+                }
+            })
+        if (splitPrompt) AlertDialog(onDismissRequest = { model.answerSplit(false) },
+            title = { Text("Включить раздельное туннелирование?") },
+            text = { Text("Добавлено первое правило маршрутизации.") },
+            confirmButton = { TextButton({ model.answerSplit(true) }) { Text("Включить") } },
+            dismissButton = { TextButton({ model.answerSplit(false) }) { Text("Отмена") } })
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = colors.background,
             contentColor = colors.onBackground,
             snackbarHost = { SnackbarHost(snack) },
             bottomBar = {
-                if (editor == Editor.NONE && (page in listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES) ||
-                    page == Page.VPS && sshVpsId == null))
+                if (editor == Editor.NONE)
                     BoxWithConstraints {
-                        val section = if (page == Page.VPS) Page.SERVERS else page
-                        val items = listOf(Page.TUNNEL, Page.SERVERS, Page.TRANSFER, Page.ROUTES)
+                        val section = when (page) {
+                            Page.VPS, Page.SERVER_DETAILS -> Page.SERVERS
+                            Page.PRIMARY_SERVER -> Page.TUNNEL
+                            else -> page
+                        }
+                        val navPages = listOf(Page.TUNNEL, Page.SERVERS, Page.ROUTES, Page.TRANSFER)
                         val perRow = if (maxWidth / LocalDensity.current.fontScale < 200.dp) 2 else 4
                         Column(Modifier.background(colors.surface).windowInsetsPadding(NavigationBarDefaults.windowInsets)) {
                             HorizontalDivider(color = colors.outlineVariant)
-                            items.chunked(perRow).forEach { row ->
-                                Row(Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 2.dp)) {
+                            Button(onClick = { onApply(false) }, enabled = dirty && !applying,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
+                                Text(if (applying) "Применяем…" else "Применить изменения")
+                            }
+                            navPages.chunked(perRow).forEach { row ->
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                     row.forEach { item ->
                                         val selected = section == item
-                                        val text = if (selected) colors.onSurface else colors.onSurfaceVariant
+                                        val text = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
                                         Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(10.dp))
+                                            .background(if (selected) colors.secondaryContainer else Color.Transparent)
                                             .selectable(selected = selected, role = Role.Tab, onClick = { pageName = item.name })
                                             .padding(horizontal = 3.dp, vertical = 3.dp),
                                             verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
                                             horizontalAlignment = Alignment.CenterHorizontally) {
                                             Icon(painterResource(pageIcon(item)), null, tint = text, modifier = Modifier.size(18.dp))
-                                            BasicText(pageTitle(item), style = MaterialTheme.typography.labelMedium.copy(
-                                                color = text, textAlign = TextAlign.Center, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium), maxLines = 1,
-                                                autoSize = TextAutoSize.StepBased(8.sp, 12.sp))
-                                            Spacer(Modifier.width(30.dp).height(3.dp)
-                                                .background(if (selected) MigaBlue else Color.Transparent))
+                                            Text(if (item == Page.ROUTES) "Маршруты" else pageTitle(item),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = text, textAlign = TextAlign.Center, maxLines = 2,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
                                         }
                                     }
                                 }
@@ -197,50 +203,28 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
             }
         ) { padding ->
             val base = Modifier.fillMaxSize().padding(padding)
-            if (editor == Editor.ADMIN_JOIN) {
-                val invitation = model.incomingAdminInvitation
-                val pending = remember(pendingAdminId) {
-                    PendingAdminRequests(context).list().firstOrNull { it.endpoint.installation == pendingAdminId }
-                }
-                if (invitation == null && pending == null) LaunchedEffect(Unit) { exitAdmin() }
-                else PageColumn(base) {
-                    AdminEnrollmentScreen(invitation, pending, ::exitAdmin,
-                        onPending = { pendingAdminId = it.endpoint.installation }, onOpened = ::openAdmin)
-                }
-            } else if (editor == Editor.ADMIN_VPS) {
-                val profile = remember(openedAdminId) {
-                    AdminProfiles(context).list().firstOrNull { it.endpoint.installation == openedAdminId }
-                }
-                if (profile == null) LaunchedEffect(Unit) { exitAdmin() }
-                else {
-                    val adminScroll = rememberScrollState()
-                    PageColumn(base, adminScroll) {
-                        AdminProfileScreen(profile, model, null, null,
-                            onNavigate = { scope.launch { adminScroll.scrollTo(0) } }, onClose = ::exitAdmin)
-                    }
-                }
-            } else if (editor in setOf(Editor.ADD, Editor.ADMIN_ADD) && saved != null) {
-                val adminOnly = editor == Editor.ADMIN_ADD
+            if (editor in setOf(Editor.ADD, Editor.SERVER) && saved != null) {
                 fun leave() { onFileConsumed(); editorName = Editor.NONE.name }
                 BackHandler { leave() }
                 PageColumn(base) {
-                    Header(if (adminOnly) "Добавить админку" else "Добавить подключение", onBack = ::leave)
-                    if (!adminOnly) Text("Откройте приглашение MIGA. Приложение само определит, VPN это или административный доступ.")
-                    PackageActions(saved!!, locked, model, adding = true, externalFile = externalFile,
-                        onFinish = { leave(); pageName = if (model.settings.value?.primaryVpnProfile != null) Page.TUNNEL.name else Page.SERVERS.name }, onFileConsumed = onFileConsumed,
-                        onAdminInvitation = ::startAdmin, adminOnly = adminOnly)
-                    if (!adminOnly) OutlinedButton(onClick = { onFileConsumed(); editorName = Editor.SERVER.name },
-                        enabled = !locked, modifier = Modifier.fillMaxWidth()) { Text("Ввести приглашение вручную") }
-                    if (locked && !adminOnly) Text("Админку можно добавить сейчас. Для изменений VPN-профилей остановите VPN.")
+                    val target = saved!!.profiles.firstOrNull { it.id == editingId }.takeIf { editor == Editor.SERVER }
+                    Header(if (target == null) "Добавить сервер" else "Изменить приглашение", onBack = ::leave)
+                    PackageActions(saved!!, applying, model, adding = true, replacing = target, externalFile = externalFile,
+                        onNewServer = if (target == null && externalFile == null) ({
+                            leave()
+                            sshVpsId = null
+                            newSshServer = true
+                            pageName = Page.VPS.name
+                        }) else null,
+                        onFinish = { leave(); if (target == null) pageName = Page.SERVERS.name }, onFileConsumed = onFileConsumed)
                 }
             } else if (editor != Editor.NONE && saved != null) {
-                EditScreen(editor, editingId, saved!!, if (editor == Editor.SERVER) locked else applying, model,
+                EditScreen(editor, editingId, saved!!, applying, model,
                     onClose = { editorName = Editor.NONE.name }, modifier = base)
             } else when (page) {
-                Page.TUNNEL -> PageColumn(base) {
-                    Header(stringResource(R.string.tunnel), onSettings = {
-                        settingsReturnPage = Page.TUNNEL.name; pageName = Page.SETTINGS.name
-                    })
+                Page.TUNNEL -> CenteredTunnelPage(base, onSettings = {
+                    settingsReturnPage = Page.TUNNEL.name; pageName = Page.SETTINGS.name
+                }) {
                     TunnelScreen(status.phase, saved, applying,
                         onStart = {
                             val settings = saved
@@ -271,8 +255,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 else -> onStart()
                             }
                         }, onStop = onStop, modifier = Modifier.fillMaxWidth())
-                    val shownSettings = modeChangeFrom ?: applied ?: saved
-                    Text(if (modeChangeFrom != null) "Применяем режим VPN…" else when (status.phase) {
+                    val shownSettings = applied ?: saved
+                    Text(if (applying) "Применяем изменения…" else when (status.phase) {
                         Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
                             else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
                         Phase.RUNNING -> "Ожидаем ответа сервера"
@@ -281,12 +265,6 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    val legacyChoices by MigaVpnService.legacyChoices.collectAsStateWithLifecycle()
-                    (applied ?: saved)?.profiles?.filter { it.id in legacyChoices }?.forEach { profile ->
-                        Text("Сервер «" + profile.name + "» пока не подтвердил подключение.")
-                        OutlinedButton(onClick = { MigaVpnService.current?.tryLegacy(profile.id) },
-                            enabled = !applying) { Text("Подключиться к серверу прежней версии") }
-                    }
                     saved?.profiles?.find { it.id == openedProfile && it.id != saved?.primaryVpnProfile?.id }?.let {
                         Text("Открыто подключение: " + it.name, Modifier.align(Alignment.CenterHorizontally))
                     }
@@ -295,87 +273,106 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         if (settings.vpnProfiles.isEmpty()) {
                             Text("Добавьте приглашение MIGA, чтобы подключиться к VPN.")
                         } else {
-                            HomeRouting(shownSettings ?: settings, status.phase, applying, onReconfigure,
-                                onAdd = { addConnection() })
+                            HomeRouting(settings, status.phase, applying, directAvailable, model::configureRouting,
+                                onPick = { pageName = Page.PRIMARY_SERVER.name }, onAdd = ::addConnection)
 
                         }
                     }
-                    if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true) {
-                        HorizontalDivider()
-                        OutlinedButton(onClick = { onReconfigure(null) }, enabled = !applying,
-                            modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                            Text(if (applying) "Применяем…" else "Применить изменения")
-                        }
-                        if (applyError.isNotEmpty()) Text(applyError, color = MaterialTheme.colorScheme.error)
-                    }
+                    if (applyError.isNotEmpty()) Text(applyError, color = MaterialTheme.colorScheme.error)
                     if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (shownSettings?.let { it.vpnProfiles.isNotEmpty() && !it.full.enabled } == true) {
                         TextButton(onClick = { pageName = Page.ROUTES.name }) {
                             Text("Выбрать, что направить через VPN")
                         }
                     }
-                    shownSettings?.full?.takeIf { it.enabled && modeChangeFrom == null }?.let { full ->
+                    shownSettings?.full?.takeIf { it.enabled }?.let { full ->
                         Text(stringResource(if (full.strict) R.string.full_scope_strict else R.string.full_scope))
+                    }
+                }
+                Page.PRIMARY_SERVER -> PageColumn(base) {
+                    Header("Основной сервер", onBack = { pageName = Page.TUNNEL.name })
+                    saved?.let { settings ->
+                        PrimaryServerPicker(settings, !applying && (!locked || tunnelOn(status.phase))) { profile ->
+                            if (settings.primaryVpnProfile?.id != profile.id)
+                                model.configureRouting(settings.full.copy(profileId = profile.id))
+                            pageName = Page.TUNNEL.name
+                        }
                     }
                 }
                 Page.TRANSFER -> PageColumn(base) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = page.name; pageName = Page.SETTINGS.name })
-                    saved?.let { PackageActions(it, locked, model, onAdminInvitation = ::startAdmin) }
+                    saved?.let { PackageActions(it, applying, model) }
                 }
                 Page.SERVERS -> PageColumn(base, serverScroll) {
                     Header(pageTitle(page), onSettings = {
                         settingsReturnPage = Page.SERVERS.name
                         pageName = Page.SETTINGS.name
                     })
-                    VariantPrimaryButton("Добавить подключение", ::addConnection, enabled = saved != null)
-                    VariantPanel {
-                        VariantRow("Управление VPS", "Админка MIGA и серверы по SSH", symbol = "▤",
-                            onClick = { pageName = Page.VPS.name })
+                    ServerPages(false) { administration ->
+                        if (administration) { sshVpsId = null; pageName = Page.VPS.name }
                     }
-                    Text("Профили VPN", style = MaterialTheme.typography.titleMedium)
                     val settings = saved
                     if (settings == null) Text(stringResource(R.string.settings_unavailable))
-                    else ServersScreen(settings, status, locked, applied != null,
-                        onEdit = { id -> editingId = id; editorName = Editor.SERVER.name },
-                        model = model,
-                        onRoutes = { id -> routeProfile = id; advanced = false; pageName = Page.ROUTES.name },
-                        onDeleteConnection = onDeleteConnection, changing = applying)
+                    else ServersScreen(settings, status) { id ->
+                        serverDetailsId = id
+                        pageName = Page.SERVER_DETAILS.name
+                    }
+                    OutlinedButton(::addConnection, Modifier.fillMaxWidth(), enabled = settings != null && !applying) {
+                        Text("Добавить сервер")
+                    }
+                }
+                Page.SERVER_DETAILS -> PageColumn(base) {
+                    Header(selectedServer?.name ?: "Настройки сервера", onBack = { pageName = Page.SERVERS.name })
+                    val settings = saved
+                    val profile = selectedServer
+                    if (settings != null && profile != null) key(profile.id) {
+                        ServerDetails(settings, profile, applying, model,
+                            onEditInvitation = { editingId = profile.id; editorName = Editor.SERVER.name },
+                            onRoutes = {
+                                routeProfile = profile.id
+                                routeProfileChosen = true
+                                advanced = false
+                                pageName = Page.ROUTES.name
+                            },
+                            onDeleteConnection = onDeleteConnection)
+                    } else Text(stringResource(R.string.settings_unavailable))
                 }
                 Page.VPS -> PageColumn(base, vpsScroll) {
                     if (sshVpsId == null) {
-                        Header(pageTitle(page), onBack = { pageName = Page.SERVERS.name })
-                        AdminVpsList(onAdd = { editorName = Editor.ADMIN_ADD.name },
-                            onOpen = { openAdmin(it) }, onResume = ::resumeAdmin)
-                        HorizontalDivider()
-                        Text("Серверы по SSH", style = MaterialTheme.typography.titleMedium)
+                        Header(pageTitle(Page.SERVERS), onSettings = {
+                            settingsReturnPage = Page.VPS.name; pageName = Page.SETTINGS.name
+                        })
+                        ServerPages(true) { pageName = if (it) Page.VPS.name else Page.SERVERS.name }
                     }
                     val settings = saved
                     if (settings == null) Text(stringResource(R.string.settings_unavailable))
                     else {
                         VpsDirectory(settings, model, selectedId = sshVpsId, onSelect = { sshVpsId = it },
+                            createRequested = newSshServer, onCreateShown = { newSshServer = false },
                             onNavigate = { scope.launch { vpsScroll.scrollTo(0) } },
                             onOpen = { id -> openedProfile = id; sshVpsId = null; pageName = Page.TUNNEL.name },
-                            canDelete = !applying && (!locked || tunnelOn(status.phase) && applied != null),
+                            canDelete = !applying,
                             onDelete = onDeleteConnection)
-                        if (sshVpsId == null) AdminPortsImport(model)
+                        if (sshVpsId == null) PortUpdateImport(model)
                     }
                 }
-                Page.ROUTES -> Column(base.padding(20.dp)) {
+                Page.ROUTES -> Column(base.imePadding().padding(horizontal = 15.dp, vertical = 12.dp)) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
                     if (saved == null) Text(stringResource(R.string.settings_unavailable))
                     else if (saved!!.profiles.isEmpty()) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        VariantPanel { VariantRow("Нет VPN-профилей", "Добавьте подключение, чтобы назначить правила.") }
-                        VariantPrimaryButton("Добавить VPN", ::addConnection)
+                        VariantPanel { VariantRow("Нет серверов", "Добавьте сервер, чтобы назначить правила.") }
+                        VariantPrimaryButton("Добавить подключение", ::addConnection)
                     } else {
                         val fullMode = (applied ?: saved)?.full?.enabled == true
                         val routeStatus: @Composable () -> Unit = {
-                            if (fullMode) Text("Сейчас выбран полный режим. Эти правила действуют при раздельном туннелировании.")
+                            if (fullMode) Text("Правила действуют в раздельном режиме.")
                             if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true)
-                                Text("Есть изменения. Примените их в Туннеле.", color = MaterialTheme.colorScheme.primary)
+                                Text("Есть неприменённые маршруты.", color = MaterialTheme.colorScheme.primary)
                         }
                         if (advanced) TextButton(onClick = { advanced = false }) { Text("Вернуться к простому списку") }
-                        if (!advanced) SimpleRoutes(saved!!, catalog, applying, directAvailable, model, routeProfile,
-                            { routeProfile = it }, routeStatus, onAdvanced = { advanced = true },
+                        if (!advanced) SimpleRoutes(saved!!, catalog, applying, directAvailable, model,
+                            if (routeProfileChosen) routeProfile else saved?.primaryVpnProfile?.id ?: saved?.profiles?.firstOrNull()?.id,
+                            { routeProfile = it; routeProfileChosen = true }, routeStatus, onAdvanced = { advanced = true },
                             onTunnel = if (fullMode) ({ pageName = Page.TUNNEL.name }) else null)
                         else {
                             routeStatus()
@@ -389,44 +386,48 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.SETTINGS -> PageColumn(base) {
                     Header(pageTitle(page), onBack = { pageName = settingsReturnPage })
-                    var themeChoice by rememberSaveable { mutableStateOf<ThemeChoice?>(null) }
+                    var themeMenu by remember { mutableStateOf(false) }
+                    var connectionDetails by rememberSaveable { mutableStateOf(false) }
                     VariantPanel {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Соединение", style = MaterialTheme.typography.titleMedium)
-                            saved?.let { settings ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(settings.full.strict, model::setStrictFullMode, enabled = !locked)
-                                    Text(stringResource(R.string.full_strict))
+                        Box {
+                            VariantRow(stringResource(R.string.theme), themeLabel(theme), enabled = !applying,
+                                onClick = { themeMenu = true })
+                            DropdownMenu(themeMenu, { themeMenu = false }) {
+                                ThemeChoice.entries.forEach { choice ->
+                                    DropdownMenuItem(text = { Text(themeLabel(choice)) }, onClick = {
+                                        themeMenu = false
+                                        model.selectTheme(choice)
+                                    }, trailingIcon = {
+                                        if (choice == theme) RadioButton(true, onClick = null)
+                                    })
                                 }
                             }
+                        }
+                    }
+                    saved?.let { settings ->
+                        VariantPanel {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(stringResource(R.string.full_strict), Modifier.weight(1f))
+                                Switch(settings.full.strict, model::setStrictFullMode, enabled = !applying,
+                                    modifier = Modifier.semantics { contentDescription = "Строгий полный режим" })
+                            }
+                        }
+                    }
+                    VariantPanel {
+                        VariantRow(stringResource(R.string.diagnostics), "Проверка выбранного подключения",
+                            onClick = { pageName = Page.DIAGNOSTICS.name })
+                        HorizontalDivider()
+                        VariantRow("Параметры соединения", onClick = { connectionDetails = !connectionDetails })
+                        if (connectionDetails) Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Системный DNS VPN · 1.1.1.1")
                             Text("MSS · до ${org.miga.core.TunnelPacketLimits.TUNNEL_MAX_MSS} байт. " +
                                 "Максимальный объём данных в одном TCP-сегменте.")
                         }
-                    }
-                    VariantPanel { VariantRow(stringResource(R.string.diagnostics), onClick = { pageName = Page.DIAGNOSTICS.name }) }
-                    VariantPanel {
-                        VariantRow(stringResource(R.string.theme), themeLabel(theme), onClick = { themeChoice = theme })
-                    }
-                    VariantPanel { VariantRow("О приложении", onClick = { pageName = Page.ABOUT.name }) }
-                    themeChoice?.let { choice ->
-                        AlertDialog(onDismissRequest = { themeChoice = null }, title = { Text(stringResource(R.string.theme)) },
-                            text = { Column {
-                                ThemeChoice.entries.forEach { item ->
-                                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                        .selectable(item == choice, role = Role.RadioButton, onClick = { themeChoice = item }),
-                                        verticalAlignment = Alignment.CenterVertically) {
-                                        RadioButton(item == choice, onClick = null)
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(themeLabel(item))
-                                    }
-                                }
-                            } },
-                            confirmButton = { TextButton(onClick = {
-                                themeChoice = null
-                                scope.launch { themePreference.save(choice) }
-                            }) { Text("Сохранить") } },
-                            dismissButton = { TextButton(onClick = { themeChoice = null }) { Text("Отмена") } })
+                        HorizontalDivider()
+                        VariantRow("О приложении", onClick = { pageName = Page.ABOUT.name })
                     }
                 }
                 Page.ABOUT -> PageColumn(base) {
@@ -468,14 +469,16 @@ private fun pageIcon(page: Page) = when (page) {
 }
 
 @Composable private fun pageTitle(page: Page) = when (page) {
-    Page.TRANSFER -> "Обмен"
+    Page.TRANSFER -> "Импорт / Экспорт"
     Page.TUNNEL -> stringResource(R.string.tunnel)
     Page.SERVERS -> stringResource(R.string.servers)
-    Page.VPS -> "Управление VPS"
-    Page.ROUTES -> "Маршруты"
+    Page.VPS -> "Администрирование серверов"
+    Page.ROUTES -> "Маршрутизация"
     Page.SETTINGS -> stringResource(R.string.settings)
     Page.DIAGNOSTICS -> stringResource(R.string.diagnostics)
     Page.ABOUT -> "О приложении"
+    Page.PRIMARY_SERVER -> "Основной сервер"
+    Page.SERVER_DETAILS -> "Настройки сервера"
 }
 
 @Composable private fun themeLabel(theme: ThemeChoice) = stringResource(when (theme) {
@@ -490,12 +493,25 @@ private fun pageIcon(page: Page) = when (page) {
         verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
 }
 
+@Composable private fun CenteredTunnelPage(modifier: Modifier, onSettings: () -> Unit,
+                                           content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
+        Header(stringResource(R.string.tunnel_page_title), onSettings = onSettings)
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val viewportHeight = maxHeight
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .heightIn(min = viewportHeight).padding(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically), content = content)
+        }
+    }
+}
+
 @Composable internal fun Header(title: String, onBack: (() -> Unit)? = null, onSettings: (() -> Unit)? = null) {
     val titleStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
     Column {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             if (onBack != null) BackArrow(onClick = onBack)
-            if (title == stringResource(R.string.routes) || title == AdminSection.ADMINS.title) {
+            if (title == stringResource(R.string.routes)) {
                 BasicText(title, Modifier.weight(1f), style = titleStyle.copy(color = LocalContentColor.current),
                     maxLines = 1, autoSize = TextAutoSize.StepBased(14.sp, 22.sp))
             } else Text(title, Modifier.weight(1f), style = titleStyle)
@@ -523,8 +539,8 @@ private fun pageIcon(page: Page) = when (page) {
     val label = when {
         stopping -> stringResource(R.string.stopping)
         waiting -> stringResource(R.string.cancel_start)
-        on -> "Выключить"
-        else -> "Подключить"
+        on -> "Отключиться"
+        else -> "Подключиться"
     }
     val colors = MaterialTheme.colorScheme
     if (!on && !waiting && !stopping && saved?.vpnProfiles?.isEmpty() == true) {
@@ -532,11 +548,11 @@ private fun pageIcon(page: Page) = when (page) {
         return
     }
     BoxWithConstraints(modifier.padding(top = 10.dp, bottom = 5.dp), contentAlignment = Alignment.Center) {
-        val diameter = minOf(236.dp, maxWidth - 16.dp).coerceAtLeast(72.dp)
+        val diameter = minOf(208.dp, maxWidth - 16.dp).coerceAtLeast(72.dp)
         Surface(onClick = { if (waiting || on) onStop() else onStart() }, enabled = !stopping && !applying,
             modifier = Modifier.size(diameter).semantics { contentDescription = label },
-            shape = CircleShape, border = BorderStroke(2.dp, MigaBlue),
-            color = if (confirmed) MigaBlue else colors.surface,
+            shape = CircleShape, border = BorderStroke(2.dp, colors.primary),
+            color = if (confirmed) colors.primary else colors.surface,
             contentColor = if (confirmed) Color.White else colors.onSurface) {
             Column(Modifier.fillMaxSize().padding(horizontal = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
@@ -545,7 +561,7 @@ private fun pageIcon(page: Page) = when (page) {
                 BasicText(label, style = MaterialTheme.typography.titleLarge.copy(
                     color = LocalContentColor.current, textAlign = TextAlign.Center,
                     fontWeight = if (off) FontWeight.Bold else FontWeight.Normal),
-                    maxLines = if (waiting) 2 else 1, autoSize = TextAutoSize.StepBased(12.sp, if (off) 18.sp else 22.sp))
+                    maxLines = 2, autoSize = TextAutoSize.StepBased(12.sp, 20.sp))
             }
         }
     }
@@ -555,8 +571,8 @@ private fun pageIcon(page: Page) = when (page) {
                                           onDeleteConnection: (String, Boolean) -> Unit) {
     AlertDialog(onDismissRequest = close,
         title = { Text("Удалить подключение «${profile.name}»?") },
-        text = { Text("С устройства удалятся это подключение и его правила маршрутизации, включая черновые. " +
-            "MIGA на VPS и административный доступ сохранятся." + if (disconnect) " VPN отключится." else "") },
+        text = { Text("При применении изменений с устройства удалятся сервер и его правила маршрутизации." +
+            if (disconnect) " Возможно, потребуется переподключение VPN." else "") },
         confirmButton = { TextButton(onClick = {
             close()
             onDeleteConnection(profile.id, disconnect)
@@ -564,73 +580,88 @@ private fun pageIcon(page: Page) = when (page) {
         dismissButton = { TextButton(onClick = close) { Text("Отмена") } })
 }
 
-@Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, locked: Boolean, hasAppliedSettings: Boolean,
-    onEdit: (String) -> Unit, model: MigaViewModel, onRoutes: (String) -> Unit,
-    onDeleteConnection: (String, Boolean) -> Unit, changing: Boolean) {
-    val scope = rememberCoroutineScope()
-    if (locked) Text(stringResource(R.string.stop_to_edit), color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (saved.profiles.isEmpty()) Text(stringResource(R.string.no_servers))
-    if (saved.profiles.any { it.requiresInvitation }) Text(stringResource(R.string.migration_rules_kept))
-    saved.profiles.forEach { profile -> key(profile.id) {
-        val policyStore = androidx.compose.ui.platform.LocalContext.current.getSharedPreferences("login_policy", 0)
-        var deleteWarning by remember { mutableStateOf<Boolean?>(null) }
-        var checking by remember { mutableStateOf(false) }
-        var menu by remember { mutableStateOf(false) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
-                val server = status.servers[profile.id]
-                val secondary = when {
-                    profile.requiresInvitation -> stringResource(R.string.invitation_required)
-                    server != null && locked && server.refusalReason != 0 ->
-                        busyDescription(server.refusalReason, server.retryAfterMs)
-                    server != null && locked -> if (server.noResponse) stringResource(R.string.no_server_reply) else connectionLabel(server.state)
-                    else -> null
-                }
-                val main = " · Основной".takeIf { profile.id == saved.primaryVpnProfile?.id }.orEmpty()
-                VariantPanel {
-                    VariantRow(profile.name, listOfNotNull(
-                        profile.address + " · UDP " + profile.firstPort + "–" + profile.lastPort + main, secondary
-                    ).joinToString("\n"), onClick = { menu = true })
-                }
+@Composable private fun ServerPages(administration: Boolean, select: (Boolean) -> Unit) {
+    val selected = if (administration) 1 else 0
+    PrimaryTabRow(selectedTabIndex = selected, indicator = {
+        TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(selected, matchContentSize = true),
+            color = MaterialTheme.colorScheme.primary)
+    }) {
+        Tab(selected = !administration, onClick = { select(false) }, text = { Text("Мои серверы") })
+        Tab(selected = administration, onClick = { select(true) }, text = { Text("Администрирование серверов", maxLines = 2) })
+    }
+}
+
+@Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, onOpen: (String) -> Unit) {
+    if (saved.profiles.isEmpty()) {
+        Text(stringResource(R.string.no_servers))
+        return
+    }
+    VariantPanel {
+        saved.profiles.forEachIndexed { index, profile -> key(profile.id) {
+            if (index != 0) HorizontalDivider()
+            val server = status.servers[profile.id]
+            val state = when {
+                !profile.enabled -> "Отключён"
+                profile.requiresInvitation -> stringResource(R.string.invitation_required)
+                server != null && server.refusalReason != 0 -> busyDescription(server.refusalReason, server.retryAfterMs)
+                server != null && server.noResponse -> stringResource(R.string.no_server_reply)
+                server != null -> connectionLabel(server.state)
+                else -> "Активный"
             }
-            Box {
-                IconButton(onClick = { menu = true }, modifier = Modifier.semantics { contentDescription = "Меню профиля ${profile.name}" }) { Text("⋮") }
-                DropdownMenu(menu, { menu = false }) {
-                    DropdownMenuItem(text = { Text(stringResource(if (profile.requiresInvitation) R.string.enter_invitation else R.string.edit)) },
-                        enabled = !locked, onClick = { menu = false; onEdit(profile.id) })
-                    DropdownMenuItem(text = { Text("Использовать вход без сверки часов") },
-                        enabled = !locked && !profile.requiresInvitation, onClick = {
-                            menu = false
-                            scope.launch {
-                                try { policyStore.edit().remove("verified-legacy/" + model.loginPolicyKey(profile.id)).apply() }
-                                catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                                catch (e: Exception) { model.report(e) }
-                            }
-                        })
-                    DropdownMenuItem(text = { Text("Посмотреть правила маршрутизации") },
-                        onClick = { menu = false; onRoutes(profile.id) })
-                    DropdownMenuItem(text = { Text("Удалить подключение с этого устройства") },
-                        enabled = !checking && !changing && (!locked || tunnelOn(status.phase) && hasAppliedSettings),
-                        onClick = {
-                            menu = false
-                            checking = true
-                            scope.launch {
-                                try {
-                                    val admin = model.administers(profile.id)
-                                    val disconnect = MigaVpnService.current?.usesProfile(profile.id) == true
-                                    if (admin) deleteWarning = disconnect else onDeleteConnection(profile.id, disconnect)
-                                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                                catch (e: Exception) { model.report(e) }
-                                finally { checking = false }
-                            }
-                        })
+            VariantRow(profile.name, "${profile.address} · $state", leadingIcon = R.drawable.ic_nav_servers,
+                onClick = { onOpen(profile.id) })
+        } }
+    }
+}
+
+@Composable private fun ServerDetails(saved: SavedSettings, profile: ServerProfile, applying: Boolean, model: MigaViewModel,
+    onEditInvitation: () -> Unit, onRoutes: () -> Unit, onDeleteConnection: (String, Boolean) -> Unit) {
+    var name by rememberSaveable(profile.id) { mutableStateOf(profile.name) }
+    var sharing by remember { mutableStateOf(false) }
+    var more by remember { mutableStateOf(false) }
+    var confirmRemoval by remember { mutableStateOf(false) }
+    VariantPanel {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(name, { value ->
+                if (value.length <= 80) {
+                    name = value
+                    val sanitized = value.trim()
+                    if (sanitized.isNotEmpty())
+                        model.renameProfile(profile.id, sanitized, profile.address, {}, {})
                 }
+            }, Modifier.fillMaxWidth(), enabled = !applying, singleLine = true,
+                label = { Text("Название сервера") }, isError = name.isBlank())
+            Text(profile.address, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Активный", Modifier.weight(1f))
+                Switch(profile.enabled, { model.setServerEnabled(profile.id, it) }, enabled = !applying,
+                    modifier = Modifier.semantics { contentDescription = "Активный сервер" })
             }
         }
-        deleteWarning?.let { disconnect ->
-            LocalDeleteDialog(profile, disconnect, { deleteWarning = null }, onDeleteConnection)
+    }
+    VariantPanel {
+        val ruleCount = saved.assignments.values.count { it == profile.id } +
+            saved.domainRules.count { it.profileId == profile.id } + saved.ipv4Rules.count { it.profileId == profile.id }
+        VariantRow("Правила маршрутизации", "Правил: $ruleCount", leadingIcon = R.drawable.ic_nav_routes, onClick = onRoutes)
+        HorizontalDivider()
+        VariantRow("Поделиться приглашением", enabled = !applying && !profile.requiresInvitation,
+            leadingIcon = R.drawable.ic_nav_share, onClick = { sharing = true })
+        HorizontalDivider()
+        VariantRow(if (profile.requiresInvitation) "Добавить приглашение" else "Изменить приглашение",
+            enabled = !applying, onClick = onEditInvitation)
+    }
+    Box {
+        TextButton(onClick = { more = true }, enabled = !applying) { Text("Дополнительные действия") }
+        DropdownMenu(more, { more = false }) {
+            DropdownMenuItem(text = { Text("Удалить подключение с этого устройства") },
+                onClick = { more = false; confirmRemoval = true })
         }
-    } }
+    }
+    if (sharing) PackageActions(saved, applying, model, sharing = profile, onFinish = { sharing = false })
+    if (confirmRemoval) LocalDeleteDialog(profile, MigaVpnService.current?.usesProfile(profile.id) == true,
+        { confirmRemoval = false }, onDeleteConnection)
 }
 
 @Composable private fun RoutesScreen(saved: SavedSettings, catalog: AppCatalogState, locked: Boolean,
@@ -659,7 +690,8 @@ private fun pageIcon(page: Page) = when (page) {
         if (directAvailable)
             Text(stringResource(R.string.route_priority), color = MaterialTheme.colorScheme.onSurfaceVariant)
         PrimaryTabRow(selectedTabIndex = tab.ordinal, indicator = {
-            TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(tab.ordinal, matchContentSize = true), color = MigaBlue)
+            TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(tab.ordinal, matchContentSize = true),
+                color = MaterialTheme.colorScheme.primary)
         }) {
             RouteTab.entries.forEach { item -> Tab(selected = item == tab, onClick = { onTab(item) },
                 enabled = directAvailable || item == RouteTab.APPS,
@@ -785,6 +817,11 @@ private fun pageIcon(page: Page) = when (page) {
     Text(stringResource(R.string.local_state, phaseLabel(status.phase)), style = MaterialTheme.typography.titleMedium)
     Text(status.message)
     Text(stringResource(R.string.packet_counts, status.stats.sent, status.stats.received))
+    if (status.stats.outboundDelay.samples + status.stats.inboundDelay.samples > 0) {
+        Text(stringResource(R.string.tunnel_packet_delay,
+            status.stats.outboundDelay.maxNanos / 1_000_000.0, status.stats.outboundDelay.over50Millis,
+            status.stats.inboundDelay.maxNanos / 1_000_000.0, status.stats.inboundDelay.over50Millis))
+    }
     status.servers.forEach { (id, server) ->
         val name = saved?.profiles?.firstOrNull { it.id == id }?.name ?: id
         Text("$name · ${connectionLabel(server.state)}", style = MaterialTheme.typography.titleMedium)

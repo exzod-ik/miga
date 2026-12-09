@@ -63,8 +63,8 @@ internal object VpsAccess {
             execute(session, script)
         }
 
-        suspend fun installAdmin(context: Context, expected: VpnIdentity?, cleanHost: String? = null): JSONObject = withContext(Dispatchers.IO) {
-            val prefix = "admin-server/"
+        suspend fun installVpn(context: Context, host: String): JSONObject = withContext(Dispatchers.IO) {
+            val prefix = "vpn-server/"
             val filename = "server-bundle.dat"
             val archive = context.assets.open(prefix + filename).use { it.readBytes() }
             val checksum = context.assets.open(prefix + "SHA256SUMS").bufferedReader().use {
@@ -73,29 +73,26 @@ internal object VpsAccess {
             val actual = java.security.MessageDigest.getInstance("SHA-256").digest(archive)
                 .joinToString("") { "%02x".format(it) }
             check(checksum.matches(Regex("[0-9a-f]{64}")) && checksum == actual) { "Хеш комплекта MIGA не совпал" }
-            val cleanAddress = if (expected == null) {
-                SessionValidator.endpoint(requireNotNull(cleanHost), "1024", "1024").first
-            } else ""
-            val precondition = if (expected == null) """
+            val address = SessionValidator.endpoint(host, "1024", "1024").first
+            val precondition = """
                 import json, os, stat
                 if os.geteuid() != 0: raise ValueError()
                 if any(os.path.lexists(path) for path in ("/etc/miga/config.json","/var/lib/miga/identity",
                        "/usr/local/miga_server","/etc/systemd/system/miga_server.service")): raise ValueError()
-            """.trimIndent() + "\n" else readIdentity.substringBefore("print(json.dumps") +
-                "if public != \""+ expected.publicKey + "\": raise ValueError()\n"
+            """.trimIndent() + "\n"
             val preflight = precondition + """
                 import platform,tempfile
                 if platform.system() != "Linux" or platform.machine() != "x86_64":
                     print(json.dumps(dict(state="unsupported")))
                 else:
-                    directory=tempfile.mkdtemp(prefix="miga-admin-",dir="/tmp")
+                    directory=tempfile.mkdtemp(prefix="miga-vpn-install-",dir="/tmp")
                     os.chown(directory,int(os.environ.get("SUDO_UID", "0")),int(os.environ.get("SUDO_GID", "0")))
                     print(json.dumps(dict(state="ready",stage=directory)))
             """.trimIndent()
             val directory = execute(session, preflight)
             check(directory.getString("state") == "ready") { "Серверный комплект рассчитан на Linux x86-64" }
             val stage = directory.getString("stage")
-            check(stage.matches(Regex("/tmp/miga-admin-[a-zA-Z0-9_]{8}")))
+            check(stage.matches(Regex("/tmp/miga-vpn-install-[a-zA-Z0-9_]{8}")))
             val upload = session.openChannel("sftp") as com.jcraft.jsch.ChannelSftp
             try {
                 upload.connect(8000)
@@ -109,18 +106,14 @@ internal object VpsAccess {
                         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode): raise ValueError()
                         archive=f.read(16000001)
                     if len(archive) > 16000000 or hashlib.sha256(archive).hexdigest() != "HASH_EXPECTED": raise ValueError()
-                    with tempfile.TemporaryDirectory(prefix="miga-admin-install-") as private:
+                    with tempfile.TemporaryDirectory(prefix="miga-vpn-unpack-") as private:
                         payload=private + "/package.tar.gz"
                         with open(payload,"wb") as f: f.write(archive)
                         subprocess.run(["tar","-xzf",payload,"-C",private],check=True)
-                        if clean:
-                            routes=json.loads(subprocess.check_output(["ip","-j","-4","route","show","default"]))
-                            outgoing=routes[0]["dev"]
-                            subprocess.run(["bash",private + "/install.sh","--protocol-v2",clean,outgoing],
-                                           check=True,stdout=subprocess.DEVNULL)
-                        subprocess.run(["bash",private + "/install-admin.sh","42743"],check=True,stdout=subprocess.DEVNULL)
+                        subprocess.run(["bash",private + "/install.sh","--protocol-v2",clean,""],
+                                       check=True,stdout=subprocess.DEVNULL)
                     print(json.dumps(dict(state="installed")))
-                """.trimIndent().replace("CLEAN_ADDRESS", cleanAddress)
+                """.trimIndent().replace("CLEAN_ADDRESS", address)
                     .replace("STAGE_EXPECTED", stage).replace("HASH_EXPECTED", actual)
                 execute(session, apply, timeoutMillis = 420_000)
             } finally {
@@ -132,27 +125,6 @@ internal object VpsAccess {
                 """.trimIndent()) }
             }
         }
-
-        suspend fun enrollAdmin(context: Context, contactHost: String, expected: VpnIdentity): Pair<AdminEndpoint, String> =
-            withContext(Dispatchers.IO) {
-                val device = AdminDeviceKey(context, expected.publicKey).publicKey()
-                val script = readIdentity.substringBefore("print(json.dumps") + """
-                    import hashlib, ssl, subprocess
-                    if public != "PUBLIC_EXPECTED": raise ValueError()
-                    folder = "/var/lib/miga-admin"
-                    binary = "/usr/local/lib/miga-admin/current/admin_https.py"
-                    subprocess.run(["systemctl","is-active","--quiet","miga-admin.service"],check=True)
-                    with open(folder + "/port") as f: port = int(f.read())
-                    with open(folder + "/tls.pem") as f: certificate = ssl.PEM_cert_to_DER_cert(f.read())
-                    args = ["python3",binary,"--state",folder,"--identity-config","/etc/miga/config.json",
-                            "initialize-first-device","--device","DEVICE_KEY","--label","Android"]
-                    result = json.loads(subprocess.check_output(args))
-                    print(json.dumps(dict(port=port,pin=hashlib.sha256(certificate).hexdigest(),grant=result["grant"])))
-                """.trimIndent().replace("PUBLIC_EXPECTED", expected.publicKey).replace("DEVICE_KEY", device)
-                val result = execute(session, script)
-                AdminEndpoint(contactHost, result.getInt("port"), expected.publicKey, result.getString("pin")) to
-                    result.getString("grant")
-            }
 
         suspend fun issue(request: String): ServerQr = withContext(Dispatchers.IO) {
             require(request.matches(Regex("[0-9a-f]{32}")) && ready)
@@ -167,7 +139,8 @@ internal object VpsAccess {
                 subprocess.run([cli, "client", "add", "--name", "Android", "--limit", "1", "--request-id", "$request", "--json"], check=True)
             """.trimIndent().replace("SERVER_KEY_EXPECTED", identity.publicKey).replace("SERVER_HOST_EXPECTED", identity.host)
             val result = execute(session, script)
-            val qr = parseServerQr(result.getString("invitation"))
+            val field = if (result.has("versioned_invitation")) "versioned_invitation" else "invitation"
+            val qr = parseServerQr(result.getString(field))
             check(result.getString("id") == qr.clientId) { "Идентификатор выданного доступа не совпал" }
             check(VpnIdentity(qr.address, qr.publicKey) == identity) { "Идентичность VPS изменилась" }
             qr

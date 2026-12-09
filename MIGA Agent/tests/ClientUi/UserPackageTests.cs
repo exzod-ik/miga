@@ -9,12 +9,287 @@ using System.Windows.Threading;
 using MIGA_Agent.Views;
 using MIGA_Agent.ViewModels;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 
 internal static class UserPackageTests
 {
+    internal static async Task CheckConfigurationPolicyAsync()
+    {
+        await CheckFirstInvitationAsync();
+        await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: false, existingProfile: false);
+        await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: true, existingProfile: false);
+        await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: true);
+        await CheckStagedPortUpdateAsync();
+    }
+
+    private static async Task CheckStagedPortUpdateAsync()
+    {
+        using var temp = new TemporaryConfig();
+        var config = temp.Config;
+        string id = new('a', 32);
+        await config.SaveAsync(new ClientConfig
+        {
+            RoutingMode = "full", FullRoutingProfileId = id, PrimaryProfileId = id,
+            Servers = [new() { ProfileId = id, ServerIp = "8.8.8.8" }]
+        });
+        var service = new OfflineService { Running = true };
+        var profiles = new TestAccess { ReadAccess = _ => Invitation("8.8.8.8") };
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(service, config, dialogs, profiles);
+        await model.Initialization;
+        var stage = typeof(ServerTabViewModel).GetMethod("StageControlPortUpdate", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        string update = """{"version":2,"host":"8.8.8.8","server_key":"sample","old_ports":[10000,15000],"new_ports":[16000,16001],"proof":"sample"}""";
+        stage.Invoke(model.Servers.Single(), [update]);
+        Assert(profiles.ImportCount == 0 && profiles.UpdatedPorts.Count == 0 &&
+            (await config.LoadAsync()).Servers.Single().ControlPorts.Start == 10000, "port update modified saved access before Apply");
+        Assert(await model.SaveAndApplyConfigurationAsync() && profiles.UpdatedPorts.SequenceEqual([new string('c', 32)]) &&
+            profiles.Removed.SequenceEqual([id]) && (await config.LoadAsync()).Servers.Single().ControlPorts.Start == 16000,
+            "port update did not use isolated access and publish the new ports on Apply");
+    }
+
+    internal static async Task CheckSelectiveExportAsync()
+    {
+        var androidSettings = UserPackageCodec.Decode("""
+            {"format":"miga-user","version":2,"platform":"android","servers":[],"settings":{"theme":"Dark","strict_full_mode":true}}
+            """u8);
+        var androidPlan = await UserPackageExchange.PlanAsync(new() { TunnelMaxMss = 1370, DnsResolverEnabled = false },
+            androidSettings, false, true, _ => throw new InvalidOperationException());
+        Assert(androidPlan.Theme == "Dark" && androidPlan.Config.TunnelMaxMss == 1370 && !androidPlan.Config.DnsResolverEnabled &&
+            androidPlan.Skipped.Any(item => item.Contains("Android", StringComparison.Ordinal)),
+            "Android settings changed Windows-specific options or lost their theme");
+
+        var first = new ServerEntry { ProfileId = "first", ServerIp = "8.8.8.8", RedirectDomains = ["first.example", "omitted.example"] };
+        var second = new ServerEntry { ProfileId = "second", ServerIp = "server.example", RedirectDomains = ["second.example"] };
+        var config = new ClientConfig { Servers = [first, second], TunnelMaxMss = 1280, LogLevel = "warning", DnsResolverEnabled = false };
+        var route = new ExportRoute(first, RedirectKind.Domain, "first.example");
+        Task<string> NoAccess(string _) => throw new InvalidOperationException("configuration export must have no access secrets");
+        var selected = UserPackageCodec.Decode(UserPackageExchange.ExportSelection(config, new HashSet<ServerEntry> { second },
+            [route], includeRouting: false, includeSettings: true, "Dark"));
+        Assert(selected.Settings == new SharedProgramSettings(1280, "warning", false, "Dark") && selected.Servers.Count == 2 &&
+            selected.Servers[0].RoutesOnly && selected.Servers[0].Domains.SequenceEqual(["first.example"]) &&
+            !selected.Servers[1].RoutesOnly && selected.Servers[1].Domains.Count == 0 && selected.Servers.All(server => server.Invitation == null),
+            "selection of options, servers or individual routes did not round trip");
+
+        var local = new ClientConfig { Servers = [new ServerEntry { ProfileId = "local", ServerIp = first.ServerIp }] };
+        var planned = await UserPackageExchange.PlanAsync(local, selected, false, true, NoAccess);
+        Assert(planned.Config.TunnelMaxMss == 1280 && planned.Config.LogLevel == "warning" && !planned.Config.DnsResolverEnabled &&
+            planned.Theme == "Dark" && planned.Config.Servers[0].RedirectDomains.SequenceEqual(["first.example"]) &&
+            planned.Config.Servers[1].ServerIp == "server.example", "selected package did not produce the requested config");
+        Assert(planned.Changes.Any(item => item.StartsWith("TCP MSS", StringComparison.Ordinal)) &&
+            planned.Changes.Any(item => item.Contains("Добавить маршрут first.example", StringComparison.Ordinal)),
+            "the preview omitted settings or routes that will be saved");
+        var missing = await UserPackageExchange.PlanAsync(new(), selected, false, true, NoAccess);
+        Assert(missing.Config.Servers.Count == 1 && missing.Config.Servers[0].ServerIp == "server.example" &&
+            missing.Skipped.Any(value => value.StartsWith("Маршруты для", StringComparison.Ordinal)), "route-only import created an unselected server");
+
+        var unchangedConfig = new ClientConfig
+        {
+            Servers = [first], RoutingMode = "full", FullRoutingProfileId = first.ProfileId!, PrimaryProfileId = first.ProfileId!
+        };
+        var identical = UserPackageCodec.Decode(UserPackageExchange.ExportSelection(unchangedConfig, new HashSet<ServerEntry> { first },
+            [route], includeRouting: true, includeSettings: true, "System"));
+        var unchanged = await UserPackageExchange.PlanAsync(unchangedConfig, identical, false, true, NoAccess);
+        Assert(unchanged.Changes.Count == 0 && unchanged.Skipped.Count == 0 &&
+            unchanged.Unchanged.Any(item => item.Contains("уже в списке", StringComparison.Ordinal)) &&
+            unchanged.Unchanged.Any(item => item.Contains("режим полный", StringComparison.Ordinal)) &&
+            unchanged.Unchanged.Any(item => item.Contains("first.example", StringComparison.Ordinal)) &&
+            unchanged.Config.Servers[0].SharedId == first.SharedId, "re-importing the same server and routing looked like a change");
+
+        var importRoute = UserPackageExchange.ListImportRoutes(selected.Servers[0], selected.Platform).Single();
+        var onlyRoutes = UserPackageExchange.SelectImport(selected, new HashSet<string>(), [importRoute], false, false);
+        var routePlan = await UserPackageExchange.PlanAsync(local, onlyRoutes, false, true, NoAccess, applyPendingRouting: false);
+        Assert(routePlan.Config.Servers.Count == 1 && routePlan.Config.TunnelMaxMss == local.TunnelMaxMss &&
+            routePlan.Config.Servers[0].RedirectDomains.SequenceEqual(["first.example"]) && routePlan.Theme == null,
+            "route-only selection saved an unchecked server or program options");
+        var onlyServer = UserPackageExchange.SelectImport(selected, new HashSet<string> { selected.Servers[1].Id }, [], false, false);
+        Assert(onlyServer.Servers.Count == 1 && !onlyServer.Servers[0].RoutesOnly &&
+            onlyServer.Servers[0].Domains.Count == 0 && onlyServer.Settings == null, "server-only selection included unchecked data");
+        var onlyMode = UserPackageExchange.SelectImport(identical, new HashSet<string>(), [], true, false);
+        var modeWithoutServer = await UserPackageExchange.PlanAsync(new(), onlyMode, false, true, NoAccess, applyPendingRouting: false);
+        Assert(modeWithoutServer.Config.Servers.Count == 0 && modeWithoutServer.Skipped.Count > 0,
+            "selected routing mode created an unchecked server");
+        var invitation = MigaIncomingData.Decode(Invitation());
+        Assert(UserPackageExchange.SelectImport(invitation, new HashSet<string>(), [], false, false).Servers.Count == 0,
+            "unchecked invitation remained selected");
+
+        var settingsOnly = UserPackageCodec.Decode(UserPackageExchange.ExportSelection(config, new HashSet<ServerEntry>(), [],
+            includeRouting: false, includeSettings: true, "System"));
+        Assert(settingsOnly.Servers.Count == 0 && (await UserPackageExchange.PlanAsync(local, settingsOnly, false, false, NoAccess))
+            .Config.Servers.Count == 1, "settings-only package changed the server list");
+        var legacy = UserPackageExchange.ExportSelection(config, new HashSet<ServerEntry> { first }, [route], false, false, "System");
+        using var json = JsonDocument.Parse(legacy);
+        Assert(json.RootElement.GetProperty("version").GetInt32() == 1, "portable export lost version 1 compatibility");
+
+        var android = UserPackageCodec.Decode(await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "user-package-v1.json")));
+        Assert(android.Platform == "android" && android.Servers.Count != 0, "version 1 Android import is no longer supported");
+        using var temp = new TemporaryConfig();
+        var service = temp.Config;
+        await service.SaveAsync(local);
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(new OfflineService(), service, dialogs, new TestAccess());
+        await model.Initialization;
+        var context = await model.ReadExchangeAsync();
+        Assert(await model.StageExchangeAsync(context, planned) && (await service.LoadAsync()).TunnelMaxMss == local.TunnelMaxMss &&
+            await model.SaveAndApplyConfigurationAsync(), "selected changes were not staged and then saved");
+        var saved = await service.LoadAsync();
+        Assert(saved.TunnelMaxMss == 1280 && saved.Servers[0].RedirectDomains.SequenceEqual(["first.example"]),
+            "preview was saved outside of the main configuration");
+
+        var page = new ConfigurationExchangePage { DataContext = model };
+        ((TabControl)page.FindName("ExchangeTabs")).SelectedIndex = 1;
+        await page.RefreshAsync();
+        Assert(new[] { "ExportSettings", "ExportAllServers", "ExportAllRoutes" }
+            .All(name => page.FindName(name) is CheckBox { IsChecked: true }) &&
+            page.FindName("SaveExport") is Button { IsEnabled: true }, "export selections were not checked by default");
+        string[] exportOptions = ["ExportSettings", "ExportAllServers", "ExportAllRoutes", "ExportRoutingMode"];
+        Fire((Button)page.FindName("ClearAllExport"));
+        Assert(exportOptions.All(name => page.FindName(name) is CheckBox { IsChecked: false }) &&
+            page.FindName("SaveExport") is Button { IsEnabled: false }, "clearing all export selections left data selected");
+        Fire((Button)page.FindName("SelectAllExport"));
+        Assert(exportOptions.All(name => page.FindName(name) is CheckBox { IsChecked: true }) &&
+            page.FindName("SaveExport") is Button { IsEnabled: true }, "selecting all export options omitted data");
+
+        string importPath = Path.Combine(Path.GetDirectoryName(service.ConfigFilePath)!, "select-import.miga");
+        await File.WriteAllBytesAsync(importPath, UserPackageCodec.Encode(selected with { Routing = new(selected.Servers[0].Id, true) }));
+        await page.LoadImportAsync(importPath);
+        string[] importOptions = ["ImportSettings", "ImportAllServers", "ImportAllRoutes", "ImportRoutingMode"];
+        Assert(importOptions.All(name => page.FindName(name) is CheckBox { IsChecked: true }), "import selections were not checked by default");
+        Fire((Button)page.FindName("ClearAllImport"));
+        Assert(importOptions.All(name => page.FindName(name) is CheckBox { IsChecked: false }) &&
+            page.FindName("SaveImport") is Button { IsEnabled: false } &&
+            ((ItemsControl)page.FindName("ImportChanges")).Items.Count == 0 &&
+            ((TextBlock)page.FindName("ImportStatus")).Text == "Выберите данные для импорта.", "clearing the import selection left a stale save action");
+        Fire((Button)page.FindName("SelectAllImport"));
+        Assert(importOptions.All(name => page.FindName(name) is CheckBox { IsChecked: true }) &&
+            page.FindName("SaveImport") is Button { IsEnabled: true } &&
+            ((ItemsControl)page.FindName("ImportChanges")).Items.Count > 0, "selecting all import options did not refresh the preview");
+        Fire((Button)page.FindName("ClearAllImport"));
+        ((CheckBox)page.FindName("ImportSettings")).IsChecked = true;
+        await page.RefreshImportSelectionAsync();
+        Assert(page.FindName("SaveImport") is Button { IsEnabled: true } &&
+            ((ItemsControl)page.FindName("ImportChanges")).Items.Count > 0, "selecting data did not refresh the import preview");
+
+        var footerConfig = new ClientConfigService(Path.Combine(Path.GetDirectoryName(service.ConfigFilePath)!, "footer-test.json"));
+        await footerConfig.SaveAsync(new ClientConfig { Servers = [first], PrimaryProfileId = first.ProfileId! });
+        var runningModel = new MainViewModel(new OfflineService { Running = true }, footerConfig, dialogs, new TestAccess());
+        await runningModel.Initialization;
+        var shell = new MainWindow(runningModel, new NotificationCenter(), dialogs);
+        var initialTheme = ThemePreference.Selected;
+        try
+        {
+            var menu = (RadioButton)shell.FindName("NavShare");
+            var label = ((StackPanel)menu.Content).Children.OfType<TextBlock>().Single();
+            var frame = (Border)shell.FindName("ShellFrame");
+            var sidebar = ((Grid)frame.Child).ColumnDefinitions[0];
+            var size = new Size(shell.MinWidth, shell.MinHeight);
+            var apply = (Button)shell.FindName("ApplyChangesButton");
+            var applyPanel = (StackPanel)apply.Parent;
+            var projectLink = (System.Windows.Documents.Hyperlink)shell.FindName("ProjectLink");
+            var linkText = (TextBlock)projectLink.Parent;
+            await shell.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.DataBind);
+            Assert(applyPanel.Visibility == Visibility.Visible && apply.Visibility == Visibility.Visible && !apply.IsEnabled,
+                "Apply must remain visible and disabled without changes");
+            var applyLabel = (TextBlock)apply.Content;
+            var compactRefresh = new Button { Style = (Style)shell.FindResource("CompactRefreshButtonStyle") };
+            ButtonBase[] iconButtons = [compactRefresh, (Button)shell.FindName("RefreshDiagnosticsStatusButton"),
+                (ToggleButton)shell.FindName("MssHelpButton"), (ToggleButton)shell.FindName("DnsHelpButton")];
+            foreach (var theme in new[] { "Dark", "Light" })
+            {
+                ThemePreference.Apply(Application.Current, theme);
+                apply.ApplyTemplate();
+                Assert(!Equals(apply.Background, shell.FindResource("MigaBrandBrush")) &&
+                    Equals(applyLabel.Foreground, shell.FindResource("TextFillColorDisabledBrush")),
+                    $"Apply does not use the disabled appearance in {theme} mode");
+                foreach (var icon in iconButtons)
+                {
+                    Assert(icon.Cursor == System.Windows.Input.Cursors.Hand &&
+                        icon.Template.Triggers.OfType<MultiTrigger>().Any(trigger =>
+                            trigger.Conditions.Any(condition => condition.Property == UIElement.IsMouseOverProperty && Equals(condition.Value, true)) &&
+                            trigger.Conditions.Any(condition => condition.Property == UIElement.IsEnabledProperty && Equals(condition.Value, true)) &&
+                            trigger.Setters.OfType<Setter>().Any(setter => setter.Property == Border.BackgroundProperty)),
+                        $"{icon.Name} must highlight on hover only when enabled and use a hand cursor in {theme} mode");
+                }
+            }
+            Assert(apply.GetBindingExpression(ButtonBase.CommandProperty)?.ParentBinding.Path.Path == nameof(MainViewModel.ApplyConfigurationCommand),
+                "Apply is missing the configuration command binding");
+            Assert(sidebar.Width.IsAbsolute, "sidebar does not have a fixed width");
+            foreach (var section in ((StackPanel)menu.Parent).Children.OfType<RadioButton>())
+            {
+                section.IsChecked = true;
+                frame.Measure(size);
+                frame.Arrange(new Rect(size));
+                Assert(sidebar.ActualWidth == sidebar.Width.Value, "sidebar width changed after selecting a section");
+                var right = label.TranslatePoint(new Point(label.ActualWidth, 0), menu).X;
+                Assert(label.ActualWidth > 0 && right <= menu.ActualWidth - menu.Padding.Right,
+                    "Import / Export label is clipped at the minimum window width");
+                Assert(apply.ActualWidth > 0 && apply.ActualWidth < menu.ActualWidth, "Apply stretches across the full sidebar width");
+            }
+
+            ((RadioButton)shell.FindName("NavRoutes")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            runningModel.LogLevel = "debug";
+            await shell.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.DataBind);
+            Assert(((FrameworkElement)shell.FindName("HomePanel")).Visibility == Visibility.Collapsed,
+                "routing navigation did not leave the tunnel page");
+            shell.Width = shell.MinWidth;
+            shell.Height = shell.MinHeight;
+            shell.Opacity = 0;
+            shell.ShowActivated = false;
+            shell.ShowInTaskbar = false;
+            shell.Show();
+            var editor = (RoutingEditor)shell.FindName("RoutesPanel");
+            var transfer = (Button)editor.FindName("PickButton");
+            foreach (var tabName in new[] { "DomainTab", "AddressTab" })
+            {
+                ((RadioButton)editor.FindName(tabName)).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                shell.UpdateLayout();
+                double arrangedWidth = transfer.ActualWidth;
+                transfer.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                double neededWidth = transfer.DesiredSize.Width - transfer.Margin.Left - transfer.Margin.Right;
+                Assert(Equals(transfer.Content, "Перенести с другого сервера…") && arrangedWidth > 0 &&
+                    neededWidth <= arrangedWidth + 1, $"Transfer button on {tabName} needs {neededWidth} and has {arrangedWidth}");
+            }
+            Assert(applyPanel.Visibility == Visibility.Visible && apply.IsEnabled, "pending changes did not enable Apply");
+            var navigation = (RadioButton)shell.FindName("NavRoutes");
+            navigation.IsChecked = true;
+            navigation.ApplyTemplate();
+            var selectedSurface = (Border)navigation.Template.FindName("PageSurface", navigation);
+            foreach (var theme in new[] { "Dark", "Light" })
+            {
+                ThemePreference.Apply(Application.Current, theme);
+                apply.ApplyTemplate();
+                var brandBrush = (SolidColorBrush)shell.FindResource("MigaBrandBrush");
+                bool light = theme == "Light";
+                Assert(brandBrush.Color == (light ? Color.FromRgb(22, 116, 197) : Color.FromRgb(0, 140, 255)),
+                    $"Unexpected brand color in {theme} mode");
+                Assert(selectedSurface.Background is SolidColorBrush selectedBrush &&
+                    selectedBrush.Color == (light ? Color.FromRgb(173, 212, 243) : brandBrush.Color) &&
+                    Equals(navigation.Foreground, shell.FindResource(light ? "TextFillColorPrimaryBrush" : "TextOnAccentFillColorSelectedTextBrush")),
+                    $"Unexpected active navigation colors in {theme} mode");
+                Assert(Equals(apply.Background, brandBrush) &&
+                    Equals(applyLabel.Foreground, shell.FindResource("TextOnAccentFillColorSelectedTextBrush")),
+                    $"Enabled Apply does not use the brand fill and accent text in {theme} mode");
+            }
+            Assert(linkText.Parent is StackPanel footer && footer.Orientation == Orientation.Vertical &&
+                footer.Children.IndexOf(applyPanel) > footer.Children.IndexOf(linkText), "Apply must be below GitHub");
+            var versionText = (TextBlock)shell.FindName("AppVersionText");
+            string version = typeof(MainWindow).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
+                .InformationalVersion.Split('+')[0];
+            shell.UpdateLayout();
+            Assert(versionText.IsVisible && versionText.Text == $"Версия {version}", "The current app version must be visible");
+            double versionBottom = versionText.TranslatePoint(new Point(0, versionText.ActualHeight), linkText).Y;
+            Assert(versionBottom <= 1, $"The app version ends {versionBottom} DIPs below the top of the GitHub link");
+        }
+        finally
+        {
+            shell.Close();
+            ThemePreference.Apply(Application.Current, initialTheme);
+        }
+        Console.WriteLine("Configuration exchange: sidebar label, selective export, preview persistence, defaults and version 1 compatibility passed");
+    }
+
     internal static async Task RunAsync()
     {
         byte[] fixture = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "user-package-v1.json"));
@@ -70,7 +345,7 @@ internal static class UserPackageTests
         outside.RedirectIps.Add("9.9.9.128-9.9.9.255");
         var collision = await UserPackageExchange.PlanAsync(original, package, false, false, ReadSecret);
         Assert(!collision.Config.Servers[0].RedirectIps.Contains("9.9.9.0-9.9.9.255") &&
-            collision.Changes.Any(change => change.Contains("Сохранить локальный маршрут")), "merge keeps outside route on range overlap");
+            collision.Skipped.Any(change => change.Contains("пересекается с маршрутом")), "merge keeps outside route on range overlap");
         await Reject(() => UserPackageExchange.PlanAsync(original, package, true, false, ReadSecret),
             "replace cannot move a route from outside package");
         outside.RedirectIps.RemoveAt(1);
@@ -164,7 +439,7 @@ internal static class UserPackageTests
         Assert((await UserPackageExchange.MatchAsync(original, differentPort, read)).Rows[0].Target == 0,
             "unique IP with different ports did not match");
         var sameId = originalPackage with { Servers = [originalPackage.Servers[0] with { Id = UserPackageExchange.ExchangeId(first) }] };
-        Assert((await UserPackageExchange.MatchAsync(original, sameId, read)).Rows[0].Reason == "ID профиля",
+        Assert((await UserPackageExchange.MatchAsync(original, sameId, read)).Rows[0].Reason == "ID записи сервера",
             "stable ID should win over endpoint fallback");
         var movedAccess = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation("1.0.0.1")));
         Assert((await UserPackageExchange.MatchAsync(original, movedAccess, read)).Rows[0].Target == 0,
@@ -237,10 +512,10 @@ internal static class UserPackageTests
                     target.RedirectDomains.Contains("local.test") == !replace && target.RedirectProcesses.SequenceEqual(first.RedirectProcesses) &&
                     plan.Config.Servers[1].RedirectIps.SequenceEqual(outside.RedirectIps) && plan.Config.PrimaryProfileId == first.ProfileId,
                     "2-to-1 union, local credential preservation, routing or out-of-scope profile");
-                Assert(await model.ApplyExchangeAsync(context, plan) && profiles.ImportCount == 0, "2-to-1 import rewrote a credential");
+                Assert(await model.StageExchangeAsync(context, plan) && profiles.ImportCount == 0, "2-to-1 import rewrote a credential");
                 var current = await model.ReadExchangeAsync();
                 var repeated = await UserPackageExchange.PlanAsync(current.Current, package, replace, true, read, [0, 0]);
-                Assert(!await model.ApplyExchangeAsync(current, repeated), "same manual import was not idempotent");
+                Assert(!await model.StageExchangeAsync(current, repeated), "same manual import was not idempotent");
             }
             finally { owner.Close(); }
         }
@@ -251,12 +526,12 @@ internal static class UserPackageTests
         await rememberedModel.Initialization;
         var initial = await rememberedModel.ReadExchangeAsync();
         var manual = await UserPackageExchange.PlanAsync(initial.Current, settingsOnly, true, false, read, [0, 0]);
-        Assert(await rememberedModel.ApplyExchangeAsync(initial, manual), "manual mapping save failed");
+        Assert(await rememberedModel.StageExchangeAsync(initial, manual) && await rememberedModel.SaveAndApplyConfigurationAsync(), "manual mapping save failed");
         var reopenedModel = new MainViewModel(new OfflineService(), rememberedConfig, dialogs, profiles);
         await reopenedModel.Initialization;
         var reopened = await reopenedModel.ReadExchangeAsync();
         var automatic = await UserPackageExchange.PlanAsync(reopened.Current, settingsOnly, true, false, read);
-        Assert(!await reopenedModel.ApplyExchangeAsync(reopened, automatic) &&
+        Assert(!await reopenedModel.StageExchangeAsync(reopened, automatic) &&
             reopened.Current.Servers[0].PackageImportSources?.Count == 1 &&
             reopened.Current.Servers[1].PackageImportSources == null,
             "automatic repeat after reopening ignored the confirmed manual mapping");
@@ -281,9 +556,6 @@ internal static class UserPackageTests
         var first = new ServerEntry { ProfileId = new string('a', 32), ConnectionName = "QR fixture", ServerIp = host,
             ControlPorts = new() { Start = 12000, End = 12005 }, RedirectDomains = ["local.test"] };
         var second = new ServerEntry { ProfileId = new string('b', 32), ServerIp = "second.example.test" };
-        var disabled = new ServerEntry { ProfileId = new string('d', 32), ServerIp = "disabled.example.test", Enabled = false };
-        var settings = new ServerEntry { ServerIp = "settings.example.test", RequiresInvitation = true, Enabled = false };
-        var export = new ClientConfig { Servers = [first, second, disabled, settings] };
         var reads = new List<string>();
         profiles.ReadAccess = id =>
         {
@@ -298,25 +570,28 @@ internal static class UserPackageTests
         string? scanned = null;
         try
         {
-            var dialog = PackageExchangeWindow.CreateExport(owner, model, export, true, () => { });
+            var unavailable = PackageExchangeWindow.ShareAccess(owner, model, second, () => { });
+            unavailable.Show();
+            try
+            {
+                var qr = Elements(unavailable).OfType<Button>().Single(button => Equals(button.Content, "Показать QR-код"));
+                Fire(qr);
+                Assert(qr.IsEnabled && reads.SequenceEqual([second.ProfileId]) &&
+                    Elements(unavailable).OfType<TextBlock>().Any(text => text.Text == "Не удалось открыть или передать сохранённый VPN-доступ."),
+                    "unavailable access opened a QR or left the action locked");
+            }
+            finally { unavailable.Close(); }
+
+            var dialog = PackageExchangeWindow.ShareAccess(owner, model, first, () => { });
             dialog.Show();
             try
             {
                 var qr = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Показать QR-код"));
-                var selections = Elements(dialog).OfType<RadioButton>().ToArray();
                 var copy = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Скопировать приглашение"));
-                Assert(selections.Length == 4 && !qr.IsEnabled && !copy.IsEnabled &&
-                    !selections[2].IsEnabled && !selections[3].IsEnabled && reads.Count == 0,
-                    "missing selection, disabled profile or settings-only row allows access sharing");
-                selections[1].IsChecked = true;
-                Fire(qr);
-                Assert(qr.IsEnabled && reads.SequenceEqual([second.ProfileId]) &&
-                    Elements(dialog).OfType<TextBlock>().Any(text => text.Text == "Не удалось открыть или передать сохранённый VPN-доступ."),
-                    "unavailable access opened a QR or left selection locked");
-                selections[0].IsChecked = true;
                 var save = Elements(dialog).OfType<Button>().Single(button => Equals(button.Content, "Сохранить файл…"));
-                Assert(qr.IsEnabled && copy.IsEnabled && save.IsEnabled && selections.Count(row => row.IsChecked == true) == 1,
-                    "access sharing did not enforce a single profile");
+                Assert(qr.IsEnabled && copy.IsEnabled && save.IsEnabled && !Elements(dialog).OfType<RadioButton>().Any() &&
+                    Elements(dialog).OfType<TextBlock>().Any(text => text.Text.StartsWith(first.ConnectionName, StringComparison.Ordinal)),
+                    "access sharing did not open the requested server directly");
                 dialog.Width = dialog.MinWidth;
                 dialog.Height = dialog.MinHeight;
                 dialog.UpdateLayout();
@@ -349,31 +624,6 @@ internal static class UserPackageTests
             }
             finally { dialog.Close(); }
 
-            var settingsExport = PackageExchangeWindow.CreateExport(owner, model, new ClientConfig
-            {
-                Servers = [
-                    new() { ServerIp = "8.8.8.8", ProfileId = first.ProfileId, RedirectDomains = ["local.test"] },
-                    new() { ServerIp = "8.8.4.4", ProfileId = second.ProfileId },
-                    new() { ServerIp = "1.1.1.1", ProfileId = disabled.ProfileId, Enabled = false },
-                    new() { ServerIp = "1.0.0.1", RequiresInvitation = true, Enabled = false }
-                ]
-            }, false, () => { });
-            settingsExport.Show();
-            try
-            {
-                var checkboxes = Elements(settingsExport).OfType<CheckBox>()
-                    .Where(check => check.Content is TextBlock).ToArray();
-                var buttons = Elements(settingsExport).OfType<Button>().ToArray();
-                Assert(checkboxes.Length == 4 && checkboxes.All(check => check.IsChecked == false) &&
-                    buttons.All(button => !Equals(button.Content, "Показать QR-код")), "settings export needs a single checklist");
-                Fire(buttons.Single(button => Equals(button.Content, "Выбрать все")));
-                Fire(buttons.Single(button => Equals(button.Content, "Предпросмотр")));
-                Assert(checkboxes.All(check => check.IsChecked == true) &&
-                    buttons.Single(button => Equals(button.Content, "Сохранить файл…")).IsEnabled &&
-                    reads.SequenceEqual([second.ProfileId, first.ProfileId]), "select-all export failed or accessed VPN credentials");
-            }
-            finally { settingsExport.Close(); }
-
             Exception? previewFailure = null;
             _ = owner.Dispatcher.InvokeAsync(() =>
             {
@@ -381,19 +631,19 @@ internal static class UserPackageTests
                 try
                 {
                     var mode = Elements(dialog).OfType<ComboBox>().Single(box => box.Name == "PackageApplyMode");
-                    Assert(mode.Items.Cast<string>().SequenceEqual(["Дополнить мои настройки", "Заменить настройки профилей из файла"]),
+                    Assert(mode.Items.Cast<string>().SequenceEqual(["Дополнить мои настройки", "Заменить настройки серверов из файла"]),
                         "package mode labels");
-                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("В файле: основной профиль")),
+                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("В файле: основной сервер")),
                         "package routing summary missing");
                     mode.SelectedIndex = 1;
-                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("остальные профили сохранятся")),
+                    Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("остальные серверы сохранятся")),
                         "replace scope not explicit");
                     var buttons = Elements(dialog).OfType<Button>().ToArray();
                     var confirm = buttons.Single(button => Equals(button.Content, "Применить"));
                     Assert(!confirm.IsEnabled, "file can apply without preview");
                     Fire(buttons.Single(button => Equals(button.Content, "Предпросмотр")));
                     Assert(confirm.IsEnabled && Elements(dialog).OfType<ListBox>().Single().Items.Cast<string>()
-                        .Any(item => item.Contains("После применения: основной профиль") && item.Contains("режим")),
+                        .Any(item => item.Contains("После применения: основной сервер") && item.Contains("режим")),
                         "package preview omitted the resulting routing selection");
                     Fire(confirm);
                 }
@@ -410,7 +660,8 @@ internal static class UserPackageTests
         var plan = await UserPackageExchange.PlanAsync(context.Current, imported, false, false, profiles.ExportAccessAsync);
         Assert(imported.Legacy && plan.Access.Single().Invitation == invitation &&
             plan.Config.Servers.Single().RedirectDomains.Count == 0 &&
-            await model.ApplyExchangeAsync(context, plan) && profiles.ImportCount == 1 &&
+            await model.StageExchangeAsync(context, plan) && profiles.ImportCount == 0 && (await config.LoadAsync()).Servers.Count == 0 &&
+            await model.SaveAndApplyConfigurationAsync() && profiles.ImportCount == 1 &&
             (await config.LoadAsync()).Servers.Single().ServerIp == host,
             "QR imports the current VPN access without local settings");
         Console.WriteLine("Package WPF: QR selection, disabled and unavailable access, long-host QR decode/import, file preview scope and confirmation passed");
@@ -440,30 +691,49 @@ internal static class UserPackageTests
         var plan = await UserPackageExchange.PlanAsync(context.Current, legacy, false, false, profiles.ExportAccessAsync);
         Assert(plan.Config.RoutingMode == "full" && plan.Config.FullRoutingProfileId == plan.Access.Single().Target.ProfileId &&
             plan.Changes.Any(change => change.Contains("режим полный")), "first invitation did not preview the default full route");
-        Assert(await model.ApplyExchangeAsync(context, plan), "first invitation apply failed");
+        Assert(await model.StageExchangeAsync(context, plan) && profiles.ImportCount == 0 &&
+            (await config.LoadAsync()).Servers.Count == 0 && await model.SaveAndApplyConfigurationAsync(), "first invitation did not wait for Apply");
         var first = await config.LoadAsync();
         var id = first.Servers.Single().ProfileId;
         Assert(first.RoutingMode == "full" && first.FullRoutingProfileId == id &&
             first.PrimaryProfileId == id && model.HomePrimary?.ProfileId == id && !model.HomeSplitEnabled,
             "first invitation did not save the real profile as the first full route");
-        Assert(await model.SetHomeSplitAsync(true), "explicit switch to split failed");
+        Assert(!await model.SetHomeSplitAsync(true) && !model.CanToggleHomeSplit, "split mode was offered without rules");
+        var server = model.HomePrimary!;
+        Assert(model.AssignRoutingRules(RedirectKind.Process, server, [], "old.exe", (_, _) => true, out _) &&
+            model.HomeSplitEnabled && model.CanToggleHomeSplit, "adding the first rule did not offer split mode");
+        Assert((await config.LoadAsync()).RoutingMode == "full" && await model.SaveAndApplyConfigurationAsync(),
+            "the new mode was saved without Apply");
         var split = await config.LoadAsync();
-        split.Servers.Single().RedirectProcesses = ["old.exe"];
-        var next = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation("8.8.4.4")));
-        var nextPlan = await UserPackageExchange.PlanAsync(split, next, false, false, profiles.ExportAccessAsync);
-        Assert(nextPlan.Config.RoutingMode == "split" && nextPlan.Config.FullRoutingProfileId == "" &&
-            nextPlan.Config.PrimaryProfileId == id && nextPlan.Config.Servers[0].RedirectProcesses.SequenceEqual(["old.exe"]),
-            "later invitation overwrote the user-selected mode, primary profile, or routes");
+        Assert(split.RoutingMode == "split" && split.Servers.Single().RedirectProcesses.SequenceEqual(["old.exe"]),
+            "Apply did not save the first rule and the selected mode");
+        Assert(model.DeleteServerRoutingRules(RedirectKind.Process, server, server.RedirectProcesses.ToArray()) == 1 &&
+            !model.HomeSplitEnabled && !model.CanToggleHomeSplit && (await config.LoadAsync()).RoutingMode == "split",
+            "removing the last rule did not stage disabling split mode");
+        Assert(await model.SaveAndApplyConfigurationAsync() && (await config.LoadAsync()).RoutingMode == "full",
+            "Apply did not save full routing after removing the last rule");
 
-        Assert(await model.RemoveLocalProfileAsync(model.HomePrimary!, false), "could not remove the original profile");
-        var empty = await config.LoadAsync();
-        var reopened = await UserPackageExchange.PlanAsync(empty, next, false, false, profiles.ExportAccessAsync);
-        Assert(empty.Servers.Count == 0 && empty.KeepSplitAfterLastProfile && reopened.Config.RoutingMode == "split",
-            "removing the last profile and reopening reset the first-import default");
-        var explicitSplit = legacy with { Routing = new(legacy.Servers.Single().Id, true) };
-        var explicitPlan = await UserPackageExchange.PlanAsync(new ClientConfig(), explicitSplit, false, true, profiles.ExportAccessAsync);
-        Assert(explicitPlan.Config.RoutingMode == "split", "an explicitly chosen split import mode was replaced");
-        Console.WriteLine("First invitation: full route, real ID remap, explicit split, later imports and removal history passed");
+        var prompts = ((TestDialogs)(object)dialogs).Questions;
+        int beforeImport = prompts.Count;
+        context = await model.ReadExchangeAsync();
+        var imported = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(context.Current))!;
+        imported.Servers[0].RedirectDomains.Add("first.example");
+        Assert(await model.StageExchangeAsync(context, new ExchangePreview(imported, [], [], 0, IncludesRoutingMode: true)) &&
+            prompts.Count == beforeImport && !model.HomeSplitEnabled, "imported routing mode was overridden by the first-rule prompt");
+
+        var stagedServer = model.HomePrimary!;
+        Assert(model.DeleteServerRoutingRules(RedirectKind.Domain, stagedServer, stagedServer.RedirectDomains.ToArray()) == 1,
+            "could not restore the empty rule list");
+        context = await model.ReadExchangeAsync();
+        var routesOnly = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(context.Current))!;
+        routesOnly.Servers[0].RedirectDomains.Add("first.example");
+        Assert(await model.StageExchangeAsync(context, new ExchangePreview(routesOnly, [], [], 0)) &&
+            prompts.Count == beforeImport + 1 && model.HomeSplitEnabled, "import without routing mode did not ask about split tunneling");
+
+        Assert(await model.RemoveLocalProfileAsync(model.HomePrimary!, false) && (await config.LoadAsync()).Servers.Count == 1 &&
+            await model.SaveAndApplyConfigurationAsync() && (await config.LoadAsync()).Servers.Count == 0,
+            "profile removal did not wait for Apply");
+        Console.WriteLine("First invitation and routing: staged access, first rule prompt, empty rule list and profile removal passed");
     }
 
     private static async Task CheckRunningServiceImportAsync(bool confirmedEmpty, bool reloadFails, bool existingProfile)
@@ -500,26 +770,15 @@ internal static class UserPackageTests
         var legacy = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation()));
         var context = await model.ReadExchangeAsync();
         var plan = await UserPackageExchange.PlanAsync(context.Current, legacy, false, false, profiles.ExportAccessAsync);
-        Assert(plan.ApplyToEmptyService == !existingProfile &&
-            plan.Config.RoutingMode == (existingProfile ? "split" : "full"), "running-service import preview chose the wrong mode");
-        Assert(await model.ApplyExchangeAsync(context, plan), "running-service import was not saved");
+        Assert(plan.Config.RoutingMode == (existingProfile ? "split" : "full"), "running-service import preview chose the wrong mode");
+        var beforeApply = await config.ReadSnapshotAsync();
+        Assert(await model.StageExchangeAsync(context, plan) && service.ReloadCount == 0 && profiles.ImportCount == 0 &&
+            (await config.ReadSnapshotAsync()).Revision == beforeApply.Revision, "import changed the active configuration before Apply");
+        Assert(await model.SaveAndApplyConfigurationAsync() == !reloadFails, "apply outcome did not follow the reload result");
         var saved = await config.ReadSnapshotAsync();
-        Assert(service.ReloadCount == (confirmedEmpty ? 1 : 0), "unexpected reload for running-service import");
-        Assert(model.ExchangeNeedsReload == (!confirmedEmpty || reloadFails), "reload state does not reflect acknowledgement");
-        if (existingProfile)
-        {
-            Assert(saved.Config.RoutingMode == "split" && saved.Config.Servers.Count == 2 &&
-                saved.Config.PrimaryProfileId == new string('a', 32) &&
-                saved.Config.Servers[0].RedirectProcesses.SequenceEqual(["preserved.exe"]), "running existing VPN was changed by import");
-        }
-        else
-        {
-            Assert(saved.Config.RoutingMode == "full" && saved.Config.FullRoutingProfileId == saved.Config.Servers.Single().ProfileId,
-                "full route did not survive import on an empty running service");
-            if (confirmedEmpty && !reloadFails)
-                Assert(service.AppliedRevision == saved.Revision && !model.HomeShowApply,
-                    "acknowledged empty-service import still asks for a manual apply");
-        }
+        Assert(service.ReloadCount >= 1 && saved.Config.Servers.Count == (reloadFails ? beforeApply.Config.Servers.Count : existingProfile ? 2 : 1),
+            "Apply did not write the import or restore the previous configuration after failure");
+        Assert(model.HasUnsavedChanges == reloadFails, "failed apply did not retain the staged import");
         Console.WriteLine($"Running import passed (empty receipt={confirmedEmpty}, reload rejected={reloadFails}, existing profile={existingProfile})");
     }
 
@@ -537,8 +796,8 @@ internal static class UserPackageTests
         draft.ConnectionName = "Незавершённая настройка";
         var context = await model.ReadExchangeAsync();
         var plan = await UserPackageExchange.PlanAsync(context.Current, package, false, true, profiles.ExportAccessAsync);
-        Assert(await model.ApplyExchangeAsync(context, plan) && model.Servers.Contains(draft) &&
-            model.SelectedServer == draft && model.HasUnsavedChanges && (await config.LoadAsync()).Servers.Count == 1,
+        Assert(await model.StageExchangeAsync(context, plan) && model.Servers.Contains(draft) &&
+            model.SelectedServer == draft && model.HasUnsavedChanges && (await config.LoadAsync()).Servers.Count == 0,
             "exchange keeps incomplete local draft in the editor");
         var legacy = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation()));
         context = await model.ReadExchangeAsync();
@@ -549,16 +808,14 @@ internal static class UserPackageTests
             newer.LogLevel = "debug";
             await config.SaveAsync(newer);
         };
-        try
-        {
-            await model.ApplyExchangeAsync(context, plan);
-            throw new Exception("stale disk write passed");
-        }
-        catch (IOException) { }
+        model.Servers.Remove(draft);
+        context = await model.ReadExchangeAsync();
+        plan = await UserPackageExchange.PlanAsync(context.Current, legacy, false, false, profiles.ExportAccessAsync);
+        Assert(await model.StageExchangeAsync(context, plan) && !await model.SaveAndApplyConfigurationAsync(), "stale disk write passed");
         var current = await config.LoadAsync();
-        Assert(current.LogLevel == "debug" && current.Servers.Single().RequiresInvitation &&
-            profiles.ImportCount == 1 && profiles.Removed.SequenceEqual([new string('c', 32)]) && service.ReloadCount == 0,
-            "stale apply removes only newly staged secret and preserves newer disk state");
+        Assert(current.LogLevel == "debug" && current.Servers.Count == 0 &&
+            profiles.ImportCount == 1 && profiles.Removed.SequenceEqual([new string('c', 32)]) && service.ReloadCount == 0 && model.HasUnsavedChanges,
+            "stale apply did not clean up the new access or preserve the newer config and the open edits");
     }
 
     private sealed class TemporaryConfig : IDisposable
@@ -598,6 +855,7 @@ internal static class UserPackageTests
         public Func<string, string>? ReadAccess { get; set; }
         public int ImportCount { get; private set; }
         public List<string> Removed { get; } = [];
+        public List<string> UpdatedPorts { get; } = [];
         public Task<string> GetStatusAsync(string profileId) => throw new InvalidOperationException();
         public async Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
         {
@@ -610,6 +868,11 @@ internal static class UserPackageTests
         public Task RemoveUnreferencedAccessAsync(string profileId)
         {
             Removed.Add(profileId);
+            return Task.CompletedTask;
+        }
+        public Task UpdateControlPortsAsync(string profileId, JsonElement update)
+        {
+            UpdatedPorts.Add(profileId);
             return Task.CompletedTask;
         }
     }

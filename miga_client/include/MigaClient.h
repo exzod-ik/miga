@@ -6,6 +6,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <unordered_set>
+#include <vector>
 
 class CMigaClient {
 private:
@@ -16,6 +18,8 @@ private:
     bool m_ReloadConfigRequested = false;
     std::mutex m_ServiceMutex;
     std::condition_variable m_ServiceWake;
+    std::unordered_set<std::string> m_RememberedNegotiations;
+    void RememberNegotiatedProtocols();
 
 public:
     CMigaClient();

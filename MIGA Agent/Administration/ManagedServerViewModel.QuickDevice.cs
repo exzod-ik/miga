@@ -1,0 +1,214 @@
+using System.IO;
+using System.Text.Json;
+using CommunityToolkit.Mvvm.Input;
+using MIGA_Agent.Models;
+using MIGA_Agent.Services;
+
+namespace MIGA_Agent.ViewModels;
+
+public partial class ManagedServerViewModel
+{
+    private static readonly HashSet<string> DeviceIssuesInProgress = new(StringComparer.OrdinalIgnoreCase);
+    private string? quickDeviceDirectory;
+    private Func<string, string, Task<bool>>? importNamedQuickProfile;
+    private Func<Task<IReadOnlyList<VpsQuickProfile>?>>? findQuickProfiles;
+    private long quickProfileRevision;
+    private IReadOnlyList<VpsQuickProfile>? quickProfiles;
+
+    internal IReadOnlyList<VpsQuickProfile> QuickProfiles => quickProfiles ?? [];
+    public bool ShowConnectThisDevice => CanIssueDevice &&
+        (findQuickProfiles is null || quickProfiles is { Count: 0 });
+
+    internal void ConfigureQuickDevice(string adminConfigPath, Func<Task<IReadOnlyList<VpsQuickProfile>?>>? findProfiles,
+        Func<string, string, Task<bool>>? importNamedProfile = null)
+    {
+        quickDeviceDirectory = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(adminConfigPath))!, "device-issues");
+        findQuickProfiles = findProfiles;
+        importNamedQuickProfile = importNamedProfile;
+    }
+
+    internal async Task RefreshQuickProfilesAsync()
+    {
+        if (findQuickProfiles is null) return;
+        long revision = ++quickProfileRevision;
+        var identity = VerifiedManagement?.VpnFingerprint;
+        IReadOnlyList<VpsQuickProfile>? profiles = null;
+        try { profiles = await findQuickProfiles(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException) { }
+        if (revision != quickProfileRevision) return;
+        quickProfiles = profiles;
+        OnPropertyChanged(nameof(ShowConnectThisDevice));
+        if (identity is null || profiles is not { Count: > 0 }) return;
+        try
+        {
+            var path = DeviceIssuePath(identity);
+            if (ReadDeviceIssue(path)?.ClientId is { } id &&
+                profiles.Any(profile => string.Equals(profile.ClientId, id, StringComparison.OrdinalIgnoreCase)))
+                File.Delete(path);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+        {
+        }
+    }
+
+    [RelayCommand]
+    private async Task ConnectThisDevice()
+    {
+        if (quickDeviceDirectory is null || !IsNotBusy || !CanIssueDevice || !CheckConnectedIdentity() ||
+            installation?.ServerFingerprint is not { Length: 64 } identity || !identity.All(char.IsAsciiHexDigit))
+            return;
+        string path = DeviceIssuePath(identity);
+        lock (DeviceIssuesInProgress)
+        {
+            if (!DeviceIssuesInProgress.Add(path)) return;
+        }
+
+        bool received = false;
+        try
+        {
+            IsBusy = true;
+            await RefreshQuickProfilesAsync();
+            if (!ShowConnectThisDevice || !CheckConnectedIdentity()) return;
+            var issue = ReadDeviceIssue(path);
+            if (issue is { ClientId: null })
+            {
+                File.Delete(path);
+                issue = null;
+            }
+
+            received = issue is not null;
+            if (issue is null && !_dialogService.ShowYesNo(
+                $"Выдать на «{DisplayName}» отдельное приглашение для этого устройства и добавить сервер на вкладку «Мои серверы»?",
+                "Подключить это устройство")) return;
+
+            string capabilities;
+            try
+            {
+                capabilities = await _sshManager.ExecuteCheckedAsync(
+                    "/usr/local/miga_server client capabilities --json", TimeSpan.FromSeconds(15));
+            }
+            catch
+            {
+                _dialogService.ShowWarning("Не удалось подтвердить поддержку восстановления выдачи. Проверьте доступность сервера и обновите службу на сервере при необходимости. Перед повтором проверьте список приглашений.");
+                return;
+            }
+            using (var document = JsonDocument.Parse(capabilities.Length <= 8192 ? capabilities : "{}"))
+            {
+                if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                    !document.RootElement.TryGetProperty("add_request_id", out var supported) || supported.ValueKind != JsonValueKind.True)
+                {
+                    _dialogService.ShowWarning("Обновите службу на сервере для безопасного подключения этого устройства. Перед повтором проверьте список приглашений.");
+                    return;
+                }
+            }
+            if (!CheckConnectedIdentity() || !CanIssueDevice ||
+                !string.Equals(installation?.ServerFingerprint, identity, StringComparison.OrdinalIgnoreCase)) return;
+            issue ??= new PendingDeviceIssue(Guid.NewGuid().ToString("N"), "Windows " + Environment.MachineName, ProfileName: DisplayName);
+            string escaped = "'" + issue.Name.Replace("'", "'\"'\"'") + "'";
+            string result;
+            try
+            {
+                result = await _sshManager.ExecuteCheckedAsync(
+                    "set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
+                    "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
+                    "/usr/local/miga_server client add --name " + escaped + " --limit 1 --request-id " +
+                    issue.RequestId + " --json", TimeSpan.FromSeconds(45));
+            }
+            catch (SshCommandFailure error) when (error.ServerErrorCode == "client_revoked")
+            {
+                try
+                {
+                    if (ReadDeviceIssue(path)?.RequestId == issue.RequestId) File.Delete(path);
+                }
+                catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+                {
+                    _dialogService.ShowWarning("Предыдущее приглашение отозвано. Не удалось очистить запись о его выдаче.");
+                    return;
+                }
+                _dialogService.ShowInfo("Предыдущее приглашение отозвано. Нажмите «Подключить это устройство», чтобы выдать новое.");
+                return;
+            }
+            if (result.Length > 8192) throw new InvalidDataException();
+            using var reply = JsonDocument.Parse(result);
+            string value = ProtocolV2Invitation.ReadIssuedInvitation(reply.RootElement);
+            string id = ProtocolV2Invitation.ParseClientId(reply.RootElement.GetProperty("id").GetString() ?? "");
+            var parsed = ProtocolV2Invitation.Parse(value);
+            if (!string.Equals(parsed.ServerKeyFingerprint, identity, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(parsed.ClientId, id, StringComparison.OrdinalIgnoreCase) ||
+                (issue.ClientId is { } prior && !string.Equals(prior, id, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException();
+            if (!received)
+            {
+                received = true;
+                WriteDeviceIssue(path, issue with { ClientId = id });
+            }
+            var import = importNamedQuickProfile is { } named
+                ? named(value, issue.ProfileName ?? DisplayName)
+                : _importInvitation(value);
+            if (!await import)
+            {
+                _dialogService.ShowInfo("Приглашение выдано. Нажмите «Подключить это устройство» снова, чтобы завершить добавление сервера.");
+                return;
+            }
+            await RefreshQuickProfilesAsync();
+            if (findQuickProfiles is null)
+                File.Delete(path);
+            else if (!QuickProfiles.Any(profile => string.Equals(profile.ClientId, id, StringComparison.OrdinalIgnoreCase)))
+            {
+                _dialogService.ShowWarning("Приглашение выдано, но добавление сервера пока не подтверждено. Проверьте вкладку «Мои серверы».");
+                return;
+            }
+            _dialogService.ShowInfo("Сервер добавлен в «Мои серверы». Чтобы сохранить подключение, нажмите «Применить изменения» в главном окне MIGA.");
+        }
+        catch
+        {
+            _dialogService.ShowWarning(received
+                ? "Приглашение выдано, но добавление сервера не подтверждено. Проверьте «Мои серверы» и список приглашений на сервере."
+                : "Результат выдачи не подтверждён. Проверьте список приглашений на сервере.");
+        }
+        finally
+        {
+            lock (DeviceIssuesInProgress)
+                DeviceIssuesInProgress.Remove(path);
+            IsBusy = false;
+        }
+    }
+
+    private sealed record PendingDeviceIssue(string RequestId, string Name, string? ClientId = null, string? ProfileName = null);
+
+    private string DeviceIssuePath(string identity)
+    {
+        if (quickDeviceDirectory == null || identity.Length != 64 || !identity.All(char.IsAsciiHexDigit))
+            throw new InvalidDataException();
+        return Path.Combine(quickDeviceDirectory, identity.ToLowerInvariant() + ".json");
+    }
+
+    private static PendingDeviceIssue? ReadDeviceIssue(string path)
+    {
+        string json;
+        try { json = File.ReadAllText(path); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        var issue = JsonSerializer.Deserialize<PendingDeviceIssue>(json);
+        if (issue?.RequestId is not { Length: 32 } request || !request.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') ||
+            string.IsNullOrWhiteSpace(issue.Name) || issue.Name.Length > 256 || issue.Name.Contains('\0'))
+            throw new InvalidDataException();
+        return issue;
+    }
+
+    private static void WriteDeviceIssue(string path, PendingDeviceIssue issue)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, issue);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
+    }
+}

@@ -3,8 +3,7 @@ param(
     [switch] $RevealPassword,
     [switch] $SkipCoreTests,
     [string] $ServerBinary = $env:MIGA_SERVER_ELF,
-    [ValidatePattern('^[a-fA-F0-9]{64}$')]
-    [string] $ServerSha256 = 'a2bdba0f3e03ec2ecc8d2b925e57df2bfa1e4f22c4ea2d349231552719021928'
+    [string] $ServerSha256 = $env:MIGA_SERVER_SHA256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,7 +58,9 @@ $plainBytes = [Security.Cryptography.ProtectedData]::Unprotect(
 $environmentNames = @('MIGA_RELEASE_STORE_FILE', 'MIGA_RELEASE_STORE_PASSWORD', 'MIGA_RELEASE_KEY_ALIAS', 'MIGA_RELEASE_KEY_PASSWORD')
 $previousEnvironment = @{}
 $environmentWasSet = $false
-$assets = $null
+$work = $null
+$repoRoot = Split-Path $PSScriptRoot -Parent
+. (Join-Path $repoRoot 'build-support.ps1')
 try {
     $password = [Text.Encoding]::UTF8.GetString($plainBytes)
     if ($RevealPassword) {
@@ -76,12 +77,19 @@ try {
     $env:MIGA_RELEASE_KEY_PASSWORD = $password
     $tasks = @(':app:testDebugUnitTest', ':app:lintRelease', ':app:assembleRelease', ':app:bundleRelease')
     if (-not $SkipCoreTests) { $tasks = @(':core:test') + $tasks }
-    $repoRoot = Split-Path $PSScriptRoot -Parent
-    if (!$ServerBinary) { $ServerBinary = Join-Path $repoRoot 'Build/miga_server-portable' }
-    $assets = Join-Path $repoRoot ('Build/android/release-assets/' + [guid]::NewGuid().ToString('N'))
-    & python (Join-Path $repoRoot 'miga_server/build-admin-bundle.py') --server $ServerBinary --server-sha256 $ServerSha256 --assets-dir $assets
-    if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Linux administration assets.' }
-    & (Join-Path $PSScriptRoot 'gradlew.bat') -p $PSScriptRoot -g (Join-Path $env:USERPROFILE '.gradle') "-PmigaAdminAssets=$assets" --offline @tasks --console=plain
+    if (!$ServerBinary) {
+        $ServerBinary = Join-Path $repoRoot 'Build/miga_server/bin/x64/Release/miga_server'
+        if (!(Test-Path -LiteralPath $ServerBinary -PathType Leaf)) {
+            throw 'Build the Linux server first or supply a Linux x86-64 ELF and its SHA-256.'
+        }
+        if (!$ServerSha256) { $ServerSha256 = (Get-FileHash -LiteralPath $ServerBinary -Algorithm SHA256).Hash }
+    }
+    if ($ServerSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Supply the expected SHA-256 for the Linux server ELF.' }
+    $work = New-MigaBuildWorkspace $repoRoot
+    $assets = Join-Path $work 'assets'
+    & python (Join-Path $repoRoot 'miga_server/build-vpn-install-bundle.py') --server $ServerBinary --server-sha256 $ServerSha256 --assets-dir $assets
+    if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Linux VPN installation assets.' }
+    & (Join-Path $PSScriptRoot 'gradle-run.ps1') -p $PSScriptRoot -g (Join-Path $env:USERPROFILE '.gradle') "-PmigaServerAssets=$assets" --offline @tasks --console=plain
     if ($LASTEXITCODE -ne 0) { throw "Release build failed with exit code $LASTEXITCODE" }
 } finally {
     [Array]::Clear($plainBytes, 0, $plainBytes.Length)
@@ -91,13 +99,5 @@ try {
             [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
         }
     }
-    if ($assets -and (Test-Path -LiteralPath $assets)) {
-        $bundleDirectory = Join-Path $assets 'admin-server'
-        foreach ($name in @('server-bundle.dat', 'SHA256SUMS')) {
-            $generatedFile = Join-Path $bundleDirectory $name
-            if ([IO.File]::Exists($generatedFile)) { [IO.File]::Delete($generatedFile) }
-        }
-        if ([IO.Directory]::Exists($bundleDirectory)) { [IO.Directory]::Delete($bundleDirectory) }
-        [IO.Directory]::Delete($assets)
-    }
+    if ($work) { Remove-MigaBuildWorkspace $work }
 }

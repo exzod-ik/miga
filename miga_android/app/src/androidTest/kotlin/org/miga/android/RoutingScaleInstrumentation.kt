@@ -98,7 +98,8 @@ class RoutingScaleInstrumentation : Instrumentation() {
         val ports = json.getJSONArray("ports")
         val source = if (traffic) imported.copy(full = FullPreferences(true, id))
             else imported.copy(full = FullPreferences(), assignments = mapOf(app to id))
-        val endpoint = ServerSession("10.0.2.2", 0x0a000202, ports.getInt(0), ports.getInt(1), invitation, identity)
+        val endpoint = ServerSession("10.0.2.2", 0x0a000202, ports.getInt(0), ports.getInt(1), invitation, identity,
+            parseServerQr(invitation).protocol)
         startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         check(VpnService.prepare(context) == null)
         val service = Intent(context, MigaVpnService::class.java)
@@ -116,33 +117,33 @@ class RoutingScaleInstrumentation : Instrumentation() {
             val until = SystemClock.elapsedRealtime() + 55_000
             while (!test()) {
                 check(SystemClock.elapsedRealtime() < until) {
-                    "Deadline: ${VpnState.status.value.phase} eligible=${id in MigaVpnService.legacyChoices.value} " +
+                    "Deadline: ${VpnState.status.value.phase} " +
                         "window=${uiAutomation.rootInActiveWindow?.packageName} texts=" +
                         nodes(uiAutomation.rootInActiveWindow).mapNotNull { it.text }.joinToString("|").takeLast(240)
                 }
                 Thread.sleep(50)
             }
         }
-        val action = "Подключиться к серверу прежней версии"
-        fun choices() = nodes(uiAutomation.rootInActiveWindow).filter {
-            it.text?.toString() == action || it.contentDescription?.toString() == action
+        val field = MigaVpnService::class.java.getDeclaredField("transports").apply { isAccessible = true }
+        fun hasSession(checkUi: Boolean = false): Boolean {
+            var active = false
+            runOnMainSync {
+                MigaVpnService.current?.let { vpn ->
+                    val map = field.get(vpn) as Map<*, *>
+                    active = ((map[id] as? ProtocolV2Transport)?.port ?: 0) != 0
+                    if (checkUi && !active) {
+                        check(VpnState.status.value.phase != Phase.REPLIED) { "UI confirmed before native READY" }
+                    }
+                }
+            }
+            return active
         }
         when (mode) {
             "recipient-recovery-arm", "recipient-recovery-baseline", "recipient-recovery-fixed" -> {
-                check(prefs.getBoolean("verified-legacy/" + identity, false))
                 val started = SystemClock.elapsedRealtime()
                 var active = false
-                val field = MigaVpnService::class.java.getDeclaredField("transports").apply { isAccessible = true }
                 while (!active && SystemClock.elapsedRealtime() - started < 390_000) {
-                    runOnMainSync {
-                        MigaVpnService.current?.let { vpn ->
-                            val map = field.get(vpn) as Map<*, *>
-                            active = ((map[id] as? ProtocolV2Transport)?.port ?: 0) != 0
-                            if (mode == "recipient-recovery-fixed" && !active) {
-                                check(VpnState.status.value.phase != Phase.REPLIED) { "UI confirmed before native READY" }
-                            }
-                        }
-                    }
+                    active = hasSession(checkUi = mode == "recipient-recovery-fixed")
                     if (!active) Thread.sleep(200)
                 }
                 check(active) { "No native READY after the slot should be free" }
@@ -169,35 +170,22 @@ class RoutingScaleInstrumentation : Instrumentation() {
                 throughVpn()
                 await { VpnState.status.value.phase == Phase.REPLIED }
             }
-            "recipient-old", "recipient-missing" -> {
-                await { choices().isNotEmpty() }
-                if (mode == "recipient-old") {
-                    val screenshot = checkNotNull(uiAutomation.takeScreenshot())
-                    context.filesDir.resolve("recipient-legacy-action.png").outputStream().use {
-                        check(screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
-                    }
-                    screenshot.recycle()
-                }
-                check(!prefs.contains("verified-legacy/" + identity))
-                var node: android.view.accessibility.AccessibilityNodeInfo? = choices().first()
-                while (node != null && !node.isClickable) node = node.parent
-                check(node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
-                if (mode == "recipient-old") await { prefs.getBoolean("verified-legacy/" + identity, false) }
-                else {
-                    Thread.sleep(8000)
-                    check(!prefs.contains("verified-legacy/" + identity) && !prefs.contains(challengePin(identity)))
-                }
+            "recipient-old" -> {
+                check(endpoint.protocol == null)
+                await { hasSession() }
+                check(!prefs.getBoolean(challengePin(identity), false))
+            }
+            "recipient-missing" -> {
+                Thread.sleep(36_000)
+                check(!hasSession() && !prefs.getBoolean(challengePin(identity), false))
             }
             "recipient-legacy-restart" -> {
-                check(prefs.getBoolean("verified-legacy/" + identity, false))
                 await { VpnState.applied.value === source }
-                check(choices().isEmpty())
                 sendStatus(1, Bundle().apply { putString("checkpoint", "inspect-live-session") })
                 Thread.sleep(8000)
             }
             "recipient-challenge", "recipient-challenge-hold" -> {
                 await { prefs.getBoolean(challengePin(identity), false) }
-                check(choices().isEmpty())
                 if (mode == "recipient-challenge-hold") {
                     sendStatus(1, Bundle().apply { putString("checkpoint", "challenge-ready") })
                     Thread.sleep(60_000)
@@ -207,7 +195,7 @@ class RoutingScaleInstrumentation : Instrumentation() {
             "recipient-pinned-offline" -> {
                 check(prefs.getBoolean(challengePin(identity), false))
                 Thread.sleep(36_000)
-                check(id !in MigaVpnService.legacyChoices.value && choices().isEmpty())
+                check(!hasSession())
             }
             else -> error("Unknown recipient test")
         }
@@ -219,53 +207,14 @@ class RoutingScaleInstrumentation : Instrumentation() {
     override fun onStart() {
         val result = Bundle()
         try {
-            if (fixtureId == "admin-client-fixture") {
-                val context = targetContext
-                val invite = AdminInvitation.parse(context.filesDir.resolve("qa-admin-invitation.txt").readText().trim())
-                val client = AdminClient(context, invite.endpoint)
-                val original = runBlocking {
-                    client.call("invite_submit", org.json.JSONObject().put("invitation", invite.id)
-                        .put("token", invite.token).put("label", "Android QA"))
-                } as org.json.JSONObject
-                check(original.getString("state") == "pending")
-                val request = original.getString("id")
-                val until = SystemClock.elapsedRealtime() + 30_000
-                var grant: String? = null
-                while (grant == null) {
-                    val status = runBlocking {
-                        client.call("invite_status", org.json.JSONObject().put("request", request))
-                    } as org.json.JSONObject
-                    if (status.getString("state") == "approved") grant = status.getString("grant_id")
-                    else {
-                        check(status.getString("state") == "pending" && SystemClock.elapsedRealtime() < until)
-                        Thread.sleep(300)
-                    }
-                }
-                AdminProfiles(context).save(invite.endpoint, grant)
-                val loaded = AdminProfiles(context).list().single { it.endpoint == invite.endpoint }
-                val reply = runBlocking {
-                    AdminClient(context, loaded.endpoint).call("grant_list", org.json.JSONObject().put("actor", loaded.grant))
-                } as org.json.JSONArray
-                check(reply.length() == 2)
-                result.putString("admin-client-fixture", "installed Android generated its own key, submitted via pinned HTTPS, received grant and listed administrators")
-                finish(Activity.RESULT_OK, result)
-                return
-            }
-            if (fixtureId == "admin-artifacts") {
+            if (fixtureId == "port-update-artifact") {
                 val file = targetContext.filesDir.resolve("qa-signed-ports.json")
                 val accepted = PortUpdate.parse(file.readText())
                 check(accepted.first == 12201 && accepted.last == 12299)
                 val tampered = org.json.JSONObject(file.readText())
                 tampered.put("new_ports", org.json.JSONArray(listOf(12202, 12299)))
                 check(runCatching { PortUpdate.parse(tampered.toString()) }.isFailure)
-                val seed = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
-                    .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                val device = checkNotNull(ProtocolV2Native.signAdmin(seed, null))
-                check(device.joinToString("") { "%02x".format(it) } ==
-                    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
-                val signature = checkNotNull(ProtocolV2Native.signAdmin(seed, byteArrayOf(0x72)))
-                check(signature.size == 64)
-                result.putString("admin-artifacts", "native device key, signed port import and tamper rejection passed")
+                result.putString("port-update-artifact", "signed port import and tamper rejection passed")
                 finish(Activity.RESULT_OK, result)
                 return
             }

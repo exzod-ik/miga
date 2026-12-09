@@ -44,15 +44,6 @@ class MigaVpnService : VpnService() {
     private var directController: ConnectionController<Network>? = null
     private var captureMode = CaptureMode.ASSIGNED_APPS
     private var replyCheck: Runnable? = null
-    private val legacyAttempts = mutableSetOf<String>()
-    internal fun tryLegacy(id: String) {
-        val controller = controllers[id] ?: return
-        if (transports[id]?.mayTryLegacy(SystemClock.elapsedRealtime()) != true) return
-        legacyAttempts.add(id)
-        legacyChoices.value = legacyChoices.value - id
-        controller.failed(controller.token)
-    }
-
     private var generation = 0L
     private var captureGeneration = 0L
 
@@ -294,7 +285,6 @@ class MigaVpnService : VpnService() {
             override fun run() {
                 if (generation != session) return
                 val now = SystemClock.elapsedRealtime()
-                legacyChoices.value = transports.filterValues { it.mayTryLegacy(now) }.keys.toSet()
                 safeConnectionEvent {
                     controllers.forEach { (id, controller) ->
                         val transport = transports[id] ?: return@forEach
@@ -369,7 +359,7 @@ class MigaVpnService : VpnService() {
 
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
-        val transport = ProtocolV2Transport(this, network, profile, legacyAttempts.remove(id))
+        val transport = ProtocolV2Transport(this, network, profile)
         try {
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
             check(generation == session)
@@ -493,8 +483,6 @@ class MigaVpnService : VpnService() {
     }
 
     private fun release(keepForeground: Boolean = false): String? {
-        legacyChoices.value = emptySet()
-        legacyAttempts.clear()
         installed = null
         VpnState.applied(null)
         generation++
@@ -558,7 +546,6 @@ class MigaVpnService : VpnService() {
         (this ushr 24).toByte(), (this ushr 16).toByte(), (this ushr 8).toByte(), toByte()))
 
     companion object {
-        internal val legacyChoices = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
         internal var current: MigaVpnService? = null
             private set
         const val ACTION_STOP = "org.miga.android.STOP"

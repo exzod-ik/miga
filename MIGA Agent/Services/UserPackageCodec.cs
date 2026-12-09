@@ -9,9 +9,11 @@ using MIGA_Agent.ViewModels;
 namespace MIGA_Agent.Services;
 
 internal sealed record SharedServer(string Id, string Name, string Host, int First, int Last,
-    IReadOnlyList<string> Apps, IReadOnlyList<string> Ipv4, IReadOnlyList<string> Domains, string? Invitation);
+    IReadOnlyList<string> Apps, IReadOnlyList<string> Ipv4, IReadOnlyList<string> Domains, string? Invitation, bool RoutesOnly = false);
 internal sealed record SharedRouting(string Primary, bool Split);
-internal sealed record UserPackage(string Platform, IReadOnlyList<SharedServer> Servers, SharedRouting? Routing, bool Legacy = false);
+internal sealed record SharedProgramSettings(int? Mss, string? Log, bool? Dns, string Theme, bool? AndroidStrictFull = null);
+internal sealed record UserPackage(string Platform, IReadOnlyList<SharedServer> Servers, SharedRouting? Routing, bool Legacy = false,
+    SharedProgramSettings? Settings = null);
 
 internal static class UserPackageCodec
 {
@@ -36,13 +38,31 @@ internal static class UserPackageCodec
 
             using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 6 });
             var root = document.RootElement;
-            Fields(root, ["format", "version", "platform", "servers"], "routing");
+            int version = Integer(root.GetProperty("version"));
             string platform = Text(root, "platform");
-            if (Text(root, "format") != "miga-user" || Integer(root.GetProperty("version")) != 1 ||
+            if (Text(root, "format") != "miga-user" || version is not (1 or 2) ||
                 platform is not ("android" or "windows")) throw Invalid();
+            Fields(root, ["format", "version", "platform", "servers"], version == 2 ? ["routing", "settings"] : ["routing"]);
+            SharedProgramSettings? settings = null;
+            if (root.TryGetProperty("settings", out var values))
+            {
+                if (platform == "windows")
+                {
+                    Fields(values, ["mss", "log", "dns", "theme"]);
+                    settings = new(Integer(values.GetProperty("mss")), Text(values, "log"), values.GetProperty("dns").GetBoolean(), Text(values, "theme"));
+                    if (settings.Mss is < 1 or > 65535 || settings.Log is not ("none" or "error" or "warning" or "info" or "debug"))
+                        throw Invalid();
+                }
+                else
+                {
+                    Fields(values, ["theme", "strict_full_mode"]);
+                    settings = new(null, null, null, Text(values, "theme"), values.GetProperty("strict_full_mode").GetBoolean());
+                }
+                if (settings.Theme is not ("System" or "Light" or "Dark")) throw Invalid();
+            }
             var array = root.GetProperty("servers");
-            if (array.GetArrayLength() is < 1 or > 100) throw Invalid();
-            var servers = array.EnumerateArray().Select(row => ReadServer(row, platform)).ToArray();
+            if (array.GetArrayLength() > 100 || array.GetArrayLength() == 0 && settings == null) throw Invalid();
+            var servers = array.EnumerateArray().Select(row => ReadServer(row, platform, version)).ToArray();
             ValidateRules(servers, platform, exporting: false);
             if (servers.Select(server => server.Id).Distinct().Count() != servers.Length) throw Invalid();
             SharedRouting? routing = null;
@@ -53,9 +73,9 @@ internal static class UserPackageCodec
                 if (!servers.Any(server => server.Id == primary)) throw Invalid();
                 routing = new(primary, routingElement.GetProperty("split").GetBoolean());
             }
-            return new(platform, servers, routing);
+            return new(platform, servers, routing, Settings: settings);
         }
-        catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException or OverflowException)
+        catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException)
         {
             throw Invalid();
         }
@@ -68,8 +88,23 @@ internal static class UserPackageCodec
         {
             writer.WriteStartObject();
             writer.WriteString("format", "miga-user");
-            writer.WriteNumber("version", 1);
+            writer.WriteNumber("version", package.Settings != null || package.Servers.Any(server => server.RoutesOnly ||
+                server.First < 1024 || package.Platform == "windows" && (!PublicHost(server.Host) ||
+                server.Ipv4.Any(value => Ipv4Range.TryParse(value, out var range) && !Ipv4Range.Public(range)))) ? 2 : 1);
             writer.WriteString("platform", package.Platform);
+            if (package.Settings is { } settings)
+            {
+                writer.WriteStartObject("settings");
+                if (package.Platform == "windows")
+                {
+                    writer.WriteNumber("mss", settings.Mss!.Value);
+                    writer.WriteString("log", settings.Log);
+                    writer.WriteBoolean("dns", settings.Dns!.Value);
+                }
+                else writer.WriteBoolean("strict_full_mode", settings.AndroidStrictFull!.Value);
+                writer.WriteString("theme", settings.Theme);
+                writer.WriteEndObject();
+            }
             writer.WriteStartArray("servers");
             foreach (var server in package.Servers)
             {
@@ -85,6 +120,7 @@ internal static class UserPackageCodec
                 WriteRules(writer, "ipv4", server.Ipv4);
                 WriteRules(writer, "domains", server.Domains);
                 if (server.Invitation != null) writer.WriteString("invitation", server.Invitation);
+                if (server.RoutesOnly) writer.WriteBoolean("routes_only", true);
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
@@ -110,18 +146,21 @@ internal static class UserPackageCodec
         writer.WriteEndArray();
     }
 
-    private static SharedServer ReadServer(JsonElement row, string platform)
+    private static SharedServer ReadServer(JsonElement row, string platform, int version)
     {
-        Fields(row, ["id", "name", "host", "ports", "apps", "ipv4", "domains"], "invitation");
+        Fields(row, ["id", "name", "host", "ports", "apps", "ipv4", "domains"], version == 2 ? ["invitation", "routes_only"] : ["invitation"]);
         string id = Text(row, "id"), name = Text(row, "name"), host = Text(row, "host");
         if (!CanonicalId(id) || string.IsNullOrWhiteSpace(name) || name.Length > 80 || name.Any(char.IsControl) ||
-            !ClientConfigCodec.TryReadIpv4(host, out uint address) || !Ipv4Range.Public(new(address, address))) throw Invalid();
+            (version == 1 ? !PublicHost(host) : host.Length > 253 || host.Any(char.IsWhiteSpace) ||
+                Uri.CheckHostName(host) is not (UriHostNameType.IPv4 or UriHostNameType.Dns))) throw Invalid();
         var ports = row.GetProperty("ports");
         if (ports.GetArrayLength() != 2) throw Invalid();
         int first = Integer(ports[0]), last = Integer(ports[1]);
-        if (first < 1024 || last < first || last > 65535) throw Invalid();
+        if (first < (version == 1 ? 1024 : 1) || last < first || last > 65535) throw Invalid();
 
         string? invitation = row.TryGetProperty("invitation", out _) ? Text(row, "invitation") : null;
+        bool routesOnly = row.TryGetProperty("routes_only", out var routes) && routes.GetBoolean();
+        if (routesOnly && invitation != null) throw Invalid();
         if (invitation != null)
         {
             var parsed = ProtocolV2Invitation.Parse(invitation);
@@ -139,11 +178,11 @@ internal static class UserPackageCodec
         }).ToArray();
         var ip = ReadRules(row, "ipv4").Select(value =>
         {
-            if (!Ipv4Range.TryParse(value, out var range) || !Ipv4Range.Public(range)) throw Invalid();
+            if (!Ipv4Range.TryParse(value, out var range) || version == 1 && !Ipv4Range.Public(range)) throw Invalid();
             return range.ToString();
         }).ToArray();
         var domains = ReadRules(row, "domains").Select(value => Domain(value) ?? throw Invalid()).ToArray();
-        return new(id, name, host, first, last, apps, ip, domains, invitation);
+        return new(id, name, host, first, last, apps, ip, domains, invitation, routesOnly);
     }
 
     private static void ValidateRules(IReadOnlyList<SharedServer> servers, string platform, bool exporting)
@@ -197,6 +236,8 @@ internal static class UserPackageCodec
     internal static bool CanonicalId(string value) =>
         Guid.TryParseExact(value, "D", out var id) && id.ToString("D") == value;
 
+    private static bool PublicHost(string host) => ClientConfigCodec.TryReadIpv4(host, out uint address) && Ipv4Range.Public(new(address, address));
+
     internal static string StableId(string value)
     {
         var hash = SHA256.HashData(Utf8.GetBytes("MIGA Windows package profile/" + value));
@@ -212,11 +253,11 @@ internal static class UserPackageCodec
         return values.EnumerateArray().Select(value => value.GetString() ?? throw Invalid()).ToArray();
     }
 
-    private static void Fields(JsonElement row, string[] required, string? optional = null)
+    private static void Fields(JsonElement row, string[] required, params string[] optional)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in row.EnumerateObject())
-            if ((!required.Contains(property.Name) && property.Name != optional) || !seen.Add(property.Name)) throw Invalid();
+            if ((!required.Contains(property.Name) && !optional.Contains(property.Name)) || !seen.Add(property.Name)) throw Invalid();
         if (!required.All(seen.Contains)) throw Invalid();
     }
 

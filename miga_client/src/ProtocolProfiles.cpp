@@ -152,7 +152,8 @@ bool ProtocolProfiles::RemoveUnreferenced(const std::string& id) {
         if (!document.is_object() || !document.contains("servers") || !document["servers"].is_array()) return false;
         for (const auto& row : document["servers"]) {
             if (!row.is_object()) return false;
-            const auto ref = row.find("profile_id");
+            auto ref = row.find("credential_id");
+            if (ref == row.end()) ref = row.find("profile_id");
             if (ref != row.end() && (!ref->is_string() || *ref == id)) return false;
         }
     }
@@ -165,6 +166,8 @@ bool ProtocolProfiles::RemoveUnreferenced(const std::string& id) {
     if (!DeleteFileW(path.c_str())) return false;
     const auto policy = root / (id + ".login");
     if (RegularPath(policy) && TrustedOwner(policy)) DeleteFileW(policy.c_str());
+    const auto version = root / (id + ".version");
+    if (RegularPath(version) && TrustedOwner(version)) DeleteFileW(version.c_str());
     return true;
 }
 
@@ -234,6 +237,17 @@ bool ProtocolProfiles::SaveLoginConfirmation(const std::string& id, const miga::
     const auto value = mode == Confirmation::Challenge ? "challenge" : mode == Confirmation::LegacyUtc ? "legacy" : "none";
     return WriteProfile(Root(), LoginIdentity(stored) + value, id, true, ".login");
 }
+bool ProtocolProfiles::HasNegotiatedV21(const std::string& id, const miga::v2::Invitation& invitation) {
+    std::string record;
+    return ReadProfile(id, ".version", record) && record == LoginIdentity(invitation) + "2.1";
+}
+
+bool ProtocolProfiles::RememberNegotiatedV21(const std::string& id) {
+    miga::v2::Invitation invitation;
+    return Load(id, invitation) && (HasNegotiatedV21(id, invitation) ||
+        WriteProfile(Root(), LoginIdentity(invitation) + "2.1", id, true, ".version"));
+}
+
 bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitation) {
     std::string plaintext;
     if (!ReadProfile(id, ".dpapi", plaintext)) return false;

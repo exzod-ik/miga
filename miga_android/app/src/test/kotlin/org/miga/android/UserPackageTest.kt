@@ -55,6 +55,25 @@ class UserPackageTest {
             InvitationSecret(invitation), firstInvitation = true).full.enabled)
     }
 
+    @Test fun invitationProtocolSurvivesImport() = runBlocking {
+        val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
+        val decoder = java.util.Base64.getUrlDecoder()
+        val legacy = testInvitation()
+        val fields = org.json.JSONObject(decoder.decode(legacy.substring(6)).decodeToString())
+        for (version in listOf("2.0", "2.1")) {
+            fields.put("protocol", version)
+            val invitation = "miga2:" + encoder.encodeToString(fields.toString().encodeToByteArray())
+            val fixture = Fixture()
+            fixture.repo.applyPackage(fixture.repo.previewPackage(decode(invitation.encodeToByteArray()), false, false))
+            val profile = fixture.repo.snapshot(emptySet(), true).profiles.values.single()
+            assertEquals(version, profile.protocol)
+        }
+        assertNull(parseServerQr(legacy).protocol)
+        fields.put("protocol", "2.2")
+        val unsupported = "miga2:" + encoder.encodeToString(fields.toString().encodeToByteArray())
+        assertTrue(runCatching { parseServerQr(unsupported) }.isFailure)
+    }
+
     @Test fun portableFixtureMatchesWindowsContract() {
         val pack = requireNotNull(javaClass.getResourceAsStream("/user-package-v1.json")).use(UserPackageCodec::read)
         val row = pack.servers.single()
@@ -231,7 +250,7 @@ class UserPackageTest {
         source.repo.assignPackage("org.example.app", id)
         val bytes = source.repo.exportPackage(setOf(id), setOf(id))
         val raw = bytes.decodeToString()
-        for (bad in listOf(raw.dropLast(1), raw+"{}", raw.replace("\"version\":1","\"version\":2"),
+        for (bad in listOf(raw.dropLast(1), raw+"{}", raw.replace("\"version\":1","\"version\":3"),
             raw.replace("\"version\":1","\"version\":1,\"version\":1"), raw.replace("\"host\":","\"ssh_key\":\"x\",\"host\":"),
             raw.replace("\"8.8.8.8\"","\"1.1.1.1\""), " ".repeat(UserPackageCodec.MAX_BYTES+1))) {
             assertThrows(IllegalArgumentException::class.java) { decode(bad.toByteArray()) }
@@ -241,6 +260,81 @@ class UserPackageTest {
         val preview = source.repo.previewPackage(foreign,true,false)
         assertEquals(id,preview.after.assignments["org.example.app"])
         assertTrue(preview.changes.any { it.contains("Windows") })
+    }
+
+    @Test fun versionTwoSelectionImportsOnlyChosenRulesWithoutCreatingServers() = runBlocking {
+        val fixture = Fixture()
+        val id = fixture.add("A", "8.8.8.8")
+        fixture.repo.saveDomainRule(null, id, "second.example")
+        val windows = UserPackageCodec.parse("""{
+            "format":"miga-user","version":2,"platform":"windows","settings":{"mss":1360,"log":"none","dns":true,"theme":"Dark"},
+            "servers":[{"id":"$id","name":"A","host":"8.8.8.8","ports":[12000,12000],"apps":["browser.exe"],
+                "ipv4":[],"domains":["first.example","unselected.example"],"routes_only":true}]
+        }""")
+        val onlyRule = windows.select(PackageSelection(rules = setOf(ExchangeRule(id, RouteTab.DOMAINS, "first.example"))))
+        assertNull(onlyRule.settings)
+        assertTrue(onlyRule.servers.single().routesOnly)
+        assertEquals(ThemeChoice.DARK, windows.settings?.theme)
+        val preview = fixture.repo.previewPackage(onlyRule, false, false)
+        assertEquals(setOf("first.example", "second.example"), preview.after.domainRules.map { it.pattern }.toSet())
+        assertTrue(preview.after.assignments.isEmpty())
+        val missing = Fixture().repo.previewPackage(onlyRule, false, false)
+        assertTrue(missing.after.profiles.isEmpty())
+        assertTrue(missing.changes.single().contains("сервер не найден"))
+        val outgoing = fixture.repo.load().exportablePackage(ThemeChoice.LIGHT)
+        val options = outgoing.select(PackageSelection(settings = true))
+        assertEquals(options, decode(UserPackageCodec.encode(options)))
+    }
+
+    @Test fun stagedProfileThemeAndRuleStayInMemoryUntilCommitted() = runBlocking {
+        val fixture = Fixture()
+        val editor = SettingsEditor(fixture.secrets).apply { load(fixture.store.value) }
+        val staging = SettingsRepository(editor, editor) { false }
+        val access = UserPackageCodec.parse(testInvitation())
+        val stage = staging.previewPackage(access, false, false)
+        val id = staging.applyPackage(stage).profiles.single().id
+        staging.saveDomainRule(null, id, "example.org")
+        staging.setServerEnabled(id, false)
+        editor.selectTheme(ThemeChoice.DARK)
+        assertTrue(editor.hasChanges)
+        assertEquals(ThemeChoice.DARK, editor.theme)
+        assertNull(fixture.store.value.document)
+        assertTrue(fixture.secrets.rows.isEmpty())
+        val changed = editor.changes()
+        val committed = fixture.repo.applyPackage(changed)
+        assertFalse(SettingsCodec.decode(fixture.store.value.document).profiles.single().enabled)
+        assertEquals("example.org", committed.domainRules.single().pattern)
+        assertEquals(1, fixture.secrets.rows.size)
+        editor.load(fixture.store.value)
+        staging.setServerEnabled(id, true)
+        editor.discard()
+        assertFalse(editor.hasChanges)
+        assertFalse(editor.read().decode().profiles.single().enabled)
+    }
+
+    @Test fun themeSavesIndependentlyOfPendingVpnConfiguration() = runBlocking {
+        val fixture = Fixture()
+        val server = fixture.add("A", "8.8.8.8")
+        val initial = fixture.store.value
+        val editor = SettingsEditor(fixture.secrets).apply { load(initial) }
+        val staging = SettingsRepository(editor, editor) { false }
+        suspend fun persistTheme(theme: ThemeChoice) { fixture.store.value = fixture.store.value.copy(theme = theme) }
+
+        editor.saveTheme(ThemeChoice.DARK, ::persistTheme)
+        assertEquals(initial.copy(theme = ThemeChoice.DARK), fixture.store.value)
+        assertFalse(editor.hasChanges)
+
+        staging.saveDomainRule(null, server, "example.org")
+        editor.selectTheme(ThemeChoice.SYSTEM)
+        editor.saveTheme(ThemeChoice.LIGHT, ::persistTheme)
+        assertEquals(initial.copy(theme = ThemeChoice.LIGHT), fixture.store.value)
+        assertEquals("example.org", editor.changes().after.domainRules.single().pattern)
+        assertEquals(ThemeChoice.LIGHT, editor.theme)
+        assertTrue(editor.hasChanges)
+
+        editor.discard()
+        assertEquals(ThemeChoice.LIGHT, editor.theme)
+        assertFalse(editor.hasChanges)
     }
 
     @Test fun legacyAccessOnlyStalePreviewAndAtomicCommit() = runBlocking {

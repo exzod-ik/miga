@@ -24,7 +24,7 @@ import org.miga.core.SessionCodec
 
 internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
 
-internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession, tryLegacy: Boolean = false) : DatagramTransport, SessionCodec {
+internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession) : DatagramTransport, SessionCodec {
     @Volatile private var data = DatagramSocket(null)
     @Volatile private var control = DatagramSocket(null)
     private val receiveBuffer = ByteArray(65508)
@@ -40,9 +40,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     private val connectivity: ConnectivityManager? = service.getSystemService(ConnectivityManager::class.java)
     private val identity = profile.loginKey
     private val pin = challengePin(identity)
-    private val legacy = identity.isNotEmpty() && !policy.getBoolean(pin, false) &&
-        (tryLegacy || policy.getBoolean("verified-legacy/" + identity, false))
-    private val started = SystemClock.elapsedRealtime()
+    private val legacy = profile.protocol != "2.1" && (identity.isEmpty() || !policy.getBoolean(pin, false))
     private var confirmed = false
     private var droppedEncodes = 0
     private var sendFailures = 0
@@ -56,11 +54,10 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
     private fun confirmedPort(): Int {
         val activePort = if (handle == 0L) 0 else ProtocolV2Native.port(handle)
-        if (activePort != 0 && !confirmed && identity.isNotEmpty()) {
-            val edit = policy.edit()
-            if (legacy) edit.putBoolean("verified-legacy/" + identity, true)
-            else edit.putBoolean(pin, true).remove("verified-legacy/" + identity)
-            if (!edit.commit()) return 0
+        if (activePort != 0 && !confirmed) {
+            if (identity.isNotEmpty() && ProtocolV2Native.hasNegotiatedUpgrade(handle)) {
+                if (!policy.edit().putBoolean(pin, true).remove("verified-legacy/" + identity).commit()) return 0
+            }
             confirmed = true
         }
         return activePort
@@ -158,12 +155,6 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
         previousData?.close()
         previousControl?.close()
-    }
-
-    fun mayTryLegacy(now: Long): Boolean = synchronized(lock) {
-        confirmedPort() == 0 && !closed && !confirmed && !legacy && identity.isNotEmpty() &&
-            now - started >= 30_000 && !policy.getBoolean(pin, false) &&
-            handle != 0L && ProtocolV2Native.mayTryLegacy(handle)
     }
 
     private fun physicalEgress(target: Network): PhysicalPath? {
@@ -265,11 +256,16 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
         return encoded
     }
-    override fun decode(datagram: ByteArray, port: Int): ByteArray? = synchronized(lock) {
+    override fun decode(datagram: ByteArray, port: Int): ByteArray? = decodePacket(datagram, port, null)
+
+    override fun decode(datagram: ByteArray, port: Int, receivedAtNanos: LongArray): ByteArray? =
+        decodePacket(datagram, port, receivedAtNanos)
+
+    private fun decodePacket(datagram: ByteArray, port: Int, receivedAtNanos: LongArray?): ByteArray? = synchronized(lock) {
         if (handle == 0L) return@synchronized null
         if (confirmedPort() == 0) return@synchronized null
         val before = currentPath()
-        val packet = ProtocolV2Native.decode(handle, datagram, port) ?: return@synchronized null
+        val packet = ProtocolV2Native.decode(handle, datagram, port, receivedAtNanos) ?: return@synchronized null
         val path = currentPath()
         health.usePath(path)
         if (path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = true)) health.replied()
@@ -279,9 +275,16 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         }
         packet.takeUnless { it.isEmpty() }
     }
-    override fun send(bytes: ByteArray, destinationPort: Int) {
+    override fun send(bytes: ByteArray, destinationPort: Int) = sendPacket(bytes, destinationPort, null)
+
+    override fun send(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray) =
+        sendPacket(bytes, destinationPort, submittedAtNanos)
+
+    private fun sendPacket(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray?) {
         try {
-            data.send(DatagramPacket(bytes, bytes.size, server, destinationPort))
+            val packet = DatagramPacket(bytes, bytes.size, server, destinationPort)
+            submittedAtNanos?.set(0, System.nanoTime())
+            data.send(packet)
             if (sentDatagrams < 3) {
                 sentDatagrams++
                 Log.i(TAG, "send ok port=$destinationPort size=${bytes.size} local=${data.localPort}")
@@ -332,6 +335,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                 if (socket !== data) continue
                 throw error
             }
+            val receivedAt = System.nanoTime()
             if (retired()) return null
             if (receivedDatagrams < 5) {
                 receivedDatagrams++
@@ -341,7 +345,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             val ip = if (address.size == 4) address.fold(0) { result, octet ->
                 (result shl 8) or (octet.toInt() and 255)
             } else 0
-            return ReceivedDatagram(receiveBuffer.copyOf(packet.length), ip, packet.port)
+            return ReceivedDatagram(receiveBuffer.copyOf(packet.length), ip, packet.port, receivedAt)
         }
         return null
     }
@@ -349,9 +353,12 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
     fun lease(): DatagramTransport = object : DatagramTransport {
         private val retired = AtomicBoolean()
         override fun receive() = receiveUntil(retired::get)
-        override fun send(bytes: ByteArray, destinationPort: Int) {
+        override fun send(bytes: ByteArray, destinationPort: Int) = sendOnLease(bytes, destinationPort, null)
+        override fun send(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray) =
+            sendOnLease(bytes, destinationPort, submittedAtNanos)
+        private fun sendOnLease(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray?) {
             if (retired.get()) throw SocketException("Retired VPN capture")
-            this@ProtocolV2Transport.send(bytes, destinationPort)
+            sendPacket(bytes, destinationPort, submittedAtNanos)
         }
         override fun close() { retired.set(true) }
     }

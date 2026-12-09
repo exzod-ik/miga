@@ -10,25 +10,6 @@ namespace MIGA_Agent.Services;
 
 public sealed partial class ProtocolV2ProfileService
 {
-    public static async Task EnsureReadyAsync(ILocalServiceManager service)
-    {
-        var config = new ClientConfigService();
-        if (!File.Exists(config.ConfigFilePath))
-            await config.SaveAsync(new ClientConfig());
-        await Task.Run(service.Start);
-    }
-
-    public async Task<string> ImportAsync(string invitation, CancellationToken cancellationToken = default)
-    {
-        ProtocolV2Invitation.Parse(invitation);
-        using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = "import", invitation }), TimeSpan.FromSeconds(15), cancellationToken);
-        if (!reply.RootElement.GetProperty("ok").GetBoolean())
-            throw new IOException("Служба отклонила импорт приглашения.");
-        string id = reply.RootElement.GetProperty("profile_id").GetString() ?? "";
-        if (id.Length is 0 or > 128 || id.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
-            throw new IOException("Неверная ссылка на профиль службы.");
-        return id;
-    }
     public async Task<string> ExportAsync(string profileId, CancellationToken cancellationToken = default)
     {
         if (profileId.Length != 32 || profileId.Any(c => !char.IsAsciiHexDigitLower(c)))
@@ -95,28 +76,28 @@ public sealed partial class ProtocolV2ProfileService
         var buffer = new char[1];
         while (response.Length <= 4096)
         {
-            if (await reader.ReadAsync(buffer.AsMemory(), timeout.Token) == 0) throw new IOException("Служба закрыла канал импорта.");
+            if (await reader.ReadAsync(buffer.AsMemory(), timeout.Token) == 0) throw new IOException("Локальная служба закрыла канал импорта.");
             if (buffer[0] == '\n') break;
             response.Append(buffer[0]);
         }
-        if (response.Length > 4096) throw new IOException("Неверный ответ службы.");
+        if (response.Length > 4096) throw new IOException("Неверный ответ локальной службы.");
         return JsonDocument.Parse(response.ToString());
     }
 
     private static void VerifyServerIdentity(NamedPipeClientStream pipe)
     {
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint pipeProcess) || pipeProcess == 0)
-            throw new IOException("Не удалось проверить службу импорта профиля.");
+            throw new IOException("Не удалось проверить локальную службу.");
         IntPtr manager = OpenSCManager(null, null, 1);
-        if (manager == IntPtr.Zero) throw new IOException("Не удалось проверить службу импорта профиля.");
+        if (manager == IntPtr.Zero) throw new IOException("Не удалось проверить локальную службу.");
         try
         {
             IntPtr service = OpenService(manager, "MigaClient", 4);
-            if (service == IntPtr.Zero) throw new IOException("Служба импорта профиля не найдена.");
+            if (service == IntPtr.Zero) throw new IOException("Локальная служба не найдена.");
             try
             {
                 if (!QueryServiceStatusEx(service, 0, out ServiceStatusProcess status, Marshal.SizeOf<ServiceStatusProcess>(), out _) || status.CurrentState != 4 || status.ProcessId != pipeProcess)
-                    throw new IOException("Канал импорта не принадлежит службе MigaClient.");
+                    throw new IOException("Канал импорта не принадлежит локальной службе.");
             }
             finally { CloseServiceHandle(service); }
         }

@@ -197,7 +197,9 @@ class InstallerIntegrationTests(unittest.TestCase):
                     self.assertFalse(config.exists())
                 else:
                     env.install(arguments)
-                    self.assertEqual(json.loads(config.read_text())['interface'], 'ens3')
+                    installed = json.loads(config.read_text())
+                    self.assertEqual(installed['interface'], 'ens3')
+                    self.assertEqual(installed['log_level'], 'none')
                     self.assertIn(['ip', 'link', 'show', 'dev', 'ens3'], env.installer_commands)
 
     def test_actual_install_retains_stopped_service(self):

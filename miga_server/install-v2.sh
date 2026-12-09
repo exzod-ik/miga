@@ -129,7 +129,7 @@ for table in ('/proc/net/udp', '/proc/net/udp6'):
 result = dict(current)
 result.update(protocol=2, host=host, interface=interface, virtual_subnet=str(subnet), control_ports=ports)
 result.setdefault('max_sessions', 64)
-result.setdefault('log_level', 'info')
+result.setdefault('log_level', 'none')
 result.setdefault('dns_server', '8.8.8.8')
 with open(temporary, 'w') as target:
     json.dump(result, target, indent=2)

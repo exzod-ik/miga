@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 def run(binary, root):
     repository = Path(__file__).resolve().parents[2]
-    spec = importlib.util.spec_from_file_location("control_ports", repository / "MIGA Admin" / "control-ports.py")
+    spec = importlib.util.spec_from_file_location("control_ports", repository / "MIGA Agent" / "Administration" / "control-ports.py")
     ports = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ports)
     ports.BINARY = binary

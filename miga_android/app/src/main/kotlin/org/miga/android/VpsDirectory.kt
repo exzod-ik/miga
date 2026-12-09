@@ -7,7 +7,6 @@ import android.net.Uri
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -70,6 +69,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
 
 @Composable internal fun VpsDirectory(saved: SavedSettings, model: MigaViewModel,
                                      selectedId: String?, onSelect: (String?) -> Unit, onNavigate: () -> Unit,
+                                     createRequested: Boolean, onCreateShown: () -> Unit,
                                      onOpen: (String) -> Unit, canDelete: Boolean,
                                      onDelete: (String, Boolean) -> Unit) {
     val context = LocalContext.current
@@ -87,13 +87,17 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         rows = next
     }
     var edit by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(createRequested) {
+        if (createRequested) {
+            edit = ""
+            onCreateShown()
+        }
+    }
     val scope = rememberCoroutineScope()
     var verifying by remember { mutableStateOf<Vps?>(null) }
     var replacePassword by remember { mutableStateOf(false) }
     var credentialRevision by remember { mutableIntStateOf(0) }
-    var bindingsRevision by remember { mutableIntStateOf(0) }
-    val bindings = remember(bindingsRevision, selectedId) { AdminProfiles(context).list() }
-    val kitAvailable = remember { context.assets.list("admin-server")?.isNotEmpty() == true }
+    val kitAvailable = remember { context.assets.list("vpn-server")?.isNotEmpty() == true }
     var requestedAction by remember { mutableStateOf<Pair<String, suspend (VpsAccess.Connection) -> Unit>?>(null) }
     var opening by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<Vps?>(null) }
@@ -148,8 +152,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         catch (ex: Exception) { model.report(ex) }
     }
     if (selectedId == null) {
-        OutlinedButton(onClick = { edit = "" }, modifier = Modifier.fillMaxWidth()) { Text("Добавить VPS по SSH") }
-        Text("Нужны адрес VPS и данные SSH.", style = MaterialTheme.typography.bodyMedium)
+        OutlinedButton(onClick = { edit = "" }, modifier = Modifier.fillMaxWidth()) { Text("Добавить сервер") }
     }
     LaunchedEffect(selectedId, rows) {
         if (selectedId != null && rows.none { it.id == selectedId }) onSelect(null)
@@ -159,8 +162,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val expanded = selectedId == row.id
         var sshDetails by rememberSaveable(selectedId) { mutableStateOf(false) }
         var serviceDetails by rememberSaveable(selectedId) { mutableStateOf(false) }
-        var delegatedSection by rememberSaveable(selectedId) { mutableStateOf<AdminSection?>(null) }
-        var installManagement by remember { mutableStateOf(false) }
         var choose by remember { mutableStateOf(false) }
         var install by remember { mutableStateOf(false) }
         var deleting by remember { mutableStateOf<ServerProfile?>(null) }
@@ -176,8 +177,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val matches = saved.profiles.filter { profile -> row.identity != null && identities?.get(profile.id) == row.identity }
         val identity = row.identity
         val connection = connections[row.id]
-        val management = bindings.singleOrNull { row.verified && identity?.publicKey == it.endpoint.installation }
-        val discovered = connection?.connected == true && identity != null && identity == connection.identity
         val clean = connection?.connected == true && connection.status.contains("Есть права на установку")
         val active = services[row.id] ?: connection?.serviceActive
         val serviceState = when {
@@ -205,18 +204,9 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 outcomes[row.id] = session.status
             }
         }
-        fun recover(installFirst: Boolean) {
-            if (identity == null || !discovered || management != null) return
-            runWithSsh(row, "Восстановить управление") { session ->
-                if (installFirst) check(session.installAdmin(context, identity).getString("state") == "installed")
-                val (endpoint, grant) = session.enrollAdmin(context, row.host, identity)
-                AdminProfiles(context).save(endpoint, grant)
-                bindingsRevision++
-                outcomes[row.id] = "Управление восстановлено"
-            }
-        }
         val pending = remember(identity, revision) { identity?.let(model::pendingDevice) }
-        LaunchedEffect(matches.map { it.id }, pending, working) {
+        val configChanged by model.dirty.collectAsState()
+        LaunchedEffect(matches.map { it.id }, pending, working, configChanged) {
             if (!working && matches.isNotEmpty() && pending != null && identity != null) {
                 try { model.finishDevice(identity); revision++ }
                 catch (ex: CancellationException) { throw ex }
@@ -244,13 +234,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 else -> onSelect(null)
             }
         }
-        if (expanded && delegatedSection != null && management != null) {
-            key(delegatedSection) {
-                AdminProfileScreen(management, model, delegatedSection, row.name, sshAddress = row.host + ":" + row.port,
-                    onService = { if (it == null) services.remove(row.id) else services[row.id] = it }
-                ) { delegatedSection = null; onNavigate() }
-            }
-        } else if (expanded) {
+        if (expanded) {
             BackHandler { goBack() }
             Header(when {
                 sshDetails -> "Реквизиты SSH"
@@ -262,15 +246,10 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 hasCredential -> "Пароль сохранён"
                 else -> "Нет активной сессии"
             }
-            val managementState = when {
-                management != null -> "Привязано"
-                discovered -> "Требуется восстановление"
-                else -> "Не настроено"
-            }
             val overview = when {
                 sshDetails -> listOf("SSH" to sshState)
                 serviceDetails -> listOf("Служба MIGA" to serviceState)
-                else -> listOf("Служба MIGA" to serviceState, "Управление" to managementState, "SSH" to sshState)
+                else -> listOf("Служба MIGA" to serviceState, "SSH" to sshState)
             }
             VariantIdentity(row.name, row.host + ":" + row.port, details = overview)
             if (sshDetails) {
@@ -310,30 +289,15 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 }
             } else {
                 outcomes[row.id]?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                if (management != null) VariantPanel {
-                    listOf(AdminSection.ACCESS, AdminSection.PORTS, AdminSection.ADMINS).forEachIndexed { index, item ->
-                        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        VariantRow(item.title, symbol = item.symbol) { delegatedSection = item; onNavigate() }
-                    }
-                } else if (discovered) {
-                    VariantPanel {
-                        VariantRow("Найдена установка MIGA", "Настройки и доступы сохранятся.")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        VariantRow("Восстановить управление", enabled = opening == null && verifying == null) { recover(false) }
-                        if (kitAvailable) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            VariantRow("Установить службу управления MIGA", enabled = opening == null) { installManagement = true }
-                        }
-                    }
-                } else if (clean && kitAvailable) {
-                    VariantPanel { VariantRow("Установить MIGA", "На VPS пока нет MIGA.", enabled = opening == null) { install = true } }
-                } else {
+                if (clean && kitAvailable) {
+                    VariantPanel { VariantRow("Установить MIGA", enabled = opening == null) { install = true } }
+                } else if (connection?.connected != true) {
                     VariantPanel { VariantRow("Подключиться по SSH", enabled = opening == null && verifying == null) { openSsh() } }
                 }
                 if (offer) Button(onClick = { issue() }, enabled = !working, modifier = Modifier.fillMaxWidth()) { Text(action) }
                 VariantPanel {
                     VariantRow("Действия службы", symbol = "↻") {
-                        if (management != null) delegatedSection = AdminSection.SERVICE else serviceDetails = true
+                        serviceDetails = true
                         onNavigate()
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -371,11 +335,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             }
             }
         }
-        if (installManagement) AlertDialog(onDismissRequest = { installManagement = false },
-            title = { Text("Установить службу управления MIGA?") },
-            text = { Text("VPN-служба и выданные доступы сохранятся.") },
-            confirmButton = { TextButton(onClick = { installManagement = false; recover(true) }) { Text("Установить") } },
-            dismissButton = { TextButton(onClick = { installManagement = false }) { Text("Отмена") } })
         if (install && connection != null) {
             var publicHost by remember(row.id) { mutableStateOf(row.host) }
             AlertDialog(onDismissRequest = { if (opening == null) install = false },
@@ -386,11 +345,8 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                     opening = row.id
                     scope.launch {
                         try {
-                            check(connection.installAdmin(context, null, publicHost).getString("state") == "installed")
+                            check(connection.installVpn(context, publicHost).getString("state") == "installed")
                             val newIdentity = connection.verifiedIdentity()
-                            val (endpoint, grant) = connection.enrollAdmin(context, row.host, newIdentity)
-                            AdminProfiles(context).save(endpoint, grant)
-                            bindingsRevision++
                             save(rows.map { if (it.id == row.id) it.copy(identity = newIdentity, verified = true) else it })
                             outcomes[row.id] = "MIGA установлена"
                             connections.remove(row.id)?.close()

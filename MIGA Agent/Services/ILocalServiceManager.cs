@@ -12,6 +12,7 @@ namespace MIGA_Agent.Services
         void Stop();
         void ReloadConfig();
         Task<bool> HasAppliedConfigurationAsync(string configPath, string revision) => Task.FromResult(false);
+        Task<string?> ReadAppliedRoutingModeAsync(string configPath) => Task.FromResult<string?>(null);
         Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token);
     }
 }

@@ -63,7 +63,7 @@ namespace MIGA_Agent.Services
         public ServiceControllerStatus? GetStatus() => QueryStatus()?.State;
 
         private static ServiceStatus RequireStatus() => QueryStatus() ??
-            throw new InvalidOperationException("Служба MigaClient не установлена.");
+            throw new InvalidOperationException("Локальная служба не установлена.");
 
         private static void WaitForState(ServiceControllerStatus expected)
         {
@@ -78,10 +78,10 @@ namespace MIGA_Agent.Services
                 }
                 if (status.State == expected) return;
                 if (status.State == ServiceControllerStatus.Stopped)
-                    throw new InvalidOperationException("Служба завершилась до запуска сетевой обработки.");
+                    throw new InvalidOperationException("Локальная служба завершилась до запуска сетевой обработки.");
                 Thread.Sleep(125);
             } while (elapsed.Elapsed < TimeSpan.FromSeconds(30));
-            throw new System.TimeoutException("Служба не подтвердила переход в ожидаемое состояние за 30 секунд.");
+            throw new System.TimeoutException("Локальная служба не подтвердила переход в ожидаемое состояние за 30 секунд.");
         }
 
         public void Start()
@@ -106,7 +106,7 @@ namespace MIGA_Agent.Services
             using var sc = new ServiceController(ServiceName);
             if (sc.Status != ServiceControllerStatus.Running)
             {
-                throw new InvalidOperationException("Служба MigaClient не запущена.");
+                throw new InvalidOperationException("Локальная служба не запущена.");
             }
             const int reloadCommand = 128;
             sc.ExecuteCommand(reloadCommand);
@@ -136,6 +136,20 @@ namespace MIGA_Agent.Services
             catch (OperationCanceledException) { return false; }
         }
 
+        public async Task<string?> ReadAppliedRoutingModeAsync(string configPath)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                var value = await ReadReceiptAsync(configPath, timeout.Token).ConfigureAwait(false);
+                var parts = value?.Split('\n');
+                if (parts is not { Length: >= 3 } || QueryStatus() is not { State: ServiceControllerStatus.Running } active ||
+                    !MatchesReceipt(value, parts[0], active.ProcessId)) return null;
+                return parts[2] switch { "routing_mode=full" => "full", "routing_mode=split" => "split", _ => null };
+            }
+            catch (OperationCanceledException) { return null; }
+        }
+
         public async Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token)
         {
             var previous = await ReadReceiptAsync(configPath, token).ConfigureAwait(false);
@@ -146,7 +160,7 @@ namespace MIGA_Agent.Services
                 var value = await ReadReceiptAsync(configPath, token).ConfigureAwait(false);
                 var active = RequireStatus();
                 if (active.State != ServiceControllerStatus.Running)
-                    throw new InvalidOperationException("Служба остановилась до подтверждения настроек.");
+                    throw new InvalidOperationException("Локальная служба остановилась до подтверждения настроек.");
                 if (value != previous && MatchesReceipt(value, revision, active.ProcessId)) return;
                 await Task.Delay(150, token).ConfigureAwait(false);
             }
@@ -156,7 +170,8 @@ namespace MIGA_Agent.Services
         {
             if (processId == 0 || value == null) return false;
             var parts = value.Split('\n');
-            if (parts.Length != 2 || !parts[0].Equals(revision, StringComparison.OrdinalIgnoreCase)) return false;
+            if (parts.Length < 2 || (!parts[0].Equals(revision, StringComparison.OrdinalIgnoreCase) &&
+                !parts.Skip(2).Contains(revision, StringComparer.OrdinalIgnoreCase))) return false;
             var stamp = parts[1].Split(':');
             return stamp.Length == 2 && uint.TryParse(stamp[0], out var receiptPid) && receiptPid == processId &&
                 ulong.TryParse(stamp[1], out var sequence) && sequence != 0;

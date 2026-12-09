@@ -57,6 +57,7 @@ class ServerSession(
     val lastPort: Int,
     val invitation: String,
     val loginKey: String = "",
+    val protocol: String? = null,
 )
 
 object PendingSession {
@@ -92,7 +93,7 @@ object SessionValidator {
         val invitation = parseServerQr(secret.invitation)
         require(invitation.address == address && invitation.firstPort == first && invitation.lastPort == last) { "Invitation endpoint mismatch" }
         val ip = address.split('.').fold(0) { result, part -> (result shl 8) or part.toInt() }
-        return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation))
+        return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation), invitation.protocol)
     }
 }
 

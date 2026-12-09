@@ -3,7 +3,6 @@ using MIGA_Agent.Views.Dialogs;
 using Ookii.Dialogs.Wpf;
 using System.Collections.Generic;
 using System.Windows;
-using System.Windows.Input;
 
 namespace MIGA_Agent.Services
 {
@@ -36,12 +35,8 @@ namespace MIGA_Agent.Services
             ShowNotification(message, title, NotificationKind.Error);
         }
 
-        public bool ShowYesNo(string message, string title = "Подтверждение")
-        {
-            var dialog = new YesNoDialog(message, title);
-            dialog.ShowDialog();
-            return dialog.Result == true;
-        }
+        public bool ShowYesNo(string message, string title = "Подтверждение") =>
+            MessageDialog.Confirm(Application.Current.MainWindow, message, title);
 
         public UnsavedChangesDecision ShowUnsavedChangesDialog(string message, string title = "Несохранённые изменения")
         {
@@ -87,7 +82,7 @@ namespace MIGA_Agent.Services
             return null;
         }
 
-        public string? ShowInputDialog(string prompt, string title = "Ввод", string defaultValue = "")
+        public string? ShowInputDialog(string prompt, string title = "Ввод", string defaultValue = "", string acceptLabel = "OK")
         {
             var dialog = new Window
             {
@@ -131,8 +126,8 @@ namespace MIGA_Agent.Services
                 Orientation = System.Windows.Controls.Orientation.Horizontal,
                 HorizontalAlignment = System.Windows.HorizontalAlignment.Right
             };
-            var okButton = new System.Windows.Controls.Button { Content = "OK", MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 10, 0) };
-            var cancelButton = new System.Windows.Controls.Button { Content = "Отмена", MinWidth = 75, Padding = new Thickness(10, 5, 10, 5) };
+            var okButton = new System.Windows.Controls.Button { Content = acceptLabel, IsDefault = true, MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 10, 0) };
+            var cancelButton = new System.Windows.Controls.Button { Content = "Отмена", IsCancel = true, MinWidth = 75, Padding = new Thickness(10, 5, 10, 5) };
             buttonPanel.Children.Add(okButton);
             buttonPanel.Children.Add(cancelButton);
             System.Windows.Controls.Grid.SetRow(buttonPanel, 2);
@@ -143,96 +138,16 @@ namespace MIGA_Agent.Services
 
             dialog.Content = grid;
 
-            string? result = null;
-
-            inputBox.Focus();
-
-            inputBox.KeyDown += (s, e) =>
+            dialog.Loaded += (_, _) =>
             {
-                if (e.Key == Key.Enter)
-                {
-                    result = inputBox.Text;
-                    dialog.Close();
-                }
+                inputBox.Focus();
+                inputBox.SelectAll();
             };
+            okButton.IsEnabled = !string.IsNullOrWhiteSpace(inputBox.Text);
+            inputBox.TextChanged += (_, _) => okButton.IsEnabled = !string.IsNullOrWhiteSpace(inputBox.Text);
+            okButton.Click += (_, _) => dialog.DialogResult = true;
 
-            okButton.Click += (s, e) => { result = inputBox.Text; dialog.Close(); };
-            cancelButton.Click += (s, e) => dialog.Close();
-
-            dialog.ShowDialog();
-            return result;
-        }
-
-        public string? ShowMultiLineInputDialog(string prompt, string title, string defaultValue = "", string acceptLabel = "OK")
-        {
-            var dialog = new Window
-            {
-                Title = title,
-                Width = 500,
-                Height = 355,
-                MinWidth = 400,
-                MinHeight = 290,
-                ShowInTaskbar = false,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Owner = Application.Current.MainWindow,
-                ResizeMode = ResizeMode.CanResize
-            };
-
-            var grid = new System.Windows.Controls.Grid();
-            grid.Margin = new Thickness(10);
-            grid.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = System.Windows.GridLength.Auto });
-            grid.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = new System.Windows.GridLength(1, System.Windows.GridUnitType.Star) });
-            grid.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = System.Windows.GridLength.Auto });
-
-            var promptText = new System.Windows.Controls.TextBlock
-            {
-                Text = prompt,
-                TextWrapping = System.Windows.TextWrapping.Wrap
-            };
-            var promptView = new System.Windows.Controls.ScrollViewer
-            {
-                Content = promptText,
-                MaxHeight = 105,
-                VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto,
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-
-            var inputBox = new System.Windows.Controls.TextBox
-            {
-                Text = defaultValue,
-                AcceptsReturn = true,
-                AcceptsTab = false,
-                TextWrapping = System.Windows.TextWrapping.Wrap,
-                VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto,
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-            System.Windows.Controls.Grid.SetRow(inputBox, 1);
-
-            var buttonPanel = new System.Windows.Controls.StackPanel
-            {
-                Orientation = System.Windows.Controls.Orientation.Horizontal,
-                HorizontalAlignment = System.Windows.HorizontalAlignment.Right
-            };
-            var okButton = new System.Windows.Controls.Button { Content = acceptLabel, MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 10, 0), IsDefault = true };
-            var cancelButton = new System.Windows.Controls.Button { Content = "Отмена", MinWidth = 75, Padding = new Thickness(10, 5, 10, 5), IsCancel = true };
-            buttonPanel.Children.Add(okButton);
-            buttonPanel.Children.Add(cancelButton);
-            System.Windows.Controls.Grid.SetRow(buttonPanel, 2);
-
-            grid.Children.Add(promptView);
-            grid.Children.Add(inputBox);
-            grid.Children.Add(buttonPanel);
-
-            dialog.Content = grid;
-
-            string? result = null;
-            inputBox.Focus();
-
-            okButton.Click += (s, e) => { result = inputBox.Text; dialog.Close(); };
-            cancelButton.Click += (s, e) => dialog.Close();
-
-            dialog.ShowDialog();
-            return result;
+            return dialog.ShowDialog() == true ? inputBox.Text : null;
         }
     }
 }

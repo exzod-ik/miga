@@ -15,62 +15,37 @@ public partial class RoutingAssignmentsWindow : Window
 {
     private readonly MainViewModel _model;
     private readonly RedirectKind _kind;
+    private readonly ServerTabViewModel _target;
     private readonly List<RoutingChoice> _choices;
     private ListCollectionView? _filteredChoices;
     private readonly string _listHeading;
-    private readonly bool _simple;
 
-    internal RoutingAssignmentsWindow(MainViewModel model, RedirectKind kind, bool simple = false, ServerTabViewModel? initialServer = null)
+    internal RoutingAssignmentsWindow(MainViewModel model, RedirectKind kind, ServerTabViewModel target, bool transferOnly)
     {
         _model = model;
         _kind = kind;
-        _simple = simple;
-        _choices = simple ? [] : model.GetRoutingAssignments(kind)
+        _target = target;
+        _choices = model.GetRoutingAssignments(kind, excludeServer: transferOnly ? target : null)
             .Select(rule => new RoutingChoice(rule.Value, rule.Servers)).ToList();
         InitializeComponent();
 
-        (Title, _listHeading, InputHelp.Text) = kind switch
+        (Title, _listHeading) = kind switch
         {
-            RedirectKind.Process => ("Приложения и процессы", "Запущенные, установленные и назначенные",
-                "Одно имя файла .exe на строку."),
-            RedirectKind.Ip => ("Назначение IP-адресов", "Поиск среди назначенных правил",
-                "Один IPv4-адрес, подсеть CIDR или диапазон на строку. Для переноса отметьте правило в списке."),
-            _ => ("Назначение доменов", "Поиск среди назначенных правил",
-                "Один домен или маска *.example.org на строку. Для переноса отметьте правило в списке.")
+            RedirectKind.Process when !transferOnly => ("Приложения и процессы", "Запущенные, установленные и назначенные"),
+            RedirectKind.Process => ("Перенос правил для приложений", "Правила других серверов"),
+            RedirectKind.Ip => ("Назначение IP-адресов", "Правила других серверов"),
+            _ => ("Назначение доменов", "Правила других серверов")
         };
-        if (_simple && kind != RedirectKind.Process) Title = kind == RedirectKind.Ip ? "IP-адреса" : "Домены";
         Heading.Text = Title;
-        BrowseButton.Visibility = kind == RedirectKind.Process ? Visibility.Visible : Visibility.Collapsed;
-
-        var servers = model.SavedClientProfiles
-            .Select(server => new RoutingTarget(server, model.RoutingServerLabel(server))).ToList();
-        TargetBox.ItemsSource = servers;
-        TargetBox.SelectedItem = servers.FirstOrDefault(target => target.Server == (initialServer ?? model.SelectedServer)) ?? servers.FirstOrDefault();
-
-        if (initialServer != null)
+        BrowseButton.Visibility = transferOnly ? Visibility.Collapsed : Visibility.Visible;
+        if (transferOnly)
         {
-            TargetBox.IsEnabled = false;
-            AssignButton.Content = "Добавить";
+            AssignButton.Content = "Перенести";
+            if (_choices.Count == 0) Status.Text = "На других серверах нет правил этой категории.";
         }
+
         RefreshChoices();
-        if (_simple)
-        {
-            _listHeading = "Правила выбранного сервера";
-            DeleteSelectedButton.Visibility = DeleteAllButton.Visibility = OpenPickerButton.Visibility = Visibility.Visible;
-            AssignButton.Content = "Добавить";
-            CloseButton.Content = "Готово";
-            CloseButton.IsCancel = false;
-            BrowseButton.Visibility = Visibility.Collapsed;
-            InputHelp.Text = kind switch
-            {
-                RedirectKind.Process => "Одно имя файла .exe на строку.",
-                RedirectKind.Ip => "Один IPv4-адрес, подсеть CIDR или диапазон на строку.",
-                _ => "Один домен или маска *.example.org на строку."
-            };
-            ReloadSimpleChoices();
-        }
-        else if (kind == RedirectKind.Process) Loaded += LoadRunningProcesses;
-        if (servers.Count == 0) Status.Text = "Добавьте приглашение и включите сервер для назначения правил.";
+        if (!transferOnly) Loaded += LoadRunningProcesses;
     }
 
     public string Report { get; private set; } = string.Empty;
@@ -157,9 +132,6 @@ public partial class RoutingAssignmentsWindow : Window
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         _filteredChoices?.Refresh();
-        if (_simple)
-            foreach (var choice in _choices.Where(choice => !choice.Value.Contains(SearchBox.Text.Trim(), StringComparison.OrdinalIgnoreCase)))
-                choice.IsSelected = false;
         UpdateControls();
     }
 
@@ -168,27 +140,11 @@ public partial class RoutingAssignmentsWindow : Window
         if (_filteredChoices == null) return;
         var found = _filteredChoices.Cast<RoutingChoice>().ToArray();
         bool select = found.Any(choice => !choice.IsSelected);
-        if (_simple)
-            foreach (var choice in _choices.Except(found)) choice.IsSelected = false;
         foreach (var choice in found) choice.IsSelected = select;
         UpdateControls();
     }
 
     private void Choice_Changed(object sender, RoutedEventArgs e) => UpdateControls();
-    private void PasteBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateControls();
-    private void TargetBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_simple && ChoicesList != null) ReloadSimpleChoices();
-        else UpdateControls();
-    }
-
-    private void ReloadSimpleChoices()
-    {
-        _choices.Clear();
-        if (TargetBox.SelectedItem is RoutingTarget target)
-            _choices.AddRange(_model.GetServerRoutingRules(_kind, target.Server).Select(item => new RoutingChoice(item.Value, "", item)));
-        RefreshChoices();
-    }
 
     private void UpdateControls()
     {
@@ -196,62 +152,19 @@ public partial class RoutingAssignmentsWindow : Window
         bool hasFound = !_filteredChoices.IsEmpty;
         SelectFoundButton.IsEnabled = hasFound;
         bool allVisibleSelected = hasFound && _filteredChoices.Cast<RoutingChoice>().All(choice => choice.IsSelected);
-        bool searching = !string.IsNullOrWhiteSpace(SearchBox.Text);
-        SelectFoundButton.Content = !_simple || searching
-            ? allVisibleSelected ? "Снять выделение найденных" : "Выбрать найденные"
-            : allVisibleSelected ? "Снять выделение" : "Выбрать все";
+        SelectFoundButton.Content = allVisibleSelected ? "Снять выделение найденных" : "Выбрать найденные";
         int selected = _choices.Count(choice => choice.IsSelected);
         ListLabel.Content = $"{_listHeading} · найдено {_filteredChoices.Count}, выбрано {selected}";
-        bool target = TargetBox.SelectedItem != null;
-        AssignButton.IsEnabled = target && ((!_simple && selected > 0) || !string.IsNullOrWhiteSpace(PasteBox.Text));
-        DeleteSelectedButton.IsEnabled = target && selected > 0;
-        DeleteAllButton.IsEnabled = target && _choices.Count > 0;
-        DeleteAllButton.Content = $"Удалить все правила ({_choices.Count})";
-        OpenPickerButton.IsEnabled = target;
+        AssignButton.IsEnabled = selected > 0;
     }
 
-    private void OpenPicker_Click(object sender, RoutedEventArgs e)
-    {
-        if (TargetBox.SelectedItem is not RoutingTarget target) return;
-        var picker = new RoutingAssignmentsWindow(_model, _kind, initialServer: target.Server) { Owner = this };
-        if (picker.ShowDialog() == true) NoteChange(picker.Report);
-    }
-
-    private void DeleteSelected_Click(object sender, RoutedEventArgs e) => DeleteRules(all: false);
-    private void DeleteAll_Click(object sender, RoutedEventArgs e) => DeleteRules(all: true);
-
-    private void DeleteRules(bool all)
-    {
-        if (TargetBox.SelectedItem is not RoutingTarget target) return;
-        var items = _choices.Where(choice => all || choice.IsSelected).Select(choice => choice.Item).OfType<RedirectItemViewModel>().ToArray();
-        bool Confirm(int count) => MessageBox.Show(this,
-            $"Удалить все правила этого типа у сервера «{target.Label}»? Будет удалено: {count}.",
-            "Удалить все правила", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
-        int deleted = _model.DeleteServerRoutingRules(_kind, target.Server, items, all ? Confirm : null);
-        if (deleted > 0) NoteChange($"Удалено правил: {deleted}.");
-    }
-
-    private void NoteChange(string report)
-    {
-        Report = report;
-        Status.Text = report;
-        ReloadSimpleChoices();
-    }
-
-    private void Close_Click(object sender, RoutedEventArgs e) => DialogResult = _simple && Report.Length > 0;
+    private void Close_Click(object sender, RoutedEventArgs e) => DialogResult = false;
 
     private void Assign_Click(object sender, RoutedEventArgs e)
     {
-        if (TargetBox.SelectedItem is not RoutingTarget target) return;
-        IEnumerable<string> selected = _simple ? [] : _choices.Where(choice => choice.IsSelected).Select(choice => choice.Value);
-        if (_model.AssignRoutingRules(_kind, target.Server, selected, PasteBox.Text, ConfirmTransfer, out string report))
+        var selected = _choices.Where(choice => choice.IsSelected).Select(choice => choice.Value);
+        if (_model.AssignRoutingRules(_kind, _target, selected, string.Empty, ConfirmTransfer, out string report))
         {
-            if (_simple)
-            {
-                PasteBox.Clear();
-                NoteChange(report);
-                return;
-            }
             Report = report;
             DialogResult = true;
         }
@@ -268,14 +181,11 @@ public partial class RoutingAssignmentsWindow : Window
         return dialog.ShowDialog() == true;
     }
 
-    private sealed record RoutingTarget(ServerTabViewModel Server, string Label);
-
-    private sealed class RoutingChoice(string value, string servers, RedirectItemViewModel? item = null) : ObservableObject
+    private sealed class RoutingChoice(string value, string servers) : ObservableObject
     {
         private bool _isSelected;
         public string Value { get; } = value;
         public string Servers { get; } = servers;
-        public RedirectItemViewModel? Item { get; } = item;
         public bool IsSelected
         {
             get => _isSelected;

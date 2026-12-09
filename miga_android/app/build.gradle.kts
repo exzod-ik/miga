@@ -12,7 +12,7 @@ val releaseStorePassword = providers.environmentVariable("MIGA_RELEASE_STORE_PAS
 val releaseKeyAlias = providers.environmentVariable("MIGA_RELEASE_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("MIGA_RELEASE_KEY_PASSWORD").orNull
 val qaRelease = providers.gradleProperty("migaQaRelease").orNull == "true"
-val adminAssets = providers.gradleProperty("migaAdminAssets").map { file(it) }
+val serverAssets = providers.gradleProperty("migaServerAssets").map { file(it) }
 val releaseSigningValues = listOf(releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
 val releaseSigningEnabled = releaseSigningValues.all { !it.isNullOrBlank() }
 check(releaseSigningValues.none { !it.isNullOrBlank() } || releaseSigningEnabled) {
@@ -28,12 +28,12 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = 20
-        versionName = "1.3.14"
+        versionName = "1.3.1"
         testInstrumentationRunner = if (providers.gradleProperty("routingScaleTest").orNull == "true")
             "org.miga.android.RoutingScaleInstrumentation" else "org.miga.android.NativeLoadInstrumentation"
     }
     sourceSets.getByName("androidTest").kotlin.directories.add(layout.buildDirectory.dir("generated/directTests").get().asFile.absolutePath)
-    adminAssets.orNull?.let {
+    serverAssets.orNull?.let {
         sourceSets.getByName("main").assets.directories.add(it.absolutePath)
     }
     sourceSets.getByName("main").jniLibs.directories.apply {
@@ -133,21 +133,21 @@ val verifyProtocolV2Libraries = tasks.register("verifyProtocolV2Libraries") {
 }
 tasks.named("preBuild") { dependsOn(verifyProtocolV2Libraries) }
 
-val verifyAdminReleaseAssets = tasks.register("verifyAdminReleaseAssets") {
-    inputs.files(adminAssets.map { root -> listOf(root.resolve("admin-server/server-bundle.dat"), root.resolve("admin-server/SHA256SUMS")) }
+val verifyServerReleaseAssets = tasks.register("verifyServerReleaseAssets") {
+    inputs.files(serverAssets.map { root -> listOf(root.resolve("vpn-server/server-bundle.dat"), root.resolve("vpn-server/SHA256SUMS")) }
         .orElse(emptyList()))
     doLast {
-        val directory = checkNotNull(adminAssets.orNull) { "Pass -PmigaAdminAssets with the reviewed Linux administration archive." }
-        val bundle = directory.resolve("admin-server/server-bundle.dat")
-        val checksum = directory.resolve("admin-server/SHA256SUMS")
-        check(bundle.isFile && checksum.isFile) { "Missing Linux administration archive or checksum." }
+        val directory = checkNotNull(serverAssets.orNull) { "Pass -PmigaServerAssets with the reviewed Linux VPN installation archive." }
+        val bundle = directory.resolve("vpn-server/server-bundle.dat")
+        val checksum = directory.resolve("vpn-server/SHA256SUMS")
+        check(bundle.isFile && checksum.isFile) { "Missing Linux VPN installation archive or checksum." }
         val expected = checksum.readLines().singleOrNull()?.substringBefore("  ")
         check(expected != null && Regex("[0-9a-f]{64}").matches(expected) && nativeDigest(bundle) == expected) {
-            "Linux administration archive checksum mismatch."
+            "Linux VPN installation archive checksum mismatch."
         }
     }
 }
-tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyAdminReleaseAssets) }
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyServerReleaseAssets) }
 
 val prepareDirectDeviceTests = tasks.register<Sync>("prepareDirectDeviceTests") {
     from("../core/src/test/kotlin") { include("**/LocalDirectSocks*Test.kt") }

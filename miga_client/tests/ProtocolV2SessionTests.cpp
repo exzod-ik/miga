@@ -76,7 +76,7 @@ struct Responder {
     enum class BootstrapReplies {
         None, OnlyStale, CurrentThenStale, StaleThenCurrent, UnknownMinor, BadCapability, Truncated, BadProof
     };
-    SOCKET control = BoundSocket(), data = BoundSocket(), replacement = INVALID_SOCKET;
+    SOCKET control = BoundSocket(), data = BoundSocket(), replacement = INVALID_SOCKET, serviceControl = INVALID_SOCKET;
     Invitation invitation;
     Key privateKey{}, hash{}, envelope{};
     OpenReply offer;
@@ -91,13 +91,14 @@ struct Responder {
     std::atomic<unsigned> helloCount{0}, resumeCount{0}, rejectedStatusCount{0}, droppedReadyCount{0}, droppedStatusCount{0};
     std::atomic<ResumeMode> resumeMode{ResumeMode::Accept};
     std::atomic<bool> answerChallenge{false};
+    std::atomic<bool> offerUpgrade{false}, releasedLegacy{false};
     std::atomic<BootstrapReplies> bootstrapReplies{BootstrapReplies::None};
     Bytes bootstrapChallenge;
     uint16_t lastBoundPort = 0;
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
     std::thread thread;
     explicit Responder(bool tamperReply = false, bool loseReady = false, std::chrono::seconds loseAll = std::chrono::seconds(0),
-                       uint16_t dailySpan = 0, bool busy = false, bool tamperRefusal = false)
+                       uint16_t dailySpan = 0, bool busy = false, bool tamperRefusal = false, bool serviceBootstrap = false)
         : tamper(tamperReply), dropBindReady(loseReady), busyReply(busy), tamperBusy(tamperRefusal),
           dropAllDuration(loseAll) {
         Require(NoiseHandshake::GenerateKeypair(privateKey, invitation.serverKey), "server keypair");
@@ -118,6 +119,7 @@ struct Responder {
                 Random(invitation.serverSecret.data(), invitation.serverSecret.size());
             }
         }
+        if (serviceBootstrap) serviceControl = BoundSocket(invitation.portStart);
         envelope = EnvelopeKey(invitation.serverSecret);
         thread = std::thread([this] {
             try { Run(); }
@@ -130,6 +132,7 @@ struct Responder {
     ~Responder() {
         stopping.store(true); if (thread.joinable()) thread.join();
         closesocket(control); closesocket(data); if (replacement != INVALID_SOCKET) closesocket(replacement);
+        if (serviceControl != INVALID_SOCKET) closesocket(serviceControl);
     }
     void Ready(const Message& request) {
         if (resumeMode.load() == ResumeMode::RejectConfirmation && offer.port != Port(data)) {
@@ -150,10 +153,10 @@ struct Responder {
         const Message reply{Operation::Error, request.request, {}, request.version};
         Send(control, controlPeer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
     }
-    void HandleControl(const uint8_t* packet, size_t length, const sockaddr_in& peer) {
+    void HandleControl(const uint8_t* packet, size_t length, const sockaddr_in& peer, SOCKET input) {
         Bytes plaintext; Message request;
         const bool admission = Unseal(envelope, packet, length, plaintext) && DecodeMessage(plaintext, request);
-        if (admission && request.operation == Operation::ServiceBootstrap) {
+        if (admission && request.operation == Operation::ServiceBootstrap && input != serviceControl) {
             const auto replies = bootstrapReplies.load();
             if (replies == BootstrapReplies::None) return;
             const Id stale{41};
@@ -178,7 +181,7 @@ struct Responder {
                 sendReply(Operation::ServiceBootstrapReply, request.request);
             return;
         }
-        if (admission && request.operation == Operation::Bootstrap) {
+        if (admission && (request.operation == Operation::Bootstrap || request.operation == Operation::ServiceBootstrap)) {
             if (!answerChallenge.load()) return;
             Require(request.version == ControlVersion::V21 && request.body.size() == 50 &&
                 Get16(request.body.data() + 16) == ChallengeCapability, "bootstrap body");
@@ -186,19 +189,22 @@ struct Responder {
             Require(VerifyBootstrapProof(proof, request.body.data() + 18), "bootstrap proof");
             bootstrapChallenge.resize(32);
             Random(bootstrapChallenge.data(), bootstrapChallenge.size());
-            Message reply{Operation::BootstrapReply, request.request, bootstrapChallenge, request.version};
+            Message reply{request.operation == Operation::ServiceBootstrap ? Operation::ServiceBootstrapReply : Operation::BootstrapReply,
+                request.request, bootstrapChallenge, request.version};
             Put64(reply.body, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()));
             const auto signedReply = BootstrapProof(invitation.clientSecret, reply.operation, invitation.serverKey, invitation.clientId,
                 request.request, reply.body);
             Put16(reply.body, ChallengeCapability);
             reply.body.insert(reply.body.end(), signedReply.begin(), signedReply.end());
-            Send(control, peer, Seal(envelope, EncodeMessage(reply)));
+            Send(input, peer, Seal(envelope, EncodeMessage(reply)));
             return;
         }
         if (admission && (request.operation == Operation::Hello || request.operation == Operation::FreshHello)) {
             Hello hello;
             if (request.operation == Operation::FreshHello) {
+                if (offerUpgrade.load() && helloCount.load() != 0)
+                    Require(releasedLegacy.load(), "new login started before releasing the legacy slot");
                 Require(request.version == ControlVersion::V21, "fresh HELLO not marked v2.1");
                 Require(bootstrapChallenge.size() == 32 && request.body.size() > 32 &&
                     std::equal(bootstrapChallenge.begin(), bootstrapChallenge.end(), request.body.begin()), "fresh challenge");
@@ -236,6 +242,7 @@ struct Responder {
             Message reply{Operation::HelloReply, request.request, {}, request.version};
             Require(noise.Write(EncodeOpenReply(offer), reply.body) && noise.Complete() && noise.Hash(hash), "noise reply");
             keys = DeriveSession(offer.secret, hash, invitation.clientId, offer.session);
+            if (offerUpgrade.load()) reply.extension = EncodeProtocolOffer(reply, keys.controlS2C, {Revision20, Revision21, 0x0300});
             auto sealed = Seal(envelope, EncodeMessage(reply));
             if (tamper) sealed.back() ^= 1;
             Send(control, peer, sealed); sawHello.store(true); return;
@@ -264,21 +271,30 @@ struct Responder {
             Message reply{Operation::DiagnosticReply, request.request, Bytes(66, 7), request.version};
             Send(control, peer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
         } else if (request.operation == Operation::Status) Ready(request);
-        else if (request.operation == Operation::Close) closed.store(true);
+        else if (request.operation == Operation::Close) {
+            closed.store(true);
+            if (request.version == ControlVersion::V20) releasedLegacy.store(true);
+            Message reply{Operation::Close, request.request, {}, request.version};
+            Send(control, peer, SealControl(envelope, keys.controlS2C, offer.session, ++counter, reply));
+        }
     }
     void Run() {
         while (!stopping.load()) {
             fd_set read; FD_ZERO(&read); FD_SET(control, &read); FD_SET(data, &read);
             if (replacement != INVALID_SOCKET) FD_SET(replacement, &read);
+            if (serviceControl != INVALID_SOCKET) FD_SET(serviceControl, &read);
             timeval timeout{0, 50000};
-            const int selected = select(static_cast<int>((std::max)(control, (std::max)(data, replacement == INVALID_SOCKET ? data : replacement))) + 1, &read, nullptr, nullptr, &timeout); if (selected < 0) throw std::runtime_error("select failed"); if (!selected) continue;
-            const std::array<SOCKET, 3> sockets{control, data, replacement};
+            const auto highest = (std::max)({control, data, replacement == INVALID_SOCKET ? data : replacement,
+                serviceControl == INVALID_SOCKET ? data : serviceControl});
+            const int selected = select(static_cast<int>(highest) + 1, &read, nullptr, nullptr, &timeout); if (selected < 0) throw std::runtime_error("select failed"); if (!selected) continue;
+            const std::array<SOCKET, 4> sockets{control, data, replacement, serviceControl};
             for (auto socket : sockets) {
                 if (socket == INVALID_SOCKET || !FD_ISSET(socket, &read)) continue;
                 std::array<uint8_t, MaxControl + 1> packet{}; sockaddr_in peer{}; SocketLength peerSize = sizeof(peer);
                 const int length = recvfrom(socket, reinterpret_cast<char*>(packet.data()), static_cast<int>(packet.size()), 0, reinterpret_cast<sockaddr*>(&peer), &peerSize);
                 if (length <= 0) continue;
-                if (socket == control) HandleControl(packet.data(), static_cast<size_t>(length), peer);
+                if (socket == control || socket == serviceControl)
+                    HandleControl(packet.data(), static_cast<size_t>(length), peer, socket);
                 else {
                     Id session{}; uint64_t received = 0; Message request;
                     if (!UnsealControl(envelope, keys.controlC2S, packet.data(), static_cast<size_t>(length), session, received, request)) {
@@ -507,6 +523,23 @@ void LegacyCompatibilityWithoutBootstrap(uint16_t portSpan) {
     closesocket(socket);
 }
 
+void UpgradeFromLegacyHello() {
+    Responder server(false, false, std::chrono::seconds(0), 15, false, false, true);
+    server.answerChallenge.store(true);
+    server.offerUpgrade.store(true);
+    const auto socket = BoundSocket();
+    ProtocolV2Session session(server.invitation, htonl(INADDR_LOOPBACK), socket, ProtocolV2Session::LoginMode::LegacyUtc);
+    std::atomic<ProtocolV2Session::LoginConfirmation> stored{ProtocolV2Session::LoginConfirmation::LegacyUtc};
+    session.ConfigureLoginConfirmation(stored.load(), [&](auto mode) { stored.store(mode); return true; });
+    Require(session.Start(0xc0a80102), "version negotiation start");
+    Await([&] { return session.HasNegotiatedUpgrade() && bool(session.Snapshot()); }, server, "negotiated READY", std::chrono::seconds(20));
+    Require(session.Snapshot()->version == ControlVersion::V21 && server.helloCount.load() == 2 &&
+        server.releasedLegacy.load() && stored.load() == ProtocolV2Session::LoginConfirmation::Challenge,
+        "highest common version was not confirmed after two handshakes");
+    session.Stop();
+    closesocket(socket);
+}
+
 void ConfirmedCompatibility() {
     using Mode = ProtocolV2Session::LoginMode;
     using Confirmation = ProtocolV2Session::LoginConfirmation;
@@ -724,6 +757,12 @@ int main(int argc, char** argv) {
         BootstrapReplyCorrelation();
         std::puts("Bootstrap: stale replies, rejection and current authenticated response passed");
 #ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--protocol-negotiation") {
+            UpgradeFromLegacyHello();
+            std::puts("Protocol negotiation passed: 2.0 invitation, 3.0 offer, release and successful 2.1 login");
+            WSACleanup();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--windows-compatibility") {
             LegacyCompatibilityWithoutBootstrap(0);
             LegacyCompatibilityWithoutBootstrap(1);

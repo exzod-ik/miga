@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using MIGA_Agent.Models;
 
 namespace MIGA_Agent.Services;
 
-public sealed class ProfileNotPublishedException() : IOException("Профиль ещё не появился в работающей конфигурации службы.");
+public sealed class ProfileNotPublishedException() : IOException("Профиль ещё не появился в работающей конфигурации локальной службы.");
 
 public sealed record ProfileSessionStatus(string State, string? CompatibilityAction = null,
     string? Reason = null, uint RetryAfterMs = 0);
@@ -18,6 +19,7 @@ public interface IClientProfileAccess
     Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles);
     Task<string> ExportAccessAsync(string profileId) => throw new NotSupportedException();
     Task RemoveUnreferencedAccessAsync(string profileId) => throw new NotSupportedException();
+    Task UpdateControlPortsAsync(string profileId, JsonElement update) => throw new NotSupportedException();
 }
 
 internal sealed class ClientProfileAccess(IClientConfigService config) : IClientProfileAccess
@@ -25,6 +27,8 @@ internal sealed class ClientProfileAccess(IClientConfigService config) : IClient
     public Task<string> GetStatusAsync(string profileId) => new ProtocolV2ProfileService().GetStatusAsync(profileId);
     public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new ProtocolV2ProfileService().GetSessionStatusAsync(profileId);
     public Task<bool> RequestCompatibilityAsync(string profileId, string action) => new ProtocolV2ProfileService().RequestCompatibilityAsync(profileId, action);
+    public Task UpdateControlPortsAsync(string profileId, JsonElement update) =>
+        new ProtocolV2ProfileService().UpdateControlPortsAsync(profileId, update);
 
     public async Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
     {
@@ -51,7 +55,7 @@ internal sealed class ClientProfileAccess(IClientConfigService config) : IClient
     private async Task<string?> RunAsync(string[] arguments, IEnumerable<string>? input = null)
     {
         string exe = Path.Combine(Path.GetDirectoryName(config.ConfigFilePath)!, "miga_client.exe");
-        if (!File.Exists(exe)) throw new IOException("Исполняемый файл службы MIGA Client не найден.");
+        if (!File.Exists(exe)) throw new IOException("Исполняемый файл локальной службы не найден.");
         var start = new ProcessStartInfo(exe)
         {
             UseShellExecute = false, CreateNoWindow = true,
@@ -83,9 +87,9 @@ internal sealed class ClientProfileAccess(IClientConfigService config) : IClient
         }
         catch (IOException error)
         {
-            throw new IOException("Не удалось выполнить операцию с VPN-профилем. Проверьте версию и права доступа к службе MIGA.", error);
+            throw new IOException("Не удалось выполнить операцию с VPN-профилем. Проверьте версию и права доступа к локальной службе.", error);
         }
-        throw new IOException("Не удалось выполнить операцию с VPN-профилем. Проверьте версию и права доступа к службе MIGA.");
+        throw new IOException("Не удалось выполнить операцию с VPN-профилем. Проверьте версию и права доступа к локальной службе.");
     }
 
     private static bool IsProfileId(string value) => value.Length == 32 && value.All(char.IsAsciiHexDigitLower);

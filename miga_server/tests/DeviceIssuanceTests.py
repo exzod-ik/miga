@@ -1,4 +1,5 @@
 """Exercise the production administrative CLI on a fresh, private, offline installation."""
+import base64
 import concurrent.futures
 import json
 import os
@@ -33,7 +34,14 @@ with tempfile.TemporaryDirectory() as scratch:
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         results = list(pool.map(lambda _: invoke(*args), range(24)))
     assert len(invoke("list")) == 1 and all(x == results[0] for x in results)
-    assert results[0]["invitation"].startswith("miga2:")
+    def fields(invitation):
+        assert invitation.startswith("miga2:")
+        value = invitation[6:]
+        return json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+
+    legacy = fields(results[0]["invitation"])
+    modern = fields(results[0]["versioned_invitation"])
+    assert "protocol" not in legacy and modern.pop("protocol") == "2.1" and modern == legacy
     client = results[0]["id"]
     settings["control_ports"] = [12000, 12100]
     config.write_text(json.dumps(settings))
@@ -48,7 +56,13 @@ with tempfile.TemporaryDirectory() as scratch:
     assert invoke("revoke", "--id", client)["ok"]
     assert invoke(*args, ok=False)["error"] == "client_revoked"
     assert invoke("list") == []
-    assert invoke("add", "--name", "Old", "--limit", "1")["id"] != invoke("add", "--name", "Old", "--limit", "1")["id"]
+    old_issuance = invoke("add", "--name", "Old", "--limit", "1")
+    settings["control_ports"] = [12000, 12001]
+    config.write_text(json.dumps(settings))
+    narrow_issuance = invoke("add", "--name", "Old", "--limit", "1")
+    assert old_issuance["id"] != narrow_issuance["id"]
+    assert "protocol" not in fields(narrow_issuance["invitation"])
+    assert fields(narrow_issuance["versioned_invitation"])["protocol"] == "2.0"
     for value in ["", "ab", "AB" * 16, "x" * 32]:
         bad = args.copy()
         bad[2] = value

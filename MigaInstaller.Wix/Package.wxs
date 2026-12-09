@@ -29,6 +29,10 @@
     </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" />
     <Property Id="INSTALLLEVEL" Value="1" />
+    <Property Id="CREATEDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <Property Id="MigaDesktopShortcutChecked" Value="1" />
+    <SetProperty Id="MigaDesktopShortcutChecked" Value="[MigaUnset]" Before="CostFinalize" Sequence="ui"
+                 Condition='CREATEDESKTOPSHORTCUT &lt;&gt; "1"' />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
     <Property Id="INSTALLFOLDER" Secure="yes">
       <ComponentSearch Id="InstalledMigaServiceDirectory" Guid="{E4C5364D-39C7-591B-8569-B3624AA4F584}" Type="file" />
@@ -46,20 +50,44 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="M.I.G.A.">
         <Directory Id="RUNTIMEFOLDER" Name="Runtime" />
-        <?ifdef HasServerAdminPackage ?>
-          <Directory Id="SERVERADMINFOLDER" Name="ServerAdmin" />
-        <?endif?>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
-    <ui:WixUI Id="WixUI_FeatureTree" />
+    <StandardDirectory Id="DesktopFolder" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <DialogRef Id="CancelDlg" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="MigaReadyDlg"
+               Order="999" Condition="NOT Installed" />
+      <Dialog Id="MigaReadyDlg" Width="370" Height="270" Title="!(loc.VerifyReadyDlg_Title)">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="yes" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="290" Height="20" Transparent="yes" NoPrefix="yes"
+                 Text="!(loc.VerifyReadyDlgInstallTitle)" />
+        <Control Id="DesktopShortcut" Type="CheckBox" X="20" Y="65" Width="325" Height="18"
+                 Property="MigaDesktopShortcutChecked" CheckBoxValue="1" Text="Создать ярлык на рабочем столе" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="InstallDirDlg" />
+        </Control>
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" ElevationShield="yes"
+                 Text="&amp;Установить">
+          <Publish Property="CREATEDESKTOPSHORTCUT" Value="1" Order="1" Condition="MigaDesktopShortcutChecked" />
+          <Publish Property="CREATEDESKTOPSHORTCUT" Value="0" Order="2" Condition="NOT MigaDesktopShortcutChecked" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
     <WixVariable Id="WixUIBannerBmp" Value="TopBanner.png" />
     <WixVariable Id="WixUIDialogBmp" Value="DialogBackground.png" />
     <Feature Id="Common" Title="Общие компоненты" Level="1" Display="hidden" AllowAbsent="no">
       <ComponentGroupRef Id="CommonPayload" />
     </Feature>
-    <Feature Id="Client" Title="MIGA" Description="Туннель VPN, правила перенаправления и управление VPS по SSH." Level="1" AllowAbsent="no">
+    <Feature Id="Client" Title="MIGA" Description="Туннель VPN, правила перенаправления и управление серверами по SSH." Level="1" AllowAbsent="no">
       <ComponentGroupRef Id="ClientPayload" />
       <ComponentGroupRef Id="ServerPayload" />
     </Feature>
@@ -97,11 +125,18 @@
           </Extension>
         </ProgId>
       </Component>
+      <Component Id="DesktopShortcut" Guid="*" Bitness="always64" Condition='NOT Installed AND CREATEDESKTOPSHORTCUT = "1"'>
+        <RegistryValue Root="HKLM" Key="Software\MIGA\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="MigaDesktopShortcut" Directory="DesktopFolder" Name="MIGA" WorkingDirectory="INSTALLFOLDER"
+                  Target="[#ClientGuiExe]" Icon="MigaIcon.exe" />
+      </Component>
+      <Component Id="RemovePreviousDesktopShortcut" Guid="*" Bitness="always64"
+                 Condition='NOT Installed AND WIX_UPGRADE_DETECTED AND CREATEDESKTOPSHORTCUT &lt;&gt; "1"'>
+        <RegistryValue Root="HKLM" Key="Software\MIGA\Installer" Name="DesktopShortcutDisabled" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFile Id="PreviousDesktopShortcut" Directory="DesktopFolder" Name="MIGA.lnk" On="install" />
+      </Component>
     </ComponentGroup>
     <ComponentGroup Id="ServerPayload" Directory="INSTALLFOLDER">
-      <?ifdef HasServerAdminPackage ?>
-        <Files Directory="SERVERADMINFOLDER" Include="$(var.PayloadDir)\ServerAdmin\*" />
-      <?endif?>
       <Files Include="$(var.PayloadDir)\miga_server;$(var.PayloadDir)\install.sh;$(var.PayloadDir)\install-v2.sh;$(var.PayloadDir)\update-v2.py;$(var.PayloadDir)\ServerVersion.inc;$(var.PayloadDir)\prepare-dependencies.sh" />
     </ComponentGroup>
   </Fragment>

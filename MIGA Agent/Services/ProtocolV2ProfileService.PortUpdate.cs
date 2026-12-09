@@ -13,6 +13,6 @@ public sealed partial class ProtocolV2ProfileService
             JsonSerializer.Serialize(new { operation = "update_ports", profile_id = profileId, update }),
             TimeSpan.FromSeconds(15), CancellationToken.None);
         if (!reply.RootElement.GetProperty("ok").GetBoolean())
-            throw new InvalidDataException("Служба отклонила обновление. Проверьте идентичность VPS, прежний диапазон и версию службы клиента.");
+            throw new InvalidDataException("Локальная служба отклонила обновление. Проверьте идентичность сервера, прежний диапазон и версию локальной службы.");
     }
 }

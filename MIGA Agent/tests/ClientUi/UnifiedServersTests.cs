@@ -6,6 +6,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -59,13 +60,16 @@ internal static class UnifiedServersTests
             var panel = (AdminPanel)host.Content;
             var table = (ListView)panel.FindName("VpsTable");
             var details = (ContentControl)panel.FindName("VpsDetails");
-            var back = (Button)panel.FindName("BackToVps");
+            var back = (Hyperlink)panel.FindName("BackToVps");
+            var backHost = (TextBlock)panel.FindName("BackToVpsHost");
             var add = (Button)panel.FindName("AddVps");
             var deadline = DateTime.UtcNow.AddSeconds(4);
             while ((!panel.IsEnabled || table.Items.Count != 2) && DateTime.UtcNow < deadline) await Task.Delay(15);
             await LayoutAsync(window);
             Check(table.Items.Count == 2 && host.IsVisible && Window.GetWindow(panel) == window && Application.Current.Windows.Count == 1,
                 "management did not load saved records inside the main WPF window");
+            Check(((TextBlock)panel.FindName("ProjectLinkFooter")).Visibility == Visibility.Collapsed,
+                "embedded VPS management duplicated the sidebar project link");
             Check(((RadioButton)window.FindName("NavServers")).IsChecked == true, "VPS view moved away from Servers");
             var first = (ManagedServerViewModel)table.Items[0];
             var second = (ManagedServerViewModel)table.Items[1];
@@ -107,68 +111,99 @@ internal static class UnifiedServersTests
                 window.Width = initialWidth;
             }
             await CheckSshOutcomesAsync(dialogs, window, table, details, back);
+            await CheckCardSshVisibilityAsync(dialogs, window, table, details, back);
+            await CheckFullRemovalChoiceAsync(window);
+            await CheckInvitationsLayoutAsync(window);
             await CheckVpsMenuLayoutAsync(window, table, second);
             Check(Descendants(table).OfType<Button>().Any(button => ReferenceEquals(button.DataContext, second) &&
                 Equals(button.Content, "Подключиться по SSH")), "VPS row does not expose SSH entry");
             var actions = Descendants(table).OfType<Button>().Single(button => ReferenceEquals(button.DataContext, second) && Equals(button.Content, "⋯"));
+            var row = table.ItemContainerGenerator.ContainerFromItem(second) as ListViewItem
+                ?? throw new InvalidOperationException("VPS row container missing");
+            table.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                { RoutedEvent = Control.MouseDoubleClickEvent, Source = actions });
+            Check(table.IsVisible, "double-clicking the row menu should not open the card");
+            table.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                { RoutedEvent = Control.MouseDoubleClickEvent, Source = row });
+            await LayoutAsync(window);
+            Check(details.IsVisible && ReferenceEquals(details.Content, second) && !second.IsSshConnected,
+                "double-click should open the exact row without connecting via SSH");
+            back.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            await LayoutAsync(window);
             actions.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-            Check(actions.ContextMenu.Items.OfType<MenuItem>().All(item => !Equals(item.Header, "Проверить права MIGA")),
+            Check(actions.ContextMenu.Items.OfType<MenuItem>().All(item => !Equals(item.Header, "Проверить права на управление")),
                 "VPS menu offers a second authentication entry");
             ((MenuItem)actions.ContextMenu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             actions.ContextMenu.IsOpen = false;
             Check(details.IsVisible && ReferenceEquals(details.Content, second), "VPS row menu opened wrong server");
             await LayoutAsync(window);
             Check(!first.CanManageInstalled && !second.CanManageInstalled &&
-                !Descendants(panel).OfType<Button>().Any(button => button.IsVisible && Equals(button.Content, "Приглашения MIGA")),
+                !Descendants(panel).OfType<Button>().Any(button => button.IsVisible && Equals(button.Content, "Приглашения")),
                 "administrative controls visible without verified access");
             foreach (double width in new[] { 1000d, 855d })
             {
                 window.Width = width;
                 window.Height = 570;
                 await LayoutAsync(window);
-                Check(back.IsVisible && !table.IsVisible && !add.IsVisible &&
+                Check(backHost.IsVisible && !table.IsVisible && !add.IsVisible &&
                     !Descendants(panel).OfType<TabControl>().Any(item => item.IsVisible), "detail view contains VPS list controls");
                 var labels = Descendants(details).OfType<TextBlock>().Where(item => item.IsVisible).Select(item => item.Text).ToArray();
                 Check(labels.Contains("Стокгольм") && labels.Contains("backup.example.org:22") &&
                     !labels.Contains("owned.example.org:22"), "the card mixed two records with the same name");
                 Capture(window, $"servers-vps-details-{width:0}.png");
             }
-            var grantEndpoint = new AdminGrantAccess("localhost", 18443, new string('A', 43), new string('a', 64), new string('a', 32));
-            var key = AdminDeviceKey.LoadOrCreate(Path.Combine(directory, "test-admin-key.bin"));
-            using (var grantClient = new AdminGrantClient(grantEndpoint.Endpoint.Address, grantEndpoint.Pin, grantEndpoint.Installation, key))
-            {
-                var revoked = new AdminGrantWindow(second.DisplayName, grantEndpoint, grantClient, directory, true,
-                    () => second.ReturnToVpsList?.Invoke()) { Owner = window };
-                revoked.ShowRevoked();
-                revoked.Show();
-                await LayoutAsync(revoked);
-                var returnButton = Descendants(revoked).OfType<Button>().Single(button => Equals(button.Content, "К списку"));
-                ((IInvokeProvider)new ButtonAutomationPeer(returnButton).GetPattern(PatternInterface.Invoke)!).Invoke();
-                await LayoutAsync(window);
-                Check(!revoked.IsVisible && details.Content == null, "revoked device remained in its VPS card");
-            }
-            Check(table.IsVisible && add.IsVisible && !back.IsVisible && ReferenceEquals(table.SelectedItem, second),
-                "К списку after revocation did not restore the exact VPS list row");
-            Console.WriteLine("R11 revoked administrator: WPF button returned to the VPS list");
+            back.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            await LayoutAsync(window);
+            Check(table.IsVisible && add.IsVisible && !backHost.IsVisible && ReferenceEquals(table.SelectedItem, second),
+                "К списку did not restore the exact VPS list row");
             var ssh = Descendants(table).OfType<Button>().Single(button =>
                 ReferenceEquals(button.DataContext, first) && Equals(button.Content, "Подключиться по SSH"));
             ssh.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             await LayoutAsync(window);
             Check(ReferenceEquals(details.Content, first) &&
                 Keyboard.FocusedElement is PasswordBox { Name: "VpsSshPassword" }, "SSH entry targeted the wrong card or field");
-            back.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            back.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
             await LayoutAsync(window);
             var adminAfterNavigation = await File.ReadAllBytesAsync(admin.FilePath);
             Check(oldAdmin.SequenceEqual(adminAfterNavigation), "opening and returning rewrote existing VPS settings");
             add.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             await LayoutAsync(window);
-            Check(table.Items.Count == 3 && ReferenceEquals(details.Content, table.Items[2]) &&
-                !ReferenceEquals(details.Content, first) && !ReferenceEquals(details.Content, second) && !add.IsVisible,
-                "Add VPS did not open a new isolated card from the list");
-            back.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(table.Items.Count == 2 && details.Content is ManagedServerViewModel { IsDraft: true } && !add.IsVisible,
+                "adding a server should open a draft outside the list");
+            var draft = details.Content as ManagedServerViewModel ?? throw new InvalidOperationException("draft card missing");
+            draft.ConnectionName = "Отменённый сервер";
+            draft.ServerIp = "cancelled.example.org";
+            ((IInvokeProvider)new HyperlinkAutomationPeer(back).GetPattern(PatternInterface.Invoke)!).Invoke();
             await LayoutAsync(window);
-            Check(ReferenceEquals(table.SelectedItem, table.Items[2]), "return did not select the added VPS row");
-            await panel.SaveAsync();
+            var adminAfterDiscard = await File.ReadAllBytesAsync(admin.FilePath);
+            Check(table.IsVisible && table.Items.Count == 2 && ReferenceEquals(table.SelectedItem, first) &&
+                oldAdmin.SequenceEqual(adminAfterDiscard), "returning to the list saved the draft or lost the previous selection");
+
+            add.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await LayoutAsync(window);
+            var newServer = details.Content as ManagedServerViewModel ?? throw new InvalidOperationException("new server card missing");
+            var save = Descendants(details).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Сохранить сервер"));
+            save.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(table.Items.Count == 2 && newServer.IsDraft, "an incomplete draft was added to the list");
+            first.ConnectionName = "Несохранённая правка";
+            newServer.ServerIp = "confirmed.example.org";
+            save.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            for (int attempt = 0; panel.IsBusy && attempt < 100; attempt++) await Task.Delay(20);
+            Check(table.Items.Count == 3 && ReferenceEquals(table.Items[2], newServer) && !newServer.IsDraft, "confirmation did not add the server");
+            var confirmedEntries = await admin.LoadAsync();
+            Check(confirmedEntries.Count == 3 && confirmedEntries[0].Name == "Стокгольм" &&
+                confirmedEntries[2].Host == "confirmed.example.org", "confirmation did not persist only the selected server");
+            first.ConnectionName = confirmedEntries[0].Name;
+            first.MarkClean();
+            newServer.ConnectionName = "Новое имя";
+            await LayoutAsync(window);
+            save.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            for (int attempt = 0; panel.IsBusy && attempt < 100; attempt++) await Task.Delay(20);
+            Check((await admin.LoadAsync())[2].Name == "Новое имя" && !newServer.IsDirty,
+                "saving the card did not immediately persist the changed name");
+            back.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            await LayoutAsync(window);
+            Check(ReferenceEquals(table.SelectedItem, newServer), "return did not select the confirmed server");
             Click((RadioButton)window.FindName("VpnServersTab"));
             Check(!host.IsVisible && ((FrameworkElement)window.FindName("VpnServersPane")).IsVisible, "VPN view could not be reopened");
         }
@@ -183,13 +218,166 @@ internal static class UnifiedServersTests
         var reopenedVpn = await File.ReadAllBytesAsync(vpn.ConfigFilePath);
         var reopenedAdmin = await admin.LoadAsync();
         Check(oldVpn.SequenceEqual(reopenedVpn) && reopenedAdmin.Count == 3 &&
-            reopenedAdmin[0].Host == "owned.example.org" && reopenedAdmin[1].Host == "backup.example.org",
-            "adding a VPS through the integrated UI rewrote existing settings");
+            reopenedAdmin[0].Host == "owned.example.org" && reopenedAdmin[1].Host == "backup.example.org" &&
+            reopenedAdmin[2].Host == "confirmed.example.org",
+            "only the confirmed VPS should persist alongside existing settings");
         var emptyAdmin = new AdminConfigService(Path.Combine(directory, "first-admin.json"));
         Check((await emptyAdmin.LoadAsync(vpn.ConfigFilePath)).Count == 0, "a VPN-only profile must not become an SSH record");
         await CheckPerServerRightsAsync(dialogs);
         await CheckSavedSshPasswordAsync(dialogs, directory);
         Console.WriteLine("Unified Servers: one WPF window, preserved VPN and Admin data, no SSH for VPN-only profiles, and per-server rights passed");
+    }
+
+    private static async Task CheckCardSshVisibilityAsync(IDialogService dialogs, Window window, ListView table,
+        ContentControl details, Hyperlink back)
+    {
+        const string host = "owned.example.org";
+        const string user = "test";
+        var ssh = DispatchProxy.Create<ISshManager, SimulatedSsh>();
+        var transport = (SimulatedSsh)(object)ssh;
+        var binding = new VerifiedVpsManagement(host, new string('A', 64), host, 22, user, transport.Fingerprint!);
+        var server = new ManagedServerViewModel(dialogs, ssh, _ => Task.FromResult(false))
+        {
+            ServerIp = host, ServerSshUser = user, ServerSshPassword = "synthetic"
+        };
+        server.LoadManagementBinding(new("Test", host, user, binding, AcceptedManagement: binding));
+        server.MarkClean();
+        var original = table.ItemsSource;
+        try
+        {
+            table.ItemsSource = new[] { server };
+            await LayoutAsync(window);
+            var row = table.ItemContainerGenerator.ContainerFromItem(server) as ListViewItem
+                ?? throw new InvalidOperationException("VPS row container missing");
+            table.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                { RoutedEvent = Control.MouseDoubleClickEvent, Source = row });
+            await LayoutAsync(window);
+
+            Button SshButton(string caption) => Descendants(details).OfType<Button>()
+                .Single(button => button.IsVisible && Equals(button.Content, caption));
+
+            int VisibleManagementActions()
+            {
+                var children = Descendants(details).OfType<FrameworkElement>().Where(element => element.IsVisible).ToArray();
+                return children.OfType<Button>().Count(button => button.Command == server.ManageClientsCommand ||
+                    button.Command == server.OpenDiagnosticsCommand || button.Command == server.CheckCardStatusCommand) +
+                    children.OfType<Expander>().Count(item => Equals(item.Header, "Технические настройки")) +
+                    children.OfType<GroupBox>().Count(item => Equals(item.Header, "Удаление с сервера"));
+            }
+
+            var connect = SshButton("Подключиться по SSH");
+            Check(VisibleManagementActions() == 0 && transport.ConnectCalls == 0,
+                "a previously bound card should wait for explicit SSH connection");
+            connect.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await LayoutAsync(window);
+
+            var disconnect = SshButton("Отключить SSH");
+            Check(server.CanManageInstalled && VisibleManagementActions() == 5 && transport.ConnectCalls == 1,
+                "explicit SSH connection should show the verified management actions");
+            Check(Descendants(details).OfType<Button>().Any(button => button.IsVisible &&
+                button.Command == server.ConnectThisDeviceCommand && Equals(button.Content, "Подключить это устройство")),
+                "the card should name the action for this device");
+            disconnect.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await LayoutAsync(window);
+
+            Check(SshButton("Подключиться по SSH").IsVisible && VisibleManagementActions() == 0 &&
+                !server.IsSshConnected && transport.ConnectCalls == 1,
+                "disconnecting should restore only the SSH connect entry");
+
+            server.ServerSshPassword = "synthetic";
+            SshButton("Подключиться по SSH").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await LayoutAsync(window);
+            Check(server.IsSshConnected, "explicit reconnect should restore the session");
+            ssh.Disconnect();
+            await server.CheckCardStatusCommand.ExecuteAsync(null);
+            await LayoutAsync(window);
+            Check(!server.IsSshConnected && VisibleManagementActions() == 0 && transport.ConnectCalls == 2,
+                "refresh after a dropped SSH session must not silently reconnect");
+        }
+        finally
+        {
+            server.DisconnectSsh();
+            back.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            table.ItemsSource = original;
+            await LayoutAsync(window);
+        }
+    }
+
+    private static async Task CheckInvitationsLayoutAsync(Window owner)
+    {
+        var ssh = DispatchProxy.Create<ISshManager, SimulatedSsh>();
+        var transport = (SimulatedSsh)(object)ssh;
+        transport.InvitationPage = """{"clients":[],"next":null}""";
+        var dialog = new ProtocolV2ClientsWindow(ssh, _ => Task.CompletedTask, server: "Test") { Owner = owner };
+        dialog.Show();
+        try
+        {
+            await LayoutAsync(dialog);
+            var list = Descendants(dialog).OfType<ListBox>().Single();
+            var empty = Descendants(dialog).OfType<TextBlock>().Single(block => block.Text == "Приглашений пока нет");
+            var buttons = Descendants(dialog).OfType<Button>().ToArray();
+            var issue = buttons.Single(button => Equals(button.Content, "Выдать доступ"));
+            var refresh = buttons.Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == "Обновить список");
+            var title = Descendants(dialog).OfType<TextBlock>().Single(block => block.Text == "Список приглашений");
+            var icon = Descendants(refresh).OfType<Viewbox>().Single(frame => frame.Name == "RefreshIconFrame");
+            Check(ReferenceEquals(refresh.Parent, title.Parent) && icon.ActualWidth == 12 && icon.ActualHeight == 12,
+                "the invitations list should use the compact refresh icon next to its title");
+            Check(dialog.Title == "Приглашения — Test" && list.Items.Count == 0 && empty.IsVisible &&
+                Descendants(dialog).OfType<TextBlock>().All(block => block.Text != "Готово"),
+                "empty invitations should show a specific message without an idle status");
+            double initialHeight = list.ActualHeight;
+            dialog.Height += 60;
+            await LayoutAsync(dialog);
+            Check(list.ActualHeight >= initialHeight + 50 && list.ActualHeight > 200,
+                "the invitations list should use the available height");
+
+            transport.InvitationPage = """{"clients":[{"id":"fixture","name":"Laptop","limit":1,"sessions":0}],"next":null}""";
+            refresh.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await LayoutAsync(dialog);
+            Check(list.Items.Count == 1 && !empty.IsVisible, "refresh should replace the empty message with the fetched invitation");
+            list.SelectedIndex = 0;
+            Check(Equals(issue.Content, "Новое приглашение"), "the new invitation action should describe switching to creation");
+            issue.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(list.SelectedIndex == -1 && Equals(issue.Content, "Выдать доступ"),
+                "starting a new invitation should clear the selection and restore the issue action");
+        }
+        finally { dialog.Close(); }
+    }
+
+    private static async Task CheckFullRemovalChoiceAsync(Window owner)
+    {
+        const string host = "server.example.org";
+        var standard = new ServerLifecycle.Result("preview", Host: host, Files: ["/etc/miga/config.json"], Token: new string('a', 64));
+        var full = standard with { Directories = ["/var/lib/miga", "/var/backups/miga-update-fixture"], Token = new string('b', 64) };
+        int previews = 0;
+        var dialog = new RemoveMigaWindow(host, standard, () =>
+        {
+            previews++;
+            return Task.FromResult(full);
+        }) { Owner = owner };
+        var exercise = owner.Dispatcher.InvokeAsync(() =>
+        {
+            try
+            {
+                var checkbox = Descendants(dialog).OfType<CheckBox>().Single();
+                var confirmation = Descendants(dialog).OfType<TextBox>().Single();
+                var remove = Descendants(dialog).OfType<Button>().Single(button => Equals(button.Content, "Удалить службу с сервера"));
+                Check(checkbox.IsChecked == false && !remove.IsEnabled && previews == 0, "standard removal must be the default");
+                checkbox.IsChecked = true;
+                Check(previews == 1 && !remove.IsEnabled &&
+                    Descendants(dialog).OfType<TextBlock>().Any(block => block.Text.Contains("/var/lib/miga")),
+                    "full removal must load its own preview and still need address confirmation");
+                confirmation.Text = host;
+                Check(remove.IsEnabled, "a confirmed full removal with a preview should be available");
+                remove.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            }
+            finally { if (dialog.IsVisible) dialog.Close(); }
+        }, DispatcherPriority.ApplicationIdle);
+        bool? confirmed = dialog.ShowDialog();
+        await exercise;
+        Check(confirmed == true && dialog.FullRemoval && dialog.Token == full.Token,
+            "full removal must use the token from its own preview");
+
     }
 
     private static async Task CheckVpsMenuLayoutAsync(Window window, ListView table, ManagedServerViewModel row)
@@ -241,21 +429,26 @@ internal static class UnifiedServersTests
     }
 
     private static async Task CheckSshOutcomesAsync(IDialogService dialogs, Window window, ListView table,
-        ContentControl details, Button back)
+        ContentControl details, Hyperlink back)
     {
         var rows = new List<ManagedServerViewModel>();
-        foreach (var (outcome, ssh, rights, checks) in new[]
+        var cardStatuses = new List<string>();
+        SimulatedSsh? installTransport = null;
+        foreach (var (outcome, ssh, rights, cardStatus, checks) in new[]
         {
-            ("auth", "Не удалось подключиться по SSH", "Права MIGA не проверены", 0),
-            ("denied", "SSH подключён", "Недостаточно прав", 1),
-            ("installed", "SSH подключён", "Управление доступно", 1),
-            ("clean", "SSH подключён", "MIGA не установлена · Есть права на установку", 1),
-            ("technical", "SSH подключён", "Не удалось проверить права MIGA", 1)
+            ("auth", "Не удалось подключиться по SSH", "Права на управление не проверены", "Права на управление не проверены", 0),
+            ("denied", "SSH подключён", "Недостаточно прав", "Недостаточно прав\nДля этой операции войдите по SSH с правами root.", 1),
+            ("installed", "SSH подключён", "Управление доступно", "Управление доступно\nОбнаружена служба 1.3.0.1 · работает", 1),
+            ("clean", "SSH подключён", "Служба не установлена · Есть права на установку", "Служба не установлена · Есть права на установку", 1),
+            ("technical", "SSH подключён", "Не удалось проверить права на управление", "Не удалось проверить службу", 1),
+            ("incomplete", "SSH подключён", "Не удалось проверить права на управление",
+                "Обнаружены остатки или неполная установка службы. Проверьте её в диагностике перед дальнейшими действиями.", 1)
         })
         {
             var transport = DispatchProxy.Create<ISshManager, SimulatedSsh>();
             var fake = (SimulatedSsh)(object)transport;
             fake.Outcome = outcome;
+            if (outcome == "clean") installTransport = fake;
             var server = new ManagedServerViewModel(dialogs, transport, _ => Task.FromResult(false))
                 { ServerIp = outcome + ".example", ServerSshUser = "test", ServerSshPassword = "synthetic" };
             await server.ToggleSshCommand.ExecuteAsync(null);
@@ -265,6 +458,7 @@ internal static class UnifiedServersTests
             Check(server.CanInstallFromSsh == (outcome == "clean") && !server.CanIssueDevice && !server.CanManageInstalled &&
                 (outcome != "denied" || !server.ShowServerLifecycleAction), $"SSH outcome {outcome} allowed an unsupported administrative action");
             rows.Add(server);
+            cardStatuses.Add(cardStatus);
         }
         var existing = table.ItemsSource;
         try
@@ -286,7 +480,85 @@ internal static class UnifiedServersTests
             Check(ReferenceEquals(details.Content, connected) && connected.IsSshConnected &&
                 !Descendants(details).OfType<TextBlock>().Any(block => block.IsVisible && Equals(block.Text, "••••••••")),
                 "opening a connected row changed its session or indicated a nonexistent saved password");
-            back.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            connected.HasSavedSshPassword = true;
+            var initialWidth = window.Width;
+            foreach (double width in new[] { 1000d, 855d })
+            {
+                window.Width = width;
+                await LayoutAsync(window);
+                var input = Descendants(details).OfType<TextBox>().First(box => box.IsVisible);
+                var edit = Descendants(details).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Изменить"));
+                var inputTop = input.TranslatePoint(new Point(), details).Y;
+                var editTop = edit.TranslatePoint(new Point(), details).Y;
+                Capture(window, $"servers-admin-saved-ssh-{width:0}.png");
+                Check(Math.Abs(inputTop - editTop) <= 1 && Math.Abs(input.ActualHeight - edit.ActualHeight) <= 1 && !edit.IsEnabled,
+                    $"saved SSH password edit at {width:0} DIP: input y={inputTop}, height={input.ActualHeight}; edit y={editTop}, height={edit.ActualHeight}, enabled={edit.IsEnabled}");
+            }
+            window.Width = initialWidth;
+            connected.HasSavedSshPassword = false;
+            foreach (var (server, cardStatus) in rows.Zip(cardStatuses))
+            {
+                details.Content = server;
+                await LayoutAsync(window);
+                var labels = Descendants(details).OfType<TextBlock>().Where(block => block.IsVisible).ToArray();
+                var status = labels.Single(block => block.Inlines.OfType<Run>().Any(run =>
+                    run.GetBindingExpression(Run.TextProperty)?.ParentBinding.Path?.Path == nameof(ManagedServerViewModel.CardStatus)));
+                Check(labels.Any(block => block.Text == server.SshRowStatus) &&
+                    status.Inlines.OfType<Run>().Single(run => run.GetBindingExpression(Run.TextProperty) != null).Text == cardStatus,
+                    $"unexpected statuses in the card for {server.ServerIp}");
+                if (server.ShowVpsActions)
+                {
+                    var refresh = Descendants(details).OfType<Button>().Single(button => button.Command == server.CheckCardStatusCommand);
+                    var inline = status.Inlines.OfType<InlineUIContainer>().Single();
+                    var icon = Descendants(refresh).OfType<Viewbox>().Single(frame => frame.Name == "RefreshIconFrame");
+                    double centerY = refresh.TranslatePoint(new Point(0, refresh.ActualHeight / 2), status).Y;
+                    Check(refresh.IsVisible && ReferenceEquals(inline.Child, refresh) && inline.BaselineAlignment == BaselineAlignment.Center &&
+                        icon.ActualWidth == 12 && icon.ActualHeight == 12 &&
+                        (!cardStatus.Contains('\n') || centerY > status.ActualHeight / 2),
+                        "server refresh should use a 12 DIP icon aligned with the last status line");
+                }
+            }
+            var clean = rows.Single(server => server.CanInstallFromSsh);
+            details.Content = clean;
+            await LayoutAsync(window);
+            var inspectSelection = window.Dispatcher.InvokeAsync(() =>
+            {
+                var dialog = Application.Current.Windows.OfType<ServerInterfaceWindow>().Single();
+                try
+                {
+                    var options = Descendants(dialog).OfType<ComboBox>().Single();
+                    Check(!options.IsEditable && options.Items.Cast<string>().SequenceEqual(["Автоматически", "ens3", "eth0"]) &&
+                        Equals(options.SelectedItem, "Автоматически") && dialog.SelectedInterface == string.Empty,
+                        "interface selection did not use the server choices and automatic default");
+                    options.SelectedItem = "eth0";
+                    Check(dialog.SelectedInterface == "eth0", "the selected interface was not passed to the installer");
+                }
+                finally { dialog.Close(); }
+            }, DispatcherPriority.ApplicationIdle);
+            await clean.DynamicDemoCommand.ExecuteAsync(null);
+            await inspectSelection;
+            Check(clean.IsNotBusy && installTransport is { InterfaceRequests: 1, UnexpectedCalls: 0 },
+                "cancelling the interface dialog must leave the SSH session idle without starting the installation");
+
+            installTransport!.FailInterfaceList = true;
+            var inspectFallback = window.Dispatcher.InvokeAsync(() =>
+            {
+                var dialog = Application.Current.Windows.OfType<ServerInterfaceWindow>().Single();
+                try
+                {
+                    var options = Descendants(dialog).OfType<ComboBox>().Single();
+                    Check(options.Items.Cast<string>().SequenceEqual(["Автоматически"]) &&
+                        options.SelectedIndex == 0 && dialog.SelectedInterface == string.Empty,
+                        "automatic selection should remain available when the interface request fails");
+                }
+                finally { dialog.Close(); }
+            }, DispatcherPriority.ApplicationIdle);
+            await clean.DynamicDemoCommand.ExecuteAsync(null);
+            await inspectFallback;
+            Check(clean.IsNotBusy && installTransport is { InterfaceRequests: 2, UnexpectedCalls: 0 },
+                "cancelling the fallback must not start the installation");
+            details.Content = connected;
+            back.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
             await LayoutAsync(window);
             Check(ReferenceEquals(table.SelectedItem, connected) && connected.IsSshConnected,
                 "return changed the connected row or closed its active SSH session");
@@ -297,12 +569,13 @@ internal static class UnifiedServersTests
             foreach (var server in rows)
             {
                 server.DisconnectSsh();
-                Check(server.SshRowStatus == "SSH отключён" && server.ManagementCheckStatus == "Права MIGA не проверены",
+                Check(server.SshRowStatus == "SSH отключён" && server.ManagementCheckStatus == "Права на управление не проверены" &&
+                    server.CardStatus == "Права на управление не проверены",
                     "disconnect kept an old rights result");
             }
             await LayoutAsync(window);
         }
-        Console.WriteLine("VPS SSH: five outcome rows, one login, read-only automatic check, and no extra privileges passed");
+        Console.WriteLine("VPS SSH: row and card statuses, one login, read-only automatic check, and no extra privileges passed");
     }
 
     private static async Task CheckSavedSshPasswordAsync(IDialogService dialogs, string directory)
@@ -330,6 +603,9 @@ internal static class UnifiedServersTests
             "opt-in did not store a secret or clear the active input");
         var id = server.SshCredentialId.GetValueOrDefault();
         string blob = Path.Combine(path, id.ToString("N") + ".bin");
+        Check(!File.Exists(blob) && server.PendingSshPassword != null, "authentication saved the credential before Apply");
+        store.Save(id, server.PendingSshPassword!);
+        server.AcceptSavedSshPassword();
         Check(!System.Text.Encoding.UTF8.GetString(await File.ReadAllBytesAsync(blob)).Contains(original), "password stored in clear text");
         server.DisconnectSsh();
 
@@ -361,7 +637,16 @@ internal static class UnifiedServersTests
         server.EditSshPasswordCommand.Execute(null);
         server.ServerSshPassword = replacement;
         await server.ToggleSshCommand.ExecuteAsync(null);
-        Check(Read() == replacement && server.SshCredentialId == id, "authenticated replacement did not update the same record");
+        var replacementId = server.SshCredentialId.GetValueOrDefault();
+        Check(Read() == original && replacementId != id && server.PendingSshPassword?.Password == replacement &&
+            !File.Exists(Path.Combine(path, replacementId.ToString("N") + ".bin")), "authentication overwrote the stored credential before Apply");
+        store.Save(replacementId, server.PendingSshPassword!);
+        await config.SaveAsync([records[0] with { SshCredentialId = replacementId }, records[1]]);
+        server.AcceptSavedSshPassword();
+        store.Remove(id);
+        Check(!File.Exists(blob), "the previous configured credential was not cleaned up after Apply");
+        id = replacementId;
+        blob = Path.Combine(path, id.ToString("N") + ".bin");
         server.DisconnectSsh();
         pinValid = false;
         int calls = transport.ConnectCalls;
@@ -371,7 +656,7 @@ internal static class UnifiedServersTests
         server.ServerSshUser = "operator";
         Check(!server.HasSavedSshPassword && store.Read(id, server.ServerIp, 2222, "root") == null,
             "saved password lost its user or port restriction");
-        Check(server.RemoveSavedSshPassword() && !File.Exists(blob), "local deletion left a saved SSH secret");
+        Check(File.Exists(blob), "editing the SSH user removed a saved secret before Apply");
         Console.WriteLine("Saved SSH password: explicit opt-in, DPAPI, reopen, per-row host/user/port/key, replacement, cancellation and deletion passed");
 
         string? Read() => store.Read(id, "owned.example.org", 22, "root")?.Password;
@@ -464,7 +749,8 @@ internal static class UnifiedServersTests
 
     public class TestDialogs : DispatchProxy
     {
-        protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.ReturnType == typeof(bool) ? true : null;
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name == nameof(IDialogService.ShowUnsavedChangesDialog)
+            ? UnsavedChangesDecision.Discard : method?.ReturnType == typeof(bool) ? true : null;
     }
 
     public class SimulatedSsh : DispatchProxy
@@ -477,6 +763,10 @@ internal static class UnifiedServersTests
         public int ConnectCalls { get; private set; }
         public int InspectCalls { get; private set; }
         public int RecoverCalls { get; private set; }
+        public int InterfaceRequests { get; private set; }
+        public string? InvitationPage { get; set; }
+        public int UnexpectedCalls { get; private set; }
+        public bool FailInterfaceList { get; set; }
         private bool connected;
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
@@ -494,19 +784,32 @@ internal static class UnifiedServersTests
                     return Task.CompletedTask;
                 case nameof(ISshManager.Disconnect):
                 case nameof(ISshManager.Dispose): connected = false; return null;
+                case nameof(ISshManager.ExecuteCheckedAsync) when InvitationPage != null &&
+                    args is [string command, ..] && command == "miga-server client list --page --json":
+                    return Task.FromResult(InvitationPage);
+                case nameof(ISshManager.ExecuteCheckedAsync) when InvitationPage != null &&
+                    args is [string command, ..] && command == "miga-server settings get --json":
+                    return Task.FromResult("""{"max_sessions":64}""");
+                case nameof(ISshManager.ExecuteCheckedAsync) when args is [string command, ..] && command == "LC_ALL=C ls -1 /sys/class/net":
+                    InterfaceRequests++;
+                    return FailInterfaceList ? Task.FromException<string>(new IOException("synthetic interface request failure")) :
+                        Task.FromResult("lo\r\neth0\r\nens3\r\neth0\r\nbad name\r\n");
                 case nameof(ISshManager.ExecuteCheckedAsync) when args is [string command, ..] &&
                     (command.Contains("python3 - inspect", StringComparison.Ordinal) || command.Contains("python3 - recover", StringComparison.Ordinal)):
                     if (command.Contains("python3 - inspect", StringComparison.Ordinal)) InspectCalls++;
                     else RecoverCalls++;
                     if (Outcome == "technical") return Task.FromException<string>(new IOException("synthetic probe failure"));
                     if (Outcome == "clean") return Task.FromResult("{\"status\":\"clean\"}");
+                    if (Outcome == "incomplete") return Task.FromResult("{\"status\":\"error\",\"reason\":\"incomplete\"}");
                     if (Denied || Outcome == "denied") return Task.FromResult("{\"status\":\"error\",\"reason\":\"root_required\"}");
                     return Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new
                     {
                         status = "installed", host = "owned.example.org", server_fingerprint = new string('A', 64),
                         version = "1.3.0.1", active = true, ports = new[] { 41000, 41010 }, invitations = 2
                     }));
-                default: throw new InvalidOperationException($"Unexpected SSH operation: {method?.Name}");
+                default:
+                    UnexpectedCalls++;
+                    throw new InvalidOperationException($"Unexpected SSH operation: {method?.Name}");
             }
         }
     }

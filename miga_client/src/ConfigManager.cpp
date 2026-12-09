@@ -1,11 +1,22 @@
 #include <ws2tcpip.h>
 #include <iterator>
+#include <filesystem>
 #include <sodium/crypto_hash_sha256.h>
 #include <sodium/utils.h>
 #include "ConfigManager.h"
 #include "ProtocolProfiles.h"
 
 using namespace std;
+
+namespace {
+std::string ConfigRevision(const std::string& bytes) {
+    unsigned char hash[crypto_hash_sha256_BYTES];
+    char hex[sizeof(hash) * 2 + 1];
+    crypto_hash_sha256(hash, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+    sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
+    return hex;
+}
+}
 
 bool ServerConfig::IsDomainRedirect(std::string domain) const {
     transform(domain.begin(), domain.end(), domain.begin(), ::tolower);
@@ -114,18 +125,29 @@ bool ConfigManager::ParseDomainRules(const json& config, ServerConfig& server) {
 }
 
 bool ConfigManager::ParseServer(const json& serverJson, ServerConfig& server) {
-    if (serverJson.value("protocol", 0) != 2 || serverJson.contains("encryption") || serverJson.contains("server_ports")) {
-        m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid reason=unsupported_protocol expected=2");
+    const auto protocol = serverJson.find("protocol");
+    if (serverJson.contains("encryption") || serverJson.contains("server_ports") || protocol == serverJson.end())
+        return false;
+    if (*protocol == "2.0")
+        server.controlVersion = miga::v2::ControlVersion::V20;
+    else if (*protocol == "2.1")
+        server.controlVersion = miga::v2::ControlVersion::V21;
+    else if (!protocol->is_number_integer() || *protocol != 2) {
+        m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid reason=unsupported_protocol");
         return false;
     }
     if (serverJson.contains("requires_invitation") && !serverJson["requires_invitation"].is_boolean()) return false;
     if (serverJson.value("requires_invitation", false)) {
-        if (serverJson.contains("profile_id") && serverJson["profile_id"] != "") return false;
+        if ((serverJson.contains("profile_id") && serverJson["profile_id"] != "") ||
+            serverJson.contains("credential_id")) return false;
         return ParseProcessRules(serverJson, server) && ParseIPRules(serverJson, server) && ParseDomainRules(serverJson, server);
     }
     server.profileId = serverJson.value("profile_id", "");
+    server.credentialId = serverJson.value("credential_id", server.profileId);
+    if (serverJson.contains("credential_id") && (server.profileId.empty() || server.credentialId.size() != 32 ||
+        server.credentialId.find_first_not_of("0123456789abcdef") != std::string::npos)) return false;
     miga::v2::Invitation invitation;
-    if (!miga::v2::Initialize() || !loadProfile_(server.profileId, invitation)) return false;
+    if (!miga::v2::Initialize() || !loadProfile_(server.credentialId, invitation)) return false;
     server.serverIP = invitation.host;
     server.portStart = invitation.portStart;
     server.portEnd = invitation.portEnd;
@@ -145,10 +167,15 @@ bool ConfigManager::Load(const string& configPath) {
 
         const string bytes{istreambuf_iterator<char>(configFile), istreambuf_iterator<char>()};
         auto config = json::parse(bytes);
-        unsigned char hash[crypto_hash_sha256_BYTES];
-        char hex[sizeof(hash) * 2 + 1];
-        crypto_hash_sha256(hash, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
-        sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
+        const auto version = config.find("config_version");
+        const auto legacyVersion = config.find("protocol");
+        if ((version == config.end() && legacyVersion == config.end()) ||
+            (version != config.end() && (!version->is_number_integer() || *version != 2)) ||
+            (legacyVersion != config.end() && (!legacyVersion->is_number_integer() || *legacyVersion != 2))) {
+            m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid reason=unsupported_config_version expected=2");
+            return false;
+        }
+        auto revision = ConfigRevision(bytes);
 
         const auto dnsResolver = config.find("dns_resolver_enabled");
         if (dnsResolver != config.end() && !dnsResolver->is_boolean()) {
@@ -214,11 +241,6 @@ bool ConfigManager::Load(const string& configPath) {
             newServers.push_back(move(server));
         }
 
-        if (config.value("protocol", 0) != 2) {
-            m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid reason=unsupported_protocol expected=2");
-            return false;
-        }
-
         const auto routingMode = config.value("routing_mode", std::string("split"));
         auto fullProfileId = config.value("full_routing_profile_id", std::string());
         if ((routingMode != "split" && routingMode != "full") ||
@@ -241,7 +263,7 @@ bool ConfigManager::Load(const string& configPath) {
         m_FullRoutingProfileId = std::move(fullProfileId);
         m_DnsResolverEnabled = dnsResolverEnabled && m_FullRoutingProfileId.empty() && !m_Servers.empty();
         m_ConfigPath = std::move(loadedPath);
-        m_Revision = hex;
+        m_Revision = std::move(revision);
 
         m_Logger->log(LOGGER_LEVEL_INFO, "config_loaded server_count=" +
             to_string(m_Servers.size()));
@@ -282,9 +304,10 @@ void IPRule::Normalize() {
     ipRanges.resize(count);
 }
 
-bool ServerConfig::SameTransport(const ServerConfig& other) const {
-    return profileId == other.profileId && serverIP == other.serverIP && portStart == other.portStart &&
-        portEnd == other.portEnd;
+bool ServerConfig::SameTransport(const ServerConfig& other, bool negotiatedVersionMatches) const {
+    return profileId == other.profileId && credentialId == other.credentialId &&
+        serverIP == other.serverIP && portStart == other.portStart &&
+        portEnd == other.portEnd && (negotiatedVersionMatches || controlVersion == other.controlVersion);
 }
 
 const std::vector<ServerConfig>& ConfigManager::GetServers() const { return m_Servers; }

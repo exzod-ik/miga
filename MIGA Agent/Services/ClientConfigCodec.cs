@@ -13,14 +13,16 @@ public static class ClientConfigCodec
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         CheckObject(root);
-        int version = root.TryGetProperty("protocol", out var protocol) ? ReadVersion(protocol) : 1;
-        migrated = version == 1;
+        bool hasVersion = root.TryGetProperty("config_version", out var configVersion);
+        bool hasLegacyVersion = root.TryGetProperty("protocol", out var protocol);
+        int version = hasVersion ? ReadVersion(configVersion) : hasLegacyVersion ? ReadVersion(protocol) : 1;
+        if (hasVersion && hasLegacyVersion && version != ReadVersion(protocol)) throw Invalid();
+        migrated = hasLegacyVersion || !hasVersion || version == 1;
         var config = new ClientConfig
         {
             LogLevel = ReadString(root, "log_level", "none"),
             DnsResolverEnabled = ReadBoolean(root, "dns_resolver_enabled", true),
             RoutingMode = ReadString(root, "routing_mode", "split"),
-            KeepSplitAfterLastProfile = ReadBoolean(root, "keep_split_after_last_profile", false),
             FullRoutingProfileId = ReadString(root, "full_routing_profile_id", ""),
             PrimaryProfileId = ReadString(root, "primary_profile_id", ""),
             TunnelMaxMss = root.TryGetProperty("tunnel_max_mss", out var mss) && mss.ValueKind == JsonValueKind.Number && mss.TryGetInt32(out var value)
@@ -36,7 +38,7 @@ public static class ClientConfigCodec
             if (servers.ValueKind != JsonValueKind.Array || servers.GetArrayLength() > 1000) throw Invalid();
             foreach (var server in servers.EnumerateArray()) config.Servers.Add(ReadServer(server, version));
         }
-        else if (migrated) config.Servers.Add(ReadServer(root, version));
+        else if (version == 1) config.Servers.Add(ReadServer(root, version));
         else throw Invalid();
         Validate(config);
         return config;
@@ -45,9 +47,10 @@ public static class ClientConfigCodec
     private static ServerEntry ReadServer(JsonElement element, int version)
     {
         CheckObject(element);
-        int transport = element.TryGetProperty("protocol", out var protocol) ? ReadVersion(protocol) : 1;
-        if (transport != version) throw Invalid();
         bool legacy = version == 1;
+        bool hasProtocol = element.TryGetProperty("protocol", out var protocol);
+        if (legacy ? hasProtocol && ReadVersion(protocol) != 1 : !hasProtocol) throw Invalid();
+        var transport = legacy ? ServerProtocol.Auto : protocol.Deserialize<ServerProtocol>();
         bool pending = legacy;
         if (!legacy)
         {
@@ -56,16 +59,19 @@ public static class ClientConfigCodec
         }
         else
         {
-            if (element.TryGetProperty("profile_id", out _) || element.TryGetProperty("requires_invitation", out _)) throw Invalid();
+            if (element.TryGetProperty("profile_id", out _) || element.TryGetProperty("credential_id", out _) ||
+                element.TryGetProperty("requires_invitation", out _)) throw Invalid();
             if (!element.TryGetProperty("server_ports", out var ports) || ports.ValueKind != JsonValueKind.Object ||
                 !element.TryGetProperty("encryption", out var encryption) || encryption.ValueKind != JsonValueKind.Object) throw Invalid();
         }
         var result = new ServerEntry
         {
+            Protocol = transport,
             Enabled = ReadBoolean(element, "enabled", true),
             ServerIp = ReadString(element, "server_ip", ""),
             ConnectionName = ReadString(element, "connection_name", ""),
             ProfileId = legacy || !element.TryGetProperty("profile_id", out _) ? null : ReadString(element, "profile_id", ""),
+            CredentialId = !legacy && element.TryGetProperty("credential_id", out _) ? ReadString(element, "credential_id", "") : null,
             RequiresInvitation = pending,
             SharedId = !legacy && element.TryGetProperty("shared_id", out _) ? ReadString(element, "shared_id", "") : null,
             PackageImportSources = !legacy && element.TryGetProperty("package_import_sources", out _)
@@ -81,7 +87,7 @@ public static class ClientConfigCodec
 
     public static void Validate(ClientConfig config)
     {
-        if (config.Protocol != 2 || config.LogLevel is not ("none" or "error" or "warning" or "info" or "debug") ||
+        if (config.ConfigVersion != 2 || config.LogLevel is not ("none" or "error" or "warning" or "info" or "debug") ||
             config.TunnelMaxMss is < 1 or > 65535 || config.Servers == null || config.Servers.Count > 1000) throw Invalid();
         if (config.RoutingMode is not ("split" or "full") || config.FullRoutingProfileId == null ||
             (config.RoutingMode == "split" && config.FullRoutingProfileId.Length != 0)) throw Invalid();
@@ -89,7 +95,8 @@ public static class ClientConfigCodec
         var importSources = new HashSet<string>(StringComparer.Ordinal);
         foreach (var server in config.Servers)
         {
-            if (server == null || server.Protocol != 2 || string.IsNullOrWhiteSpace(server.ServerIp) ||
+            if (server == null || server.Protocol is not (ServerProtocol.Auto or ServerProtocol.V20 or ServerProtocol.V21) ||
+                string.IsNullOrWhiteSpace(server.ServerIp) ||
                 server.ServerIp.Length > 253 || server.ConnectionName == null || server.ControlPorts == null ||
                 server.ControlPorts.Start is < 1 or > 65535 || server.ControlPorts.End < server.ControlPorts.Start ||
                 server.ControlPorts.End > 65535) throw Invalid();
@@ -99,10 +106,12 @@ public static class ClientConfigCodec
                 sources.Any(id => !Guid.TryParseExact(id, "D", out var sourceId) || sourceId.ToString("D") != id || !importSources.Add(id)))) throw Invalid();
             if (server.RequiresInvitation)
             {
-                if (!string.IsNullOrEmpty(server.ProfileId)) throw Invalid();
+                if (!string.IsNullOrEmpty(server.ProfileId) || server.CredentialId != null) throw Invalid();
             }
             else if (string.IsNullOrEmpty(server.ProfileId) || server.ProfileId.Length > 128 ||
                 server.ProfileId.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))) throw Invalid();
+            if (server.CredentialId is { } credential &&
+                (credential.Length != 32 || credential.Any(c => !char.IsAsciiHexDigitLower(c)))) throw Invalid();
             if (server.RedirectIps != null && server.RedirectIps.Any(value => value == null || !IsValidIpRule(value)))
                 throw new InvalidDataException("Правило IP должно содержать IPv4-адрес или диапазон IPv4 от меньшего адреса к большему.");
             foreach (var rules in new[] { server.RedirectProcesses, server.RedirectIps, server.RedirectDomains })

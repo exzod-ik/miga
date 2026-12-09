@@ -122,7 +122,7 @@ bool ParseInvitation(const std::string &text, Invitation &invitation) {
             return true;
         };
         const auto j = nlohmann::json::parse(bytes.begin(), bytes.end(), callback);
-        if (duplicate || !j.is_object() || j.size() != 7)
+        if (duplicate || !j.is_object() || j.size() != (j.contains("protocol") ? 8u : 7u))
             return false;
         for (const auto* name : {"v", "host", "ports", "server_key", "server_secret", "client_id", "client_secret"})
             if (!j.contains(name))
@@ -130,6 +130,11 @@ bool ParseInvitation(const std::string &text, Invitation &invitation) {
         if (!j["v"].is_number_integer() || j["v"] != 2 || !j["host"].is_string())
             return false;
         Invitation next;
+        if (const auto protocol = j.find("protocol"); protocol != j.end()) {
+            if (*protocol == "2.0") next.controlVersion = ControlVersion::V20;
+            else if (*protocol == "2.1") next.controlVersion = ControlVersion::V21;
+            else return false;
+        }
         next.host = j["host"].get<std::string>();
         if (next.host.empty() || next.host.size() > 253 || next.host.front() == '.' || next.host.back() == '.' ||
             next.host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") != std::string::npos)
@@ -166,6 +171,7 @@ std::string FormatInvitation(const Invitation &i) {
                         {"server_secret", Base64(i.serverSecret.data(), 32)},
                         {"client_id", Base64(i.clientId.data(), 16)},
                         {"client_secret", Base64(i.clientSecret.data(), 32)}};
+    if (i.controlVersion) j["protocol"] = *i.controlVersion == ControlVersion::V20 ? "2.0" : "2.1";
     const auto text = j.dump();
     return "miga2:" + Base64(reinterpret_cast<const uint8_t *>(text.data()), text.size());
 }
@@ -248,8 +254,45 @@ bool SupportsOperation(ControlVersion version, uint16_t operation) {
     return false;
 }
 }
+namespace {
+constexpr std::array<uint8_t, 8> ProtocolOfferMarker{'M', 'I', 'G', 'A', 'V', 'E', 'R', 1};
+constexpr size_t MaxOfferedRevisions = 16;
+constexpr size_t MaxProtocolOffer = ProtocolOfferMarker.size() + 1 + 2 * MaxOfferedRevisions + Key{}.size();
+
+Key ProtocolOfferProof(const Message& reply, const Key& key, const Bytes& offer) {
+    Bytes input = offer;
+    Append(input, reply.request);
+    Put16(input, uint16_t(reply.version));
+    return Hmac(key, input.data(), input.size());
+}
+}
+Bytes EncodeProtocolOffer(const Message& reply, const Key& key, const std::vector<uint16_t>& revisions) {
+    if (reply.operation != Operation::HelloReply || revisions.empty() || revisions.size() > MaxOfferedRevisions)
+        return {};
+    Bytes offer(ProtocolOfferMarker.begin(), ProtocolOfferMarker.end());
+    offer.push_back(uint8_t(revisions.size()));
+    for (const auto version : revisions) Put16(offer, version);
+    Append(offer, ProtocolOfferProof(reply, key, offer));
+    return offer;
+}
+bool OffersProtocol(const Message& reply, const Key& key, uint16_t revision) {
+    const auto& bytes = reply.extension;
+    if (reply.operation != Operation::HelloReply || bytes.size() < ProtocolOfferMarker.size() + 1 ||
+        !std::equal(ProtocolOfferMarker.begin(), ProtocolOfferMarker.end(), bytes.begin()))
+        return false;
+    const size_t count = bytes[ProtocolOfferMarker.size()];
+    const size_t length = ProtocolOfferMarker.size() + 1 + 2 * count;
+    if (!count || count > MaxOfferedRevisions || bytes.size() < length + Key{}.size())
+        return false;
+    const auto proof = ProtocolOfferProof(reply, key, Bytes(bytes.begin(), bytes.begin() + length));
+    if (!VerifyBootstrapProof(proof, bytes.data() + length)) return false;
+    for (size_t offset = ProtocolOfferMarker.size() + 1; offset < length; offset += 2)
+        if (Get16(bytes.data() + offset) == revision) return true;
+    return false;
+}
 Bytes EncodeMessage(const Message &message) {
-    if (message.body.size() > MaxControl - HeaderSize || !SupportsOperation(message.version, uint16_t(message.operation)))
+    if (message.body.size() > MaxControl - HeaderSize || message.extension.size() > MaxControl - HeaderSize - message.body.size() ||
+        !SupportsOperation(message.version, uint16_t(message.operation)))
         return {};
     Bytes out;
     Put16(out, uint16_t(message.version));
@@ -257,6 +300,7 @@ Bytes EncodeMessage(const Message &message) {
     Append(out, message.request);
     Put16(out, uint16_t(message.body.size()));
     out.insert(out.end(), message.body.begin(), message.body.end());
+    out.insert(out.end(), message.extension.begin(), message.extension.end());
     return out;
 }
 bool DecodeMessage(const Bytes &bytes, Message &message) {
@@ -270,6 +314,14 @@ bool DecodeMessage(const Bytes &bytes, Message &message) {
     message.operation = Operation(operation);
     std::copy_n(bytes.data() + RequestOffset, message.request.size(), message.request.begin());
     message.body.assign(bytes.begin() + HeaderSize, bytes.begin() + HeaderSize + length);
+    message.extension.clear();
+    if (message.operation == Operation::HelloReply) {
+        const auto offset = HeaderSize + length;
+        const auto available = bytes.size() - offset;
+        if (available >= ProtocolOfferMarker.size() + 1 &&
+            std::equal(ProtocolOfferMarker.begin(), ProtocolOfferMarker.end(), bytes.begin() + offset))
+            message.extension.assign(bytes.begin() + offset, bytes.begin() + offset + std::min(available, MaxProtocolOffer));
+    }
     return true;
 }
 bool HasControlRequest(const Bytes& bytes, const Id& request) {

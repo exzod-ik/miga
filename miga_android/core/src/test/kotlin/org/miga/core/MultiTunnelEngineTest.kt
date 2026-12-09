@@ -24,7 +24,7 @@ class MultiTunnelEngineTest {
         override fun write(packet: ByteArray) { output.add(packet) }
         override fun close() { closed = true }
     }
-    private class Transport : DatagramTransport {
+    private class Transport(private val onReceive: () -> Unit = {}) : DatagramTransport {
         val input = LinkedBlockingQueue<ReceivedDatagram>()
         val output = LinkedBlockingQueue<ByteArray>()
         @Volatile var closed = false
@@ -37,6 +37,7 @@ class MultiTunnelEngineTest {
         var lateFailureGate: CountDownLatch? = null
         val receiveEntered = CountDownLatch(1)
         override fun receive(): ReceivedDatagram? {
+            onReceive()
             lateFailureGate?.let { gate ->
                 receiveEntered.countDown()
                 gate.await()
@@ -116,6 +117,70 @@ class MultiTunnelEngineTest {
             }
             assertTrue(other.output.isEmpty())
         } finally { engine.close() }
+    }
+
+    @Test fun isolatedPacketIsMeasuredInBothDirectionsAtTheStrictThreshold() {
+        val device = Device()
+        val transport = Transport()
+        val stats = LinkedBlockingQueue<TunnelStats>()
+        val clock = AtomicLong()
+        val engine = MultiTunnelEngine(device, { error("Unexpected UID lookup") }, emptyMap(), "", { 1_000L },
+            { _, _, value -> stats.add(value) }, { _, _ -> }, fullProfileId = "server", packetClockNanos = clock::get)
+        val local = 0x0afe5302
+        val remote = 0x08080808
+        engine.start()
+        try {
+            engine.attach(server("server", 1, transport, 7, 6000))
+            device.input.add(packet(local, remote, 35000, 443))
+            assertTrue(transport.output.poll(2, TimeUnit.SECONDS) != null)
+            awaitStat(stats) { it.outboundDelay == PacketDelayStats(samples = 1) }
+
+            clock.set(50_000_000)
+            val reply = packet(remote, local, 443, 35000)
+            transport.input.add(ReceivedDatagram(codec.encode(reply, codec.port), 7, 6000, receivedAtNanos = 0))
+            assertTrue(reply.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+            awaitStat(stats) { it.inboundDelay == PacketDelayStats(samples = 1, maxNanos = 50_000_000) }
+        } finally { engine.close() }
+    }
+
+    @Test fun queuedBurstRetainsCaptureTimeInBothDirections() {
+        val tunReads = LinkedBlockingQueue<Unit>()
+        val udpReads = LinkedBlockingQueue<Unit>()
+        val device = Device { tunReads.add(Unit) }
+        val transport = Transport { udpReads.add(Unit) }
+        val gate = CountDownLatch(1)
+        transport.sendGate = gate
+        val stats = LinkedBlockingQueue<TunnelStats>()
+        val clock = AtomicLong()
+        val engine = MultiTunnelEngine(device, { error("Unexpected UID lookup") }, emptyMap(), "", { 1_000L },
+            { _, _, value -> stats.add(value) }, { _, _ -> }, fullProfileId = "server", packetClockNanos = clock::get)
+        val local = 0x0afe5302
+        val remote = 0x08080808
+        val burst = 16
+        engine.start()
+        try {
+            engine.attach(server("server", 1, transport, 7, 6000))
+            device.input.add(packet(local, remote, 35000, 443))
+            assertTrue(transport.blockedSendEntered.poll(2, TimeUnit.SECONDS) != null)
+            repeat(burst) {
+                device.input.add(packet(local, remote, 35000, 443))
+                transport.input.add(ReceivedDatagram(codec.encode(packet(remote, local, 443, 35000), codec.port), 7, 6000))
+            }
+            repeat(burst + 2) { assertTrue(tunReads.poll(2, TimeUnit.SECONDS) != null) }
+            repeat(burst + 1) { assertTrue(udpReads.poll(2, TimeUnit.SECONDS) != null) }
+            clock.set(65_000_000)
+            gate.countDown()
+
+            awaitStat(stats) {
+                it.outboundDelay == PacketDelayStats(samples = 17, maxNanos = 65_000_000, over50Millis = 16) &&
+                    it.inboundDelay == PacketDelayStats(samples = 16, maxNanos = 65_000_000, over50Millis = 16) &&
+                    it.queueDrops == 0L
+            }
+            assertTrue(transport.output.size == burst + 1 && device.output.size == burst)
+        } finally {
+            gate.countDown()
+            engine.close()
+        }
     }
 
     @Test fun defaultFullRoutesPreserveSystemLanAndStrictCapturesIt() {
@@ -772,7 +837,7 @@ class MultiTunnelEngineTest {
         } finally { engine.close() }
     }
 
-    @Test fun unknownCacheExpiresAndFlowTableEvictsBySizeAndAge() {
+    @Test fun unknownCacheExpiresAndFlowPinsEvictBySizeAndAge() {
         val device = Device(); val transport = Transport()
         val now = AtomicLong(1000)
         val lookups = AtomicInteger()
@@ -798,6 +863,10 @@ class MultiTunnelEngineTest {
             device.input.add(unknown); device.input.add(first)
             assertNotNull(transport.output.poll(2, TimeUnit.SECONDS))
             assertEquals(6, lookups.get())
+            now.decrementAndGet()
+            device.input.add(first)
+            assertNotNull(transport.output.poll(2, TimeUnit.SECONDS))
+            assertEquals(7, lookups.get())
         } finally { engine.close() }
     }
 

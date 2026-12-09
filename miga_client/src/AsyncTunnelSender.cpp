@@ -1,4 +1,5 @@
 #include "AsyncTunnelSender.h"
+#include <utility>
 
 AsyncTunnelSender::AsyncTunnelSender() : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
@@ -13,10 +14,13 @@ void AsyncTunnelSender::SetApi(Api api) { api_ = api; }
 
 void AsyncTunnelSender::SetErrorHandler(ErrorHandler handler) { error_ = std::move(handler); }
 
+void AsyncTunnelSender::SetSubmissionHandler(Submission handler) { submitted_ = std::move(handler); }
+
 bool AsyncTunnelSender::Reset() {
     batching_.store(false, std::memory_order_relaxed);
     batchData_.clear();
-    batchCount_ = 0;
+    batchCount_ = batchDirectCount_ = batchTimingCount_ = 0;
+    counters_ = {};
     batchData_.reserve(256 * 1024);
     for (auto& slot : slots_) slot.data.reserve(256 * 1024);
     return stop_ && ResetEvent(stop_);
@@ -24,25 +28,35 @@ bool AsyncTunnelSender::Reset() {
 
 void AsyncTunnelSender::RequestStop() { if (stop_) SetEvent(stop_); }
 
-bool AsyncTunnelSender::Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count) {
-    if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return false;
-    if (size == 0 || size > 256 * 1024 || count == 0 || count > 64) return Fail(ERROR_INVALID_PARAMETER);
+bool AsyncTunnelSender::Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count,
+    const Timing* timing, bool direct) {
+    const auto directCount = direct ? count : 0;
+    counters_.directSelected += directCount;
+    if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return Fail(count);
+    if (size == 0 || size > 256 * 1024 || count == 0 || count > 64) return Fail(count, ERROR_INVALID_PARAMETER);
     if (batching_.load(std::memory_order_relaxed)) {
         if (batchCount_ && (batchHandle_ != handle || batchCount_ + count > 64 ||
             batchData_.size() + size > 256 * 1024)) Flush();
         batchHandle_ = handle;
+        if (batchCount_ == 0) batchData_.clear();
         batchData_.insert(batchData_.end(), data, data + size);
         std::copy_n(addresses, count, batchAddresses_.begin() + batchCount_);
         batchCount_ += count;
+        batchDirectCount_ += directCount;
+        if (timing) batchTiming_[batchTimingCount_++] = *timing;
         if (batchCount_ == 64) return Flush();
         return true;
     }
-    return Submit(handle, data, size, addresses, count, nullptr);
+    return Submit(handle, data, size, addresses, count, directCount, nullptr, {timing, timing ? size_t{1} : size_t{0}});
 }
 
 bool AsyncTunnelSender::SendObserved(HANDLE handle, const uint8_t* data, size_t size,
-    const WINDIVERT_ADDRESS* addresses, size_t count, Completion completion) {
-    const bool success = Flush() && Submit(handle, data, size, addresses, count, nullptr, &completion);
+    const WINDIVERT_ADDRESS* addresses, size_t count, Completion completion, const Timing* timing, bool direct) {
+    const auto directCount = direct ? count : 0;
+    counters_.directSelected += directCount;
+    const bool success = Flush()
+        ? Submit(handle, data, size, addresses, count, directCount, nullptr, {timing, timing ? size_t{1} : size_t{0}}, &completion)
+        : Fail(count);
     if (completion) completion(success);
     return success;
 }
@@ -59,7 +73,7 @@ bool AsyncTunnelSender::Batching() const { return batching_.load(std::memory_ord
 
 uint64_t AsyncTunnelSender::BatchEnds() const { return batchEnds_.load(std::memory_order_relaxed); }
 
-uint64_t AsyncTunnelSender::TakeOverflows() { return overflows_.exchange(0); }
+AsyncTunnelSender::Counters AsyncTunnelSender::TakeCounters() { return std::exchange(counters_, {}); }
 
 void AsyncTunnelSender::Reap() { for (auto& slot : slots_) Complete(slot, false); }
 
@@ -74,54 +88,69 @@ void AsyncTunnelSender::Drain() {
 }
 
 bool AsyncTunnelSender::Submit(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses,
-    size_t count, std::vector<uint8_t>* owned, Completion* completion) {
-    if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return false;
+    size_t count, size_t directCount, std::vector<uint8_t>* owned, std::span<const Timing> timing, Completion* completion) {
+    if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return Fail(count);
+    if (size == 0 || size > 256 * 1024 || count == 0 || count > 64) return Fail(count, ERROR_INVALID_PARAMETER);
     size_t available = slots_.size();
     for (size_t i = 0; i < slots_.size(); ++i) {
         const auto index = (next_ + i) % slots_.size();
         Complete(slots_[index], false);
         if (!slots_[index].pending) { available = index; break; }
     }
-    if (available == slots_.size()) { ++overflows_; return false; }
+    if (available == slots_.size()) {
+        ++counters_.overflowSubmissions;
+        counters_.overflowPackets += count;
+        return Fail(count);
+    }
     auto& slot = slots_[available];
-    if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return false;
+    if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return Fail(count);
     if (!slot.operation.hEvent) slot.operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!slot.operation.hEvent) return Fail(GetLastError());
+    if (!slot.operation.hEvent) return Fail(count, GetLastError());
     const auto event = slot.operation.hEvent;
     slot.operation = {};
     slot.operation.hEvent = event;
     ResetEvent(event);
-    if (owned) slot.data.swap(*owned);
-    else slot.data.assign(data, data + size);
+    if (owned) {
+        slot.data.swap(*owned);
+        owned->clear();
+    } else slot.data.assign(data, data + size);
     std::copy_n(addresses, count, slot.addresses.begin());
     slot.handle = handle;
     slot.sent = 0;
     slot.submitted = 0;
+    slot.count = count;
+    slot.directCount = directCount;
     next_ = (available + 1) % slots_.size();
-    if (api_.send(handle, slot.data.data(), static_cast<UINT>(size), &slot.submitted, 0,
-        slot.addresses.data(), static_cast<UINT>(count * sizeof(WINDIVERT_ADDRESS)), &slot.operation)) {
-        return slot.submitted == size || Fail(ERROR_WRITE_FAULT);
-    }
-    const DWORD code = GetLastError();
-    if (code != ERROR_IO_PENDING) return Fail(code);
-    if (completion) slot.completion = std::move(*completion);
-    slot.pending = true;
+    const bool measured = submitted_ && !timing.empty();
+    const auto began = measured ? Clock::now() : Clock::time_point{};
+    const bool completed = api_.send(handle, slot.data.data(), static_cast<UINT>(size), &slot.submitted, 0,
+        slot.addresses.data(), static_cast<UINT>(count * sizeof(WINDIVERT_ADDRESS)), &slot.operation);
+    if (!completed) {
+        const DWORD code = GetLastError();
+        if (code != ERROR_IO_PENDING) return Fail(count, code);
+        if (completion) slot.completion = std::move(*completion);
+        slot.pending = true;
+    } else if (slot.submitted != size) return Fail(count, ERROR_WRITE_FAULT);
+    else counters_.directCompleted += directCount;
+    counters_.directSubmitted += directCount;
+    if (measured) submitted_(timing, began);
     return true;
 }
 
 bool AsyncTunnelSender::Flush() {
     if (batchCount_ == 0) return true;
-    std::vector<uint8_t> data;
-    data.swap(batchData_);
-    std::array<WINDIVERT_ADDRESS, 64> addresses{};
-    addresses.swap(batchAddresses_);
-    const auto count = batchCount_;
-    const auto handle = batchHandle_;
-    batchCount_ = 0;
-    return Submit(handle, data.data(), data.size(), addresses.data(), count, &data);
+    const auto count = std::exchange(batchCount_, 0);
+    const auto directCount = std::exchange(batchDirectCount_, 0);
+    return Submit(batchHandle_, nullptr, batchData_.size(), batchAddresses_.data(), count, directCount, &batchData_,
+        {batchTiming_.data(), std::exchange(batchTimingCount_, 0)});
 }
 
-bool AsyncTunnelSender::Fail(DWORD code) { if (error_) error_(code); return false; }
+bool AsyncTunnelSender::Fail(size_t count, DWORD code) {
+    ++counters_.failedSubmissions;
+    counters_.failedPackets += count;
+    if (error_ && code != ERROR_SUCCESS && code != ERROR_OPERATION_ABORTED) error_(code);
+    return false;
+}
 
 void AsyncTunnelSender::Complete(Slot& slot, bool wait) {
     if (!slot.pending) return;
@@ -131,14 +160,15 @@ void AsyncTunnelSender::Complete(Slot& slot, bool wait) {
         const auto result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
         if (result != WAIT_OBJECT_0) api_.cancel(slot.handle, &slot.operation);
     }
-    bool success = false;
+    DWORD error = ERROR_SUCCESS;
     if (!api_.result(slot.handle, &slot.operation, &slot.sent, wait ? TRUE : FALSE)) {
-        const DWORD code = GetLastError();
-        if (code == ERROR_IO_INCOMPLETE) return;
-        if (code != ERROR_OPERATION_ABORTED) Fail(code);
-    } else if (slot.sent != slot.data.size()) Fail(ERROR_WRITE_FAULT);
-    else success = true;
+        error = GetLastError();
+        if (error == ERROR_IO_INCOMPLETE) return;
+    } else if (slot.sent != slot.data.size()) error = ERROR_WRITE_FAULT;
     slot.pending = false;
+    const auto success = error == ERROR_SUCCESS;
+    if (success) counters_.directCompleted += slot.directCount;
+    else Fail(slot.count, error);
     if (slot.completion) {
         auto notify = std::move(slot.completion);
         notify(success);

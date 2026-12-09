@@ -12,13 +12,15 @@ import org.miga.core.Ipv4Interval
 import java.io.InputStream
 import java.util.UUID
 
-internal class SharedServer(
+internal data class SharedServer(
     val id: String, val name: String, val host: String, val first: Int, val last: Int,
     val apps: List<String>, val ipv4: List<String>, val domains: List<String>, val invitation: String?,
+    val routesOnly: Boolean = false,
 )
 internal data class SharedRouting(val primary: String, val split: Boolean)
-internal class UserPackage(val servers: List<SharedServer>, val platform: String,
-    val routing: SharedRouting?, val legacy: Boolean = false)
+internal data class SharedAndroidSettings(val theme: ThemeChoice, val strictFullMode: Boolean? = null)
+internal data class UserPackage(val servers: List<SharedServer>, val platform: String,
+    val routing: SharedRouting?, val legacy: Boolean = false, val settings: SharedAndroidSettings? = null)
 
 internal object UserPackageCodec {
     const val MAX_BYTES = 1_048_576
@@ -46,16 +48,31 @@ internal object UserPackageCodec {
         }
         try {
             val root = strictObject(raw)
-            root.fields(setOf("format", "version", "platform", "servers"), setOf("routing"))
-            require(root.string("format") == "miga-user" && root.get("version").isJsonPrimitive &&
-                root.getAsJsonPrimitive("version").isNumber && root["version"].toString() == "1")
+            val version = root.getAsJsonPrimitive("version").also { require(it.isNumber) }.asInt
+            require(root.string("format") == "miga-user" && version in 1..2)
+            root.fields(setOf("format", "version", "platform", "servers"),
+                if (version == 2) setOf("routing", "settings") else setOf("routing"))
             val platform = root.string("platform")
             require(platform in setOf("android", "windows"))
+            val settings = root.getAsJsonObject("settings")?.let { values ->
+                val theme = ThemeChoice.entries.single { it.name.equals(values.string("theme"), true) }
+                if (platform == "windows") {
+                    values.fields(setOf("theme", "mss", "log", "dns"))
+                    require(values.getAsJsonPrimitive("mss").isNumber && values["mss"].asInt in 1..65535)
+                    values.boolean("dns")
+                    require(values.string("log") in setOf("none", "error", "warning", "info", "debug"))
+                    SharedAndroidSettings(theme)
+                } else {
+                    values.fields(setOf("theme", "strict_full_mode"))
+                    SharedAndroidSettings(theme, values.boolean("strict_full_mode"))
+                }
+            }
             val rows = root.getAsJsonArray("servers")
-            require(rows.size() in 1..100)
+            require(rows.size() <= 100 && (rows.size() > 0 || settings != null))
             val servers = rows.map { item ->
                 val row = item.asJsonObject
-                row.fields(setOf("id","name","host","ports","apps","ipv4","domains"), setOf("invitation"))
+                row.fields(setOf("id","name","host","ports","apps","ipv4","domains"),
+                    if (version == 2) setOf("invitation", "routes_only") else setOf("invitation"))
                 val id = row.string("id")
                 require(UUID.fromString(id).toString() == id)
                 val name = row.string("name")
@@ -63,14 +80,16 @@ internal object UserPackageCodec {
                 val ports = row.getAsJsonArray("ports")
                 require(ports.size() == 2 && ports.all { it.isJsonPrimitive && it.asJsonPrimitive.isNumber })
                 val (host, first, last) = SessionValidator.endpoint(row.string("host"), ports[0].toString(), ports[1].toString())
-                require(first >= 1024 && host == row.string("host"))
+                require((version == 2 || first >= 1024) && host == row.string("host"))
                 val invitation = if (row.has("invitation")) row.string("invitation") else null
                 invitation?.let { val qr = checkedInvitation(it)
                     require(qr.address == host && qr.firstPort == first && qr.lastPort == last) }
                 val apps = row.strings("apps")
                 require(apps.all { it.isNotBlank() && it.length <= 255 && it.none(Char::isISOControl) })
+                val routesOnly = row.has("routes_only") && row.boolean("routes_only")
+                require(!routesOnly || invitation == null)
                 SharedServer(id, name, host, first, last, apps, row.strings("ipv4").map(Ipv4Interval::normalize),
-                    row.strings("domains").map(DomainNames::pattern), invitation)
+                    row.strings("domains").map(DomainNames::pattern), invitation, routesOnly)
             }
             require(servers.sumOf { it.apps.size } <= 1000 && servers.sumOf { it.ipv4.size } <= 1000 &&
                 servers.sumOf { it.domains.size } <= 1000)
@@ -89,7 +108,7 @@ internal object UserPackageCodec {
                 require(it.getAsJsonPrimitive("split").isBoolean)
                 SharedRouting(it.string("primary"), it["split"].asBoolean).also { r -> require(servers.any { it.id == r.primary }) }
             }
-            return UserPackage(servers, platform, routing)
+            return UserPackage(servers, platform, routing, settings = settings)
         } catch (_: Exception) {
             throw IllegalArgumentException("Некорректный или неподдерживаемый пользовательский пакет MIGA")
         }
@@ -97,14 +116,21 @@ internal object UserPackageCodec {
 
     fun encode(pack: UserPackage): ByteArray {
         val root = JsonObject().apply {
-            addProperty("format", "miga-user"); addProperty("version", 1); addProperty("platform", pack.platform)
+            addProperty("format", "miga-user")
+            addProperty("version", if (pack.settings != null || pack.servers.any { it.routesOnly || it.first < 1024 }) 2 else 1)
+            addProperty("platform", pack.platform)
             add("servers", JsonArray().apply { pack.servers.forEach { s -> add(JsonObject().apply {
                 addProperty("id", s.id); addProperty("name", s.name); addProperty("host", s.host)
                 add("ports", JsonArray().apply { add(s.first); add(s.last) })
                 add("apps", array(s.apps)); add("ipv4", array(s.ipv4)); add("domains", array(s.domains))
                 s.invitation?.let { addProperty("invitation", it) }
+                if (s.routesOnly) addProperty("routes_only", true)
             }) } })
             pack.routing?.let { add("routing", JsonObject().apply { addProperty("primary", it.primary); addProperty("split", it.split) }) }
+            pack.settings?.let { settings -> add("settings", JsonObject().apply {
+                addProperty("theme", settings.theme.name.lowercase().replaceFirstChar { it.uppercase() })
+                addProperty("strict_full_mode", requireNotNull(settings.strictFullMode))
+            }) }
         }
         return root.toString().toByteArray().also { require(it.size <= MAX_BYTES) { "Пакет превышает 1 МиБ" } }
     }
@@ -129,6 +155,7 @@ internal object UserPackageCodec {
         require(keySet().containsAll(required) && keySet().all { it in required || it in optional })
     }
     private fun JsonObject.string(key: String) = getAsJsonPrimitive(key).also { require(it.isString) }.asString
+    private fun JsonObject.boolean(key: String) = getAsJsonPrimitive(key).also { require(it.isBoolean) }.asBoolean
     private fun JsonObject.strings(key: String) = getAsJsonArray(key).also { require(it.size() <= 1000) }.map {
         require(it.isJsonPrimitive && it.asJsonPrimitive.isString); it.asString
     }

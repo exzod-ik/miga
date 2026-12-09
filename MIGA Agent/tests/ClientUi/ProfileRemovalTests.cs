@@ -124,16 +124,18 @@ internal static class ProfileRemovalTests
         Check(await model.RemoveLocalProfileAsync(draft, false), "uncommitted imported row could not be discarded");
         var after = await config.ReadSnapshotAsync();
         Check(after.Revision == before.Revision && runtime.Reloads == reloads && runtime.Stops == 0 &&
-            after.Config.Servers.Single().ConnectionName == "Keep" && after.Config.Servers[0].RedirectDomains.SequenceEqual(["keep.example"]) &&
-            ReferenceEquals(model.Servers.Single(), keep) && access.Removed.SequenceEqual([draftAccess]),
-            "removal changed unrelated data, active session or the shared credential");
+            after.Config.Servers.Count == 3 && ReferenceEquals(model.Servers.Single(), keep) && access.Removed.Count == 0,
+            "staging removal changed the active configuration or the shared credential");
+        Check(await model.SaveAndApplyConfigurationAsync() && (await config.LoadAsync()).Servers.Single().ConnectionName == "Keep",
+            "explicit apply did not remove the selected rows");
+        before = await config.ReadSnapshotAsync();
         model.AddServerCommand.Execute(null);
         var duplicateDraft = model.SelectedServer!;
         duplicateDraft.ProfileId = sharedAccess;
         duplicateDraft.ServerIp = keep.ServerIp;
         duplicateDraft.ConnectionName = keep.ConnectionName;
         Check(await model.RemoveLocalProfileAsync(duplicateDraft, false) && ReferenceEquals(model.Servers.Single(), keep) &&
-            (await config.ReadSnapshotAsync()).Revision == before.Revision && access.Removed.SequenceEqual([draftAccess]),
+            (await config.ReadSnapshotAsync()).Revision == before.Revision && access.Removed.Count == 0,
             "unsaved row with another profile's credential removed the saved row or its key");
         Console.WriteLine("Profile removal: renamed legacy row, disabled shared credential and unsaved import passed");
     }
@@ -168,27 +170,34 @@ internal static class ProfileRemovalTests
                 "damaged VPS data triggered a service, access or confirmation side effect");
         }
         Check(await model.RemoveLocalProfileAsync(third, hasManagement: false) && checks.Confirmations.Count == 0 &&
-            runtime.Stops == 0 && runtime.LastApplied?.Servers.Count == 2 && profiles.Removed.SequenceEqual([unused]) &&
-            !model.Servers.Contains(third), "ordinary unused profile prompted, disconnected or wasn't removed");
+            runtime.Stops == 0 && runtime.LastApplied is null && profiles.Removed.Count == 0 && !model.Servers.Contains(third),
+            "ordinary removal was not staged");
         var disk = await config.LoadAsync();
-        Check(disk.PrimaryProfileId == primary && disk.Servers[0].RedirectProcesses.SequenceEqual(["primary.exe"]) &&
+        Check(disk.Servers.Count == 3 && disk.Servers[0].RedirectProcesses.SequenceEqual(["primary.exe"]) &&
             first.RedirectProcesses.Any(rule => rule.Value == "keep-draft.exe") &&
-            !(await File.ReadAllTextAsync(config.ConfigFilePath + ".draft.json")).Contains("remove-draft.exe"), "local deletion altered a different profile or kept removed draft");
+            !File.Exists(config.ConfigFilePath + ".draft.json"), "local deletion altered the active configuration");
+        Check(await model.SaveAndApplyConfigurationAsync() && profiles.Removed.SequenceEqual([unused]),
+            "apply did not remove the selected profile");
 
         var affected = full ? first : second;
         checks.Accept = false;
         var baseline = await File.ReadAllTextAsync(config.ConfigFilePath);
         Check(!await model.RemoveLocalProfileAsync(affected, hasManagement: true) && checks.Confirmations.Count == 1 &&
-            checks.Confirmations[0].Contains(affected.DisplayName) && checks.Confirmations[0].Contains("VPN отключится") &&
-            checks.Confirmations[0].Contains("административный доступ сохранятся") && runtime.Stops == 0 &&
+            checks.Confirmations[0].Contains(affected.DisplayName) && checks.Confirmations[0].Contains("Текущий туннель изменится") &&
+            checks.Confirmations[0].Contains("данные SSH сохранятся") && runtime.Stops == 0 &&
             baseline == await File.ReadAllTextAsync(config.ConfigFilePath), "admin cancellation changed live state or didn't explain interruption");
         checks.Accept = true;
-        Check(await model.RemoveLocalProfileAsync(affected, hasManagement: true) && runtime.Stops == 1 &&
-            !model.Servers.Contains(affected), "confirmed deletion of an active profile didn't stop the tunnel");
+        Check(await model.RemoveLocalProfileAsync(affected, hasManagement: true) && runtime.Stops == 0 &&
+            !model.Servers.Contains(affected) && baseline == await File.ReadAllTextAsync(config.ConfigFilePath),
+            "confirmed deletion changed the tunnel before Apply");
+        Check(await model.SaveAndApplyConfigurationAsync(), "explicit apply did not remove the active profile");
         disk = await config.LoadAsync();
-        Check(disk.RoutingMode == "split" && disk.PrimaryProfileId == (full ? secondary : primary), "active deletion left invalid primary or mode");
-        if (!full) Check(await model.RemoveLocalProfileAsync(first, hasManagement: false) && disk.RoutingMode == "split" &&
-            (await config.LoadAsync()).Servers.Count == 0 && model.HomeNeedsProfile, "last profile can't be removed or empty tunnel didn't offer add");
+        Check(disk.RoutingMode == (full ? "full" : "split") && disk.PrimaryProfileId == (full ? secondary : primary),
+            "active deletion left invalid primary or mode");
+        if (!full)
+            Check(await model.RemoveLocalProfileAsync(first, hasManagement: false) && await model.SaveAndApplyConfigurationAsync() &&
+                (await config.LoadAsync()).Servers.Count == 0 && model.HomeNeedsProfile,
+                "last profile can't be removed or empty tunnel didn't offer add");
     }
 
     private static async Task CheckRoutingMenuAsync(string directory, MainViewModel model, IDialogService dialogs,
@@ -208,8 +217,6 @@ internal static class ProfileRemovalTests
             ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             await window.Dispatcher.InvokeAsync(window.UpdateLayout);
             string clientBefore = await File.ReadAllTextAsync(config.ConfigFilePath);
-            string draftPath = config.ConfigFilePath + ".draft.json";
-            string draftBefore = await File.ReadAllTextAsync(draftPath);
             await CheckBlockedRemovalAsync("null");
             await CheckBlockedRemovalAsync("[null]");
             await CheckBlockedRemovalAsync("[");
@@ -235,9 +242,9 @@ internal static class ProfileRemovalTests
                 {
                     RaiseRowAction("Удалить подключение с этого устройства");
                     string message = await checks.ExpectedError.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                    Check(message.Contains("список управления VPS") && message.Contains("Подключение и правила маршрутизации сохранены") &&
+                    Check(message.Contains("список администрируемых серверов") && message.Contains("Подключение и правила маршрутизации сохранены") &&
                         window.IsVisible && model.Servers.Contains(selected) && selected.RedirectProcesses.Any(rule => rule.Value == "remove-draft.exe") &&
-                        clientBefore == await File.ReadAllTextAsync(config.ConfigFilePath) && draftBefore == await File.ReadAllTextAsync(draftPath) &&
+                        clientBefore == await File.ReadAllTextAsync(config.ConfigFilePath) && !File.Exists(config.ConfigFilePath + ".draft.json") &&
                         invalidAdmin == await File.ReadAllTextAsync(admin.FilePath), "damaged VPS data closed WPF, changed state or gave an unclear error");
                 }
                 finally { checks.ExpectedError = null; }
@@ -288,6 +295,7 @@ internal static class ProfileRemovalTests
                 string message = (string)args![0]!;
                 if (ExpectedError is null || !ExpectedError.TrySetResult(message)) throw new InvalidOperationException(message);
             }
+            if (method?.Name == nameof(IDialogService.ShowUnsavedChangesDialog)) return UnsavedChangesDecision.Discard;
             return method?.ReturnType == typeof(bool) ? true : null;
         }
     }

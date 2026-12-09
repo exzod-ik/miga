@@ -29,6 +29,7 @@
 #include <set>
 #include <signal.h>
 #include <spawn.h>
+#include <sodium.h>
 #include <sstream>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -440,10 +441,22 @@ int BindPort(uint16_t port, int receiveBytes = 256 * 1024, uint32_t address = IN
     }
     return descriptor;
 }
-constexpr char UdpPingRequest[] = "MIGAPNG1";
-constexpr char UdpPingReply[] = "MIGAPNG2";
-constexpr size_t UdpPingHeaderSize = sizeof(UdpPingRequest) - 1;
-constexpr size_t UdpPingSize = UdpPingHeaderSize + 16;
+constexpr size_t ProbeMinSize = 384, ProbeMaxSize = 768;
+constexpr size_t ProbeTagSize = crypto_auth_hmacsha256_BYTES;
+
+Key ProbeTag(const Key &key, uint8_t direction, const uint8_t *data, size_t size, const Key *requestTag = nullptr)
+{
+    crypto_auth_hmacsha256_state state;
+    crypto_auth_hmacsha256_init(&state, key.data(), key.size());
+    crypto_auth_hmacsha256_update(&state, &direction, 1);
+    if (requestTag)
+        crypto_auth_hmacsha256_update(&state, requestTag->data(), requestTag->size());
+    crypto_auth_hmacsha256_update(&state, data, size);
+    Key tag;
+    crypto_auth_hmacsha256_final(&state, tag.data());
+    sodium_memzero(&state, sizeof(state));
+    return tag;
+}
 
 bool Send(int descriptor, const sockaddr_in &peer, const Bytes &bytes)
 {
@@ -557,7 +570,13 @@ class V2Server::Impl
     std::string serviceBoot;
     int64_t serviceBase = 0, serviceTick = 0;
     int64_t (*serviceTicks)() = BootSeconds;
-    Bucket pingBucket, bootstrapBucket;
+    Bucket bootstrapBucket;
+    struct ProbeTicket {
+        Key key{};
+        Clock::time_point expires;
+        ~ProbeTicket() { sodium_memzero(key.data(), key.size()); }
+    };
+    std::map<Id, ProbeTicket> probeTickets;
     struct Challenge {
         Key token;
         sockaddr_in peer;
@@ -882,6 +901,9 @@ class V2Server::Impl
                   const Bytes &fingerprint, uint16_t bootstrapPort, BusyReason reason, Clock::time_point until);
     bool TrySessionControl(int fd, const sockaddr_in &peer, const Bytes &outer, Socket *binding = nullptr);
     void Data(Session &session, Socket &socket, const sockaddr_in &peer, const uint8_t *data, size_t length);
+    void ExpireProbes(Clock::time_point now);
+    Json PrepareProbe();
+    bool HandleProbe(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size);
     Json AdminCommand(const Json &command);
     void PollAdmin(bool acceptReady);
     void Run(const std::atomic<bool> &running);
@@ -1203,6 +1225,7 @@ void V2Server::Impl::Maintain()
         else
             ++it;
     }
+    ExpireProbes(Clock::now());
     std::map<Id, bool> revoked;
     for (const auto &session : sessions)
         if (revoked.count(session.second->client) == 0)
@@ -1534,19 +1557,22 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
             !VerifyBootstrapProof(challenge->second.token, message.body.data()))
             return;
         refusalUntil = challenge->second.until;
-        challenges.erase(challenge);
     }
     if (clientBuckets.count(hello.client) == 0 && clientBuckets.size() >= 65536)
         return;
     BusyReason reason = BusyReason::ServerLimit;
     if (limitReached(reason))
     {
+        if (challenge != challenges.end())
+            challenges.erase(challenge);
         SendBusy(fd, peer, client, message, fingerprint, bootstrapPort, reason, refusalUntil);
         return;
     }
     if (!globalBucket.Take(std::min(maxSessions, 100u), std::min(maxSessions, 100u), now) ||
         !clientBuckets[hello.client].Take(1, 4, now))
         return;
+    if (challenge != challenges.end())
+        challenges.erase(challenge);
     if (!fresh && store.Admit(hello.client, message.request, fingerprint, peer.sin_addr.s_addr, ntohs(peer.sin_port),
                     static_cast<int64_t>(hello.time), utc, maxSessions) != Admission::Accepted)
         return;
@@ -1589,6 +1615,9 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         return;
     }
     session->pending->keys = DeriveSession(parameters.secret, session->handshake, session->client, session->id);
+    const auto supported = uint32_t(portStart) + 2 <= portEnd
+        ? std::vector<uint16_t>{Revision20, Revision21} : std::vector<uint16_t>{Revision20};
+    response.extension = EncodeProtocolOffer(response, session->pending->keys.controlS2C, supported);
     Bytes output = Seal(envelope, EncodeMessage(response));
     if (output.empty() || firstReplies.size() >= static_cast<size_t>(maxSessions) * 1024)
     {
@@ -2027,10 +2056,67 @@ void V2Server::Impl::DataLoop()
     }
 }
 
+void V2Server::Impl::ExpireProbes(Clock::time_point now)
+{
+    for (auto it = probeTickets.begin(); it != probeTickets.end();)
+        if (it->second.expires <= now)
+            it = probeTickets.erase(it);
+        else
+            ++it;
+}
+
+Json V2Server::Impl::PrepareProbe()
+{
+    const auto now = Clock::now();
+    ExpireProbes(now);
+    if (!controls.count(portStart))
+        return Json{{"error", "probe_unavailable"}};
+    if (probeTickets.size() >= 16)
+        return Json{{"error", "probe_busy"}};
+    Id id;
+    Random(id.data(), id.size());
+    auto [entry, inserted] = probeTickets.try_emplace(id);
+    if (!inserted)
+        return Json{{"error", "probe_busy"}};
+    Random(entry->second.key.data(), entry->second.key.size());
+    entry->second.expires = now + std::chrono::seconds(15);
+    return Json{{"port", portStart}, {"id", Base64(id.data(), id.size())},
+                {"key", Base64(entry->second.key.data(), entry->second.key.size())}};
+}
+
+bool V2Server::Impl::HandleProbe(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size)
+{
+    if (probeTickets.empty() || size < ProbeMinSize || size > ProbeMaxSize)
+        return false;
+    Id id;
+    std::copy_n(data, id.size(), id.begin());
+    auto found = probeTickets.find(id);
+    if (found == probeTickets.end())
+        return false;
+    if (found->second.expires <= Clock::now())
+    {
+        probeTickets.erase(found);
+        return true;
+    }
+    const auto bodySize = size - ProbeTagSize;
+    const auto request = ProbeTag(found->second.key, 0, data, bodySize);
+    if (sodium_memcmp(request.data(), data + bodySize, request.size()) != 0)
+        return true;
+    Bytes reply(size);
+    Random(reply.data(), bodySize);
+    const auto response = ProbeTag(found->second.key, 1, reply.data(), bodySize, &request);
+    probeTickets.erase(found);
+    std::copy(response.begin(), response.end(), reply.begin() + bodySize);
+    Send(fd, peer, reply);
+    return true;
+}
+
 Json V2Server::Impl::AdminCommand(const Json &command)
 {
     const auto scope = command.at("scope").get<std::string>();
     const auto operation = command.at("operation").get<std::string>();
+    if (scope == "udp_probe")
+        return operation == "prepare" ? PrepareProbe() : Json{{"error", "unknown_operation"}};
     if (scope == "settings")
     {
         if (operation == "get")
@@ -2145,7 +2231,10 @@ Json V2Server::Impl::AdminCommand(const Json &command)
         invitation.serverSecret = shared;
         invitation.clientId = record.id;
         invitation.clientSecret = record.secret;
-        return Json{{"id", Base64(record.id.data(), record.id.size())}, {"invitation", FormatInvitation(invitation)}};
+        auto legacyInvitation = FormatInvitation(invitation);
+        invitation.controlVersion = uint32_t(invitation.portStart) + 2 <= invitation.portEnd ? ControlVersion::V21 : ControlVersion::V20;
+        return Json{{"id", Base64(record.id.data(), record.id.size())},
+                    {"invitation", std::move(legacyInvitation)}, {"versioned_invitation", FormatInvitation(invitation)}};
     }
     Bytes bytes;
     if (!Unbase64(command.at("id").get<std::string>(), bytes) || bytes.size() != 16)
@@ -2283,17 +2372,7 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                     if (i < controlEnd)
                     {
                         const int fd = descriptors[i].fd;
-                        if (fd == pingFd && static_cast<size_t>(length) == UdpPingSize &&
-                            std::memcmp(buffer.data(), UdpPingRequest, UdpPingHeaderSize) == 0)
-                        {
-                            if (pingBucket.Take(20, 40, Clock::now()))
-                            {
-                                std::memcpy(buffer.data(), UdpPingReply, UdpPingHeaderSize);
-                                sendto(fd, buffer.data(), UdpPingSize, MSG_NOSIGNAL,
-                                       reinterpret_cast<const sockaddr *>(&peer), sizeof(peer));
-                            }
-                        }
-                        else
+                        if (fd != pingFd || !HandleProbe(fd, peer, buffer.data(), static_cast<size_t>(length)))
                             Control(fd, peer, buffer.data(), static_cast<size_t>(length));
                     }
                     else

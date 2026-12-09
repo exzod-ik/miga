@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,17 +17,25 @@ constexpr size_t MaxKeepalivePlaintext = 256 - 8;
 constexpr uint64_t DataProbeCapability = uint64_t{1} << 63;
 constexpr uint64_t GenerationMask = (uint64_t{1} << 62) - 1;
 enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello, ServiceBootstrap, ServiceBootstrapReply };
+enum class ControlVersion : uint16_t { V20 = 0x0002, V21 = 0x0201 };
 struct Invitation {
     ~Invitation();
     std::string host;
     uint16_t portStart = 10000, portEnd = 15000;
     Key serverKey{}, serverSecret{}, clientSecret{};
     Id clientId{};
+    std::optional<ControlVersion> controlVersion;
 };
-enum class ControlVersion : uint16_t { V20 = 0x0002, V21 = 0x0201 };
 constexpr uint16_t ChallengeCapability = 1;
 constexpr size_t BootstrapHintSize = Key{}.size() + sizeof(uint64_t);
-struct Message { Operation operation = Operation::Error; Id request{}; Bytes body; ControlVersion version = ControlVersion::V20; };
+struct Message {
+    Operation operation = Operation::Error;
+    Id request{};
+    Bytes body;
+    ControlVersion version = ControlVersion::V20;
+    Bytes extension{};
+};
+constexpr uint16_t Revision20 = 0x0200, Revision21 = 0x0201;
 struct SessionKeys {
     ~SessionKeys();
     Key dataC2S{}, dataS2C{}, controlC2S{}, controlS2C{}, resume{};
@@ -61,6 +70,8 @@ uint16_t DailyChallengePort(const Key& schedule, uint64_t day, uint16_t start, u
 SessionKeys DeriveSession(const Key& secret, const Key& handshakeHash, const Id& client, const Id& session);
 Bytes EncodeMessage(const Message& message);
 bool DecodeMessage(const Bytes& bytes, Message& message);
+Bytes EncodeProtocolOffer(const Message& reply, const Key& key, const std::vector<uint16_t>& revisions);
+bool OffersProtocol(const Message& reply, const Key& key, uint16_t revision);
 bool HasControlRequest(const Bytes& bytes, const Id& request);
 Bytes Seal(const Key& key, const Bytes& plaintext, size_t minimum = 384, size_t maximum = 768);
 bool Unseal(const Key& key, const uint8_t* data, size_t length, Bytes& plaintext);

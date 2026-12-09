@@ -11,35 +11,6 @@ if (args.Length == 2 && args[0] == "--admin-editor-lock")
     catch (IOException error) when ((error.HResult & 0xffff) == 32) { Environment.ExitCode = 32; }
     return;
 }
-if (args.Length == 2 && args[0] == "--invitation-pipe")
-{
-    string received = await MIGA_Agent.Services.InvitationHandoff.ReceiveAsync(args[1]);
-    if (received != Wrap(json)) throw new Exception("handoff payload changed");
-    await File.WriteAllTextAsync(Path.Combine(AppContext.BaseDirectory, "handoff.ok"), "ok");
-    return;
-}
-if (args.Length == 1 && args[0] == "--handoff-test-admin")
-{
-    await MIGA_Agent.Services.InvitationHandoff.SendAsync(Wrap(json), startInfo =>
-    {
-        if (!startInfo.UseShellExecute || startInfo.Verb != "runas" || startInfo.ArgumentList.Count != 2 ||
-            startInfo.ArgumentList[0] != "--invitation-pipe" || !Guid.TryParseExact(startInfo.ArgumentList[1], "N", out _) ||
-            startInfo.Arguments.Length != 0)
-            throw new Exception("Expected only a pipe identifier in the elevated launch arguments.");
-        startInfo.UseShellExecute = false;
-        startInfo.Verb = "";
-        startInfo.CreateNoWindow = true;
-        startInfo.RedirectStandardError = true;
-        var child = System.Diagnostics.Process.Start(startInfo);
-        if (child != null)
-        {
-            child.ErrorDataReceived += (_, e) => { if (e.Data != null) Console.Error.WriteLine(e.Data); };
-            child.BeginErrorReadLine();
-        }
-        return child;
-    });
-    return;
-}
 var parsed = ProtocolV2Invitation.Parse(Wrap(json));
 if (parsed.Host != "vpn.example.com" || parsed.FirstPort != 10000 || parsed.LastPort != 15000) throw new Exception("valid");
 int cases = 0;
@@ -56,6 +27,7 @@ Reject("miga2:" + new string('a',4096));
 Console.WriteLine($"Agent invitation: valid hostname + {cases} rejection cases passed");
 
 await ConfigMigrationTests.RunAsync();
+if (args is ["--config-only"]) return;
 
 var certificateBytes = Encoding.UTF8.GetBytes("test certificate");
 var fingerprint = B(System.Security.Cryptography.SHA256.HashData(certificateBytes));
@@ -76,6 +48,6 @@ using (var qr = new QRCoder.PngByteQRCode(data))
 }
 Console.WriteLine("Invitation QR: synthetic miga2 payload generates PNG successfully");
 
-await AdminAutosaveTests.RunAsync();
+await AdminConfigTests.RunAsync();
 
-await SplitTests.RunAsync(Wrap(json));
+await AdminMigrationAndQrTests.RunAsync(Wrap(json));

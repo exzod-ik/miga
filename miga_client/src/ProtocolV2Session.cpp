@@ -206,6 +206,7 @@ std::shared_ptr<const SessionSnapshot> ProtocolV2Session::Snapshot() const {
 #endif
 }
 void ProtocolV2Session::Publish(std::shared_ptr<const SessionSnapshot> state) {
+    if (state && state->upgraded) protocolUpgraded_.store(true);
 #if defined(__cpp_lib_atomic_shared_ptr)
     snapshot_.store(std::move(state));
 #else
@@ -781,6 +782,21 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     Key hash{};
     OpenReply reply;
     if (!noise.Read(response.body, replyPayload) || !noise.Complete() || !noise.Hash(hash) || !DecodeOpenReply(replyPayload, reply)) return false;
+    if (request.version == ControlVersion::V20 && uint32_t(invitation_.portStart) + 2 <= invitation_.portEnd) {
+        SessionSnapshot initial;
+        initial.session = reply.session;
+        initial.keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
+        if (OffersProtocol(response, initial.keys.controlS2C, Revision21)) {
+            counter_ = 0;
+            receiveWindow_ = {};
+            Message closed;
+            Control(initial, Operation::Close, {}, Operation::Close, closed, port,
+                (std::min)(deadline, Clock::now() + std::chrono::seconds(2)), port);
+            upgradingProtocol_ = true;
+            loginMode_.store(LoginMode::Challenge);
+            return Connect(localAddress);
+        }
+    }
     return Activate(reply, hash, deadline, request.version, sourcePort);
 }
 bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort) {
@@ -790,6 +806,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     pending->keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
     pending->port = reply.port;
     pending->version = version;
+    pending->upgraded = upgradingProtocol_ && version == ControlVersion::V21;
     for (const auto& address : reply.addresses) {
         if (!address.first || !address.second || std::any_of(pending->addresses.begin(), pending->addresses.end(), [&address](const auto& item) { return item.second == address.second; }) || !pending->addresses.emplace(address).second) return false;
     }

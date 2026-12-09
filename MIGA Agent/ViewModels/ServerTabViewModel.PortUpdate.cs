@@ -6,11 +6,11 @@ namespace MIGA_Agent.ViewModels;
 
 public partial class ServerTabViewModel
 {
-    private async Task ApplyControlPortUpdateAsync(string value, Func<string, JsonElement, Task>? writeProfile = null)
+    private void StageControlPortUpdate(string value)
     {
         string profile = ProfileId ?? "";
         if (profile.Length != 32 || RequiresInvitation)
-            throw new InvalidDataException("Откройте пакет в существующем настроенном профиле MIGA.");
+            throw new InvalidDataException("Откройте пакет в настройках сервера с действующим VPN-доступом.");
         using var document = JsonDocument.Parse(value);
         JsonElement update = document.RootElement;
         string[] expected = ["version", "host", "server_key", "old_ports", "new_ports", "proof"];
@@ -24,29 +24,19 @@ public partial class ServerTabViewModel
             throw new InvalidDataException("Пакет не соответствует выбранному серверу.");
         var oldPorts = ReadRange(update.GetProperty("old_ports"));
         var newPorts = ReadRange(update.GetProperty("new_ports"));
-        if (!_dialogService.ShowYesNo($"Обновить порты профиля «{DisplayName}» для {ServerIp}?\n\n" +
+        if (oldPorts != (ControlPortsStart, ControlPortsEnd) || oldPorts == newPorts)
+            throw new InvalidDataException("Прежний диапазон в пакете не совпадает с текущими портами подключения.");
+        if (!_dialogService.ShowYesNo($"Обновить порты подключения «{DisplayName}» для {ServerIp}?\n\n" +
             $"UDP {oldPorts.Start}–{oldPorts.End} → {newPorts.Start}–{newPorts.End}.\n\n" +
-            "Служба проверит привязку к серверу и прежнему диапазону. Идентификатор, ключи и правила профиля сохранятся.",
+            "Локальная служба проверит пакет при применении изменений. Ключи и правила перенаправления сохранятся.",
             "Обновление портов MIGA")) return;
 
-        if (writeProfile is null)
-        {
-            await ProtocolV2ProfileService.EnsureReadyAsync(_localService);
-            writeProfile = new ProtocolV2ProfileService().UpdateControlPortsAsync;
-        }
-        await writeProfile(profile, update);
-        bool wasSuppressing = _suppressDirty;
-        _suppressDirty = true;
-        try
-        {
-            ControlPortsStart = newPorts.Start;
-            ControlPortsEnd = newPorts.End;
-        }
-        finally
-        {
-            _suppressDirty = wasSuppressing;
-        }
-        ConnectionStatus = "Порты сохранены в профиле. Новый диапазон вступит в силу при следующем запуске службы MIGA.";
+        _stagePortUpdate(profile, update.Clone());
+        SharedId ??= UserPackageExchange.ExchangeId(ToServerEntry());
+        ControlPortsStart = newPorts.Start;
+        ControlPortsEnd = newPorts.End;
+        MarkDirty();
+        ConnectionStatus = "Новый диапазон ожидает применения изменений.";
     }
 
     private static (int Start, int End) ReadRange(JsonElement value)

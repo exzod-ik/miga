@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 
 namespace Miga.Diagnostics;
 
@@ -23,7 +23,7 @@ public static class ServerNetworkReport
     public static (string Status, string Detail) Format(JsonObject response)
     {
         if (response["ok"]?.GetValue<bool>() != true || response["network"] is not JsonObject network)
-            return ("unavailable", "Сервер не предоставил сетевые показатели. Возможно, требуется обновление сервера.");
+            return ("unavailable", "Служба не предоставила сетевые показатели. Возможно, требуется её обновление.");
         var lines = new List<string>();
         var name = network["interface"]?.GetValue<string>();
         var elapsed = network["elapsed_ms"]?.GetValue<long>() ?? 0;
@@ -32,12 +32,12 @@ public static class ServerNetworkReport
             lines.Add($"RX-кольцо: {ring["rx"]}, максимум: {ring["rx_max"]}.");
         else lines.Add("Размер RX-кольца: нет данных.");
         if (network["socket_rcvbuf"] is JsonValue buffer)
-            lines.Add($"Буфер приёма сокета MIGA: {buffer.GetValue<long>() / 1048576.0:F1} МиБ.");
+            lines.Add($"Буфер приёма сокета службы: {buffer.GetValue<long>() / 1048576.0:F1} МиБ.");
         var delta = network["delta"] as JsonObject ?? new JsonObject();
         ulong? Value(string key) => delta[key] is JsonValue value && value.TryGetValue<ulong>(out var number) ? number : null;
         string Count(string key) => Value(key)?.ToString("N0") ?? "нет данных";
         lines.Add($"За сеанс: принято интерфейсом {Count("interface/rx_packets")} пакетов, отправлено {Count("interface/tx_packets")}.");
-        lines.Add($"Отброшено сокетом MIGA: {Count("socket/drops")}.");
+        lines.Add($"Отброшено сокетом службы: {Count("socket/drops")}.");
         var warning = Value("socket/drops") is > 0;
         var anyCounter = delta.Any(item => item.Value is JsonValue);
         foreach (var (key, label) in new[] {
@@ -76,7 +76,7 @@ public static class ServerNetworkReport
             lines.Add("Недоступные источники: " + string.Join(", ", missing.Select(item => item?.GetValue<string>())) + ".");
         if (network["invalid"] is JsonArray invalid && invalid.Count > 0)
             lines.Add("Часть изменений не вычислена: счётчик сброшен, источник изменился или один из снимков отсутствует.");
-        lines.Add("Прирост относится ко всему интерфейсу/сетевому стеку и сокету MIGA, включая фоновый трафик. Счётчики могут перекрываться; их нельзя складывать или считать процентом потерь теста.");
+        lines.Add("Прирост относится ко всему интерфейсу/сетевому стеку и сокету службы, включая фоновый трафик. Счётчики могут перекрываться; их нельзя складывать или считать процентом потерь теста.");
         return (warning ? "warning" : anyCounter ? "info" : "unavailable", string.Join("\n", lines));
     }
 }

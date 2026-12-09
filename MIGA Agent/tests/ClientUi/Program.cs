@@ -1,12 +1,18 @@
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using MIGA_Agent.Views;
+using MIGA_Agent.Views.Dialogs;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
@@ -16,6 +22,16 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--udp-probe"])
+        {
+            ServerControlPortsTests.RunAsync().GetAwaiter().GetResult();
+            return 0;
+        }
+        if (args is ["--forward-miga", var path])
+        {
+            ForwardMigaFileAsync(path).GetAwaiter().GetResult();
+            return 0;
+        }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Resources.MergedDictionaries.Add(new ResourceDictionary
         {
@@ -26,22 +42,59 @@ internal static class Program
             DirectoryInfo? directory = null;
             try
             {
-                if (args is [var check, var package, var uploaded] &&
-                    check is "--server-admin-package" or "--server-admin-package-reject")
+                if (args is ["--invitation-protocol"])
                 {
-                    await ServerAdminPackageTests.CheckAsync(package, uploaded, check == "--server-admin-package-reject");
+                    await QuickVpsTests.CheckInvitationProtocolAsync();
                     app.Shutdown();
                     return;
                 }
-                if (args is ["--admin-grant-key", var keyPath])
+                if (args is ["--miga-file-activation"])
                 {
-                    AdminGrantClientTests.PrintPublicKey(keyPath);
+                    directory = Directory.CreateTempSubdirectory("miga-activation-test-");
+                    await MigaIncomingDataTests.RunAsync(directory.FullName);
                     app.Shutdown();
                     return;
                 }
-                if (args is ["--admin-grant-wire", var endpoint, var pin, var owner, var ownerKeyPath])
+                if (args is ["--configuration-exchange"])
                 {
-                    await AdminGrantClientTests.RunWireAsync(endpoint, pin, owner, ownerKeyPath);
+                    await UserPackageTests.CheckSelectiveExportAsync();
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--unified-servers"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-unified-servers-");
+                    await UnifiedServersTests.RunAsync(directory.FullName);
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--routing-editor"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-routing-editor-");
+                    await RoutingEditTests.RunAsync(directory.FullName);
+                    await CheckRoutingAssignmentsAsync(directory.FullName);
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--pending-edits"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-client-edits-test-");
+                    await PendingOptionTests.RunAsync(directory.FullName);
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--configuration-policy"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-config-policy-");
+                    await UserPackageTests.CheckConfigurationPolicyAsync();
+                    await PendingOptionTests.RunAsync(directory.FullName);
+                    await CheckPortUpdateAsync();
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--message-dialog-theme"])
+                {
+                    await CheckMessageDialogThemeAsync();
                     app.Shutdown();
                     return;
                 }
@@ -55,7 +108,6 @@ internal static class Program
                     app.Shutdown();
                     return;
                 }
-                AdminGrantClientTests.CheckInvitationEnvelope();
                 await BoundVpsSshTests.RunAsync();
                 if (args is ["--bound-vps-ssh"])
                 {
@@ -75,13 +127,14 @@ internal static class Program
                 await CheckLegacyLoginChoiceAsync(directory.FullName);
                 await UserPackageTests.RunAsync();
                 await MigaIncomingDataTests.RunAsync(directory.FullName);
-                await DraftRoutingTests.RunAsync(directory.FullName);
-                await OptionDraftTests.RunAsync(directory.FullName);
+                await RoutingEditTests.RunAsync(directory.FullName);
+                await PendingOptionTests.RunAsync(directory.FullName);
                 await ProfileRemovalTests.RunAsync(directory.FullName);
                 await UnifiedServersTests.RunAsync(directory.FullName);
                 await LegacyVpsBindingTests.RunAsync(directory.FullName);
                 await QuickVpsTests.RunAsync(directory.FullName);
                 await HomeRoutingTests.RunAsync(directory.FullName);
+                await CheckMessageDialogThemeAsync();
                 await CheckWindowsThemeAsync(directory.FullName);
                 await CheckShellVisualAsync(directory.FullName);
                 Console.WriteLine("Home: .miga, duplicate handling, multiserver split, and automatic session transition passed");
@@ -98,6 +151,11 @@ internal static class Program
             finally { directory?.Delete(true); }
         };
         return app.Run();
+    }
+
+    private static async Task ForwardMigaFileAsync(string path)
+    {
+        await ClientFileActivation.ForwardAsync(await ClientFileActivation.ReadFileAsync(path));
     }
 
     private static async Task CheckClientAsync(string directory)
@@ -146,11 +204,9 @@ internal static class Program
         await restored.Initialization;
         second = restored.Servers[1];
         var diskAfterClosing = await config.LoadAsync();
-        if (second.Enabled || second.RedirectProcesses.Single().Value != "demo.exe" || !restored.HasUnsavedChanges ||
-            restored.NeedsCloseConfirmation || diskAfterClosing.Servers[1].Enabled || diskAfterClosing.Servers[1].RedirectProcesses.Count != 0)
-            throw new Exception("disabled profile metadata and its separate draft were not restored");
-        if (!await restored.SaveAndApplyConfigurationAsync() || !((await config.LoadAsync()).Servers[1].RedirectProcesses.Contains("demo.exe")) || restored.HasUnsavedChanges)
-            throw new Exception("explicit settings commit did not apply the disabled profile draft");
+        if (second.Enabled || second.RedirectProcesses.Single().Value != "demo.exe" || restored.HasUnsavedChanges ||
+            restored.NeedsCloseConfirmation || diskAfterClosing.Servers[1].Enabled || !diskAfterClosing.Servers[1].RedirectProcesses.SequenceEqual(["demo.exe"]))
+            throw new Exception("save on close did not commit disabled profile metadata and rules together");
         restored.RoutingMode = "full";
         restored.FullRoutingServer = second;
         if (await restored.ConfirmClosingAsync())
@@ -193,15 +249,16 @@ internal static class Program
     {
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
         var local = new DelayedService();
-        int saves = 0;
-        Task<bool> PersistConfig()
+        string? staged = null;
+        void StageUpdate(string profile, JsonElement file)
         {
-            saves++;
-            return Task.FromResult(true);
+            staged = profile;
+            if (file.GetProperty("new_ports")[0].GetInt32() != 16000)
+                throw new Exception("the new port range was not staged");
         }
 
         const string targetId = "0123456789abcdef0123456789abcdef";
-        var target = new ServerTabViewModel(local, dialogs, () => throw new InvalidOperationException("Unexpected reload"), PersistConfig)
+        var target = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, StageUpdate)
         {
             ConnectionName = "Target",
             ProfileId = targetId,
@@ -209,24 +266,17 @@ internal static class Program
             RequiresInvitation = false
         };
         target.MarkClean();
-        var other = new ServerTabViewModel(local, dialogs, () => throw new InvalidOperationException("Unexpected reload"), PersistConfig);
+        var other = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, StageUpdate);
         other.RedirectProcesses.Add(new("draft.exe"));
 
-        var update = typeof(ServerTabViewModel).GetMethod("ApplyControlPortUpdateAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        string? written = null;
-        Func<string, JsonElement, Task> writeProfile = (profile, file) =>
-        {
-            written = profile;
-            if (file.GetProperty("new_ports")[0].GetInt32() != 16000)
-                throw new Exception("the target range was not passed to the service");
-            return Task.CompletedTask;
-        };
+        var update = typeof(ServerTabViewModel).GetMethod("StageControlPortUpdate", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var file = JsonSerializer.Serialize(new { version = 2, host = "target.test", server_key = "key",
             old_ports = new[] { 10000, 15000 }, new_ports = new[] { 16000, 16001 }, proof = "delegated-to-service" });
-        await (Task)update.Invoke(target, [file, writeProfile])!;
-        if (written != targetId || target.ControlPortsStart != 16000 || target.ControlPortsEnd != 16001 || target.IsDirty ||
-            !other.IsDirty || other.RedirectProcesses.Single().Value != "draft.exe" || saves != 0)
-            throw new Exception("the port import saved or lost a separate draft, or changed the wrong profile");
+        update.Invoke(target, [file]);
+        if (staged != targetId || target.ControlPortsStart != 16000 || target.ControlPortsEnd != 16001 || !target.IsDirty ||
+            !other.IsDirty || other.RedirectProcesses.Single().Value != "draft.exe")
+            throw new Exception("port import did not stage the expected profile edits");
+        await Task.CompletedTask;
     }
 
     private static async Task CheckRoutingAssignmentsAsync(string directory)
@@ -338,7 +388,7 @@ internal static class Program
             messages.Errors.Count != 0)
             throw new Exception("reopening lost routing assignments or unrelated settings");
 
-        CheckRoutingWindow(reopened, dialogs, messages);
+        await CheckRoutingWindowAsync(reopened, dialogs, messages);
 
         reopened.RoutingMode = "full";
         if (!reopened.AssignRoutingRules(RedirectKind.Domain, saved, [], "new.example", Confirm, out _) ||
@@ -347,7 +397,7 @@ internal static class Program
     }
 
 
-    private static void CheckRoutingWindow(MainViewModel model, IDialogService dialogs, TestDialogs messages)
+    private static async Task CheckRoutingWindowAsync(MainViewModel model, IDialogService dialogs, TestDialogs messages)
     {
         var resources = Application.Current.Resources.MergedDictionaries;
         var fluent = new ResourceDictionary
@@ -371,7 +421,16 @@ internal static class Program
                     throw new Exception($"navigation did not show {panel}");
             }
             var share = (RadioButton)main.FindName("NavShare");
-            var settings = (RadioButton)main.FindName("GearButton");
+            var settings = (RadioButton)main.FindName("NavPreferences");
+            var navigation = (StackPanel)settings.Parent;
+            if (navigation.Children[^1] != settings || navigation.Children[^2] != share || navigation.Children[^3] != main.FindName("NavRoutes"))
+                throw new Exception("Import / Export should be between Routing and Settings");
+            var projectLink = (System.Windows.Documents.Hyperlink)main.FindName("ProjectLink");
+            var projectLinkText = (TextBlock)projectLink.Parent;
+            var footer = (StackPanel)projectLinkText.Parent;
+            if (projectLink.NavigateUri != new Uri("https://github.com/exzod-ik/miga") || !projectLinkText.IsVisible ||
+                footer.Parent != navigation.Parent || Grid.GetRow(footer) <= Grid.GetRow(navigation))
+                throw new Exception("the GitHub link should be visible in the sidebar footer");
             share.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             main.UpdateLayout();
@@ -379,62 +438,189 @@ internal static class Program
                 settings.IsChecked != true || share.IsChecked != false)
                 throw new Exception("preferences should select Settings and clear the previous page");
 
-            foreach (var (section, panel) in new[] { ("Dns", "DnsPanel"), ("Diagnostics", "DiagnosticsPanel") })
+            foreach (var control in new[] { "ThemeSelection", "ConnectionMssBox", "DnsResolverCheckBox", "DiagnosticsLogBox" })
+                if (!((FrameworkElement)main.FindName(control)).IsVisible)
+                    throw new Exception($"{control} should be visible directly on Settings");
+            var primary = model.HomePrimary!;
+            var openDiagnostics = VisualDescendants(main).OfType<Button>().Single(button => Equals(button.Content, "Проверить туннель и трафик"));
+            openDiagnostics.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var diagnostics = Application.Current.Windows.OfType<DiagnosticsWindow>().Single();
+            try
             {
-                VisualDescendants(main).OfType<Button>().Single(button => button.IsVisible && Equals(button.Tag, section))
-                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                main.UpdateLayout();
-                if (!((FrameworkElement)main.FindName(panel)).IsVisible || settings.IsChecked != true || share.IsChecked != false)
-                    throw new Exception($"{section} should remain under the selected Settings section");
-                settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                main.UpdateLayout();
+                diagnostics.Width = diagnostics.MinWidth;
+                diagnostics.Height = diagnostics.MinHeight;
+                diagnostics.UpdateLayout();
+                var picker = VisualDescendants(diagnostics).OfType<ComboBox>()
+                    .Single(box => box.DisplayMemberPath == nameof(ServerTabViewModel.SelectionLabel));
+                if (!picker.IsVisible || picker.ActualWidth <= 0 || picker.Items.Count != 2 || picker.SelectedItem != primary)
+                    throw new Exception("diagnostics must default to the primary server and show both connections");
+                var other = model.HomeProfiles.Single(server => server != primary);
+                picker.SelectedItem = other;
+                if (diagnostics.Title != $"Диагностика MIGA — {other.ServerIp}" || model.HomePrimary != primary || model.HasUnsavedChanges)
+                    throw new Exception("changing the diagnostic target changed the tunnel settings");
+            }
+            finally { diagnostics.Close(); }
+            await main.Dispatcher.InvokeAsync(main.UpdateLayout, DispatcherPriority.Loaded);
+            var refreshStatus = (Button)main.FindName("RefreshDiagnosticsStatusButton");
+            var openLog = (Button)main.FindName("OpenDiagnosticsLogButton");
+            var logLevel = (ComboBox)main.FindName("DiagnosticsLogBox");
+            var serviceStatus = (TextBlock)main.FindName("DiagnosticsServiceStatus");
+            var refreshIcon = VisualDescendants(refreshStatus).OfType<Viewbox>().Single(frame => frame.Name == "RefreshIconFrame");
+            if (refreshStatus.Parent != serviceStatus.Parent || openLog.Parent != logLevel.Parent)
+                throw new Exception("the diagnostics actions are not next to their settings");
+            if (Math.Abs(refreshIcon.ActualWidth - 16) > .1 || Math.Abs(refreshIcon.ActualHeight - 16) > .1)
+                throw new Exception($"the refresh icon measured {refreshIcon.ActualWidth} by {refreshIcon.ActualHeight} instead of 16 by 16");
+            if (refreshStatus.Command != model.RefreshServiceStatusCommand)
+                throw new Exception("the status icon is not wired to the refresh command");
+            foreach (var (buttonName, popupName) in new[] { ("MssHelpButton", "MssHelpPopup"), ("DnsHelpButton", "DnsHelpPopup") })
+            {
+                var helpButton = (ToggleButton)main.FindName(buttonName);
+                var helpPopup = (Popup)main.FindName(popupName);
+                if (!helpButton.IsVisible || helpPopup.IsOpen || helpPopup.StaysOpen || helpPopup.PlacementTarget != helpButton)
+                    throw new Exception($"{popupName} should stay closed until requested and dismiss on an outside click");
+                helpButton.SetCurrentValue(ToggleButton.IsCheckedProperty, true);
+                await main.Dispatcher.InvokeAsync(main.UpdateLayout, DispatcherPriority.Loaded);
+                if (!helpPopup.IsOpen)
+                    throw new Exception($"{buttonName} did not open its help popup");
+                helpPopup.SetCurrentValue(Popup.IsOpenProperty, false);
+                await main.Dispatcher.InvokeAsync(main.UpdateLayout, DispatcherPriority.Loaded);
+                if (helpButton.IsChecked != false)
+                    throw new Exception($"{buttonName} stayed selected after the popup closed");
             }
             ((RadioButton)main.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
             main.UpdateLayout();
-            VisualDescendants(main).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, "Параметры подключения"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            main.UpdateLayout();
-            if (!((FrameworkElement)main.FindName("ConnectionPanel")).IsVisible)
-                throw new Exception("common TCP MSS did not open from the VPN profiles page");
+            if (VisualDescendants(main).OfType<Button>().Any(button => button.IsVisible && Equals(button.Content, "Параметры подключения")))
+                throw new Exception("the VPN profiles page still has a separate connection settings action");
+            var editableServer = model.HomeProfiles.Single(server => server != primary);
+            Button FindServerRowMenu()
+            {
+                main.UpdateLayout();
+                return VisualDescendants(main).OfType<Button>().Single(button =>
+                    button.IsVisible && Equals(button.Content, "⋯") && ReferenceEquals(button.DataContext, editableServer));
+            }
+            var rowMenuButton = FindServerRowMenu();
+            var active = ((Grid)rowMenuButton.Parent).Children.OfType<CheckBox>().Single();
+            if (!active.IsVisible || Grid.GetColumn(active) != 0 || active.IsChecked != true)
+                throw new Exception("the active checkbox must be the first cell in the server row");
+            active.SetCurrentValue(CheckBox.IsCheckedProperty, false);
+            if (editableServer.Enabled || !model.HasUnsavedChanges)
+                throw new Exception("changing the active checkbox did not stage the configuration");
+            ((Grid)FindServerRowMenu().Parent).Children.OfType<CheckBox>().Single()
+                .SetCurrentValue(CheckBox.IsCheckedProperty, true);
+            rowMenuButton = FindServerRowMenu();
+            rowMenuButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var actions = (rowMenuButton.ContextMenu ?? throw new Exception("the server row menu did not open"))
+                .Items.OfType<MenuItem>().ToArray();
+            rowMenuButton.ContextMenu.IsOpen = false;
+            if (!actions.Select(action => action.Header).SequenceEqual(
+                ["Переименовать…", "Изменить приглашение…", "Посмотреть правила маршрутизации", "Удалить подключение с этого устройства"]))
+                throw new Exception("the server row has the wrong actions");
+            string originalName = editableServer.ConnectionName;
+            messages.OnInput = args => Equals(args[2], originalName) && Equals(args[3], "Переименовать")
+                ? "  Новое имя  " : throw new Exception("the rename dialog must select the current name");
+            actions[0].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            if (editableServer.ConnectionName != "Новое имя" || !model.HasUnsavedChanges)
+                throw new Exception("renaming did not stage the server name");
+            editableServer.ConnectionName = originalName;
+            messages.OnInput = null;
+            bool checkedSources = false;
+            var pickerProbe = main.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var dialog = main.OwnedWindows.OfType<InvitationSourceWindow>().SingleOrDefault();
+                if (dialog == null) return;
+                try
+                {
+                    dialog.UpdateLayout();
+                    var buttons = ((StackPanel)dialog.Content).Children.OfType<Button>().ToArray();
+                    checkedSources = buttons.Select(button => button.Content)
+                        .SequenceEqual(["Открыть файл…", "Вставить текст…", "Изображение QR…"]) &&
+                        buttons.All(button => button.ActualWidth > 0 && Math.Abs(button.ActualWidth - buttons[0].ActualWidth) <= 1 &&
+                            button.HorizontalContentAlignment == HorizontalAlignment.Center);
+                }
+                finally { dialog.DialogResult = false; }
+            }));
+            actions[1].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            pickerProbe.Abort();
+            if (!checkedSources || model.HasUnsavedChanges || !((FrameworkElement)main.FindName("VpnServersPane")).IsVisible)
+                throw new Exception("the invitation source chooser changed the current page or configuration");
             ((RadioButton)main.FindName("NavRoutes")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
             main.UpdateLayout();
             var router = (RoutingEditor)main.FindName("RoutesPanel");
             var entry = (Button)router.FindName("PickButton");
-            var edit = (Button)router.FindName("EditListButton");
-            bool openedEditor = false;
-            messages.OnEditList = args => { openedEditor = (string)args[3]! == "Проверить замену"; return null; };
-            edit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (!openedEditor || !entry.IsEnabled) throw new Exception("routing editor did not retain replacement and app selection");
+            var menu = ((Button)router.FindName("ListMenuButton")).ContextMenu;
+            ((MenuItem)menu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            if (!Equals(((Button)router.FindName("AddButton")).Content, "Готово") || entry.Visibility != Visibility.Collapsed)
+                throw new Exception("the routing list did not open in the side editor");
+            ((Button)router.FindName("CloseEditButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (!entry.IsEnabled || entry.Visibility != Visibility.Visible)
+                throw new Exception("the routing editor did not restore app selection");
 
-            bool checkedDialog = false;
-            Exception? error = null;
-            _ = main.Dispatcher.BeginInvoke(new Action(() =>
+            var serverBox = (ComboBox)router.FindName("ServerBox");
+            foreach (var (tabName, buttonName, rule, targetIndex, transfer) in new[]
             {
-                var window = Application.Current.Windows.OfType<RoutingAssignmentsWindow>().SingleOrDefault();
-                if (window == null) return;
-                try
+                ("ApplicationTab", "PickButton", "browser.exe", 0, false),
+                ("ApplicationTab", "TransferButton", "browser.exe", 0, true),
+                ("DomainTab", "PickButton", "example.org", 1, true),
+                ("AddressTab", "PickButton", "203.0.113.1", 0, true)
+            })
+            {
+                serverBox.SelectedIndex = targetIndex;
+                var tab = (RadioButton)router.FindName(tabName);
+                tab.IsChecked = true;
+                tab.RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
+                string destination = ((ServerTabViewModel)serverBox.SelectedItem).ServerIp;
+                bool checkedDialog = false;
+                Exception? error = null;
+                _ = main.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    var target = (ComboBox)window.FindName("TargetBox");
-                    var assign = (Button)window.FindName("AssignButton");
-                    var choices = (ListBox)window.FindName("ChoicesList");
-                    var search = (TextBox)window.FindName("SearchBox");
-                    var selectFound = (Button)window.FindName("SelectFoundButton");
-                    search.Text = "browser.exe";
-                    if (target.Items.Count != 2 || target.SelectedIndex != 0 || target.IsEnabled || assign.IsEnabled || choices.Items.Count != 1)
-                        throw new Exception("routing window did not load its servers and search results");
-                    selectFound.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    search.Text = "no-such-app-53138";
-                    if (!assign.IsEnabled || choices.Items.Count != 0 || selectFound.IsEnabled)
-                        throw new Exception("changing search lost the batch selection");
-                    checkedDialog = true;
-                }
-                catch (Exception failure) { error = failure; }
-                finally { window.DialogResult = false; }
-            }));
-            entry.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (error != null) throw new Exception("routing window smoke failed", error);
-            if (!checkedDialog || model.HasUnsavedChanges)
-                throw new Exception("routing entry did not open an isolated, cancellable picker");
+                    var window = Application.Current.Windows.OfType<RoutingAssignmentsWindow>().SingleOrDefault();
+                    if (window == null) return;
+                    try
+                    {
+                        var assign = (Button)window.FindName("AssignButton");
+                        var choices = (ListBox)window.FindName("ChoicesList");
+                        var search = (TextBox)window.FindName("SearchBox");
+                        var selectFound = (Button)window.FindName("SelectFoundButton");
+                        window.Width = window.MinWidth;
+                        window.UpdateLayout();
+                        search.Text = rule;
+                        if (window.FindName("TargetBox") != null || window.FindName("PasteBox") != null ||
+                            choices.ActualWidth < ((Grid)window.Content).ActualWidth - 1 || assign.IsEnabled || choices.Items.Count != 1)
+                            throw new Exception("the picker layout must use the full width");
+                        selectFound.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        search.Text = "no-such-rule-53138";
+                        if (!assign.IsEnabled || choices.Items.Count != 0 || selectFound.IsEnabled)
+                            throw new Exception("changing search lost the batch selection");
+                        if (transfer)
+                        {
+                            if (!Equals(assign.Content, "Перенести") || ((Button)window.FindName("BrowseButton")).IsVisible)
+                                throw new Exception("the transfer picker must only offer rules from other servers");
+                            bool confirmedTarget = false;
+                            var confirmation = window.Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                var dialog = Application.Current.Windows.OfType<IssuesDialog>().SingleOrDefault();
+                                if (dialog == null) return;
+                                try
+                                {
+                                    var prompt = (TextBlock)dialog.FindName("MessageTextBlock");
+                                    confirmedTarget = prompt.Text.Contains(destination, StringComparison.Ordinal);
+                                }
+                                finally { dialog.DialogResult = false; }
+                            }));
+                            assign.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            confirmation.Abort();
+                            if (!confirmedTarget) throw new Exception("transfer confirmation used the wrong destination");
+                        }
+                        checkedDialog = true;
+                    }
+                    catch (Exception failure) { error = failure; }
+                    finally { window.DialogResult = false; }
+                }));
+                ((Button)router.FindName(buttonName)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (error != null) throw new Exception($"routing picker failed on {tabName}", error);
+                if (!checkedDialog || model.HasUnsavedChanges)
+                    throw new Exception($"routing entry did not open an isolated, cancellable picker on {tabName}");
+            }
         }
         finally
         {
@@ -444,7 +630,7 @@ internal static class Program
         }
     }
 
-    private static IEnumerable<DependencyObject> VisualDescendants(DependencyObject owner)
+    internal static IEnumerable<DependencyObject> VisualDescendants(DependencyObject owner)
     {
         for (int index = 0; index < VisualTreeHelper.GetChildrenCount(owner); index++)
         {
@@ -528,7 +714,7 @@ internal static class Program
         const string secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         const string clientId = "AAAAAAAAAAAAAAAAAAAAAA";
         string BuildInvitation(string host) => "miga2:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(
-            $$"""{"v":2,"host":"{{host}}","ports":[10000,15000],"server_key":"{{secret}}","server_secret":"{{secret}}","client_id":"{{clientId}}","client_secret":"{{secret}}"}"""))
+            $$"""{"v":2,"host":"{{host}}","ports":[10000,15000],"server_key":"{{secret}}","server_secret":"{{secret}}","client_id":"{{(host == "one.example" ? clientId : "AQAAAAAAAAAAAAAAAAAAAA")}}","client_secret":"{{secret}}"}"""))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
         string file = Path.Combine(directory, "invite.miga");
@@ -537,6 +723,8 @@ internal static class Program
             .GetMethod("ReadFileAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
         var value = await (Task<string>)read.Invoke(null, [file])!;
         await model.AddInvitationAsync(value);
+        if ((await config.LoadAsync()).Servers.Count != 0 || !await model.SaveAndApplyConfigurationAsync())
+            throw new Exception("first invitation was not applied explicitly");
         var firstImport = await config.LoadAsync();
         if (firstImport.RoutingMode != "full" || firstImport.FullRoutingProfileId != firstImport.Servers.Single().ProfileId ||
             firstImport.PrimaryProfileId != firstImport.FullRoutingProfileId || model.HomeSplitEnabled || model.HomeSelectionPending)
@@ -549,8 +737,8 @@ internal static class Program
             throw new Exception("import did not add two profiles without starting the stopped service");
         var first = model.HomeProfiles.First();
         var second = model.HomeProfiles.Last();
-        if (model.HomePrimary != first || model.HomeSplitEnabled || !await model.SetHomeSplitAsync(true))
-            throw new Exception("subsequent direct import changed the primary profile or full mode");
+        if (model.HomePrimary != first || model.HomeSplitEnabled || await model.SetHomeSplitAsync(true))
+            throw new Exception("subsequent direct import changed the primary profile or allowed split mode without rules");
         first.RedirectProcesses.Add(new("one.exe"));
         second.RedirectProcesses.Add(new("two.exe"));
         model.HomePrimary = second;
@@ -577,18 +765,18 @@ internal static class Program
             main.Show();
             main.UpdateLayout();
             if (!((Grid)main.FindName("HomePanel")).IsVisible ||
-                ((Grid)main.FindName("SettingsPanel")).IsVisible ||
+                ((Grid)main.FindName("ServersPanel")).IsVisible ||
                 !VisualDescendants(main).OfType<Button>().Any(button => button.IsVisible && Equals(button.Content, "Подключиться")))
                 throw new Exception("home is not the first visible screen");
 
             var connect = restored.HomeToggleCommand.ExecuteAsync(null);
             await local.StartEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            if (restored.HomeSessionText != "Запускается…") throw new Exception("pending service reported a confirmed session");
+            if (restored.HomeDisplaySessionText != "Подключение…") throw new Exception("pending service did not show connecting");
             local.AllowStart.SetResult();
             await connect;
             if (restored.ServiceStatus != "Работает" || restored.HomeActionText != "Отключиться" ||
-                restored.HomeSessionText != "Ожидаем ответа сервера")
-                throw new Exception("first unregistered profile response did not show waiting");
+                restored.HomeDisplaySessionText != "Проверка состояния…")
+                throw new Exception("first unregistered profile response did not show status checking");
             await profiles.ReadyQuery.Task.WaitAsync(TimeSpan.FromSeconds(10));
             await Task.Yield();
             if (restored.HomeSessionText != "Сессия подтверждена сервером")
@@ -611,6 +799,8 @@ internal static class Program
     private sealed class HomeProfileAccess : IClientProfileAccess
     {
         private int queries;
+        private readonly Dictionary<string, string> invitations = new(StringComparer.Ordinal);
+        public Task<string> ExportAccessAsync(string id) => Task.FromResult(invitations[id]);
         public bool ReturnError { get; set; }
         public TaskCompletionSource ReadyQuery { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ErrorQuery { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -619,6 +809,7 @@ internal static class Program
         {
             var host = MIGA_Agent.Models.ProtocolV2Invitation.Parse(invitation).Host;
             string id = host == "one.example" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            invitations[id] = invitation;
             return Task.FromResult(id);
         }
 
@@ -639,6 +830,55 @@ internal static class Program
     }
 
 
+    private static async Task CheckMessageDialogThemeAsync()
+    {
+        var application = Application.Current;
+        var previousTheme = ThemePreference.Selected;
+        var previousMainWindow = application.MainWindow;
+        try
+        {
+            foreach (var (theme, accept) in new[] { ("Dark", false), ("Light", true) })
+            {
+                ThemePreference.Apply(application, theme);
+                var inspect = application.Dispatcher.InvokeAsync(() =>
+                {
+                    var dialog = application.Windows.OfType<MessageDialog>().Single();
+                    try
+                    {
+                        var message = (TextBlock)dialog.FindName("MessageTextBlock");
+                        var yes = (Button)dialog.FindName("AcceptButton");
+                        var no = (Button)dialog.FindName("DeclineButton");
+                        if (!Equals(dialog.Background, dialog.FindResource("SolidBackgroundFillColorBaseBrush")) ||
+                            !Equals(message.Foreground, dialog.FindResource("TextFillColorPrimaryBrush")) || dialog.Icon is null)
+                            throw new Exception($"Message dialog did not use the {theme} appearance");
+                        var handle = new WindowInteropHelper(dialog).Handle;
+                        if (DwmGetWindowAttribute(handle, 20, out int darkFrame, sizeof(int)) == 0 &&
+                            (darkFrame != 0) != (theme == "Dark" && !SystemParameters.HighContrast))
+                            throw new Exception($"Message dialog title bar did not use the {theme} theme");
+                        if (yes.IsDefault || !no.IsDefault || !no.IsCancel || !Equals(yes.Content, "Да") || !Equals(no.Content, "Нет"))
+                            throw new Exception("Delete confirmation did not default to No");
+                        var button = new System.Windows.Automation.Peers.ButtonAutomationPeer(accept ? yes : no);
+                        ((System.Windows.Automation.Provider.IInvokeProvider)button).Invoke();
+                    }
+                    catch
+                    {
+                        dialog.Close();
+                        throw;
+                    }
+                }, DispatcherPriority.Background);
+                bool result = MessageDialog.Confirm(null, "Удалить правил: 1.", "Удалить правила", defaultYes: false);
+                await inspect.Task;
+                if (result != accept) throw new Exception("Delete confirmation returned the wrong decision");
+            }
+        }
+        finally
+        {
+            application.MainWindow = previousMainWindow;
+            ThemePreference.Apply(application, previousTheme);
+        }
+        Console.WriteLine("Message dialog: Light/Dark, native title bar and Yes/No decisions passed");
+    }
+
     private static async Task CheckWindowsThemeAsync(string directory)
     {
         var preference = Path.Combine(directory, "ui-theme");
@@ -653,15 +893,21 @@ internal static class Program
         await model.Initialization;
 
         var application = Application.Current;
+        var previousMainWindow = application.MainWindow;
         ThemePreference.Apply(application, "Light");
         var window = new MainWindow(model, new NotificationCenter(), dialogs);
         try
         {
+            application.MainWindow = window;
             window.Show();
+            new Window { Owner = window, Title = "Test dialog", Width = 240, Height = 120 }.Show();
             var frame = (Border)window.FindName("ShellFrame");
-            var caption = (Image)window.FindName("CaptionIcon");
             var split = (System.Windows.Controls.Primitives.ToggleButton)window.FindName("HomeSplitSwitch");
             var brand = Color.FromRgb(0, 140, 255);
+            var tunnel = (RadioButton)window.FindName("NavTunnel");
+            var servers = (RadioButton)window.FindName("NavServers");
+            static Border Surface(RadioButton item) => (Border)item.Template.FindName("PageSurface", item);
+            bool HasBrandFill(RadioButton item) => Surface(item).Background is SolidColorBrush fill && fill.Color == brand;
             var colors = new Dictionary<string, Color>();
             var expectedBrushes = new[]
             {
@@ -678,6 +924,7 @@ internal static class Program
                 var restored = ThemePreference.Read(preference);
                 if (restored != theme) throw new Exception($"{theme} did not persist");
                 ThemePreference.Apply(application, restored);
+                if (theme == "Dark") new MigaAddServerWindow(window).Show();
                 await window.Dispatcher.InvokeAsync(window.UpdateLayout, System.Windows.Threading.DispatcherPriority.Render);
                 foreach (var brush in expectedBrushes)
                     if (window.TryFindResource(brush) is not Brush) throw new Exception($"Fluent resource missing: {brush} ({theme})");
@@ -694,27 +941,38 @@ internal static class Program
                 }
                 split.IsEnabled = true;
 
+                var navLabel = VisualDescendants(tunnel).OfType<TextBlock>().Single();
+                var navIcon = VisualDescendants(tunnel).OfType<System.Windows.Shapes.Path>().Single();
+                var selectedText = (SolidColorBrush)tunnel.FindResource("TextOnAccentFillColorSelectedTextBrush");
+                if (!HasBrandFill(tunnel) || HasBrandFill(servers) || tunnel.Template.FindName("Underline", tunnel) is not null ||
+                    navLabel.Foreground is not SolidColorBrush labelColor || labelColor.Color != selectedText.Color ||
+                    navIcon.Stroke is not SolidColorBrush iconColor || iconColor.Color != selectedText.Color || navLabel.FontWeight != FontWeights.Bold ||
+                    (!SystemParameters.HighContrast && selectedText.Color != Colors.White))
+                    throw new Exception($"the sidebar selection did not use a brand fill with a bold label and the selected text color in {theme}");
+
                 if (frame.Background is not SolidColorBrush background) throw new Exception($"main surface missing for {theme}");
                 colors.Add(theme, background.Color);
+                bool expectDark = !SystemParameters.HighContrast &&
+                    (theme == "Dark" || theme == "System" && background.Color == colors["Dark"]);
+                foreach (var themedWindow in window.OwnedWindows.OfType<Window>().Prepend(window))
+                {
+                    var handle = new WindowInteropHelper(themedWindow).Handle;
+                    if (DwmGetWindowAttribute(handle, 20, out int darkFrame, sizeof(int)) == 0 && (darkFrame != 0) != expectDark)
+                        throw new Exception($"the title bar of {themedWindow.Title} did not match the {theme} theme");
+                }
             }
 
             if (!SystemParameters.HighContrast && (colors["Light"] == colors["Dark"] ||
                 colors["System"] != colors["Light"] && colors["System"] != colors["Dark"]))
                 throw new Exception("the window did not use the selected theme");
-            if (caption.Source != window.Icon || caption.Source is null)
-                throw new Exception("the visible title bar does not display the MIGA icon");
-
-            var tunnel = (RadioButton)window.FindName("NavTunnel");
-            var servers = (RadioButton)window.FindName("NavServers");
-            static Border Underline(RadioButton item) => (Border)item.Template.FindName("Underline", item);
-            if (Underline(tunnel).Visibility != Visibility.Visible ||
-                Underline(tunnel).Background is not SolidColorBrush current || current.Color != brand)
-                throw new Exception("the selected navigation item has no brand indicator");
+            if (window.WindowStyle != WindowStyle.SingleBorderWindow || window.Icon is null ||
+                System.Windows.Shell.WindowChrome.GetWindowChrome(window) is not null)
+                throw new Exception("the window should use the native title bar with the MIGA icon");
 
             servers.IsChecked = true;
             servers.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (Underline(tunnel).Visibility == Visibility.Visible || Underline(servers).Visibility != Visibility.Visible)
-                throw new Exception("navigation indicator did not move");
+            if (HasBrandFill(tunnel) || !HasBrandFill(servers))
+                throw new Exception("sidebar selection fill did not move");
 
             var routes = (RadioButton)window.FindName("NavRoutes");
             routes.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -724,6 +982,7 @@ internal static class Program
             var domains = (RadioButton)editor.FindName("DomainTab");
             domains.IsChecked = true;
             domains.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            static Border Underline(RadioButton item) => (Border)item.Template.FindName("Underline", item);
             if (Underline(applications).Visibility == Visibility.Visible || Underline(domains).Visibility != Visibility.Visible)
                 throw new Exception("routing tab indicator did not move");
             Console.WriteLine("WPF theme: Light/Dark/System, Fluent roles, title icon and selection indicators passed");
@@ -731,9 +990,13 @@ internal static class Program
         finally
         {
             window.Close();
+            application.MainWindow = previousMainWindow;
             ThemePreference.Apply(application, "System");
         }
     }
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
 
     private static async Task CheckShellVisualAsync(string directory)
     {
@@ -780,36 +1043,27 @@ internal static class Program
 
             Click("NavShare");
             window.UpdateLayout();
-            if (!((Button)window.FindName("ShareAccessButton")).IsVisible)
-                throw new Exception("copy access action hidden for a configured profile");
             Capture(At("wpf-share.png"));
-            if (window.FindName("ShareProfileBox") != null || !((Button)window.FindName("ShareSettingsButton")).IsVisible)
-                throw new Exception("sharing settings requires a preliminary profile selection");
-            var exchange = (StackPanel)window.FindName("SharePanel");
-            string[] actions = ["LoadMigaDataButton", "ReadMigaQrButton", "ShareAccessButton", "ShareSettingsButton"];
-            var positions = actions.Select(name => ((Button)window.FindName(name)).TranslatePoint(new Point(), exchange)).ToArray();
-            if (((TextBlock)window.FindName("ExchangeTitle")).Text != "Обмен" ||
-                positions[0].Y != positions[1].Y || positions[0].X >= positions[1].X ||
-                positions[1].Y >= positions[2].Y || positions[2].Y >= positions[3].Y)
-                throw new Exception("Exchange controls do not follow the approved order");
+            var exchange = (ConfigurationExchangePage)window.FindName("SharePanel");
+            var exchangeTabs = (TabControl)exchange.FindName("ExchangeTabs");
+            if (!exchangeTabs.Items.OfType<TabItem>().Select(tab => tab.Header).SequenceEqual(["Импорт", "Экспорт"]) ||
+                !((Button)exchange.FindName("ChooseImportFile")).IsVisible || ((Button)exchange.FindName("SaveImport")).IsEnabled)
+                throw new Exception("exchange page does not initially offer the import tab");
+            exchangeTabs.SelectedIndex = 1;
+            await exchange.RefreshAsync();
+            if (((CheckBox)exchange.FindName("ExportSettings")).IsChecked != true ||
+                ((CheckBox)exchange.FindName("ExportAllServers")).IsChecked != true ||
+                ((CheckBox)exchange.FindName("ExportAllRoutes")).IsChecked != true)
+                throw new Exception("export sections were not selected by default");
 
             Click("NavServers");
             Capture(At("wpf-server-profiles.png"));
             var row = VisualDescendants(window).OfType<Button>().First(button => button.IsVisible && Equals(button.Content, "⋯"));
-            row.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            var details = (MenuItem)row.ContextMenu.Items[0];
-            details.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            row.ContextMenu.IsOpen = false;
-            if (!((FrameworkElement)window.FindName("SettingsPanel")).IsVisible ||
-                VisualDescendants(window).OfType<Button>().Any(button => button.IsVisible &&
-                    (Equals(button.Content, "Поделиться") || Equals(button.Content, "Диагностика подключения"))))
-                throw new Exception("duplicate client actions remain in VPN profile details");
-            Capture(At("wpf-server-settings.png"));
-            Click("GearButton");
+            var share = ((Grid)row.Parent).Children.OfType<Button>().Single(button => Equals(button.Content, "Поделиться"));
+            if (!share.IsVisible || !share.IsEnabled || Grid.GetColumn(share) >= Grid.GetColumn(row) || !ReferenceEquals(share.DataContext, row.DataContext))
+                throw new Exception("server row is missing its share action");
+            Click("NavPreferences");
             Capture(At("wpf-preferences.png"));
-            VisualDescendants(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Tag, "Diagnostics"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Capture(At("wpf-diagnostics.png"));
         }
         finally
         {
@@ -853,21 +1107,26 @@ internal static class Program
 
 public class TestDialogs : DispatchProxy
 {
-    public Func<object?[], string?>? OnEditList { get; set; }
     public List<string> Errors { get; } = [];
+    public List<string> Questions { get; } = [];
+    public bool AcceptQuestions { get; set; } = true;
     public int ConflictConfirmations { get; private set; }
+    public Func<object?[], string?>? OnInput { get; set; }
 
     protected override object? Invoke(MethodInfo? method, object?[]? args)
     {
         switch (method!.Name)
         {
             case "ShowUnsavedChangesDialog": return UnsavedChangesDecision.Save;
-            case "ShowYesNo": return true;
+            case "ShowInputDialog": return OnInput?.Invoke(args!);
+            case "ShowYesNo":
+                Questions.Add((string)args![0]!);
+                return AcceptQuestions;
             case "ShowIssuesConfirmation":
                 ConflictConfirmations++;
                 return true;
             case "ShowInfo": return null;
-            case "ShowMultiLineInputDialog": return OnEditList?.Invoke(args!);
+            case "ShowWarning": return null;
             case "ShowError":
                 Errors.Add((string)args![0]!);
                 return null;

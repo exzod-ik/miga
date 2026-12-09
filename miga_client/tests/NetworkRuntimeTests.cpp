@@ -328,6 +328,7 @@ struct NetworkRuntimeTests {
         V2PendingTests(logger, source);
         SummaryPreservesPendingTests(logger, source);
         DiagnosticObservationTests();
+        FullRoutingDiagnosticTests(logger, source);
         {
             auto diagnostic = Fixture(logger, source);
             diagnostic->config->dnsResolverEnabled = true;
@@ -510,7 +511,7 @@ struct NetworkRuntimeTests {
         TunnelDatagram wrapper;
         std::vector<uint8_t> outer;
         assert(wrapper.Build(replyPayload.data(), replyPayload.size(), htonl(0xc6336402), htonl(0xc0000201),
-            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                 assert(count == 1); outer.assign(data, data + length); return true;
             }));
         WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
@@ -546,6 +547,7 @@ struct NetworkRuntimeTests {
         LocalDnsTests(logger, source);
         SyntheticDnsNetworkTests(logger, source);
         FullRoutingTests(logger, source);
+        PacketDelayTests();
         BootstrapDnsTests(logger, source);
         BatchErrorTests(logger, source);
         BatchUnusableTests(logger, source);
@@ -614,7 +616,7 @@ struct NetworkRuntimeTests {
             TunnelDatagram wrapper;
             std::vector<uint8_t> outer;
             assert(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336402), htonl(0xc0000201),
-                20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+                20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                     assert(count == 1);
                     outer.assign(data, data + length);
                     return true;
@@ -778,7 +780,7 @@ struct NetworkRuntimeTests {
                 response.bytes->data(), response.bytes->size(), encrypted));
             TunnelDatagram datagram;
             assert(datagram.Build(encrypted.data(), encrypted.size(), server->transport->destination, htonl(query.view.tuple.localIp),
-                state->port, server->transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+                state->port, server->transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                     assert(count == 1);
                     auto outerReply = response;
                     outerReply.bytes = std::make_shared<std::vector<uint8_t>>(data, data + length);
@@ -831,6 +833,160 @@ struct NetworkRuntimeTests {
         Receive(*runtime, query);
         assert(submissions.size() == before + 2);
     }
+    static void FullRoutingDiagnosticTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->config->fullRoutingServerId = 1;
+        auto owner = Identity(1204, "miga_diagnostics.exe");
+        runtime->diagnostics.Configure(owner, 2, true);
+        auto probe = MakePacket(false, 5204, 47901);
+        runtime->diagnostics.registrations_.insert((17u << 16) | 5204u);
+        runtime->diagnostics.MarkPort(17, 5204);
+        runtime->directory.Observe(probe.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{owner, 41, 100}), Clock::now());
+        auto unrelated = MakePacket(false, 5205, 47901);
+        runtime->directory.Observe(unrelated.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(1205, "browser.exe"), 42, 100}), Clock::now());
+        const auto before = submissions.size();
+        Receive(*runtime, probe);
+        Receive(*runtime, unrelated);
+        assert(submissions.size() == before + 2);
+        assert(Read16(submissions[before].data() + 22) == 20002);
+        assert(Read16(submissions[before + 1].data() + 22) == 20001);
+
+        auto replyFromSecondary = [&](uint16_t destinationPort) {
+            auto reply = MakePacket(false, 47901, destinationPort);
+            Write32(reply.bytes->data() + 12, probe.view.tuple.remoteIp);
+            Write32(reply.bytes->data() + 16, 0x0a420001);
+            const auto state = runtime->config->ById(2)->transport->session->Snapshot();
+            miga::v2::Bytes encrypted;
+            assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(), reply.bytes->size(), encrypted));
+            TunnelDatagram wrapper;
+            assert(wrapper.Build(encrypted.data(), encrypted.size(), htonl(0xc6336402), htonl(0xc0000201),
+                20002, 60002, destinationPort, 1500, [&](const uint8_t* bytes, size_t size, size_t count, bool) {
+                    assert(count == 1);
+                    std::vector<uint8_t> wire(bytes, bytes + size);
+                    WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+                    runtime->PacketReceived(wire.data(), wire.size(), inbound);
+                    return true;
+                }));
+        };
+        replyFromSecondary(5205);
+        assert(submissions.size() == before + 2);
+        replyFromSecondary(5204);
+        assert(submissions.size() == before + 3 && Read16(submissions.back().data() + 22) == 5204);
+        runtime->diagnostics.Clear();
+        replyFromSecondary(5204);
+        assert(submissions.size() == before + 3 && runtime->config->fullRoutingServerId == 1);
+        submissions.resize(before);
+    }
+
+    static void PacketDelayTests() {
+        Logger logger;
+        logger.setLevel(LOGGER_LEVEL_NONE);
+        ConfigManager source(&logger);
+        auto runtime = Fixture(logger, source);
+        runtime->config->fullRoutingServerId = 1;
+        const auto packet = MakePacket(false);
+        const auto send = [&](Clock::time_point observed) {
+            auto copy = *packet.bytes;
+            runtime->PacketReceived(copy.data(), copy.size(), packet.address, observed);
+        };
+
+        const auto before = submissions.size();
+        send(Clock::now());
+        Check(runtime->outboundDelay.samples == 1 && submissions.size() == before + 1,
+            "an isolated packet is submitted and measured without a second packet");
+        const auto firstOver50 = runtime->outboundDelay.over50;
+
+        runtime->tunnel.BeginBatch();
+        const auto captured = Clock::now();
+        constexpr size_t burst = 16;
+        for (size_t i = 0; i < burst; ++i) send(captured);
+        Check(runtime->outboundDelay.samples == 1, "packets queued in the sender do not count as submitted");
+        std::this_thread::sleep_until(captured + std::chrono::milliseconds(65));
+        Check(runtime->tunnel.EndBatch(), "release the delayed burst");
+        Check(runtime->outboundDelay.samples == burst + 1 &&
+            runtime->outboundDelay.over50 == firstOver50 + burst && runtime->outboundDelay.maxMicros >= 65'000,
+            "the outbound delay includes the send queue for each packet of the burst");
+
+        const auto routes = runtime->routes;
+        runtime->routes.clear();
+        send(Clock::now() - std::chrono::milliseconds(80));
+        Check(runtime->routeWaiting.size() == 1 && runtime->outboundDelay.samples == burst + 1,
+            "waiting for the selected interface does not submit the packet");
+        runtime->routes = routes;
+        runtime->ResumeRoutes();
+        Check(runtime->outboundDelay.samples == burst + 2 && runtime->outboundDelay.over50 == firstOver50 + burst + 1,
+            "the timestamp survives the interface queue");
+
+        auto reply = MakePacket(false, 443, 5000);
+        Write32(reply.bytes->data() + 12, 0xcb007101);
+        Write32(reply.bytes->data() + 16, 0x0a420001);
+        WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
+        const auto state = runtime->config->servers[0].transport->session->Snapshot();
+        miga::v2::Bytes payload, outer;
+        Check(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(),
+            reply.bytes->size(), payload), "encode tunnel response");
+        TunnelDatagram wrapper;
+        Check(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336401), htonl(0xc0000201),
+            20001, 60001, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
+                Check(count == 1, "one response datagram");
+                outer.assign(data, data + length);
+                return true;
+            }), "build response datagram");
+        const auto singleResponse = outer;
+        runtime->reinject.BeginBatch();
+        runtime->PacketReceived(outer.data(), outer.size(), {}, Clock::now() - std::chrono::milliseconds(70));
+        Check(runtime->inboundDelay.samples == 0, "inbound sample waits for reinjection");
+        Check(runtime->reinject.EndBatch(), "submit the response to WinDivert");
+        Check(runtime->inboundDelay.samples == 1 && runtime->inboundDelay.over50 == 1 &&
+            runtime->inboundDelay.maxMicros >= 70'000, "inbound delay uses original capture time");
+
+        reply.bytes->resize(300, 0);
+        Write16(reply.bytes->data() + 2, static_cast<uint16_t>(reply.bytes->size()));
+        Write16(reply.bytes->data() + 24, static_cast<uint16_t>(reply.bytes->size() - 20));
+        WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
+        Check(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(),
+            reply.bytes->size(), payload), "encode a response before fragmentation");
+        outer.clear();
+        Check(wrapper.Build(payload.data(), payload.size(), htonl(0xc6336401), htonl(0xc0000201),
+            20001, 60001, 2, 100, [&](const uint8_t* data, size_t length, size_t, bool) {
+                outer.insert(outer.end(), data, data + length);
+                return true;
+            }), "fragment the response datagram");
+        const auto firstFragmentAt = Clock::now() - std::chrono::milliseconds(90);
+        for (size_t offset = 0; offset < outer.size();) {
+            const auto size = Ipv4BatchPacketLength(outer.data(), outer.size(), offset);
+            Check(size != 0, "a complete outer fragment is available");
+            runtime->PacketReceived(outer.data() + offset, size, {}, offset ? Clock::now() : firstFragmentAt);
+            offset += size;
+        }
+        Check(runtime->inboundDelay.samples == 2 && runtime->inboundDelay.over50 == 2 &&
+            runtime->inboundDelay.maxMicros >= 90'000, "reassembly retains the arrival time of the first fragment");
+
+        runtime->reinject.BeginBatch();
+        const auto inboundCaptured = Clock::now();
+        for (size_t i = 0; i < burst; ++i) {
+            auto copy = singleResponse;
+            runtime->PacketReceived(copy.data(), copy.size(), {}, inboundCaptured);
+        }
+        Check(runtime->inboundDelay.samples == 2, "the inbound burst waits in the reinjection queue");
+        std::this_thread::sleep_until(inboundCaptured + std::chrono::milliseconds(65));
+        Check(runtime->reinject.EndBatch() && runtime->inboundDelay.samples == burst + 2 &&
+            runtime->inboundDelay.over50 == burst + 2, "each inbound burst packet exceeds the threshold after queuing");
+
+        Impl::PacketDelays limits;
+        const auto end = Clock::now();
+        const AsyncTunnelSender::Timing timing[]{{end - std::chrono::milliseconds(50), false},
+            {end - std::chrono::milliseconds(50) - std::chrono::microseconds(1), false},
+            {end - std::chrono::milliseconds(150), true}};
+        limits.Record(timing, end);
+        Check(limits.samples == 2 && limits.over50 == 1 && limits.waited == 1 && limits.waitedOver100 == 1,
+            "the 50 ms boundary is strict and classification waits are separate");
+        submissions.resize(before);
+        std::cout << "Windows packet latency: single submission, delayed burst, route queue, reinjection and strict thresholds passed\n";
+    }
+
     static void FullRoutingTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         auto packet = MakePacket(true);
@@ -946,7 +1102,7 @@ struct NetworkRuntimeTests {
             directReply.bytes->data(), directReply.bytes->size(), encrypted));
         TunnelDatagram wrapper;
         assert(wrapper.Build(encrypted.data(), encrypted.size(), htonl(0xc6336402), htonl(0xc0000201),
-            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count) {
+            20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                 assert(count == 1);
                 std::vector<uint8_t> outer(data, data + length);
                 runtime->PacketReceived(outer.data(), outer.size(), directReply.address);
@@ -1116,6 +1272,10 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories("Build/tests/runtime");
     assert(SetCurrentDirectoryW(L"Build/tests/runtime"));
     const std::string_view option = argc == 2 ? argv[1] : "";
+    if (option == "--packet-delay") {
+        NetworkRuntimeTests::PacketDelayTests();
+        return 0;
+    }
     if (option == "--benchmark" || option == "--benchmark-valid-checksums") {
         for (bool enabled : {false, true})
             for (bool tunnelled : {false, true})

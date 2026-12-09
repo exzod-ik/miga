@@ -174,6 +174,10 @@ bool SyntheticDnsResolver::StartQuery(const Key& key, const Packet& origin, Pack
     deadlines_.Set(id, now + retryDelay);
     cache_.erase(key);
     QueueQuery(position->second, buffers, now, outputs);
+    if (listener) {
+        outputs.back().packet.captured = listener->captured;
+        outputs.back().packet.waitedForRoute = listener->waitedForRoute;
+    }
     return true;
 }
 

@@ -74,7 +74,9 @@ object VpnState {
                 unknownEndpoint = total.unknownEndpoint + server.stats.unknownEndpoint,
                 unknownFlow = total.unknownFlow + server.stats.unknownFlow,
                 oversized = total.oversized + server.stats.oversized,
-                queueDrops = total.queueDrops + server.stats.queueDrops)
+                queueDrops = total.queueDrops + server.stats.queueDrops,
+                outboundDelay = total.outboundDelay + server.stats.outboundDelay,
+                inboundDelay = total.inboundDelay + server.stats.inboundDelay)
         }
         mutable.value = current.copy(servers = next, stats = aggregate)
     }

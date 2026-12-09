@@ -83,9 +83,9 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rea
     const auto* context = Get(handle);
     return context && context->session->Status() == "ready";
 }
-extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_mayTryLegacy(JNIEnv*, jobject, jlong handle) {
+extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_hasNegotiatedUpgrade(JNIEnv*, jobject, jlong handle) {
     const auto* context = Get(handle);
-    return context && context->session->MayTryLegacy();
+    return context && context->session->HasNegotiatedUpgrade();
 }
 extern "C" JNIEXPORT jint JNICALL Java_org_miga_android_ProtocolV2Native_refusalReason(JNIEnv*, jobject, jlong handle) {
     const auto* context = Get(handle);
@@ -158,7 +158,8 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_e
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
-extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_decode(JNIEnv* env, jobject, jlong handle, jbyteArray input, jint port) {
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_decode(
+    JNIEnv* env, jobject, jlong handle, jbyteArray input, jint port, jlongArray receivedAtNanos) {
     try {
         auto* context = Get(handle);
         if (!context) return nullptr;
@@ -194,7 +195,20 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
             Bytes joined;
             std::string identity(reinterpret_cast<const char*>(state->session.data()), state->session.size());
             identity.append(reinterpret_cast<const char*>(&state->generation), sizeof(state->generation));
-            if (context->fragments.Add(output.data(), output.size(), joined, identity) != Ipv4Reassembler::Result::Complete) return nullptr;
+            using Clock = std::chrono::steady_clock;
+            jlong nanos = 0;
+            if (receivedAtNanos) {
+                env->GetLongArrayRegion(receivedAtNanos, 0, 1, &nanos);
+                if (env->ExceptionCheck()) return nullptr;
+            }
+            auto receivedAt = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(nanos)));
+            if (context->fragments.Add(output.data(), output.size(), joined, identity,
+                receivedAtNanos ? &receivedAt : nullptr) != Ipv4Reassembler::Result::Complete) return nullptr;
+            if (receivedAtNanos) {
+                nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(receivedAt.time_since_epoch()).count();
+                env->SetLongArrayRegion(receivedAtNanos, 0, 1, &nanos);
+                if (env->ExceptionCheck()) return nullptr;
+            }
             output = std::move(joined);
         }
         return Write(env, output);
@@ -225,29 +239,6 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_reb
     return JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_close(JNIEnv*, jobject, jlong handle) { delete Get(handle); }
-
-extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_signAdmin(
-        JNIEnv* env, jobject, jbyteArray inputSeed, jbyteArray transcript) {
-    auto seed = Read(env, inputSeed);
-    if (seed.size() != crypto_sign_SEEDBYTES || sodium_init() < 0) {
-        if (!seed.empty()) sodium_memzero(seed.data(), seed.size());
-        return nullptr;
-    }
-    unsigned char publicKey[crypto_sign_PUBLICKEYBYTES];
-    unsigned char secretKey[crypto_sign_SECRETKEYBYTES];
-    crypto_sign_seed_keypair(publicKey, secretKey, seed.data());
-    sodium_memzero(seed.data(), seed.size());
-    auto message = Read(env, transcript);
-    Bytes result;
-    if (!transcript) result.assign(publicKey, publicKey + sizeof(publicKey));
-    else if (!message.empty()) {
-        result.resize(crypto_sign_BYTES);
-        if (crypto_sign_detached(result.data(), nullptr, message.data(), message.size(), secretKey) != 0)
-            result.clear();
-    }
-    sodium_memzero(secretKey, sizeof(secretKey));
-    return Write(env, result);
-}
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_verifyControlPorts(
         JNIEnv* env, jobject, jbyteArray keyBytes, jbyteArray signedMessage, jbyteArray proofBytes) {

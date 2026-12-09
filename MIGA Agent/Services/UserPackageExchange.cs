@@ -1,17 +1,26 @@
 using System.IO;
 using System.Text.Json;
 using MIGA_Agent.Models;
+using MIGA_Agent.ViewModels;
 
 namespace MIGA_Agent.Services;
 
 internal sealed record ExchangePreview(ClientConfig Config, IReadOnlyList<string> Changes,
-    IReadOnlyList<ExchangeAccess> Access, int ForeignApps, bool ApplyToEmptyService = false);
+    IReadOnlyList<ExchangeAccess> Access, int ForeignApps, bool IncludesRoutingMode = false, string? Theme = null)
+{
+    internal IReadOnlyList<string> Unchanged { get; init; } = [];
+    internal IReadOnlyList<string> Skipped { get; init; } = [];
+}
 internal sealed record ExchangeAccess(ServerEntry Target, string Invitation);
 internal sealed record ExchangeMatch(int? Target, string Reason);
 internal sealed record ExchangeMatching(IReadOnlyList<ExchangeMatch> Rows, IReadOnlyList<ProtocolV2Invitation?> LocalAccess);
+internal sealed record ExportRoute(ServerEntry Server, RedirectKind Kind, string Value);
+internal sealed record ImportRoute(string ServerId, RedirectKind Kind, string Value);
 
 internal static class UserPackageExchange
 {
+    internal const int SkipRouteTarget = int.MinValue;
+
     internal static string ExchangeId(ServerEntry server) => server.SharedId ??
         UserPackageCodec.StableId(server.ProfileId is { Length: > 0 } id ? $"profile/{id}" :
             $"endpoint/{server.ServerIp.ToLowerInvariant()}/{server.ControlPorts.Start}/{server.ControlPorts.End}");
@@ -68,7 +77,7 @@ internal static class UserPackageExchange
             else if (identical.Length > 0)
                 result.Add(new(null, "идентичность доступа и ID неоднозначны"));
             else if (byId.Length == 1 && SameHost(config.Servers[byId[0]], row) && Compatible(byId[0]))
-                result.Add(new(byId[0], "ID профиля"));
+                result.Add(new(byId[0], "ID записи сервера"));
             else if (byId.Length > 0)
                 result.Add(new(null, "ID, адрес или ключ сервера расходятся"));
             else if (exact.Length == 1 && Compatible(exact[0]) &&
@@ -78,40 +87,92 @@ internal static class UserPackageExchange
                 result.Add(new(null, "адрес и порты неоднозначны или ключ сервера не подтверждён"));
             else if (sameIp.Length == 1 && Compatible(sameIp[0]) &&
                 package.Servers.Count(source => SameHost(config.Servers[sameIp[0]], source)) == 1)
-                result.Add(new(sameIp[0], "единственный профиль с этим IP"));
+                result.Add(new(sameIp[0], "единственный сервер с этим IP"));
             else if (sameIp.Length > 0)
                 result.Add(new(null, "IP неоднозначен или ключ сервера не подтверждён"));
             else
-                result.Add(new(NewTarget(index), "новый профиль"));
+                result.Add(row.RoutesOnly ? new(SkipRouteTarget, "сервер отсутствует") : new(NewTarget(index), "новый сервер"));
         }
         return new(result, locals);
     }
 
+    internal static async Task<ExchangePreview?> PlanDeviceInvitationAsync(ClientConfig before, string payload, string serverName,
+        Func<string, Task<string>> readAccess)
+    {
+        var package = MigaIncomingData.Decode(payload);
+        if (!package.Legacy || package.Servers.Count != 1 || package.Servers[0].Invitation is not { } value)
+            throw new InvalidDataException("Для этого устройства требуется персональное приглашение.");
+
+        var source = package.Servers[0];
+        if (!string.IsNullOrWhiteSpace(serverName))
+            package = package with { Servers = [source with { Name = serverName }] };
+
+        var matching = await MatchAsync(before, package, readAccess);
+        var invitation = ProtocolV2Invitation.Parse(value);
+        if (matching.LocalAccess.Any(local => SameAccess(invitation, local))) return null;
+
+        int target = NewTarget(0);
+        if (matching.Rows[0].Target is int index && index >= 0)
+        {
+            var existing = before.Servers[index];
+            if (existing.RequiresInvitation && string.IsNullOrEmpty(existing.ProfileId) && SameEndpoint(existing, source))
+                target = index;
+        }
+
+        return await PlanAsync(before, package, replace: false, applyRouting: false, readAccess, [target], matching);
+    }
+
     internal static async Task<ExchangePreview> PlanAsync(ClientConfig before, UserPackage package,
         bool replace, bool applyRouting, Func<string, Task<string>> readAccess,
-        IReadOnlyList<int?>? targets = null, ExchangeMatching? matching = null)
+        IReadOnlyList<int?>? targets = null, ExchangeMatching? matching = null, bool applyPendingRouting = true)
     {
         matching ??= await MatchAsync(before, package, readAccess);
         targets ??= matching.Rows.Select(row => row.Target).ToArray();
-        if (targets.Count != package.Servers.Count || targets.Any(target => target is null || target < -package.Servers.Count || target >= before.Servers.Count))
-            throw new InvalidDataException("Укажите целевой профиль для каждой строки файла.");
+        if (targets.Count != package.Servers.Count || targets.Where((target, index) => package.Servers[index].RoutesOnly
+                ? target == null || target != SkipRouteTarget && (target < 0 || target >= before.Servers.Count)
+                : target == null || target < -package.Servers.Count || target >= before.Servers.Count ||
+                    target < 0 && package.Servers[-target.Value - 1].RoutesOnly).Any())
+            throw new InvalidDataException("Укажите целевой сервер для каждой строки файла.");
 
         var after = ClientConfigCodec.Decode(JsonSerializer.Serialize(before), out _);
         var destination = new Dictionary<string, ServerEntry>();
         var changes = new List<string>();
+        var unchanged = new List<string>();
+        var skipped = new List<string>();
         var access = new List<ExchangeAccess>();
-        var groups = Enumerable.Range(0, package.Servers.Count).GroupBy(index => targets[index]!.Value);
+        var groups = Enumerable.Range(0, package.Servers.Count).Where(index => targets[index] != SkipRouteTarget).GroupBy(index => targets[index]!.Value);
         var usedIds = after.Servers.Select(ExchangeId).ToHashSet(StringComparer.Ordinal);
         var stagedAccess = new HashSet<(string? ServerKey, string? ClientId)>();
+
+        if (package.Settings is { Mss: int mss, Log: string log, Dns: bool dns })
+        {
+            DescribeSetting("TCP MSS", $"{after.TunnelMaxMss} байт", $"{mss} байт");
+            DescribeSetting("Уровень журнала", LogLabel(after.LogLevel), LogLabel(log));
+            DescribeSetting("Встроенный DNS-резолвер", after.DnsResolverEnabled ? "включён" : "выключен", dns ? "включён" : "выключен");
+            after.TunnelMaxMss = mss;
+            after.LogLevel = log;
+            after.DnsResolverEnabled = dns;
+        }
+        if (package.Settings?.AndroidStrictFull != null) skipped.Add("Строгий режим применяется в Android.");
+        skipped.AddRange(package.Servers.Where((_, index) => targets[index] == SkipRouteTarget)
+            .Select(server => $"Маршруты для «{server.Name}»: сервер отсутствует или пропущен."));
+
+        void DescribeSetting(string label, string previous, string imported)
+        {
+            if (previous == imported) unchanged.Add($"{label}: {imported}");
+            else changes.Add($"{label}: {previous} → {imported}");
+        }
 
         void AddAccess(ServerEntry server, string value)
         {
             var identity = ProtocolV2Invitation.Parse(value);
             if (!stagedAccess.Add((identity.ServerKeyFingerprint, identity.ClientId)))
-                throw new InvalidDataException("Один VPN-доступ назначен нескольким новым профилям. Выберите одну цель для этих строк.");
+                throw new InvalidDataException("Один VPN-доступ назначен нескольким новым серверам. Выберите одну цель для этих строк.");
+            if (identity.Protocol != ServerProtocol.Auto)
+                server.Protocol = identity.Protocol;
             server.Enabled = true;
             server.RequiresInvitation = false;
-            server.ProfileId = "preview-" + Guid.NewGuid().ToString("N");
+            server.ProfileId = Guid.NewGuid().ToString("N");
             access.Add(new(server, value));
             changes.Add($"Добавить VPN-доступ «{DisplayName(server)}»");
         }
@@ -133,14 +194,23 @@ internal static class UserPackageExchange
                     {
                         var identity = ProtocolV2Invitation.Parse(invitations[0].Invitation!);
                         if (matching.LocalAccess.Any(local => SameAccess(identity, local)))
-                            changes.Add($"Доступ из файла уже есть в другом профиле. «{DisplayName(server)}» пока содержит только настройки.");
+                            skipped.Add($"Приглашение для «{DisplayName(server)}»: этот доступ уже используется другим сервером.");
                         else
                             AddAccess(server, invitations[0].Invitation!);
                     }
                     else if (!invitations.All(row => SameAccess(ProtocolV2Invitation.Parse(row.Invitation!), matching.LocalAccess[target])))
                     {
-                        changes.Add($"Доступы из файла для «{DisplayName(server)}» пропущены. Реквизиты выбранного профиля сохранятся.");
+                        skipped.Add($"Приглашение для «{DisplayName(server)}»: сохраняется текущий доступ.");
                     }
+                    else unchanged.Add($"Доступ к серверу «{DisplayName(server)}» уже добавлен.");
+                }
+                string targetName = DisplayName(server);
+                string endpoint = $"{server.ServerIp}:{server.ControlPorts.Start}–{server.ControlPorts.End}";
+                foreach (var row in rows.Where(row => !row.RoutesOnly))
+                {
+                    unchanged.Add(row.Name == targetName && SameEndpoint(server, row)
+                        ? $"Сервер «{targetName}» ({endpoint}) уже в списке."
+                        : $"Запись «{row.Name}» сопоставлена с «{targetName}» ({endpoint}). Имя и адрес сохранённого сервера останутся прежними.");
                 }
             }
             else
@@ -148,25 +218,28 @@ internal static class UserPackageExchange
                 var source = package.Servers[-target - 1];
                 var identity = source.Invitation == null ? null : ProtocolV2Invitation.Parse(source.Invitation);
                 if (matching.LocalAccess.Any(local => SameAccess(identity, local)))
-                    throw new InvalidDataException($"VPN-доступ «{source.Name}» уже есть. Выберите существующий профиль.");
+                    throw new InvalidDataException($"VPN-доступ «{source.Name}» уже есть. Выберите сервер из списка.");
                 string id = usedIds.Add(source.Id) ? source.Id : ImportedId(source, identity);
                 if (id != source.Id && !usedIds.Add(id))
-                    throw new InvalidDataException($"Профиль «{source.Name}» уже создан. Выберите его из списка.");
+                    throw new InvalidDataException($"Сервер «{source.Name}» уже добавлен. Выберите его из списка.");
                 server = new()
                 {
                     SharedId = id, ConnectionName = source.Name, ServerIp = source.Host,
                     Enabled = false, RequiresInvitation = true, ControlPorts = new() { Start = source.First, End = source.Last }
                 };
                 after.Servers.Add(server);
-                changes.Add($"Добавить профиль «{source.Name}»");
+                string endpoint = $"{source.Host}:{source.First}–{source.Last}";
+                changes.Add(source.Invitation == null
+                    ? $"Добавить сервер «{source.Name}» ({endpoint}). Для подключения потребуется приглашение."
+                    : $"Добавить сервер «{source.Name}» ({endpoint}).");
                 if (source.Invitation != null) AddAccess(server, source.Invitation);
                 if (rows.Any(row => row.Invitation != null && !SameAccess(ProtocolV2Invitation.Parse(row.Invitation), identity)))
-                    changes.Add($"Для нового профиля «{source.Name}» используется только его исходное приглашение.");
+                    skipped.Add($"Другие приглашения для «{source.Name}»: используется приглашение выбранной записи.");
             }
             foreach (int index in group)
             {
                 var row = package.Servers[index];
-                if (!package.Legacy && matching.Rows[index].Target != target)
+                if (!package.Legacy && !row.RoutesOnly && matching.Rows[index].Target != target)
                 {
                     string sourceId = ImportedId(row, row.Invitation == null ? null : ProtocolV2Invitation.Parse(row.Invitation));
                     foreach (var previous in after.Servers.Where(candidate => candidate != server))
@@ -175,10 +248,13 @@ internal static class UserPackageExchange
                             previous.PackageImportSources = null;
                     }
                     server.PackageImportSources ??= [];
-                    if (!server.PackageImportSources.Contains(sourceId)) server.PackageImportSources.Add(sourceId);
+                    if (!server.PackageImportSources.Contains(sourceId))
+                    {
+                        server.PackageImportSources.Add(sourceId);
+                        changes.Add($"Запомнить сопоставление «{row.Name}» с сервером «{DisplayName(server)}».");
+                    }
                 }
                 destination.Add(row.Id, server);
-                changes.Add($"«{row.Name}» ({row.Host}:{row.First}–{row.Last}) → «{DisplayName(server)}» ({server.ServerIp}:{server.ControlPorts.Start}–{server.ControlPorts.End})");
             }
         }
 
@@ -187,44 +263,62 @@ internal static class UserPackageExchange
         {
             if (package.Platform == "windows")
                 ApplyRules(after, package, destination, s => s.RedirectProcesses, p => p.Apps,
-                    value => value.Trim().ToLowerInvariant(), (a,b) => a == b, replace, changes);
+                    value => value.Trim().ToLowerInvariant(), (a,b) => a == b, replace, changes, unchanged, skipped);
             ApplyRules(after, package, destination, s => s.RedirectIps, p => p.Ipv4,
                 value => Ipv4Range.TryParse(value, out var range) ? range.ToString() : value,
                 (a,b) => Ipv4Range.TryParse(a, out var first) && Ipv4Range.TryParse(b, out var second) && first.Overlaps(second),
-                replace, changes);
+                replace, changes, unchanged, skipped);
             ApplyRules(after, package, destination, s => s.RedirectDomains, p => p.Domains,
                 value => UserPackageCodec.Domain(value) ?? value,
-                UserPackageCodec.DomainsOverlap, replace, changes);
+                UserPackageCodec.DomainsOverlap, replace, changes, unchanged, skipped);
         }
 
-        if (applyRouting && package.Routing is { } routing)
+        if (applyRouting && package.Routing is { } routing && destination.TryGetValue(routing.Primary, out var serverForRouting))
         {
-            var server = destination[routing.Primary];
-            server.SharedId ??= ExchangeId(server);
-            after.PendingPackageRouting = new() { Primary = server.SharedId, Split = routing.Split };
-            if (!ApplyPending(after))
-                changes.Add($"Основной профиль «{DisplayName(server)}» сохранён как ожидающий. Активный режим прежний. Нужен доступ и включённый профиль.");
+            var server = serverForRouting;
+            string mode = routing.Split ? "split" : "full";
+            string routingDescription = $"Основной сервер «{DisplayName(server)}», режим {(routing.Split ? "раздельный" : "полный")}";
+            if (after.PendingPackageRouting == null && after.RoutingMode == mode && server.ProfileId is { Length: > 0 } id &&
+                after.PrimaryProfileId == id && (routing.Split || after.FullRoutingProfileId == id))
+                unchanged.Add(routingDescription);
             else
-                changes.Add($"Основной профиль «{DisplayName(server)}», режим {(routing.Split ? "раздельный" : "полный")}");
+            {
+                server.SharedId ??= ExchangeId(server);
+                after.PendingPackageRouting = new() { Primary = server.SharedId, Split = routing.Split };
+                if (ApplyPending(after))
+                    changes.Add($"Установить: {routingDescription}.");
+                else if (before.PendingPackageRouting is { } previous && previous.Primary == server.SharedId && previous.Split == routing.Split)
+                    unchanged.Add($"Выбор уже сохранён до подключения сервера: {routingDescription}.");
+                else
+                    changes.Add($"Сохранить выбор: {routingDescription}. Он вступит в силу, когда сервер будет включён и получит приглашение.");
+            }
         }
-        else if (before.PendingPackageRouting != null && ApplyPending(after))
+        else if (applyPendingRouting && before.PendingPackageRouting != null && ApplyPending(after))
         {
-            changes.Add("Применить ранее подтверждённый выбор основного профиля");
+            changes.Add("Применить ранее подтверждённый выбор основного сервера");
         }
 
-        else if (access.Count > 0 && SelectFirstVpnProfile(before, after, access[0].Target))
+        else if (applyPendingRouting && access.Count > 0 && SelectFirstVpnProfile(before, after, access[0].Target))
         {
-            changes.Add($"Основной профиль «{DisplayName(access[0].Target)}», режим полный");
+            changes.Add($"Основной сервер «{DisplayName(access[0].Target)}», режим полный");
         }
+
+        if (applyRouting && package.Routing is { } omitted && !destination.ContainsKey(omitted.Primary))
+            skipped.Add("Основной сервер и режим маршрутизации: сервер из файла не выбран.");
 
         ClientConfigCodec.Validate(after);
         return new(after, changes, access, foreignApps,
-            ApplyToEmptyService: package.Legacy && before.Servers.Count == 0 && access.Count == 1);
+            IncludesRoutingMode: applyRouting && package.Routing is { } importedMode && destination.ContainsKey(importedMode.Primary),
+            Theme: package.Settings?.Theme)
+        {
+            Unchanged = unchanged,
+            Skipped = skipped
+        };
     }
 
     internal static bool SelectFirstVpnProfile(ClientConfig before, ClientConfig after, ServerEntry first)
     {
-        if (before.KeepSplitAfterLastProfile || before.Servers.Count != 0 ||
+        if (before.Servers.Count != 0 ||
             first.ProfileId is not { Length: > 0 } id || !first.Enabled || first.RequiresInvitation ||
             after.Servers.Any(server => server.Enabled && server.RequiresInvitation)) return false;
         after.PrimaryProfileId = id;
@@ -258,14 +352,9 @@ internal static class UserPackageExchange
         IReadOnlyCollection<ServerEntry> withAccess, bool includeRouting, Func<string, Task<string>> readAccess)
     {
         if (withAccess.Count > 1 || withAccess.Count == 1 && (selected.Count != 1 || !withAccess.Contains(selected[0])))
-            throw new InvalidDataException("Для передачи VPN-доступа выберите один профиль.");
-        string mainId = config.RoutingMode == "full" ? config.FullRoutingProfileId : config.PrimaryProfileId;
-        var primary = config.Servers.FirstOrDefault(server => server.ProfileId == mainId) ??
-            config.Servers.FirstOrDefault(server => server.Enabled && !server.RequiresInvitation);
-        var deferred = config.PendingPackageRouting;
-        if (deferred != null) primary = config.Servers.FirstOrDefault(server => server.SharedId == deferred.Primary);
-        SharedRouting? routing = includeRouting && primary != null && selected.Contains(primary)
-            ? new(ExchangeId(primary), deferred?.Split ?? config.RoutingMode == "split") : null;
+            throw new InvalidDataException("Для передачи VPN-доступа выберите один сервер.");
+        var primary = ExportPrimary(config);
+        var routing = includeRouting && primary != null && selected.Contains(primary) ? ExportRouting(config, primary) : null;
 
         var rows = new List<SharedServer>();
         foreach (var server in selected)
@@ -285,8 +374,85 @@ internal static class UserPackageExchange
         return UserPackageCodec.Encode(new("windows", rows, routing));
     }
 
+    internal static IEnumerable<ExportRoute> ListRoutes(ServerEntry server) =>
+        server.RedirectProcesses.Select(value => new ExportRoute(server, RedirectKind.Process, value))
+            .Concat(server.RedirectIps.Select(value => new ExportRoute(server, RedirectKind.Ip, value)))
+            .Concat(server.RedirectDomains.Select(value => new ExportRoute(server, RedirectKind.Domain, value)));
+
+    internal static IEnumerable<ImportRoute> ListImportRoutes(SharedServer server, string platform) =>
+        (platform == "windows" ? server.Apps : []).Select(value => new ImportRoute(server.Id, RedirectKind.Process, value))
+            .Concat(server.Ipv4.Select(value => new ImportRoute(server.Id, RedirectKind.Ip, value)))
+            .Concat(server.Domains.Select(value => new ImportRoute(server.Id, RedirectKind.Domain, value)));
+
+    internal static UserPackage SelectImport(UserPackage package, IReadOnlySet<string> servers, IEnumerable<ImportRoute> routes,
+        bool includeRouting, bool includeSettings)
+    {
+        var rules = routes.ToLookup(route => route.ServerId, StringComparer.Ordinal);
+        var routing = includeRouting ? package.Routing : null;
+        var rows = new List<SharedServer>();
+        foreach (var row in package.Servers)
+        {
+            bool includeServer = !row.RoutesOnly && servers.Contains(row.Id);
+            if (!includeServer && !rules.Contains(row.Id) && routing?.Primary != row.Id) continue;
+            rows.Add(row with
+            {
+                Apps = Values(row.Id, RedirectKind.Process),
+                Ipv4 = Values(row.Id, RedirectKind.Ip),
+                Domains = Values(row.Id, RedirectKind.Domain),
+                Invitation = includeServer ? row.Invitation : null,
+                RoutesOnly = !includeServer
+            });
+        }
+        return package with { Servers = rows, Routing = routing, Settings = includeSettings ? package.Settings : null };
+
+        string[] Values(string id, RedirectKind kind) => rules[id].Where(rule => rule.Kind == kind).Select(rule => rule.Value).ToArray();
+    }
+
+    internal static ServerEntry? ExportPrimary(ClientConfig config)
+    {
+        if (config.PendingPackageRouting is { } deferred)
+            return config.Servers.FirstOrDefault(server => server.SharedId == deferred.Primary);
+        string mainId = config.RoutingMode == "full" ? config.FullRoutingProfileId : config.PrimaryProfileId;
+        return config.Servers.FirstOrDefault(server => server.ProfileId == mainId) ??
+            config.Servers.FirstOrDefault(server => server.Enabled && !server.RequiresInvitation);
+    }
+
+    private static SharedRouting ExportRouting(ClientConfig config, ServerEntry primary) =>
+        new(ExchangeId(primary), config.PendingPackageRouting?.Split ?? config.RoutingMode == "split");
+
+    internal static byte[] ExportSelection(ClientConfig config, IReadOnlySet<ServerEntry> servers, IEnumerable<ExportRoute> routes,
+        bool includeRouting, bool includeSettings, string theme)
+    {
+        var rules = routes.ToLookup(route => route.Server);
+        var primary = includeRouting ? ExportPrimary(config) : null;
+        var rows = config.Servers.Where(server => servers.Contains(server) || rules.Contains(server) || server == primary)
+            .Select(server => new SharedServer(ExchangeId(server), DisplayName(server), server.ServerIp,
+                server.ControlPorts.Start, server.ControlPorts.End, Values(server, RedirectKind.Process),
+                Values(server, RedirectKind.Ip), Values(server, RedirectKind.Domain), null, RoutesOnly: !servers.Contains(server))).ToArray();
+        SharedProgramSettings? settings = includeSettings ? new(config.TunnelMaxMss, config.LogLevel, config.DnsResolverEnabled, theme) : null;
+        return UserPackageCodec.Encode(new("windows", rows, primary != null ? ExportRouting(config, primary) : null, Settings: settings));
+
+        string[] Values(ServerEntry server, RedirectKind kind) => rules[server].Where(rule => rule.Kind == kind).Select(rule => rule.Value).ToArray();
+    }
+
+    internal static async Task SaveFileAsync(string path, byte[] bytes)
+    {
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllBytesAsync(temporary, bytes);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
     internal static string DisplayName(ServerEntry server) =>
         string.IsNullOrWhiteSpace(server.ConnectionName) ? server.ServerIp : server.ConnectionName;
+
+    private static string LogLabel(string value) => value switch
+    {
+        "debug" => "Отладка", "info" => "Информация", "warning" => "Предупреждения", "error" => "Ошибки", _ => "Выключено"
+    };
 
     private static bool SameAccess(ProtocolV2Invitation? first, ProtocolV2Invitation? second) =>
         first != null && second != null && first.ServerKeyFingerprint == second.ServerKeyFingerprint && first.ClientId == second.ClientId;
@@ -302,9 +468,10 @@ internal static class UserPackageExchange
 
     private static void ApplyRules(ClientConfig config, UserPackage package, Dictionary<string, ServerEntry> mapping,
         Func<ServerEntry, List<string>> existingRules, Func<SharedServer, IReadOnlyList<string>> packageRules,
-        Func<string, string> key, Func<string, string, bool> overlaps, bool replace, List<string> changes)
+        Func<string, string> key, Func<string, string, bool> overlaps, bool replace,
+        List<string> changes, List<string> unchanged, List<string> skipped)
     {
-        var desiredByTarget = package.Servers.GroupBy(row => mapping[row.Id])
+        var desiredByTarget = package.Servers.Where(row => mapping.ContainsKey(row.Id)).GroupBy(row => mapping[row.Id])
             .ToDictionary(group => group.Key, group => group.SelectMany(packageRules).Select(key)
                 .Distinct(StringComparer.Ordinal).ToArray());
         var desiredRules = desiredByTarget.SelectMany(pair => pair.Value.Select(rule => (Owner: pair.Key, Rule: rule))).ToArray();
@@ -332,18 +499,22 @@ internal static class UserPackageExchange
         {
             foreach (string incoming in desired)
             {
-                if (localRules.Any(rule => rule.Owner == owner && rule.Key == incoming)) continue;
+                if (localRules.Any(rule => rule.Owner == owner && rule.Key == incoming))
+                {
+                    unchanged.Add($"Маршрут {incoming} через «{DisplayName(owner)}» уже настроен.");
+                    continue;
+                }
                 var conflict = localRules.FirstOrDefault(rule => rule.Owner != owner &&
                     (rule.Key == incoming || overlaps(rule.Key, incoming)));
                 if (conflict.Owner != null)
                 {
-                    if (replace) throw new InvalidDataException($"Правило «{incoming}» пересекается с сохранённым назначением другого профиля. Выберите дополнение или другую цель.");
-                    changes.Add($"Сохранить локальный маршрут {incoming} → {DisplayName(conflict.Owner)}");
+                    if (replace) throw new InvalidDataException($"Правило «{incoming}» пересекается с сохранённым назначением другого сервера. Выберите дополнение или другую цель.");
+                    skipped.Add($"Маршрут {incoming} через «{DisplayName(owner)}»: пересекается с маршрутом {conflict.Key} через «{DisplayName(conflict.Owner)}».");
                     continue;
                 }
                 existingRules(owner).Add(incoming);
                 localRules.Add((owner, incoming));
-                changes.Add($"Добавить {incoming} → {DisplayName(owner)}");
+                changes.Add($"Добавить маршрут {incoming} через «{DisplayName(owner)}».");
             }
         }
     }

@@ -26,7 +26,7 @@ public sealed class InvitationWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         var instructions = new TextBlock { Text = sharing
-            ? "Это приглашение даёт сетевой доступ своему владельцу, без административных прав. Для другого устройства создайте отдельное приглашение в разделе «Серверы» при наличии доступа к VPS. Правила перенаправления в приглашение не входят. Передавайте его только получателю."
+            ? "Это приглашение даёт сетевой доступ своему владельцу, без административных прав. Для другого устройства создайте отдельное приглашение в разделе «Серверы» при наличии доступа к серверу. Правила перенаправления в приглашение не входят. Передавайте его только получателю."
             : "Вставьте приглашение для текущего подключения. Правила перенаправления сохранятся.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) };
         invitation.Text = value;
         invitation.IsReadOnly = sharing && value.Length > 0;
@@ -95,13 +95,13 @@ public sealed class InvitationWindow : Window
                 catch (Exception error)
                 {
                     SetStatus(error is InvalidDataException or FileNotFoundException or OperationCanceledException || openInClient && error is IOException
-                        ? error.Message : "Не удалось выполнить действие. Проверьте файл, службу и права администратора.");
+                        ? error.Message : "Не удалось выполнить действие. Проверьте файл, локальную службу и права администратора.");
                 }
                 finally { panel.IsEnabled = true; }
             };
             actions.Children.Add(button);
         }
-        if (apply != null) Add(openInClient ? "Добавить профиль VPN" : "Применить", async () =>
+        if (apply != null) Add(openInClient ? "Добавить сервер" : "Применить", async () =>
         {
             await apply(Validated());
             SetStatus(openInClient ? "Действие выполнено. Результат показан в MIGA." : "Приглашение сохранено, правила сохранены. Результат подключения показан в главном окне.");

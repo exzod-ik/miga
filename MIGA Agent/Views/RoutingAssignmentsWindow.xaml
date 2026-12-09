@@ -13,74 +13,46 @@
         </Grid.RowDefinitions>
         <TextBlock x:Name="Heading" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,14"/>
         <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="20"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                </Grid.RowDefinitions>
-                <Label x:Name="ListLabel" Target="{Binding ElementName=SearchBox}" Padding="0,0,0,4"/>
-                <TextBox x:Name="SearchBox" Grid.Row="1" TextChanged="SearchBox_TextChanged"
-                         AutomationProperties.Name="Поиск по списку" Margin="0,0,0,6"/>
-                <WrapPanel Grid.Row="2" Margin="0,0,0,6">
-                    <Button x:Name="SelectFoundButton" Content="Выбрать найденные" Click="SelectFound_Click"
-                            Margin="0,0,6,4"/>
-                    <Button x:Name="DeleteSelectedButton" Content="Удалить выбранные" Click="DeleteSelected_Click" Visibility="Collapsed" Margin="0,0,6,4"/>
-                    <Button x:Name="DeleteAllButton" Content="Удалить все правила" Click="DeleteAll_Click" Visibility="Collapsed" Margin="0,0,6,4"/>
-                    <Button x:Name="BrowseButton" Content="Выбрать .exe…" Click="Browse_Click" Margin="0,0,0,4"/>
-                </WrapPanel>
-                <ListBox x:Name="ChoicesList" Grid.Row="3" MaxHeight="Infinity" FontSize="13"
-                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         AutomationProperties.Name="Правила для выбора">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <CheckBox IsChecked="{Binding IsSelected}" Click="Choice_Changed"
-                                      Margin="0,2">
-                                <StackPanel>
-                                    <TextBlock Text="{Binding Value}"/>
-                                    <TextBlock Text="{Binding Servers}" FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
-                                </StackPanel>
-                            </CheckBox>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </Grid>
-            <Grid Grid.Column="2">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                    <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                <Label Content="Целевой сервер" Target="{Binding ElementName=TargetBox}" Padding="0,0,0,4"/>
-                <ComboBox x:Name="TargetBox" Grid.Row="1" SelectionChanged="TargetBox_SelectionChanged"
-                          DisplayMemberPath="Label" Margin="0,0,0,12"/>
-                <Label Grid.Row="2" Content="Вставить список" Target="{Binding ElementName=PasteBox}" Padding="0,0,0,4"/>
-                <TextBox x:Name="PasteBox" Grid.Row="3" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
-                         SpellCheck.IsEnabled="False" TextChanged="PasteBox_TextChanged"/>
-                <StackPanel Grid.Row="4">
-                    <TextBlock x:Name="InputHelp" Margin="0,6,0,0" TextWrapping="Wrap"/>
-                    <Button x:Name="OpenPickerButton" Content="Выбрать из списка…" Click="OpenPicker_Click" Visibility="Collapsed" Margin="0,8,0,0"/>
-                </StackPanel>
-            </Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Label x:Name="ListLabel" Target="{Binding ElementName=SearchBox}" Padding="0,0,0,4"/>
+            <TextBox x:Name="SearchBox" Grid.Row="1" TextChanged="SearchBox_TextChanged"
+                     AutomationProperties.Name="Поиск по списку" Margin="0,0,0,6"/>
+            <WrapPanel Grid.Row="2" Margin="0,0,0,6">
+                <Button x:Name="SelectFoundButton" Content="Выбрать найденные" Click="SelectFound_Click"
+                        Margin="0,0,6,4"/>
+                <Button x:Name="BrowseButton" Content="Выбрать .exe…" Click="Browse_Click" Margin="0,0,0,4"/>
+            </WrapPanel>
+            <ListBox x:Name="ChoicesList" Grid.Row="3" MaxHeight="Infinity" FontSize="13"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="Правила для выбора">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <CheckBox IsChecked="{Binding IsSelected}" Click="Choice_Changed"
+                                  Margin="0,2">
+                            <StackPanel>
+                                <TextBlock Text="{Binding Value}"/>
+                                <TextBlock Text="{Binding Servers}" FontSize="11"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                            </StackPanel>
+                        </CheckBox>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
         </Grid>
         <TextBlock x:Name="Status" Grid.Row="2" TextWrapping="Wrap" Margin="0,10,0,0"
                    AutomationProperties.LiveSetting="Polite"/>
         <DockPanel Grid.Row="3" Margin="0,12,0,0" LastChildFill="True">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <Button x:Name="AssignButton" Content="Назначить" IsDefault="True" Click="Assign_Click"
+                <Button x:Name="AssignButton" Content="Добавить" IsDefault="True" Click="Assign_Click"
                         Margin="12,0,6,0" Padding="12,5"/>
                 <Button x:Name="CloseButton" Content="Отмена" IsCancel="True" Click="Close_Click" Padding="12,5"/>
             </StackPanel>
-            <TextBlock x:Name="SaveHelp" Text="Правки сохраняются в черновике."
+            <TextBlock x:Name="SaveHelp" Text="Примените изменения для сохранения правил."
                        TextWrapping="Wrap" VerticalAlignment="Center"/>
         </DockPanel>
     </Grid>

@@ -1,6 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Win32;
 using System;
 using System.IO;
 using System.Security.Principal;
@@ -8,6 +7,7 @@ using System.Windows;
 using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
 using MIGA_Agent.Views;
+using MIGA_Agent.Views.Dialogs;
 
 namespace MIGA_Agent
 {
@@ -24,6 +24,7 @@ namespace MIGA_Agent
         protected override async void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+            ThemePreference.Initialize(this);
             using var identity = WindowsIdentity.GetCurrent();
             instance = new Mutex(false, @"Local\MIGA.Client.Gui.v2-" + identity.User?.Value);
             try { ownsInstance = instance.WaitOne(0); } catch (AbandonedMutexException) { ownsInstance = true; }
@@ -34,19 +35,17 @@ namespace MIGA_Agent
                 {
                     string? invitation = await ReadActivationAsync(e.Args);
                     if (invitation != null) await ClientFileActivation.ForwardAsync(invitation);
-                    else MessageBox.Show("MIGA уже открыт.", "MIGA");
+                    else MessageDialog.ShowMessage(null, "MIGA уже открыт.", "MIGA");
                 }
                 catch
                 {
-                    MessageBox.Show("Не удалось передать приглашение в открытое окно MIGA. Откройте файл из этого окна.",
-                        "MIGA", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageDialog.ShowMessage(null,
+                        "Не удалось передать приглашение в открытое окно MIGA. Откройте файл из этого окна.", "MIGA");
                 }
                 Shutdown();
                 return;
             }
 
-            ThemePreference.Apply(this, ThemePreference.Read(ThemePreference.FilePath));
-            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
             _host = CreateHostBuilder().Build();
             await _host.StartAsync();
 
@@ -88,7 +87,6 @@ namespace MIGA_Agent
 
         private static async Task<string?> ReadActivationAsync(string[] args) => args switch
         {
-            ["--invitation-pipe", var id] => await InvitationHandoff.ReceiveAsync(id),
             [var path] => await ClientFileActivation.ReadFileAsync(path),
             _ => null
         };
@@ -112,14 +110,8 @@ namespace MIGA_Agent
                 });
         }
 
-        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
-        {
-            _ = Dispatcher.InvokeAsync(() => ThemePreference.Apply(this, ThemePreference.Selected));
-        }
-
         protected override async void OnExit(ExitEventArgs e)
         {
-            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             activationStopping.Cancel();
             if (_host != null)
             {
