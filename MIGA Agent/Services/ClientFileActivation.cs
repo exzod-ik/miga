@@ -68,12 +68,12 @@ internal static class ClientFileActivation
         }
     }
 
-    internal static async Task ForwardAsync(string payload)
+    internal static async Task ForwardAsync(string payload, string? pipeName = null)
     {
         byte[] bytes = UserPackageCodec.Utf8.GetBytes(payload);
         DecodePayload(bytes);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-        using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
+        using var pipe = new NamedPipeClientStream(".", pipeName ?? PipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Anonymous);
         await pipe.ConnectAsync(timeout.Token);
         VerifyActivationPeer(pipe.SafePipeHandle, server: true);
@@ -86,14 +86,14 @@ internal static class ClientFileActivation
         if (ack[0] != 1) throw new IOException("Открытое окно MIGA не подтвердило получение.");
     }
 
-    internal static async Task ListenAsync(Func<string, Task> open, CancellationToken stopping)
+    internal static async Task ListenAsync(Func<string, Task> open, CancellationToken stopping, string? pipeName = null)
     {
         while (!stopping.IsCancellationRequested)
         {
             string? payload = null;
             try
             {
-                using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                using var pipe = new NamedPipeServerStream(pipeName ?? PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(stopping);
                 VerifyActivationPeer(pipe.SafePipeHandle, server: false);

@@ -206,8 +206,8 @@ public partial class MainViewModel
     {
         var previous = await _configService.ReadSnapshotAsync();
         RebaseExternalOptions(previous.Config);
-        RefreshEditedRouting(offerSplit: false);
         if (!ValidateClientSettings()) return false;
+        RefreshEditedRouting(offerSplit: false);
         var conflictingOptions = PendingOptionConflicts(GetPendingEdits());
         if (conflictingOptions.Count > 0 && !_dialogService.ShowIssuesConfirmation("Общие настройки требуют подтверждения",
             "Заменить указанные значения текущими правками?", conflictingOptions)) return false;

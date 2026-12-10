@@ -58,6 +58,16 @@ import sys
 host, interface, temporary, update_mode, source_dir = sys.argv[1:]
 if len(host) > 253 or not host or re.fullmatch(r'[A-Za-z0-9.-]+', host) is None:
     raise SystemExit('invalid_server_host')
+if not update_mode:
+    try:
+        numeric_host = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        numeric_host = None
+    if numeric_host is not None:
+        addresses = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show']))
+        if not any(info.get('local') == str(numeric_host)
+                   for device in addresses for info in device.get('addr_info', [])):
+            raise SystemExit('server_ipv4_not_assigned')
 if re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', interface) is None:
     raise SystemExit('invalid_interface')
 path = Path('/etc/miga/config.json')
@@ -317,6 +327,39 @@ systemctl daemon-reload
 systemctl enable miga_server.service
 systemctl start miga_server.service
 systemctl is-active --quiet miga_server.service
+if [ -z "$update_mode" ]; then
+    stage=service_readiness
+    pid=$(systemctl show --property=MainPID --value miga_server.service)
+    ready_samples=0
+    for ((attempt = 0; attempt < 12 && ready_samples < 2; ++attempt)); do
+        current=$(systemctl show --property=MainPID --value miga_server.service)
+        if [ "$pid" = 0 ] || [ "$current" != "$pid" ] || ! systemctl is-active --quiet miga_server.service; then
+            break
+        fi
+        if python3 - <<'PY'
+import json
+import socket
+
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as probe:
+        probe.settimeout(2)
+        probe.connect('/var/lib/miga/admin.sock')
+        probe.sendall(b'{"scope":"settings","operation":"get"}')
+        response = json.loads(probe.recv(65536))
+        ready = isinstance(response, dict) and type(response.get('max_sessions')) is int
+except (OSError, ValueError):
+    ready = False
+raise SystemExit(0 if ready else 1)
+PY
+        then
+            ((ready_samples += 1))
+        else
+            ready_samples=0
+        fi
+        if [ "$ready_samples" -lt 2 ]; then sleep 1; fi
+    done
+    [ "$ready_samples" -ge 2 ]
+fi
 stage=legacy_firewall
 remove_legacy_icmp_drop
 trap - ERR

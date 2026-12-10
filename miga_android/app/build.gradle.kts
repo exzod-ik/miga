@@ -12,6 +12,7 @@ val releaseStorePassword = providers.environmentVariable("MIGA_RELEASE_STORE_PAS
 val releaseKeyAlias = providers.environmentVariable("MIGA_RELEASE_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("MIGA_RELEASE_KEY_PASSWORD").orNull
 val qaRelease = providers.gradleProperty("migaQaRelease").orNull == "true"
+val endToEnd = providers.gradleProperty("migaE2e").orNull == "true"
 val serverAssets = providers.gradleProperty("migaServerAssets").map { file(it) }
 val releaseSigningValues = listOf(releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
 val releaseSigningEnabled = releaseSigningValues.all { !it.isNullOrBlank() }
@@ -29,8 +30,11 @@ android {
         targetSdk = 37
         versionCode = 20
         versionName = "1.3.1"
-        testInstrumentationRunner = if (providers.gradleProperty("routingScaleTest").orNull == "true")
-            "org.miga.android.RoutingScaleInstrumentation" else "org.miga.android.NativeLoadInstrumentation"
+        testInstrumentationRunner = when {
+            endToEnd -> "org.miga.android.EndToEndInstrumentation"
+            providers.gradleProperty("routingScaleTest").orNull == "true" -> "org.miga.android.RoutingScaleInstrumentation"
+            else -> "org.miga.android.NativeLoadInstrumentation"
+        }
     }
     sourceSets.getByName("androidTest").kotlin.directories.add(layout.buildDirectory.dir("generated/directTests").get().asFile.absolutePath)
     serverAssets.orNull?.let {
@@ -50,7 +54,10 @@ android {
         }
     } else null
     buildTypes {
-        getByName("debug") { versionNameSuffix = "-qa" }
+        getByName("debug") {
+            versionNameSuffix = "-qa"
+            if (endToEnd) applicationIdSuffix = ".e2e"
+        }
         getByName("release") {
             signingConfig = releaseSigningConfig
             if (qaRelease) versionNameSuffix = "-qa"

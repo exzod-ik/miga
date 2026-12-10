@@ -6,10 +6,11 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import socket
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import ServerUpdateMigrationTests as migration
 
@@ -119,7 +120,10 @@ def embedded_python(root):
     def output(arguments, **kwargs):
         response = execute(arguments, check=True, **kwargs)
         return response.stdout
-    with patch.object(subprocess, 'run', side_effect=execute), patch.object(subprocess, 'check_output', side_effect=output), patch.object(os, 'fchown', create=True):
+    admin = MagicMock()
+    admin.__enter__.return_value.recv.return_value = b'{"max_sessions":64}'
+    with patch.object(subprocess, 'run', side_effect=execute), patch.object(subprocess, 'check_output', side_effect=output), \
+         patch.object(os, 'fchown', create=True), patch.object(socket, 'socket', return_value=admin):
         exec(compile(script, 'actual-installer-python', 'exec'), {'__name__': '__main__'})
 
 
@@ -146,7 +150,10 @@ class IntegratedEnvironment(migration.Environment):
         (stage / 'update-v2.py').write_bytes((SOURCE / 'update-v2.py').read_bytes())
         (stage / 'ServerVersion.inc').write_bytes((SOURCE / 'ServerVersion.inc').read_bytes())
         version = json.loads((SOURCE / 'ServerVersion.inc').read_text())
-        (stage / 'miga_server').write_bytes(f'#!/bin/bash\n[ "$1" = --version ] || exit 99\nprintf "{version}\\n"\n'.encode('utf-8'))
+        (stage / 'miga_server').write_bytes((
+            '#!/bin/bash\n'
+            f'[ "$1" = --version ] || exit 99\nprintf "{version}\\n"\n'
+        ).encode('utf-8'))
         os.chmod(stage / 'miga_server', 0o755)
         state = dict(active=self.active, enabled=self.enabled, ring=self.ring, forwarding=self.forwarding,
                      rules=self.rules, failure=self.failure, commands=[])
@@ -156,7 +163,8 @@ class IntegratedEnvironment(migration.Environment):
         fixture_root = shlex.quote(self.root.as_posix())
         conversion = 'local values=() value; for value in "$@"; do if [[ "$value" = /* ]]; then value=$(cygpath -m "$value"); fi; values+=("$value"); done;' if os.name == 'nt' else 'local values=("$@");'
         functions = '\n'.join(f'{name}() {{ {conversion} {invocation} --adapter {fixture_root} {name} "${{values[@]}}"; }}\nexport -f {name}' for name in ('ip', 'iptables', 'conntrack', 'sysctl', 'ethtool', 'systemctl', 'install'))
-        guards = '\napt-get() { return 99; }; dnf() { return 99; }; yum() { return 99; }; timeout() { return 99; }; flock() { return 0; }; export -f apt-get dnf yum timeout flock\n'
+        guards = ('\napt-get() { return 99; }; dnf() { return 99; }; yum() { return 99; }; '
+                  'flock() { return 0; }; export -f apt-get dnf yum flock\n')
         harness = functions + guards + f'\npython3() {{ {conversion} {invocation} --python {fixture_root} "${{values[@]}}"; }}\nexport -f python3\nbash ' + shlex.join([str(stage / 'install-v2.sh').replace('\\', '/'), *arguments[2:]]) + '\n'
         harness_path = self.root / 'harness.sh'
         harness_path.write_bytes(harness.encode('utf-8'))
@@ -177,6 +185,17 @@ class IntegratedEnvironment(migration.Environment):
 
 
 class InstallerIntegrationTests(unittest.TestCase):
+    def test_fresh_install_rejects_unassigned_numeric_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = IntegratedEnvironment(Path(directory), active=False)
+            for name in env.initial_files:
+                env.path(name).unlink()
+            with self.assertRaises(subprocess.CalledProcessError):
+                env.install(('bash', 'install-v2.sh', '198.51.100.77', 'ens3'))
+            self.assertIn('server_ipv4_not_assigned', env.installer_stderr)
+            self.assertFalse(any(command[:2] == ['systemctl', 'start'] for command in env.installer_commands))
+            self.assertFalse(env.path('/etc/miga/config.json').exists())
+
     def test_fresh_install_interface_selection(self):
         for interface, failure, reason in (
             ('', None, None),

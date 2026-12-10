@@ -17,6 +17,8 @@ import java.util.Base64
 internal data class VpnIdentity(val host: String, val publicKey: String)
 
 internal object VpsAccess {
+    class UnknownHostKey(val fingerprint: String) : IllegalStateException()
+
     fun confirmed(context: Context): Set<VpnIdentity> {
         val prefs = context.getSharedPreferences("vps_directory", 0)
         val rows = JSONArray(prefs.getString("servers", "[]"))
@@ -52,16 +54,7 @@ internal object VpsAccess {
             VpnIdentity(address, public)
         }
 
-        suspend fun currentStatus(expected: VpnIdentity): JSONObject = withContext(Dispatchers.IO) {
-            val script = readIdentity.substringBefore("print(json.dumps") + """
-                import subprocess
-                if public != "PUBLIC_EXPECTED": raise ValueError()
-                active = subprocess.run(["systemctl", "is-active", "--quiet", "miga_server.service"])
-                if active.returncode not in (0, 3): raise ValueError()
-                print(json.dumps(dict(active=active.returncode == 0)))
-            """.trimIndent().replace("PUBLIC_EXPECTED", expected.publicKey)
-            execute(session, script)
-        }
+        suspend fun refreshService(): Connection = inspectService(session)
 
         suspend fun installVpn(context: Context, host: String): JSONObject = withContext(Dispatchers.IO) {
             val prefix = "vpn-server/"
@@ -149,15 +142,19 @@ internal object VpsAccess {
 
     suspend fun connect(host: String, port: Int, user: String, pin: String, password: String, onAuthenticated: suspend () -> Unit): Connection = withContext(Dispatchers.IO) {
         val digest = pin.trim().removePrefix("SHA256:")
-        require(digest.matches(Regex("[A-Za-z0-9+/]{43}"))) { "Введите отпечаток SSH-хоста в формате SHA256" }
+        require(pin.isEmpty() || digest.matches(Regex("[A-Za-z0-9+/]{43}"))) { "Введите отпечаток SSH-хоста в формате SHA256" }
         require(user.isNotBlank() && password.isNotEmpty()) { "Введите пользователя и пароль SSH" }
         val client = JSch()
-        var mismatch = false
+        var observedFingerprint: String? = null
         client.hostKeyRepository = object : HostKeyRepository {
             override fun check(hostname: String, key: ByteArray): Int {
                 val actual = Base64.getEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(key))
-                mismatch = actual != digest
-                return if (mismatch) HostKeyRepository.CHANGED else HostKeyRepository.OK
+                observedFingerprint = actual
+                return when {
+                    digest.isEmpty() -> HostKeyRepository.NOT_INCLUDED
+                    actual != digest -> HostKeyRepository.CHANGED
+                    else -> HostKeyRepository.OK
+                }
             }
             override fun add(hostkey: HostKey, ui: UserInfo?) = Unit
             override fun remove(host: String?, type: String?) = Unit
@@ -170,47 +167,18 @@ internal object VpsAccess {
         try {
             session.setConfig("StrictHostKeyChecking", "yes")
             session.setConfig("PreferredAuthentications", "password")
-            session.setPassword(password)
+            if (digest.isNotEmpty()) session.setPassword(password)
             session.timeout = 8000
             session.connect(8000)
             withContext(Dispatchers.Main.immediate) { onAuthenticated() }
-            try {
-                val script = """
-                    import os, json, sys
-                    if not any(os.path.lexists(p) for p in ("/etc/miga/config.json", "/usr/local/miga_server", "/etc/systemd/system/miga_server.service", "/var/lib/miga/identity")):
-                        print(json.dumps(dict(state="clean")))
-                        sys.exit(0)
-                """.trimIndent() + "\n" + readIdentity.substringBefore("print(json.dumps") + """
-                    import subprocess
-                    cli = "/usr/local/miga_server"
-                    state = subprocess.run(["systemctl", "is-active", "--quiet", "miga_server.service"]).returncode
-                    if state not in (0, 3): raise ValueError()
-                    ready = False
-                    if state == 0:
-                        probe = subprocess.run([cli, "client", "capabilities", "--json"], stdout=subprocess.PIPE)
-                        ready = probe.returncode == 0 and json.loads(probe.stdout).get("add_request_id") is True
-                    print(json.dumps(dict(state="managed", host=config["host"], public=public, ready=ready, active=state == 0)))
-                """.trimIndent()
-                val obj = execute(session, script, probeRights = true)
-                when (obj.getString("state")) {
-                    "denied" -> Connection(session, null, false, "SSH подключён · Недостаточно прав")
-                    "clean" -> Connection(session, null, false, "SSH подключён · MIGA не установлена · Есть права на установку")
-                    "managed" -> {
-                        val address = SessionValidator.endpoint(obj.getString("host"), "1024", "1024").first
-                        val key = obj.getString("public")
-                        require(key.matches(Regex("[A-Za-z0-9_-]{43}")))
-                        Connection(session, VpnIdentity(address, key), obj.getBoolean("ready"),
-                            "SSH подключён · Управление доступно", obj.getBoolean("active"))
-                    }
-                    else -> error("Неизвестный ответ VPS")
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { Connection(session, null, false, "SSH подключён · Не удалось проверить права MIGA") }
+            inspectService(session)
         } catch (e: com.jcraft.jsch.JSchException) {
             session.disconnect()
+            val fingerprint = observedFingerprint
+            if (digest.isEmpty() && fingerprint != null) throw UnknownHostKey("SHA256:" + fingerprint)
             val message = e.message.orEmpty()
             error(when {
-                mismatch -> "Отпечаток SSH-хоста не совпал"
+                fingerprint != null && fingerprint != digest -> "Отпечаток SSH-хоста не совпал"
                 message.contains("Auth fail", ignoreCase = true) -> "Сервер отклонил вход по паролю"
                 message.contains("Algorithm negotiation", ignoreCase = true) -> "Не удалось согласовать алгоритмы SSH с VPS"
                 e.cause is java.net.ConnectException -> "SSH-порт недоступен"
@@ -219,6 +187,42 @@ internal object VpsAccess {
             })
         } catch (ex: Throwable) { session.disconnect(); throw ex }
     }
+
+    private suspend fun inspectService(session: Session): Connection = withContext(Dispatchers.IO) {
+        try {
+            val script = """
+                import os, json, sys
+                if not any(os.path.lexists(p) for p in ("/etc/miga/config.json", "/usr/local/miga_server", "/etc/systemd/system/miga_server.service", "/var/lib/miga/identity")):
+                    print(json.dumps(dict(state="clean")))
+                    sys.exit(0)
+            """.trimIndent() + "\n" + readIdentity.substringBefore("print(json.dumps") + """
+                import subprocess
+                cli = "/usr/local/miga_server"
+                state = subprocess.run(["systemctl", "is-active", "--quiet", "miga_server.service"]).returncode
+                if state not in (0, 3): raise ValueError()
+                ready = False
+                if state == 0:
+                    probe = subprocess.run([cli, "client", "capabilities", "--json"], stdout=subprocess.PIPE)
+                    ready = probe.returncode == 0 and json.loads(probe.stdout).get("add_request_id") is True
+                print(json.dumps(dict(state="managed", host=config["host"], public=public, ready=ready, active=state == 0)))
+            """.trimIndent()
+            val obj = execute(session, script, probeRights = true)
+            when (obj.getString("state")) {
+                "denied" -> Connection(session, null, false, "SSH подключён · Недостаточно прав")
+                "clean" -> Connection(session, null, false, "SSH подключён · MIGA не установлена · Есть права на установку")
+                "managed" -> {
+                    val address = SessionValidator.endpoint(obj.getString("host"), "1024", "1024").first
+                    val key = obj.getString("public")
+                    require(key.matches(Regex("[A-Za-z0-9_-]{43}")))
+                    Connection(session, VpnIdentity(address, key), obj.getBoolean("ready"),
+                        "SSH подключён · Управление доступно", obj.getBoolean("active"))
+                }
+                else -> error("Неизвестный ответ VPS")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { Connection(session, null, false, "SSH подключён · Не удалось проверить состояние службы MIGA") }
+    }
+
     private suspend fun execute(session: Session, script: String, probeRights: Boolean = false, timeoutMillis: Long = 10_000): JSONObject {
         val channel = session.openChannel("exec") as ChannelExec
         try {

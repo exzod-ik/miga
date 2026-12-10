@@ -193,7 +193,8 @@ internal static class HomeRoutingTests
             Check(!await model.SaveAndApplyConfigurationAsync() && service.Requests.Count == 3, "reload failure was not surfaced");
             var restored = await storage.LoadAsync();
             Check(toggle.IsChecked == true && model.HasUnsavedChanges && !model.ExchangeNeedsReload && restored.RoutingMode == "full" &&
-                service.Requests[1] == "split" && service.Requests[2] == "full" && messages.Warnings.Count != 0,
+                service.Requests[1] == "split" && service.Requests[2] == "full" && messages.Warnings.Count != 0 &&
+                messages.Errors.SequenceEqual(["Локальная служба не подтвердила загруженную конфигурацию."]),
                 "failed apply did not restore the previous disk and runtime mode");
 
             Check(await model.SaveAndApplyConfigurationAsync() && service.Requests.Count == 4, "the retained split edit was not retried");
@@ -278,10 +279,11 @@ internal static class HomeRoutingTests
     public class TestDialogs : DispatchProxy
     {
         public List<string> Warnings { get; } = [];
+        public List<string> Errors { get; } = [];
         public int Questions { get; private set; }
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
-            if (method?.Name == nameof(IDialogService.ShowError)) throw new InvalidOperationException((string)args![0]!);
+            if (method?.Name == nameof(IDialogService.ShowError)) Errors.Add((string)args![0]!);
             if (method?.Name == nameof(IDialogService.ShowWarning)) Warnings.Add((string)args![0]!);
             if (method?.Name == nameof(IDialogService.ShowYesNo)) Questions++;
             return method?.ReturnType == typeof(bool) ? true : null;

@@ -96,46 +96,50 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
     val scope = rememberCoroutineScope()
     var verifying by remember { mutableStateOf<Vps?>(null) }
     var replacePassword by remember { mutableStateOf(false) }
+    var checkingService by remember { mutableStateOf(false) }
     var credentialRevision by remember { mutableIntStateOf(0) }
     val kitAvailable = remember { context.assets.list("vpn-server")?.isNotEmpty() == true }
-    var requestedAction by remember { mutableStateOf<Pair<String, suspend (VpsAccess.Connection) -> Unit>?>(null) }
     var opening by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<Vps?>(null) }
     val connections = remember { mutableStateMapOf<String, VpsAccess.Connection>() }
     val outcomes = remember { mutableStateMapOf<String, String>() }
-    val services = remember { mutableStateMapOf<String, Boolean>() }
     DisposableEffect(Unit) { onDispose { connections.values.forEach { it.close() } } }
-    fun runWithSsh(row: Vps, label: String, action: suspend (VpsAccess.Connection) -> Unit) {
+    fun serviceIdentityChanged(row: Vps, session: VpsAccess.Connection) =
+        row.identity != null && session.identity != null && session.identity != row.identity
+
+    fun showServiceStatus(row: Vps, session: VpsAccess.Connection, pin: String = row.pin) {
+        outcomes[row.id] = session.status
+        val updated = row.copy(identity = session.identity ?: row.identity, pin = pin.trim(), verified = session.identity != null)
+        if (updated != row) save(rows.map { if (it.id == row.id) updated else it })
+    }
+    fun checkService(row: Vps) {
         if (opening != null || verifying != null) return
         opening = row.id
         scope.launch {
             try {
                 val current = connections[row.id]?.takeIf { it.connected }
-                if (current != null) {
-                    check(current.identity == row.identity) { "Идентичность VPS изменилась" }
-                    action(current)
-                } else {
+                val session = if (current != null) current.refreshService() else {
                     val credential = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         try { passwords.read(row.credentialRef, row.credentialContext(row.pin)) }
                         catch (_: SecretUnavailable) { null }
                     }
                     if (credential == null) {
-                        requestedAction = label to action
+                        replacePassword = false
+                        checkingService = true
                         verifying = row
-                    } else {
-                        outcomes[row.id] = "Проверяем права MIGA…"
-                        val session = VpsAccess.connect(row.host, row.port, row.user, row.pin, credential) {}
-                        try {
-                            check(session.identity == row.identity) { session.status }
-                            connections.put(row.id, session)?.close()
-                            action(session)
-                        } catch (error: Exception) {
-                            connections.remove(row.id, session)
-                            session.close()
-                            throw error
-                        }
+                        return@launch
                     }
+                    VpsAccess.connect(row.host, row.port, row.user, row.pin, credential) {}
                 }
+                if (serviceIdentityChanged(row, session)) {
+                    session.close()
+                    connections.remove(row.id)
+                    save(rows.map { if (it.id == row.id) it.copy(verified = false) else it })
+                    error("Идентичность VPS изменилась")
+                }
+                if (current == null) connections.put(row.id, session)?.close()
+                else connections[row.id] = session
+                showServiceStatus(row, session)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { outcomes[row.id] = error.message ?: "Команда не выполнена" }
             finally { opening = null }
@@ -178,7 +182,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val identity = row.identity
         val connection = connections[row.id]
         val clean = connection?.connected == true && connection.status.contains("Есть права на установку")
-        val active = services[row.id] ?: connection?.serviceActive
+        val active = connection?.serviceActive
         val serviceState = when {
             active == true -> "Работает"
             active == false -> "Остановлена"
@@ -193,16 +197,9 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             }
         }
         fun openSsh(change: Boolean = false) {
+            checkingService = false
             replacePassword = change
             verifying = row
-        }
-        fun checkService() {
-            if (identity == null || !row.verified) {
-                openSsh()
-            } else runWithSsh(row, "Проверить состояние службы") { session ->
-                services[row.id] = session.currentStatus(identity).getBoolean("active")
-                outcomes[row.id] = session.status
-            }
         }
         val pending = remember(identity, revision) { identity?.let(model::pendingDevice) }
         val configChanged by model.dirty.collectAsState()
@@ -269,7 +266,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                     if (connection?.connected == true) VariantRow("Отключить SSH") {
                         connections.remove(row.id)?.close()
                         outcomes.remove(row.id)
-                        services.remove(row.id)
                     } else VariantRow("Подключиться по SSH", enabled = opening == null && verifying == null) { openSsh() }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     VariantRow("Открыть в SSH-клиенте") {
@@ -281,7 +277,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             } else if (serviceDetails) {
                 outcomes[row.id]?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 VariantPanel {
-                    VariantRow("Проверить состояние службы", enabled = opening == null && verifying == null) { checkService() }
+                    VariantRow("Проверить состояние службы", enabled = opening == null && verifying == null) { checkService(row) }
                     if (clean && kitAvailable) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         VariantRow("Установить MIGA", enabled = opening == null) { install = true }
@@ -396,32 +392,36 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         }
     }
     verifying?.let { row ->
-        var pin by remember(row.id) { mutableStateOf(row.pin) }
+        var firstFingerprint by remember(row.id) { mutableStateOf<String?>(null) }
         var password by remember(row.id) { mutableStateOf("") }
         var rememberPassword by remember(row.id) { mutableStateOf(replacePassword) }
         var changingPassword by remember(row.id) { mutableStateOf(replacePassword) }
-        val hasPassword by produceState<Boolean?>(null, row.id, pin) {
+        val hasPassword by produceState<Boolean?>(null, row.credentialRef, row.pin) {
             value = null
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                try { passwords.read(row.credentialRef, row.credentialContext(pin)); true }
+                try { passwords.read(row.credentialRef, row.credentialContext(row.pin)); true }
                 catch (_: SecretUnavailable) { false }
             }
         }
-        val useStored = hasPassword == true && !changingPassword && pin == row.pin
+        val useStored = hasPassword == true && !changingPassword
         var busy by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf("") }
-        AlertDialog(onDismissRequest = { if (!busy) { verifying = null; requestedAction = null } },
+        AlertDialog(onDismissRequest = { if (!busy) verifying = null },
             title = { Text("Подключиться по SSH · ${row.name}") },
             text = { Column {
-                requestedAction?.first?.let { Text("После входа: " + it) }
-                Text("Введите отпечаток SSH-хоста из доверенного источника и пароль для ${row.uri().rawAuthority}.")
-                OutlinedTextField(pin, { pin = it }, label = { Text("SHA256 SSH-хоста") }, singleLine = true, enabled = !busy && requestedAction == null)
-                if (useStored) Row(verticalAlignment = Alignment.CenterVertically) {
+                val fingerprint = firstFingerprint
+                if (fingerprint != null) {
+                    Text("Первое подключение к ${row.uri().rawAuthority}. Доверяете этому SSH-хосту?")
+                    Text(fingerprint)
+                } else {
+                    Text("Вход по SSH для ${row.uri().rawAuthority}")
+                }
+                if (fingerprint == null && useStored) Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("••••••••", Modifier.weight(1f))
                     TextButton(enabled = !busy, onClick = {
                         password = ""; changingPassword = true; rememberPassword = true
                     }) { Text("Изменить") }
-                } else {
+                } else if (fingerprint == null) {
                     OutlinedTextField(password, { password = it }, label = { Text("Пароль SSH") },
                         singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation())
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -431,50 +431,49 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 }
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
             } },
-            confirmButton = { TextButton(enabled = !busy && pin.isNotBlank() && hasPassword != null && (useStored || password.isNotBlank()), onClick = {
+            confirmButton = { TextButton(enabled = !busy && hasPassword != null && (useStored || password.isNotBlank()), onClick = {
                 busy = true
+                val connectionPin = firstFingerprint ?: row.pin
+                error = ""
                 scope.launch {
                     try {
                         val credential = if (useStored) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            passwords.read(row.credentialRef, row.credentialContext(pin))
+                            passwords.read(row.credentialRef, row.credentialContext(row.pin))
                         } else password
-                        val session = VpsAccess.connect(row.host, row.port, row.user, pin, credential) {
+                        val session = VpsAccess.connect(row.host, row.port, row.user, connectionPin, credential) {
                             outcomes[row.id] = "SSH подключён · Проверяем права MIGA…"
                         }
-                        val pendingCommand = requestedAction
                         try {
-                            if (pendingCommand != null) check(session.identity == row.identity) { session.status }
+                            check(!checkingService || !serviceIdentityChanged(row, session)) { "Идентичность VPS изменилась" }
                             if (!useStored && !session.status.contains("Не удалось")) {
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                    if (rememberPassword) passwords.put(row.credentialRef, row.credentialContext(pin), credential, replace = true)
+                                    if (rememberPassword) passwords.put(row.credentialRef, row.credentialContext(connectionPin), credential, replace = true)
                                     else passwords.delete(row.credentialRef)
                                 }
                             }
                         } catch (e: Exception) { session.close(); throw e }
                         connections.put(row.id, session)?.close()
                         credentialRevision++
-                        services.remove(row.id)
-                        outcomes[row.id] = session.status
-                        save(rows.map { if (it.id == row.id) row.copy(identity = session.identity ?: row.identity, pin = pin.trim(), verified = session.identity != null) else it })
-                        if (pendingCommand != null) pendingCommand.second(session)
+                        showServiceStatus(row, session, connectionPin)
                         verifying = null
-                        requestedAction = null
+                    } catch (e: VpsAccess.UnknownHostKey) {
+                        firstFingerprint = e.fingerprint
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
+                        password = ""
+                        firstFingerprint = null
                         if (changingPassword) {
                             error = e.message ?: "Не удалось заменить пароль SSH"
                             return@launch
                         }
                         connections.remove(row.id)?.close()
-                        services.remove(row.id)
                         save(rows.map { if (it.id == row.id) row.copy(verified = false) else it })
                         outcomes[row.id] = "Не удалось подключиться по SSH · " + (e.message ?: "Ошибка соединения")
                         verifying = null
-                        requestedAction = null
-                    } finally { password = ""; busy = false }
+                    } finally { busy = false }
                 }
-            }) { Text("Подключиться") } },
-            dismissButton = { TextButton({ verifying = null; requestedAction = null }, enabled = !busy) { Text("Отмена") } })
+            }) { Text(if (firstFingerprint == null) "Подключиться" else "Доверять и подключиться") } },
+            dismissButton = { TextButton({ verifying = null }, enabled = !busy) { Text("Отмена") } })
     }
     removing?.let { row ->
         AlertDialog(onDismissRequest = { removing = null }, title = { Text("Удалить «${row.name}» из списка на устройстве?") },

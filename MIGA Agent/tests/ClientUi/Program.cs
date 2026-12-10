@@ -27,9 +27,9 @@ internal static class Program
             ServerControlPortsTests.RunAsync().GetAwaiter().GetResult();
             return 0;
         }
-        if (args is ["--forward-miga", var path])
+        if (args is ["--forward-miga", var path, var pipeName])
         {
-            ForwardMigaFileAsync(path).GetAwaiter().GetResult();
+            ForwardMigaFileAsync(path, pipeName).GetAwaiter().GetResult();
             return 0;
         }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -153,9 +153,9 @@ internal static class Program
         return app.Run();
     }
 
-    private static async Task ForwardMigaFileAsync(string path)
+    private static async Task ForwardMigaFileAsync(string path, string pipeName)
     {
-        await ClientFileActivation.ForwardAsync(await ClientFileActivation.ReadFileAsync(path));
+        await ClientFileActivation.ForwardAsync(await ClientFileActivation.ReadFileAsync(path), pipeName);
     }
 
     private static async Task CheckClientAsync(string directory)
@@ -903,11 +903,11 @@ internal static class Program
             new Window { Owner = window, Title = "Test dialog", Width = 240, Height = 120 }.Show();
             var frame = (Border)window.FindName("ShellFrame");
             var split = (System.Windows.Controls.Primitives.ToggleButton)window.FindName("HomeSplitSwitch");
-            var brand = Color.FromRgb(0, 140, 255);
             var tunnel = (RadioButton)window.FindName("NavTunnel");
             var servers = (RadioButton)window.FindName("NavServers");
             static Border Surface(RadioButton item) => (Border)item.Template.FindName("PageSurface", item);
-            bool HasBrandFill(RadioButton item) => Surface(item).Background is SolidColorBrush fill && fill.Color == brand;
+            static bool HasSelectionFill(RadioButton item) => Surface(item).Background is SolidColorBrush fill &&
+                item.FindResource("MigaNavigationSelectionBrush") is SolidColorBrush selection && fill.Color == selection.Color;
             var colors = new Dictionary<string, Color>();
             var expectedBrushes = new[]
             {
@@ -943,12 +943,11 @@ internal static class Program
 
                 var navLabel = VisualDescendants(tunnel).OfType<TextBlock>().Single();
                 var navIcon = VisualDescendants(tunnel).OfType<System.Windows.Shapes.Path>().Single();
-                var selectedText = (SolidColorBrush)tunnel.FindResource("TextOnAccentFillColorSelectedTextBrush");
-                if (!HasBrandFill(tunnel) || HasBrandFill(servers) || tunnel.Template.FindName("Underline", tunnel) is not null ||
+                var selectedText = (SolidColorBrush)tunnel.FindResource("MigaNavigationSelectionTextBrush");
+                if (!HasSelectionFill(tunnel) || HasSelectionFill(servers) || tunnel.Template.FindName("Underline", tunnel) is not null ||
                     navLabel.Foreground is not SolidColorBrush labelColor || labelColor.Color != selectedText.Color ||
-                    navIcon.Stroke is not SolidColorBrush iconColor || iconColor.Color != selectedText.Color || navLabel.FontWeight != FontWeights.Bold ||
-                    (!SystemParameters.HighContrast && selectedText.Color != Colors.White))
-                    throw new Exception($"the sidebar selection did not use a brand fill with a bold label and the selected text color in {theme}");
+                    navIcon.Stroke is not SolidColorBrush iconColor || iconColor.Color != selectedText.Color || navLabel.FontWeight != FontWeights.Bold)
+                    throw new Exception($"the sidebar selection did not use the theme selection fill with a bold label and the selected text color in {theme}");
 
                 if (frame.Background is not SolidColorBrush background) throw new Exception($"main surface missing for {theme}");
                 colors.Add(theme, background.Color);
@@ -971,7 +970,7 @@ internal static class Program
 
             servers.IsChecked = true;
             servers.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (HasBrandFill(tunnel) || !HasBrandFill(servers))
+            if (HasSelectionFill(tunnel) || !HasSelectionFill(servers))
                 throw new Exception("sidebar selection fill did not move");
 
             var routes = (RadioButton)window.FindName("NavRoutes");

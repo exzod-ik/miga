@@ -198,6 +198,7 @@ internal static class MigaIncomingDataTests
     private static async Task<bool> ForwardFromSecondProcessAsync(MainWindow window, string path, string expectedPayload)
     {
         using var stopping = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var pipeName = $"MigaClientActivation-test-{Guid.NewGuid():N}";
         var preview = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listener = ClientFileActivation.ListenAsync(async payload =>
         {
@@ -207,12 +208,13 @@ internal static class MigaIncomingDataTests
                 preview.SetResult(await window.OpenUserPackageAsync(payload));
             }
             catch (Exception error) { preview.SetException(error); }
-        }, stopping.Token);
+        }, stopping.Token, pipeName);
         try
         {
             var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
             start.ArgumentList.Add("--forward-miga");
             start.ArgumentList.Add(path);
+            start.ArgumentList.Add(pipeName);
             using var child = Process.Start(start) ?? throw new InvalidOperationException("could not launch the second process");
             try
             {

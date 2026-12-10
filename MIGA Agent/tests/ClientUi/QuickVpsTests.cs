@@ -233,10 +233,10 @@ internal static class QuickVpsTests
             ((RadioButton)window.FindName("VpnServersTab")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             await window.Dispatcher.InvokeAsync(window.UpdateLayout);
             var revokedTexts = Visuals(window).OfType<TextBlock>().Where(block => ReferenceEquals(block.DataContext, revoked)).ToArray();
-            Check(revokedTexts.Any(block => block.IsVisible && block.Text == revoked.SelectionLabel),
+            Check(revokedTexts.Any(block => block.IsVisible && block.Text == revoked.DisplayName),
                 "the revoked server row disappeared");
-            Check(revokedTexts.Single(block => block.Text == revoked.DisplayedConnectionStatus).Visibility == Visibility.Collapsed,
-                "the revoked server row still showed an invitation status");
+            Check(!revoked.Enabled && revokedTexts.Any(block => block.IsVisible && block.Text == revoked.DisplayedConnectionStatus),
+                "the revoked server row did not show its disabled status");
 
             access.ImportedId = replacementId;
             await reopened.ConnectThisDeviceCommand.ExecuteAsync(null);

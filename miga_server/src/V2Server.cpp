@@ -1474,7 +1474,9 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     const auto utc = static_cast<int64_t>(std::time(nullptr));
     if (fresh)
     {
-        Bytes transcript(message.body.begin(), message.body.begin() + 32);
+        Bytes transcript;
+        transcript.reserve(32 + hello.noise.size());
+        transcript.insert(transcript.end(), message.body.begin(), message.body.begin() + 32);
         transcript.insert(transcript.end(), hello.noise.begin(), hello.noise.end());
         auto proof = BootstrapProof(client.secret, message.operation, publicKey, hello.client, message.request, transcript);
         if (hello.time != 0 || !Equal(proof, hello.proof)) return;

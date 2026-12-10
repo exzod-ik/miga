@@ -390,7 +390,7 @@ internal static class UserPackageTests
             fixtureText.Replace("\"version\": 1", "\"version\": 1, \"admin\": {}"),
             fixtureText.Replace("\"name\": \"Основной\"", "\"name\": \"Основной\", \"ssh_password\":\"x\""),
             fixtureText.Replace("\"version\": 1", "\"version\": 1, \"version\": 1"),
-            fixtureText.Replace("\"version\": 1", "\"version\": 2"),
+            fixtureText.Replace("\"version\": 1", "\"version\": 3"),
             fixtureText.Replace("\"9.9.9.0/24\"", "\"9.9.9.0/24\", \"9.9.9.0-9.9.9.255\""),
             fixtureText.Replace("\"9.9.9.0/24\"", "\"10.0.0.0/24\""),
             fixtureText + "{}"
@@ -474,7 +474,7 @@ internal static class UserPackageTests
                         var applyMode = selectors.Single(box => box.Name == "PackageApplyMode");
                         var buttons = Elements(dialog).OfType<Button>().ToArray();
                         var review = buttons.Single(button => Equals(button.Content, "Предпросмотр"));
-                        var confirm = buttons.Single(button => Equals(button.Content, "Применить"));
+                        var confirm = buttons.Single(button => Equals(button.Content, "Импортировать"));
                         Fire(review);
                         var deadline = DateTime.UtcNow.AddSeconds(3);
                         while (!review.IsEnabled && DateTime.UtcNow < deadline) await Task.Delay(10);
@@ -639,7 +639,7 @@ internal static class UserPackageTests
                     Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("остальные серверы сохранятся")),
                         "replace scope not explicit");
                     var buttons = Elements(dialog).OfType<Button>().ToArray();
-                    var confirm = buttons.Single(button => Equals(button.Content, "Применить"));
+                    var confirm = buttons.Single(button => Equals(button.Content, "Импортировать"));
                     Assert(!confirm.IsEnabled, "file can apply without preview");
                     Fire(buttons.Single(button => Equals(button.Content, "Предпросмотр")));
                     Assert(confirm.IsEnabled && Elements(dialog).OfType<ListBox>().Single().Items.Cast<string>()
