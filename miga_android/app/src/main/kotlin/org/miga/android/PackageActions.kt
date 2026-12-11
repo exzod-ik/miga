@@ -2,6 +2,7 @@ package org.miga.android
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.PersistableBundle
@@ -31,10 +32,19 @@ import kotlinx.coroutines.withContext
 
 private class SharedAccess(val invitation: String, val qr: Bitmap)
 
+private fun copyInvitationToClipboard(context: Context, invitation: String) {
+    val clip = ClipData.newPlainText("MIGA", invitation)
+    clip.description.extras = PersistableBundle().apply {
+        putBoolean("android.content.extra.IS_SENSITIVE", true)
+    }
+    checkNotNull(context.getSystemService(ClipboardManager::class.java)).setPrimaryClip(clip)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaViewModel,
     adding: Boolean = false, replacing: ServerProfile? = null, sharing: ServerProfile? = null,
+    importingAdmin: Boolean = false,
     externalFile: android.net.Uri? = null, onNewServer: (() -> Unit)? = null,
     onFinish: () -> Unit = {}, onFileConsumed: () -> Unit = {}) {
     val context = LocalContext.current
@@ -59,7 +69,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
             busy = true
             try {
                 accessQr = withContext(Dispatchers.IO) {
-                    val invitation = model.exportInvitation(profile.id)
+                    val invitation = model.exportInvitation(profile.id, profile.secretRef.takeIf { profile.hiddenFromRoutes })
                     SharedAccess(invitation, invitationQrBitmap(invitation))
                 }
                 message = ""
@@ -103,6 +113,10 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     suspend fun recognize(text: String, qr: Boolean = false) {
         require(!qr || text.startsWith("miga2:"))
         val incoming = withContext(Dispatchers.IO) { UserPackageCodec.parse(text) }
+        if (importingAdmin && incoming.servers.singleOrNull()?.invitation == null) {
+            message = "Выберите файл с одним приглашением MIGA."
+            return
+        }
         if (replacing == null) pack = incoming else {
             val invitation = requireNotNull(incoming.servers.singleOrNull()?.invitation)
             model.importInvitation(replacing.id, replacing.name, invitation, onFinish, { message = it })
@@ -197,7 +211,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
         Button(onClick = { open.launch(arrayOf("*/*")) }, enabled = !busy, modifier = action) {
             Text(if (replacing == null) "Приглашение" else "Открыть файл…")
         }
-        if (replacing != null) OutlinedButton(onClick = { pastedInput = ""; pasteError = "" }, enabled = !busy,
+        if (replacing != null || importingAdmin) OutlinedButton(onClick = { pastedInput = ""; pasteError = "" }, enabled = !busy,
             modifier = action) { Text("Вставить текст…") }
         OutlinedButton(onClick = { qrError = ""; qrSource = true }, enabled = !busy,
             modifier = action) { Text(if (replacing == null) "Добавить по QR" else "QR-код…") }
@@ -272,12 +286,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f), filterQuality = FilterQuality.None)
                 Text("Копия использует тот же лимит подключений и действует до отзыва общего доступа.")
                 TextButton(enabled = !busy, onClick = {
-                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                    val clip = ClipData.newPlainText("MIGA", shared.invitation)
-                    clip.description.extras = PersistableBundle().apply {
-                        putBoolean("android.content.extra.IS_SENSITIVE", true)
-                    }
-                    clipboard.setPrimaryClip(clip)
+                    copyInvitationToClipboard(context, shared.invitation)
                     message = "Приглашение скопировано"
                 }) { Text("Копировать текст") }
                 TextButton(enabled = !busy, onClick = {
@@ -293,9 +302,29 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
     }
     if (sharing == null && message.isNotEmpty()) Text(message)
     if (adding || tab == 0) pack?.let { incoming ->
-        ImportOptions(incoming, saved, theme, model, busy || locked, embedded = !adding,
-            onSaved = { pack = null; message = "Данные добавлены к изменениям"; onFinish() },
-            onDismiss = { pack = null })
+        if (importingAdmin) {
+            val source = incoming.servers.single()
+            AlertDialog(onDismissRequest = { if (!busy) pack = null },
+                title = { Text("Импорт приглашения") },
+                text = { Text("Добавить «${source.name}» в администрирование?") },
+                confirmButton = { TextButton(enabled = !busy && !locked, onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            model.importAdministrativeInvitation(source.name, checkNotNull(source.invitation))
+                            pack = null
+                            onFinish()
+                        } catch (ex: CancellationException) { throw ex }
+                        catch (ex: Exception) { pack = null; model.report(ex) }
+                        finally { busy = false }
+                    }
+                }) { Text("Импортировать") } },
+                dismissButton = { TextButton({ pack = null }, enabled = !busy) { Text("Отмена") } })
+        } else {
+            ImportOptions(incoming, saved, theme, model, busy || locked, embedded = !adding,
+                onSaved = { pack = null; message = "Данные добавлены к изменениям"; onFinish() },
+                onDismiss = { pack = null })
+        }
     }
 }
 

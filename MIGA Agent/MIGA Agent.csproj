@@ -25,6 +25,7 @@
     <InternalsVisibleTo Include="ClientUiTests" />
     <EmbeddedResource Include="Administration\control-ports.py" LogicalName="MIGA.Admin.ControlPorts" />
     <EmbeddedResource Include="Administration\server-lifecycle.py" LogicalName="MIGA.Admin.ServerLifecycle" />
+    <EmbeddedResource Include="..\miga_android\app\src\main\assets\ssh-lifecycle.py" LogicalName="MIGA.Admin.SshLifecycle" />
   </ItemGroup>
 
   <ItemGroup>

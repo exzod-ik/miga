@@ -4,7 +4,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <utility>
+#include <nlohmann/json.hpp>
+#include <sodium.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -51,7 +54,7 @@ int64_t BootMillis() {
     return int64_t(elapsed.tv_sec) * 1000 + elapsed.tv_nsec / 1000000;
 }
 #endif
-bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
+bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes, int flags = 0) {
     if (socket == INVALID_SOCKET || bytes.empty()) return false;
 #ifndef _WIN32
     sockaddr_storage local{};
@@ -64,7 +67,7 @@ bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
         target.sin6_addr.s6_addr[10] = 0xff;
         target.sin6_addr.s6_addr[11] = 0xff;
         std::memcpy(target.sin6_addr.s6_addr + 12, &ip, sizeof(ip));
-        const auto sent = sendto(socket, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+        const auto sent = sendto(socket, bytes.data(), bytes.size(), flags, reinterpret_cast<sockaddr*>(&target), sizeof(target));
         if (sent != static_cast<ssize_t>(bytes.size())) {
             MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), errno);
             return false;
@@ -76,7 +79,7 @@ bool Send(SOCKET socket, uint32_t ip, uint16_t port, const Bytes& bytes) {
     target.sin_family = AF_INET;
     target.sin_addr.s_addr = ip;
     target.sin_port = htons(port);
-    const auto sent = sendto(socket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+    const auto sent = sendto(socket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), flags, reinterpret_cast<sockaddr*>(&target), sizeof(target));
     if (sent != static_cast<int>(bytes.size())) {
         MIGA_TRACE("sendto failed port=%u size=%u errno=%d", unsigned(port), unsigned(bytes.size()), errno);
         return false;
@@ -101,7 +104,8 @@ uint32_t Uniform(uint32_t bound) {
 ProtocolV2Session::ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation, LoginMode loginMode,
                                      bool mobilePath, int warmupCount, int warmupSize, int warmupFill,
                                      int warmupPause, int warmupContent)
-    : invitation_(std::move(invitation)), loginMode_(loginMode), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation)
+    : invitation_(std::move(invitation)), controlPortRange_(uint32_t(invitation_.portStart) << 16 | invitation_.portEnd),
+      loginMode_(loginMode), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation)
 #ifdef __ANDROID__
     , mobilePath_(mobilePath), warmupCount_(warmupCount), warmupSize_(warmupSize), warmupFill_(warmupFill),
       warmupPause_(warmupPause), warmupContent_(warmupContent)
@@ -139,6 +143,7 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     }
     controlLocal_.store(LocalPort(control_));
     stopping_.store(false);
+    sessionAdminEnabled_.store(true);
     resumeRequested_.store(false);
 #ifdef __ANDROID__
     warmedPaths_.clear();
@@ -153,6 +158,163 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     thread_ = std::thread(&ProtocolV2Session::Run, this, localAddress);
     return true;
 }
+struct SessionAdminExchange {
+    std::mutex mutex;
+    std::condition_variable wake;
+    ReplayWindow replay;
+    uint64_t sequence = 0, firstSequence = 0;
+    Id pending{};
+    Bytes reply;
+    bool retired = false;
+    size_t replyBudget = 0;
+
+    void Retire() {
+        std::lock_guard lock(mutex);
+        retired = true;
+        wake.notify_all();
+    }
+};
+
+void ProtocolV2Session::DisableSessionAdmin() {
+    {
+        std::lock_guard lock(mutex_);
+        sessionAdminEnabled_.store(false);
+    }
+    if (const auto current = Snapshot(); current && current->admin) current->admin->Retire();
+}
+
+namespace {
+bool RestoreAdminReply(Bytes& payload) {
+    using Json = nlohmann::json;
+    auto result = Json::parse(payload, nullptr, false);
+    if (!result.is_object()) return false;
+    const auto clients = result.find("clients");
+    if (clients == result.end()) return true;
+    if (!clients->is_array()) return false;
+    bool restored = false;
+    for (auto& row : *clients) {
+        if (!row.is_object()) return false;
+        const auto packed = row.find("name_b64");
+        if (packed == row.end()) continue;
+        Bytes name;
+        if (row.contains("name") || !packed->is_string() || !Unbase64(packed->get_ref<const std::string&>(), name) ||
+            name.empty() || name.size() > 256 || std::find(name.begin(), name.end(), uint8_t{0}) != name.end())
+            return false;
+        row.erase(packed);
+        row["name"] = std::string(name.begin(), name.end());
+        restored = true;
+    }
+    if (restored) {
+        const auto text = result.dump(-1, ' ', false, Json::error_handler_t::replace);
+        payload.assign(text.begin(), text.end());
+    }
+    return true;
+}
+}
+
+std::string ProtocolV2Session::RequestSessionAdmin(const Id& operation, const Bytes& payload, size_t pathLimit,
+                                                   const std::function<bool()>& canSend, SessionAdminDelivery* delivery) {
+    if (delivery) *delivery = SessionAdminDelivery::NotSent;
+    if (!sessionAdminEnabled_.load()) return R"({"error":"session_changed"})";
+    const auto current = Snapshot();
+    if (!current || state_.load() != State::Ready || stopping_.load())
+        return R"({"error":"session_not_ready"})";
+    const auto& exchange = current->admin;
+    if (!exchange)
+        return R"({"error":"session_admin_unsupported"})";
+    if (operation == Id{} || payload.empty() || payload.size() > MaxAdminPayload)
+        return R"({"error":"invalid_request"})";
+    AdminRecord request{operation, payload};
+    std::unique_lock wait(exchange->mutex);
+    if (exchange->retired) return R"({"error":"session_changed"})";
+    if (exchange->pending != Id{}) return R"({"error":"admin_busy"})";
+    if (exchange->sequence == (std::numeric_limits<uint64_t>::max)())
+        return R"({"error":"session_changed"})";
+    exchange->pending = operation;
+    exchange->firstSequence = exchange->sequence + 1;
+    struct ClearPending {
+        SessionAdminExchange& exchange;
+        std::unique_lock<std::mutex>& lock;
+        ~ClearPending() {
+            if (!lock.owns_lock()) lock.lock();
+            exchange.pending = {};
+            std::fill(exchange.reply.begin(), exchange.reply.end(), uint8_t{0});
+            exchange.reply.clear();
+        }
+    } pending{*exchange, wait};
+    const auto epoch = socketEpoch_.load();
+    bool sent = false;
+    for (const auto delay : {400, 800, 1600, 2400}) {
+        if (exchange->sequence == (std::numeric_limits<uint64_t>::max)())
+            return R"({"error":"session_changed"})";
+        const auto sequence = ++exchange->sequence;
+        const auto budget = (std::min)({pathLimit, MaxAdminDatagram, maximumPayload_.load(std::memory_order_relaxed)});
+        if (budget < MinAdminDatagram) return R"({"error":"admin_path_mtu_too_small"})";
+        request.replyBudget = static_cast<uint16_t>(budget);
+        exchange->replyBudget = budget;
+        wait.unlock();
+        Bytes packet;
+        const bool encoded = EncryptAdminRecord(current->keys, false, current->wireGeneration, sequence, request,
+                                               packet, budget);
+        bool samePath = false;
+        {
+            std::lock_guard guard(mutex_);
+            const auto latest = Snapshot();
+            samePath = latest && latest->admin == exchange && state_.load() == State::Ready &&
+                sessionAdminEnabled_.load() && !stopping_.load() && socketEpoch_.load() == epoch;
+#ifdef _WIN32
+            constexpr int sendFlags = 0;
+#else
+            constexpr int sendFlags = MSG_DONTWAIT;
+#endif
+            if (samePath && encoded) {
+                if (canSend && !canSend())
+                    return sent ? R"({"error":"operation_outcome_unknown"})" : R"({"error":"admin_route_changed"})";
+                if (Send(reservation_, serverIp_, current->port, packet, sendFlags)) {
+                    sent = true;
+                    if (delivery) *delivery = SessionAdminDelivery::Sent;
+                }
+            }
+        }
+        wait.lock();
+        if (!samePath || exchange->retired) return R"({"error":"session_changed"})";
+        if (!encoded) return R"({"error":"admin_payload_too_large"})";
+        exchange->wake.wait_for(wait, std::chrono::milliseconds(delay), [&] {
+            return exchange->retired || !exchange->reply.empty();
+        });
+        if (exchange->retired || stopping_.load() || !sessionAdminEnabled_.load())
+            return R"({"error":"session_changed"})";
+        if (!exchange->reply.empty()) {
+            const auto latest = Snapshot();
+            if (!latest || latest->admin != exchange || socketEpoch_.load() != epoch || state_.load() != State::Ready)
+                return R"({"error":"session_changed"})";
+            std::string response(exchange->reply.begin(), exchange->reply.end());
+            if (delivery) *delivery = SessionAdminDelivery::Reply;
+            return response;
+        }
+    }
+    return sent ? R"({"error":"admin_timeout"})" : R"({"error":"admin_send_failed"})";
+}
+
+bool ProtocolV2Session::ReceiveSessionAdmin(const SessionSnapshot& state, const Bytes& plaintext) {
+    if (plaintext.empty()) return false;
+    const auto kind = ClassifyDataRecord(plaintext.front());
+    if (kind != DataRecordKind::AdminRequest && kind != DataRecordKind::AdminReply) return false;
+    if (kind != DataRecordKind::AdminReply || !state.admin) return true;
+    auto& exchange = *state.admin;
+    std::lock_guard lock(exchange.mutex);
+    if (exchange.retired || exchange.pending == Id{} || !exchange.reply.empty() ||
+        plaintext.size() + 8 > exchange.replyBudget) return true;
+    AdminRecord reply;
+    if (ReadAdminRecord(state.keys, plaintext, true, state.wireGeneration, exchange.replay, reply) &&
+        reply.operation == exchange.pending && reply.requestSequence >= exchange.firstSequence &&
+        reply.requestSequence <= exchange.sequence && RestoreAdminReply(reply.payload)) {
+        exchange.reply = std::move(reply.payload);
+        exchange.wake.notify_one();
+    }
+    return true;
+}
+
 Bytes ProtocolV2Session::OpenDiagnostics() {
     auto request = std::make_shared<std::promise<Bytes>>();
     auto result = request->get_future();
@@ -171,6 +333,7 @@ Bytes ProtocolV2Session::OpenDiagnostics() {
 }
 void ProtocolV2Session::Stop() {
     stopping_.store(true);
+    DisableSessionAdmin();
     wake_.notify_all();
     if (thread_.joinable()) thread_.join();
     SOCKET staleControl = INVALID_SOCKET;
@@ -206,12 +369,27 @@ std::shared_ptr<const SessionSnapshot> ProtocolV2Session::Snapshot() const {
 #endif
 }
 void ProtocolV2Session::Publish(std::shared_ptr<const SessionSnapshot> state) {
+    const auto previous = Snapshot();
+    const auto replacement = state ? state->admin : nullptr;
     if (state && state->upgraded) protocolUpgraded_.store(true);
 #if defined(__cpp_lib_atomic_shared_ptr)
     snapshot_.store(std::move(state));
 #else
     std::atomic_store(&snapshot_, std::move(state));
 #endif
+    if (previous && previous->admin && previous->admin != replacement) previous->admin->Retire();
+}
+void ProtocolV2Session::ConfigureReady(SessionSnapshot& pending, const Message& response) {
+    if (response.body.size() != 16) return;
+    boundAccepted_ = Get64(response.body.data());
+    boundGeneration_ = Get64(response.body.data() + 8);
+    boundSession_ = pending.session;
+    pending.dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
+    pending.wireGeneration = boundGeneration_ & GenerationMask;
+    if (pending.version == ControlVersion::V21 && pending.wireGeneration &&
+        (boundGeneration_ & SessionAdminCapability))
+        pending.admin = std::make_shared<SessionAdminExchange>();
+    boundObservedAt_ = NowMillis();
 }
 std::string ProtocolV2Session::Status() const {
     switch (state_.load()) {
@@ -221,6 +399,16 @@ std::string ProtocolV2Session::Status() const {
     case State::Recovering: return "recovering";
     default: return "unavailable";
     }
+}
+bool ProtocolV2Session::MatchesAdminIdentity(const Key& fingerprint, const Id& initiator) const {
+    Key actual{};
+    return invitation_.clientId == initiator &&
+        crypto_hash_sha256(actual.data(), invitation_.serverKey.data(), invitation_.serverKey.size()) == 0 &&
+        actual == fingerprint;
+}
+bool ProtocolV2Session::HasReadySessionAdmin(const SessionSnapshot& snapshot) const {
+    return snapshot.version == ControlVersion::V21 && snapshot.admin && state_.load() == State::Ready &&
+        sessionAdminEnabled_.load() && !stopping_.load();
 }
 Refusal ProtocolV2Session::LastRefusal() const {
     Refusal refusal;
@@ -293,7 +481,10 @@ void ProtocolV2Session::MarkAndroidDataSent(uint16_t port) {
 void ProtocolV2Session::RequestResume() {
     if (stopping_.load()) return;
     resumeRequested_.store(true);
-    if (Snapshot()) state_.store(State::Recovering);
+    if (const auto current = Snapshot()) {
+        state_.store(State::Recovering);
+        if (current->admin) current->admin->Retire();
+    }
     wake_.notify_one();
 }
 bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, bool mobilePath, int warmupCount, int warmupSize, int warmupFill, int warmupPause, int warmupContent) {
@@ -334,17 +525,26 @@ bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, bool m
 #endif
         socketEpoch_.fetch_add(1, std::memory_order_relaxed);
     }
-    resumeRequested_.store(true);
-    wake_.notify_one();
+    RequestResume();
     return true;
 }
 void ProtocolV2Session::SetMaximumPayload(size_t payload) { maximumPayload_.store((std::min)(size_t(65507), payload), std::memory_order_relaxed); }
+void ProtocolV2Session::SetControlPortRange(uint16_t first, uint16_t last) {
+    controlPortRange_.store(uint32_t(first) << 16 | last);
+    wake_.notify_one();
+}
+
+std::pair<uint16_t, uint16_t> ProtocolV2Session::ControlPorts() const {
+    const auto range = controlPortRange_.load();
+    return {static_cast<uint16_t>(range >> 16), static_cast<uint16_t>(range)};
+}
+
 bool ProtocolV2Session::IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound) const {
     if (remoteIp != ntohl(serverIp_)) return false;
     if (localPort == controlLocal_.load() && localPort != 0)
         return (loginMode_ == LoginMode::Challenge && (
             remotePort == entryPort_.load() ||
-            (readingTime_.load() && (remotePort == SntpPort || remotePort == invitation_.portStart)))) ||
+            (readingTime_.load() && (remotePort == SntpPort || remotePort == ControlPorts().first)))) ||
             remotePort == dailyPrevious_.load() || remotePort == dailyCurrent_.load() || remotePort == dailyNext_.load();
     const auto current = Snapshot();
     return (outbound || binding_.load()) && localPort == dataLocal_.load() &&
@@ -361,9 +561,10 @@ void ProtocolV2Session::UpdatePorts() {
     const uint64_t day = ScheduleSeconds() / 86400;
     const auto key = ScheduleKey(invitation_.serverSecret);
     const auto schedule = loginMode_ == LoginMode::Challenge ? DailyChallengePort : DailyPort;
-    dailyPrevious_.store(schedule(key, day ? day - 1 : 0, invitation_.portStart, invitation_.portEnd));
-    dailyCurrent_.store(schedule(key, day, invitation_.portStart, invitation_.portEnd));
-    dailyNext_.store(schedule(key, day + 1, invitation_.portStart, invitation_.portEnd));
+    const auto [first, last] = ControlPorts();
+    dailyPrevious_.store(schedule(key, day ? day - 1 : 0, first, last));
+    dailyCurrent_.store(schedule(key, day, first, last));
+    dailyNext_.store(schedule(key, day + 1, first, last));
 }
 int ProtocolV2Session::ReceiveDatagram(uint8_t* buffer, size_t capacity, uint16_t& port, Clock::time_point until, bool preciseWait) {
     while (!stopping_.load() && Clock::now() < until) {
@@ -673,8 +874,8 @@ uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
                 continue;
             uint64_t seconds = Get32(reply.data() + 40);
             if (seconds < NtpUnixEpoch) seconds += uint64_t{1} << 32;
-            dailyPort = DailyChallengePort(ScheduleKey(invitation_.serverSecret), (seconds - NtpUnixEpoch) / 86400,
-                                  invitation_.portStart, invitation_.portEnd);
+            const auto [first, last] = ControlPorts();
+            dailyPort = DailyChallengePort(ScheduleKey(invitation_.serverSecret), (seconds - NtpUnixEpoch) / 86400, first, last);
             break;
         }
     }
@@ -682,12 +883,13 @@ uint16_t ProtocolV2Session::DailyEntryPort(Clock::time_point deadline) {
     return dailyPort;
 }
 ProtocolV2Session::BootstrapResult ProtocolV2Session::Bootstrap(Bytes& challenge, Id& request, uint16_t& port, Clock::time_point deadline) {
-    if (uint32_t(invitation_.portStart) + 2 > invitation_.portEnd) return BootstrapResult::Unavailable;
+    const auto [first, last] = ControlPorts();
+    if (uint32_t(first) + 2 > last) return BootstrapResult::Unavailable;
     MIGA_TRACE("bootstrap: mode=%s port_start=%u control=%d", loginMode_.load() == LoginMode::Challenge ? "challenge" : "legacy",
-               unsigned(invitation_.portStart), int(control_.load()));
+               unsigned(first), int(control_.load()));
     request = NewRequest();
     readingTime_.store(true);
-    const auto service = BootstrapAt(request, challenge, invitation_.portStart,
+    const auto service = BootstrapAt(request, challenge, first,
                                     (std::min)(deadline, Clock::now() + std::chrono::milliseconds(3000)), true);
     readingTime_.store(false);
     MIGA_TRACE("bootstrap: service path=%s port=%u", service == BootstrapResult::Ready ? "ok" : "fail", unsigned(invitation_.portStart));
@@ -744,7 +946,8 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     if (!noise.Write(payload, hello.noise)) return false;
     const auto deadline = Clock::now() + std::chrono::seconds(30);
     Message request{Operation::Hello, NewRequest(), {}}, response;
-    uint16_t port = invitation_.portStart;
+    const auto [first, last] = ControlPorts();
+    uint16_t port = first;
     if (loginMode_ == LoginMode::LegacyUtc) {
         UpdatePorts();
         port = dailyCurrent_.load();
@@ -782,7 +985,7 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     Key hash{};
     OpenReply reply;
     if (!noise.Read(response.body, replyPayload) || !noise.Complete() || !noise.Hash(hash) || !DecodeOpenReply(replyPayload, reply)) return false;
-    if (request.version == ControlVersion::V20 && uint32_t(invitation_.portStart) + 2 <= invitation_.portEnd) {
+    if (request.version == ControlVersion::V20 && uint32_t(first) + 2 <= last) {
         SessionSnapshot initial;
         initial.session = reply.session;
         initial.keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
@@ -800,7 +1003,8 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     return Activate(reply, hash, deadline, request.version, sourcePort);
 }
 bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort) {
-    if (reply.port < 1024 || (reply.port >= invitation_.portStart && reply.port <= invitation_.portEnd) || reply.addresses.empty() || reply.addresses.size() > 16) return false;
+    const auto [first, last] = ControlPorts();
+    if (reply.port < 1024 || (reply.port >= first && reply.port <= last) || reply.addresses.empty() || reply.addresses.size() > 16) return false;
     auto pending = std::make_shared<SessionSnapshot>();
     pending->session = reply.session;
     pending->keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
@@ -862,13 +1066,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
         }
         return false;
     }
-    if (response.body.size() == 16) {
-        boundAccepted_ = Get64(response.body.data());
-        boundGeneration_ = Get64(response.body.data() + 8);
-        boundSession_ = pending->session;
-        pending->dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
-        boundObservedAt_ = NowMillis();
-    }
+    ConfigureReady(*pending, response);
     hash_ = hash;
     generation_ = pending->generation;
 #ifdef __ANDROID__
@@ -891,6 +1089,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
 bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
     MIGA_TRACE("resume: start generation=%llu", static_cast<unsigned long long>(session.generation));
     state_.store(State::Recovering);
+    if (session.admin) session.admin->Retire();
     const auto deadline = Clock::now() + std::chrono::seconds(30);
     if (session.version == ControlVersion::V21) {
         Bytes challenge;
@@ -1017,12 +1216,8 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                         resumeFailure = {};
                         continue;
                     }
-                    boundAccepted_ = Get64(response.body.data());
-                    boundGeneration_ = Get64(response.body.data() + 8);
-                    boundSession_ = pending_->session;
-                    pending_->dataProbeSupported = (boundGeneration_ & DataProbeCapability) != 0;
-                    boundObservedAt_ = NowMillis();
                 }
+                ConfigureReady(*pending_, response);
                 hash_ = pendingHash_;
                 generation_ = pending_->generation;
                 lastActivity_.store(NowMillis(), std::memory_order_relaxed);
@@ -1137,7 +1332,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             healthSessionGeneration = current->generation;
             healthObservedAt = boundObservedAt_;
             healthAccepted = boundAccepted_;
-            healthGeneration = boundGeneration_;
+            healthGeneration = boundGeneration_ & GenerationMask;
             healthSent = sent_.load(std::memory_order_relaxed);
             healthDeadline = NowMillis() + 90000 + Uniform(60001);
         }
@@ -1204,7 +1399,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 Message response;
                 if (Control(*current, Operation::Status, {}, Operation::Ready, response) && response.body.size() == 16) {
                     const auto accepted = Get64(response.body.data());
-                    const auto generation = Get64(response.body.data() + 8);
+                    const auto generation = Get64(response.body.data() + 8) & GenerationMask;
                     if (healthObservedAt && generation == healthGeneration && accepted == healthAccepted && outgoing > healthSent && NowMillis() - healthObservedAt >= 30000) {
                         MIGA_TRACE("health: accepted stalled=%llu generation=%llu outgoing=%llu", static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(generation), static_cast<unsigned long long>(outgoing));
                         RequestResume();

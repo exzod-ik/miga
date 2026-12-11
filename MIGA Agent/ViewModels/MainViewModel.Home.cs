@@ -34,7 +34,8 @@ public partial class MainViewModel
     public IEnumerable<ServerTabViewModel> HomeProfiles => Servers.Where(server => server.CanUseForFullRouting).ToArray();
     public bool CanInteractWithConfiguration => !_homeBusy && !_exchangeBusy && !_applyingConfiguration;
     public IEnumerable<ServerTabViewModel> SavedClientProfiles => Servers.Where(tab => tab.RequiresInvitation || !string.IsNullOrWhiteSpace(tab.ProfileId));
-    public bool HasSavedClientProfiles => SavedClientProfiles.Any();
+    public IEnumerable<ServerTabViewModel> RouteClientProfiles => SavedClientProfiles.Where(tab => !tab.HiddenFromRoutes);
+    public bool HasSavedClientProfiles => RouteClientProfiles.Any();
     public bool HomeHasMultipleProfiles => HomeProfiles.Skip(1).Any();
     public bool HomeSplitEnabled => RoutingMode == "split" && HasRoutingRules && HomeHasProfiles;
     public bool CanToggleHomeSplit => CanInteractWithConfiguration && !_serviceTransitionInProgress &&
@@ -115,6 +116,7 @@ public partial class MainViewModel
     {
         OnPropertyChanged(nameof(HomeProfiles));
         OnPropertyChanged(nameof(SavedClientProfiles));
+        OnPropertyChanged(nameof(RouteClientProfiles));
         OnPropertyChanged(nameof(HasSavedClientProfiles));
         OnPropertyChanged(nameof(CanEditRules));
         OnPropertyChanged(nameof(HomeHasProfiles));

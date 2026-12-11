@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -32,13 +33,19 @@ internal static class ServerLifecycle
         string[]? Files = null, string[]? Units = null, string[]? Chains = null, string[]? Hooks = null,
         string? Token = null, string[]? Directories = null);
 
-    private static readonly Lazy<string> Script = new(() =>
+    internal sealed record InstallIdentity(string Host, string Key);
+    internal sealed record InstallResult(string Receipt, [property: JsonPropertyName("vpn_identity")] InstallIdentity? Identity = null);
+
+    private static readonly Lazy<string> Script = new(() => ReadScript("MIGA.Admin.ServerLifecycle"));
+    private static readonly Lazy<string> ReceiptScript = new(() => ReadScript("MIGA.Admin.SshLifecycle"));
+
+    private static string ReadScript(string name)
     {
-        using var stream = typeof(ServerLifecycle).Assembly.GetManifestResourceStream("MIGA.Admin.ServerLifecycle")
+        using var stream = typeof(ServerLifecycle).Assembly.GetManifestResourceStream(name)
             ?? throw new InvalidOperationException("Компонент управления установкой отсутствует в сборке.");
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd().Replace("\r\n", "\n");
-    });
+    }
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     internal static async Task<Result> ExecuteAsync(ISshManager ssh, string operation, string? token = null)
@@ -55,6 +62,57 @@ internal static class ServerLifecycle
         string reply = await ssh.ExecuteCheckedAsync(remote, remove ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30));
         if (reply.Length > 16384) throw new InvalidDataException("Слишком большой ответ сервера.");
         return JsonSerializer.Deserialize<Result>(reply, JsonOptions) ?? throw new InvalidDataException("Сервер не вернул результат проверки.");
+    }
+
+    internal static async Task<InstallResult> ExecuteInstallAsync(ISshManager ssh, string request, string? command = null,
+        string? cleanup = null)
+    {
+        if (request.Length != 32 || !request.All(char.IsAsciiHexDigitLower)) throw new InvalidDataException();
+        string mode = command == null ? "recover" : "run";
+        string work = command == null ? "" : Encode($$"""
+            import base64, hashlib, json, subprocess
+            try:
+                installed = subprocess.check_output(["/bin/bash", "-c", base64.b64decode("{{Encode(command)}}")])
+                marker = b"miga_install_receipt="
+                proof, = [line[len(marker):] for line in installed.splitlines() if line.startswith(marker)]
+                identity = json.loads(proof)
+                public = base64.urlsafe_b64decode(identity["key"] + "=")
+                if len(public) != 32: raise ValueError("invalid_install_receipt")
+                print(json.dumps(dict(state="installed", vpn_identity=dict(host=identity["host"],
+                               key=hashlib.sha256(public).hexdigest()))))
+            finally:
+                subprocess.run(["/bin/bash", "-c", base64.b64decode("{{Encode(cleanup ?? "")}}")],
+                               stdout=subprocess.DEVNULL)
+            """);
+        string remote = $"""
+            python3 - {mode}-install <<'MIGA_SSH_LIFECYCLE'
+            {ReceiptScript.Value}
+            print(json.dumps(lifecycle("{mode}", "{request}", "{work}", Path("/var/lib/miga-windows-lifecycle"))))
+            MIGA_SSH_LIFECYCLE
+            """.Replace("\r\n", "\n");
+        string reply = await ssh.ExecuteCheckedAsync(remote, command == null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(15));
+        if (reply.Length > 16384) throw new InvalidDataException("Слишком большой ответ сервера.");
+        return JsonSerializer.Deserialize<InstallResult>(reply, JsonOptions) ??
+            throw new InvalidDataException("Сервер не вернул квитанцию установки.");
+
+        static string Encode(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text.Replace("\r\n", "\n")));
+    }
+
+    internal static Task<string> IssueBoundAdminAsync(ISshManager ssh, string host, string fingerprint, string request)
+    {
+        if (fingerprint.Length != 64 || !fingerprint.All(char.IsAsciiHexDigit) ||
+            request.Length != 32 || !request.All(char.IsAsciiHexDigitLower)) throw new InvalidDataException();
+        string args = JsonSerializer.Serialize(new[] { host, fingerprint.ToLowerInvariant(), request });
+        string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(args));
+        string remote = $"""
+            python3 - issue-admin <<'MIGA_SSH_LIFECYCLE'
+            {ReceiptScript.Value}
+            result = issue_bound_invitation(*json.loads(base64.b64decode("{encoded}")), True)
+            print(json.dumps(result))
+            raise SystemExit(1 if "error" in result else 0)
+            MIGA_SSH_LIFECYCLE
+            """.Replace("\r\n", "\n");
+        return ssh.ExecuteCheckedAsync(remote, TimeSpan.FromSeconds(45));
     }
 
     internal static bool CanConfirmRemoval(Result preview) =>

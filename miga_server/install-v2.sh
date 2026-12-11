@@ -7,16 +7,29 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 if [ "$#" -ne 2 ] && [ "$#" -ne 3 ]; then
-    printf '%s\n' 'Usage: install.sh --protocol-v2 HOST OUTGOING_INTERFACE' >&2
+    printf '%s\n' 'Usage: install.sh --protocol-v2 HOST OUTGOING_INTERFACE [--install-receipt]' >&2
     exit 1
 fi
 host=$1
 interface=$2
 update_mode=${3:-}
+install_receipt=0
+if [ "$update_mode" = --install-receipt ]; then
+    install_receipt=1
+    update_mode=
+fi
 if [ -n "$update_mode" ] && [ "$update_mode" != --legacy-1.2.5 ] && [ "$update_mode" != --update-v2 ]; then exit 1; fi
 if [ -z "$update_mode" ]; then
     exec 9>>/run/miga-update.lock
     flock -n 9
+fi
+if [ "$install_receipt" -eq 1 ]; then
+    for file in /etc/miga/config.json /var/lib/miga/identity /var/lib/miga/clients.sqlite3 /usr/local/miga_server /usr/local/bin/miga-server /etc/systemd/system/miga_server.service; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            printf '%s\n' 'installation_changed' >&2
+            exit 1
+        fi
+    done
 fi
 if [ -e /etc/miga/.miga-control-ports.journal ] || [ -L /etc/miga/.miga-control-ports.journal ]; then
     printf '%s\n' 'control_port_recovery_required' >&2
@@ -362,5 +375,30 @@ PY
 fi
 stage=legacy_firewall
 remove_legacy_icmp_drop
+if [ "$install_receipt" -eq 1 ]; then
+    stage=install_receipt
+    python3 - "$host" <<'PY'
+import base64
+import json
+import os
+import stat
+import sys
+
+with open('/etc/miga/config.json') as config:
+    host = json.load(config)['host']
+if host != sys.argv[1]:
+    raise ValueError('installation_changed')
+with os.fdopen(os.open('/var/lib/miga/identity', os.O_RDONLY | os.O_NOFOLLOW), 'rb') as identity:
+    info = os.fstat(identity.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_size != 96:
+        raise ValueError('installation_identity_unavailable')
+    identity.seek(32)
+    public = identity.read(32)
+if len(public) != 32:
+    raise ValueError('installation_identity_unavailable')
+key = base64.urlsafe_b64encode(public).decode('ascii').rstrip('=')
+print('miga_install_receipt=' + json.dumps(dict(host=host, key=key)))
+PY
+fi
 trap - ERR
 printf '%s\n' 'installation_complete protocol=2'

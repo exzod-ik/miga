@@ -85,6 +85,7 @@ struct NetworkRuntime::Impl {
     TunnelDatagram datagram;
     TunnelRouteCache windowsRoutes;
     std::atomic<std::shared_ptr<const Configuration>> published;
+    std::mutex publicationMutex;
     std::shared_ptr<Configuration> config;
     std::optional<Prepared> prepared;
     std::optional<std::vector<ServerConfig>> restartRules;
@@ -93,6 +94,7 @@ struct NetworkRuntime::Impl {
     bool restartDnsResolverEnabled = false;
     std::atomic<std::shared_ptr<const std::vector<std::weak_ptr<miga::v2::ProtocolV2Session>>>> preparingSessions;
     std::atomic<uint64_t> bootstrapDnsTuple{0};
+    std::mutex bootstrapDnsMutex;
     int restartLogLevel = LOGGER_LEVEL_WARNING;
     DnsClassifier dns;
     SyntheticDnsResolver syntheticDns;
@@ -133,7 +135,8 @@ struct NetworkRuntime::Impl {
     void Drop(const char* reason);
     static uint64_t BootstrapDnsKey(const SocketTuple& tuple);
     static std::optional<uint32_t> BootstrapHosts(std::string_view contents, std::string_view name);
-    std::optional<uint32_t> ResolveBootstrapHostname(std::string_view name);
+    std::vector<uint32_t> ResolveBootstrapIpv4(std::string_view name);
+    std::vector<uint32_t> ControlEntryAddresses(std::string_view host, const std::string& profile);
     std::shared_ptr<Configuration> Prepare(const std::vector<ServerConfig>& servers, uint16_t mss, int level,
         const std::string& fullRoutingProfileId, bool dnsResolverEnabled, uint32_t dnsResolverReservedThrough,
         const std::shared_ptr<const Configuration>& previous, std::unordered_map<size_t, TunnelRouteCache::Route>& ready);
@@ -191,6 +194,12 @@ struct NetworkRuntime::Impl {
     }
     bool Issue(Receive& receive);
     void ApplyPrepared();
+    void PublishConfiguration(std::shared_ptr<const Configuration> next);
+    std::shared_ptr<Transport> FindAdminTransport(const std::string& profile) const;
+    bool MatchesOnlinePortsTarget(const std::string& profile, const std::string& credential, const std::string& host) const;
+    std::string RequestProfileAdmin(const std::string& profile, const miga::v2::Id& operation,
+                                    const miga::v2::Bytes& command, const miga::v2::Key* fingerprint = nullptr,
+                                    const miga::v2::Id* initiator = nullptr);
     void NetworkLoop();
     bool Start();
     void Stop();

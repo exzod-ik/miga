@@ -17,6 +17,12 @@ class ServerQrTest {
         assertEquals(parseServerQr(text), readInvitationFile(input))
     }
 
+    @Test fun acceptsInvitationWithPrivateServerAddress() {
+        val text = testInvitation("192.168.0.10", 10000, 15000)
+        assertEquals("192.168.0.10", readInvitationFile(text.byteInputStream()).address)
+        assertEquals("192.168.0.10", UserPackageCodec.parse(text).servers.single().host)
+    }
+
     @Test fun rejectsOversizedAndInvalidInvitationFiles() {
         val oversized = (testInvitation() + " ".repeat(16384)).byteInputStream()
         assertThrows(IllegalArgumentException::class.java) { readInvitationFile(oversized) }

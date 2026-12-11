@@ -62,7 +62,6 @@ internal static class RoutingEditTests
             var list = (ListBox)editor.FindName("RuleList");
             var select = (CheckBox)editor.FindName("SelectAllBox");
             var search = (TextBox)editor.FindName("FindRuleBox");
-            var status = (TextBlock)editor.FindName("EditorStatus");
             var menuButton = (Button)editor.FindName("ListMenuButton");
             var header = (Border)editor.FindName("RuleListHeader");
             foreach (string name in new[] { "DomainTab", "AddressTab", "ApplicationTab" })
@@ -87,7 +86,7 @@ internal static class RoutingEditTests
             Check(input.Text == "original.exe" && Equals(add.Content, "Готово"), "editing did not load the current list into the adjacent editor");
             input.Text = "invalid/path.exe";
             Click(add);
-            Check(status.Text.Contains("Исправьте строки") && input.Text == "invalid/path.exe", "invalid replacement was not kept in the editor");
+            Check(editor.Notifications.Items.Any(item => item.Message.Contains("Исправьте строки")) && input.Text == "invalid/path.exe", "invalid replacement was not kept in the editor");
             input.Text = "original.exe\ndraft.exe";
             var confirmation = window.Dispatcher.InvokeAsync(() =>
             {
@@ -115,7 +114,7 @@ internal static class RoutingEditTests
             Click((RadioButton)editor.FindName("AddressTab"));
             input.Text = "garbage";
             Click(add);
-            Check(list.Items.Count == 1 && status.Text.Contains("Неверный ввод"), "invalid IP was not reported");
+            Check(list.Items.Count == 1 && editor.Notifications.Items.Any(item => item.Message.Contains("Неверный ввод")), "invalid IP was not reported");
             input.Text = "198.51.100.0/30;198.51.100.0–198.51.100.3";
             Click(add);
             Check(list.Items.Count == 2 && ((TextBlock)editor.FindName("RuleCount")).Text == "Правил 2" &&

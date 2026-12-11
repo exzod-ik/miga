@@ -41,21 +41,28 @@ namespace MIGA_Agent.Views
             ThemeSelection.SelectedValue = ThemePreference.Selected;
             ThemeSelection.SelectionChanged += ThemeSelection_Changed;
             _adminConfig = adminConfig;
-            NotificationList.ItemsSource = notificationCenter.Items;
+            Notifications.UseCenter(notificationCenter);
+            SharePanel.Notifications = notificationCenter;
+            RoutesPanel.Notifications = notificationCenter;
             DataContext = viewModel;
             viewModel.SaveThemePreference = PersistThemePreference;
             viewModel.PropertyChanged += (_, e) =>
             {
-                if (e.PropertyName == nameof(MainViewModel.SavedClientProfiles))
+                if (e.PropertyName is nameof(MainViewModel.SavedClientProfiles) or nameof(MainViewModel.HomePrimary))
                 {
-                    if (_adminPanel != null) _ = _adminPanel.RefreshQuickProfilesAsync();
+                    if (_adminPanel != null && ManagedServersPane.IsVisible) _ = _adminPanel.RefreshQuickProfilesAsync();
                 }
                 if (e.PropertyName is nameof(MainViewModel.SavedClientProfiles) or nameof(MainViewModel.HomePrimary))
                     RefreshOpenedTunnelProfile(viewModel);
+                if (e.PropertyName == nameof(MainViewModel.ServiceStatus) && _adminPanel != null)
+                    _ = _adminPanel.RefreshSelectedAdminAccessAsync();
             };
             _homeRefreshTimer.Tick += async (_, _) =>
             {
-                if (HomePanel.IsVisible && viewModel.Initialization.IsCompletedSuccessfully) await viewModel.RefreshHomeAsync();
+                if (!viewModel.Initialization.IsCompletedSuccessfully) return;
+                if (HomePanel.IsVisible) await viewModel.RefreshHomeAsync();
+                else if (ManagedServersPane.IsVisible && _adminPanel != null)
+                    await _adminPanel.RefreshSelectedAdminAccessAsync(vpnOnly: true);
             };
             Loaded += (_, _) => _homeRefreshTimer.Start();
             Closed += (_, _) =>
@@ -146,21 +153,32 @@ namespace MIGA_Agent.Views
             };
             var remove = new MenuItem { Header = "Удалить подключение с этого устройства" };
             remove.Click += async (_, _) => await RemoveVpnProfileAsync(model, server);
+            var management = new MenuItem { Header = "Открыть управление сервером",
+                IsEnabled = !server.RequiresInvitation && server.ProfileId is { Length: 32 } };
+            management.Click += async (_, _) =>
+            {
+                SetSection("Servers");
+                ManagedServersTab.IsChecked = true;
+                var panel = await ShowManagedServersAsync();
+                if (ManagedServersPane.IsVisible && !await panel.OpenProfileCardAsync(server))
+                    _dialogService.ShowWarning("Карточка сервера недоступна в «Администрировании».");
+            };
             menu.Items.Add(rename);
             menu.Items.Add(invitation);
             menu.Items.Add(new Separator());
             menu.Items.Add(routing);
+            menu.Items.Add(management);
             menu.Items.Add(remove);
             button.ContextMenu = menu;
             menu.IsOpen = true;
         }
 
-        private async Task RemoveVpnProfileAsync(MainViewModel model, ServerTabViewModel server, string? verifiedEndpoint = null)
+        private async Task RemoveVpnProfileAsync(MainViewModel model, ServerTabViewModel server)
         {
             try
             {
                 Task<string?> ReadFingerprint() => model.ReadProfileServerFingerprintAsync(server);
-                string endpoint = verifiedEndpoint ?? server.ServerIp;
+                string endpoint = server.ServerIp;
                 bool admin = _adminPanel is { RecordsLoaded: true } adminPanel
                     ? await adminPanel.HasVerifiedManagementAsync(endpoint, ReadFingerprint)
                     : await (_adminConfig ?? new AdminConfigService()).HasVerifiedManagementAsync(endpoint, ReadFingerprint, SshManager.MatchesPinnedIdentity);
@@ -180,8 +198,7 @@ namespace MIGA_Agent.Views
                 .SelectMany(group => group.Select(match => new VpsQuickProfile(
                     group.Count() == 1 ? match.Profile.SelectionLabel : $"{match.Profile.SelectionLabel} · {match.Profile.ProfileId![^6..]}",
                     match.ClientId,
-                    () => OpenInTunnel(model, MainViewModel.RuleProfileKey(match.Profile.ToServerEntry())),
-                    () => RemoveVpnProfileAsync(model, match.Profile, entry.VerifiedManagement?.VpnHost)))).ToArray();
+                    () => OpenInTunnel(model, MainViewModel.RuleProfileKey(match.Profile.ToServerEntry()))))).ToArray();
         }
 
         internal void OpenInTunnel(MainViewModel model, string profileKey)
@@ -194,7 +211,7 @@ namespace MIGA_Agent.Views
         private void RefreshOpenedTunnelProfile(MainViewModel model)
         {
             var profile = _openedTunnelProfile is { } key
-                ? model.SavedClientProfiles.FirstOrDefault(tab => MainViewModel.RuleProfileKey(tab.ToServerEntry()) == key)
+                ? model.RouteClientProfiles.FirstOrDefault(tab => MainViewModel.RuleProfileKey(tab.ToServerEntry()) == key)
                 : null;
             OpenedTunnelProfile.Visibility = profile is not null && !ReferenceEquals(profile, model.HomePrimary)
                 ? Visibility.Visible : Visibility.Collapsed;
@@ -238,19 +255,19 @@ namespace MIGA_Agent.Views
             VpnServersPane.Visibility = Visibility.Collapsed;
             ManagedServersPane.Visibility = Visibility.Visible;
             var panel = EnsureAdminPanel();
-            await panel.ActivateAsync();
+            await panel.ActivateAsync(waitForProfiles: false);
             return panel;
         }
 
         private AdminPanel EnsureAdminPanel()
         {
             if (_adminPanel is not null) return _adminPanel;
-            var notifications = new NotificationCenter();
-            _adminPanel = new AdminPanel(new DialogService(notifications), notifications, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync,
+            _adminPanel = new AdminPanel(_dialogService, OpenUserPackageAsync, _adminConfig, FindVpsProfilesAsync,
                 ImportDeviceInvitationAsync, showProjectLink: false,
                 syncLocalInvitations: (entry, active) => DataContext is MainViewModel model
                     ? model.SyncVpsInvitationsAsync(entry, active, SshManager.MatchesPinnedIdentity)
-                    : Task.CompletedTask);
+                    : Task.CompletedTask)
+            { AdminModel = DataContext as MainViewModel };
             ManagedServersPane.Content = _adminPanel;
             return _adminPanel;
         }
@@ -368,12 +385,6 @@ namespace MIGA_Agent.Views
             bool split = toggle.IsChecked == true;
             toggle.GetBindingExpression(ToggleButton.IsCheckedProperty)?.UpdateTarget();
             await model.SetHomeSplitAsync(split);
-        }
-
-        private void DismissNotification_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is FrameworkElement { DataContext: NotificationEntry entry })
-                _notificationCenter.Dismiss(entry);
         }
 
         protected override async void OnClosing(CancelEventArgs e)

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <functional>
 #include <array>
+#include <vector>
 #include "DiagnosticLoad.h"
 
 class DiagnosticSession {
@@ -51,8 +52,10 @@ private:
     ProcessOwner owner_;
     ProcessOwner directProbeOwner_;
     SocketTuple directProbeTuple_;
+    std::vector<uint16_t> directProbeRemotePorts_;
+    miga::runtime::Clock::time_point directProbeExpires_ = (miga::runtime::Clock::time_point::max)();
     std::atomic<uint16_t> directProbePort_{0};
-    bool RegisterDirectProbe(DWORD pid, const Json& request);
+    bool RegisterDirectProbe(DWORD pid, const Json& request, bool controlEntry = false);
     void ClearDirectProbe();
     size_t server_ = 0;
     bool force_ = false, mss_ = false;

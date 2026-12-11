@@ -9,17 +9,25 @@ namespace MIGA_Agent.Services;
 public sealed class ProfileNotPublishedException() : IOException("Профиль ещё не появился в работающей конфигурации локальной службы.");
 
 public sealed record ProfileSessionStatus(string State, string? CompatibilityAction = null,
-    string? Reason = null, uint RetryAfterMs = 0);
+    string? Reason = null, uint RetryAfterMs = 0)
+{
+    internal string? Protocol { get; init; }
+    internal bool AdminReady { get; init; }
+}
 
 public interface IClientProfileAccess
 {
     Task<string> GetStatusAsync(string profileId);
     async Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new(await GetStatusAsync(profileId));
     Task<bool> RequestCompatibilityAsync(string profileId, string action) => Task.FromResult(false);
+    Task<JsonElement> RunBoundServerAdminAsync(string profileId, Guid operationId, JsonElement command,
+        string expectedFingerprint, string expectedClientId) => throw new NotSupportedException();
     Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles);
     Task<string> ExportAccessAsync(string profileId) => throw new NotSupportedException();
     Task RemoveUnreferencedAccessAsync(string profileId) => throw new NotSupportedException();
     Task UpdateControlPortsAsync(string profileId, JsonElement update) => throw new NotSupportedException();
+    Task CheckOnlineControlPortsTargetAsync(string profileId, string credentialId, string host) => throw new NotSupportedException();
+    Task UpdateOnlineControlPortsAsync(string profileId, string credentialId, string host, JsonElement update) => throw new NotSupportedException();
 }
 
 internal sealed class ClientProfileAccess(IClientConfigService config) : IClientProfileAccess
@@ -27,8 +35,15 @@ internal sealed class ClientProfileAccess(IClientConfigService config) : IClient
     public Task<string> GetStatusAsync(string profileId) => new ProtocolV2ProfileService().GetStatusAsync(profileId);
     public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new ProtocolV2ProfileService().GetSessionStatusAsync(profileId);
     public Task<bool> RequestCompatibilityAsync(string profileId, string action) => new ProtocolV2ProfileService().RequestCompatibilityAsync(profileId, action);
+    public Task<JsonElement> RunBoundServerAdminAsync(string profileId, Guid operationId, JsonElement command,
+        string expectedFingerprint, string expectedClientId) =>
+        new ProtocolV2ProfileService().RunSessionAdminAsync(profileId, operationId, command, expectedFingerprint, expectedClientId);
     public Task UpdateControlPortsAsync(string profileId, JsonElement update) =>
         new ProtocolV2ProfileService().UpdateControlPortsAsync(profileId, update);
+    public Task CheckOnlineControlPortsTargetAsync(string profileId, string credentialId, string host) =>
+        new ProtocolV2ProfileService().CheckOnlineControlPortsTargetAsync(profileId, credentialId, host);
+    public Task UpdateOnlineControlPortsAsync(string profileId, string credentialId, string host, JsonElement update) =>
+        new ProtocolV2ProfileService().UpdateOnlineControlPortsAsync(profileId, credentialId, host, update);
 
     public async Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
     {

@@ -61,6 +61,20 @@ internal static class Program
                     app.Shutdown();
                     return;
                 }
+                if (args is ["--quick-vps"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-quick-vps-test-");
+                    await QuickVpsTests.RunAsync(directory.FullName);
+                    app.Shutdown();
+                    return;
+                }
+                if (args is ["--admin-cards"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-admin-card-test-");
+                    await AdministrationCardTests.RunAsync(directory.FullName);
+                    app.Shutdown();
+                    return;
+                }
                 if (args is ["--unified-servers"])
                 {
                     directory = Directory.CreateTempSubdirectory("miga-unified-servers-");
@@ -109,6 +123,7 @@ internal static class Program
                     return;
                 }
                 await BoundVpsSshTests.RunAsync();
+                await CheckAdministrationRetryAsync();
                 if (args is ["--bound-vps-ssh"])
                 {
                     app.Shutdown();
@@ -133,6 +148,7 @@ internal static class Program
                 await UnifiedServersTests.RunAsync(directory.FullName);
                 await LegacyVpsBindingTests.RunAsync(directory.FullName);
                 await QuickVpsTests.RunAsync(directory.FullName);
+                await AdministrationCardTests.RunAsync(directory.FullName);
                 await HomeRoutingTests.RunAsync(directory.FullName);
                 await CheckMessageDialogThemeAsync();
                 await CheckWindowsThemeAsync(directory.FullName);
@@ -151,6 +167,47 @@ internal static class Program
             finally { directory?.Delete(true); }
         };
         return app.Run();
+    }
+
+    private static async Task CheckAdministrationRetryAsync()
+    {
+        await ReplayAsync("admin_timeout", "session_not_ready", "profile_not_configured",
+            "admin_busy", "database_unavailable", "operation_outcome_unknown", null, null);
+        foreach (var failure in new[] { "admin_payload_too_large", "admin_path_mtu_too_small", "session_admin_unsupported" })
+            await ReplayAsync("admin_timeout", failure, null, null);
+        foreach (var failure in new[] { "response_too_large", "permission_denied", "config_sync_failed", "unrecognized_result" })
+            await ReplayAsync("admin_timeout", failure, null, null);
+        foreach (var failure in new[] { "revision_conflict", "settings_update_busy", "probe_expired" })
+            if (!ServerAdministration.IsDefiniteMutationRejection(new SshCommandFailure(
+                System.Text.Json.JsonSerializer.Serialize(new { error = failure }), 1)))
+                throw new Exception($"terminal administration rejection did not release its operation ID: {failure}");
+        Console.WriteLine("Administration mutations keep their IDs across ambiguous replies, small response budgets and local send errors");
+
+        static async Task ReplayAsync(params string?[] replies)
+        {
+            var outcomes = new Queue<string?>(replies);
+            var seen = new List<Guid>();
+            var request = ServerAdministration.WithMutationRetries((id, _, _, _) =>
+            {
+                seen.Add(id);
+                var error = outcomes.Dequeue();
+                return error is null
+                    ? Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(new { ok = true }))
+                    : Task.FromException<System.Text.Json.JsonElement>(new SshCommandFailure(
+                        System.Text.Json.JsonSerializer.Serialize(new { error }), 1));
+            });
+            foreach (var error in replies)
+            {
+                try
+                {
+                    await request(Guid.NewGuid(), "client", "add", null);
+                    if (error != null) throw new Exception("the fake transport failure was ignored");
+                }
+                catch (SshCommandFailure failure) when (failure.ServerErrorCode == error) { }
+            }
+            if (seen.Count != replies.Length || seen.Take(seen.Count - 1).Distinct().Count() != 1 || seen[^2] == seen[^1])
+                throw new Exception("ambiguous replies lost the original administration operation ID");
+        }
     }
 
     private static async Task ForwardMigaFileAsync(string path, string pipeName)
@@ -258,7 +315,7 @@ internal static class Program
         }
 
         const string targetId = "0123456789abcdef0123456789abcdef";
-        var target = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, StageUpdate)
+        var target = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, _ => Task.CompletedTask, StageUpdate)
         {
             ConnectionName = "Target",
             ProfileId = targetId,
@@ -266,17 +323,15 @@ internal static class Program
             RequiresInvitation = false
         };
         target.MarkClean();
-        var other = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, StageUpdate);
+        var other = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, _ => Task.CompletedTask, StageUpdate);
         other.RedirectProcesses.Add(new("draft.exe"));
 
-        var update = typeof(ServerTabViewModel).GetMethod("StageControlPortUpdate", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var file = JsonSerializer.Serialize(new { version = 2, host = "target.test", server_key = "key",
             old_ports = new[] { 10000, 15000 }, new_ports = new[] { 16000, 16001 }, proof = "delegated-to-service" });
-        update.Invoke(target, [file]);
+        await target.StageControlPortUpdateAsync(file);
         if (staged != targetId || target.ControlPortsStart != 16000 || target.ControlPortsEnd != 16001 || !target.IsDirty ||
             !other.IsDirty || other.RedirectProcesses.Single().Value != "draft.exe")
             throw new Exception("port import did not stage the expected profile edits");
-        await Task.CompletedTask;
     }
 
     private static async Task CheckRoutingAssignmentsAsync(string directory)
@@ -513,8 +568,11 @@ internal static class Program
                 .Items.OfType<MenuItem>().ToArray();
             rowMenuButton.ContextMenu.IsOpen = false;
             if (!actions.Select(action => action.Header).SequenceEqual(
-                ["Переименовать…", "Изменить приглашение…", "Посмотреть правила маршрутизации", "Удалить подключение с этого устройства"]))
+                ["Переименовать…", "Изменить приглашение…", "Посмотреть правила маршрутизации",
+                    "Открыть управление сервером", "Удалить подключение с этого устройства"]))
                 throw new Exception("the server row has the wrong actions");
+            if (actions[3].IsEnabled != (!editableServer.RequiresInvitation && editableServer.ProfileId is { Length: 32 }))
+                throw new Exception("the administration card action must target a profile with a saved invitation reference");
             string originalName = editableServer.ConnectionName;
             messages.OnInput = args => Equals(args[2], originalName) && Equals(args[3], "Переименовать")
                 ? "  Новое имя  " : throw new Exception("the rename dialog must select the current name");

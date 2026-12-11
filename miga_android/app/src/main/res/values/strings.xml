@@ -39,7 +39,7 @@
     <string name="dns_details">DNS: вспомогательные %1$d · повреждено %2$d · устарело %3$d · активные %4$d · истекло %5$d · неоднозначно %6$d · лимиты %7$d</string>
     <string name="drop_counts">Отклонено: повреждённые %1$d, фрагменты %2$d, endpoint %3$d, flow %4$d, размер %5$d, очередь %6$d, владелец %7$d</string>
     <string name="server_editor">Сервер</string><string name="ip_editor">IP-правило</string><string name="domain_editor">Доменное правило</string>
-    <string name="server_name">Имя</string><string name="public_ipv4">Публичный IPv4</string>
+    <string name="server_name">Имя</string><string name="public_ipv4">IPv4-адрес сервера</string>
 
 
 
@@ -47,7 +47,7 @@
     <string name="ip_expression">IPv4, CIDR или диапазон</string><string name="domain_expression">Домен или *.example.com</string><string name="choose_server">Сервер</string>
     <string name="save">Сохранить</string><string name="unsaved_changes">Несохранённые изменения</string><string name="discard_question">Отменить правки?</string>
     <string name="discard">Отменить правки</string><string name="continue_editing">Продолжить</string>
-    <string name="error_name">Укажите имя сервера до 80 символов</string><string name="error_endpoint">Проверьте публичный IPv4-адрес</string>
+    <string name="error_name">Укажите имя сервера до 80 символов</string><string name="error_endpoint">Проверьте IPv4-адрес и диапазон UDP-портов</string>
     <string name="error_ip">Проверьте IPv4, CIDR или диапазон</string>
     <string name="error_domain">Укажите домен</string><string name="error_server">Выберите сервер</string>
     <string name="notification_title">M.I.G.A. · Туннель запущен</string><string name="notification_stop">Остановить</string>

@@ -36,13 +36,12 @@ internal static class UserPackageTests
             Servers = [new() { ProfileId = id, ServerIp = "8.8.8.8" }]
         });
         var service = new OfflineService { Running = true };
-        var profiles = new TestAccess { ReadAccess = _ => Invitation("8.8.8.8") };
+        var profiles = new TestAccess { ReadAccess = _ => Invitation("8.8.8.8", first: 10000, last: 15000) };
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
         var model = new MainViewModel(service, config, dialogs, profiles);
         await model.Initialization;
-        var stage = typeof(ServerTabViewModel).GetMethod("StageControlPortUpdate", BindingFlags.Instance | BindingFlags.NonPublic)!;
         string update = """{"version":2,"host":"8.8.8.8","server_key":"sample","old_ports":[10000,15000],"new_ports":[16000,16001],"proof":"sample"}""";
-        stage.Invoke(model.Servers.Single(), [update]);
+        await model.Servers.Single().StageControlPortUpdateAsync(update);
         Assert(profiles.ImportCount == 0 && profiles.UpdatedPorts.Count == 0 &&
             (await config.LoadAsync()).Servers.Single().ControlPorts.Start == 10000, "port update modified saved access before Apply");
         Assert(await model.SaveAndApplyConfigurationAsync() && profiles.UpdatedPorts.SequenceEqual([new string('c', 32)]) &&
@@ -161,7 +160,7 @@ internal static class UserPackageTests
         Assert(importOptions.All(name => page.FindName(name) is CheckBox { IsChecked: false }) &&
             page.FindName("SaveImport") is Button { IsEnabled: false } &&
             ((ItemsControl)page.FindName("ImportChanges")).Items.Count == 0 &&
-            ((TextBlock)page.FindName("ImportStatus")).Text == "Выберите данные для импорта.", "clearing the import selection left a stale save action");
+            page.Notifications.Items.Any(item => item.Message == "Выберите данные для импорта."), "clearing the import selection left a stale save action");
         Fire((Button)page.FindName("SelectAllImport"));
         Assert(importOptions.All(name => page.FindName(name) is CheckBox { IsChecked: true }) &&
             page.FindName("SaveImport") is Button { IsEnabled: true } &&

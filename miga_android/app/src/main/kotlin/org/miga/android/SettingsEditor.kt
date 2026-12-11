@@ -40,6 +40,40 @@ internal class SettingsEditor(private val savedSecrets: SecretStore) : SettingsS
             before.vpnProfiles.mapTo(HashSet()) { it.secretRef } - refs)
     }
 
+    fun addCommittedProfile(committed: SavedSettings, profileId: String): SavedSettings {
+        val draft = edited.decode()
+        val next = draft.copy(profiles = draft.profiles + committed.profiles.filter { profile ->
+            profile.id == profileId && draft.profiles.none { it.id == profile.id }
+        })
+        saved = saved.copy(document = SettingsCodec.encode(committed), full = committed.full)
+        edited = edited.copy(document = SettingsCodec.encode(next), full = next.full)
+        return next
+    }
+
+    suspend fun removeCommittedProfiles(committed: SavedSettings, profileIds: Set<String>): SavedSettings {
+        val draft = edited.decode()
+        val deleted = draft.profiles.filter { it.id in profileIds }
+        val next = draft.copy(profiles = draft.profiles - deleted.toSet())
+        deleted.forEach { delete(it.secretRef) }
+        saved = saved.copy(document = SettingsCodec.encode(committed), full = committed.full)
+        edited = edited.copy(document = SettingsCodec.encode(next), full = next.full)
+        return next
+    }
+
+    fun updateControlPorts(profileId: String, committed: SavedSettings): SavedSettings {
+        val before = original.vpnProfiles.single { it.id == profileId }
+        val update = committed.vpnProfiles.single { it.id == profileId }
+        val draft = edited.decode()
+        val next = draft.copy(profiles = draft.profiles.map { profile ->
+            if (profile.id == profileId && profile.secretRef == before.secretRef)
+                profile.copy(firstPort = update.firstPort, lastPort = update.lastPort, secretRef = update.secretRef)
+            else profile
+        })
+        saved = saved.copy(document = SettingsCodec.encode(committed), full = committed.full)
+        edited = edited.copy(document = SettingsCodec.encode(next), full = next.full)
+        return next
+    }
+
     override suspend fun read() = edited
 
     override suspend fun write(document: String, full: FullPreferences) {

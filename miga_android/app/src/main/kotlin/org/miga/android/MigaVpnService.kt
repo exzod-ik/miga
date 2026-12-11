@@ -18,6 +18,9 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.miga.core.ConnectionController
 import org.miga.core.ConnectionOwnerResolver
 import org.miga.core.ConnectionState
@@ -30,6 +33,7 @@ import org.miga.core.StatsTaskScheduler
 import org.miga.core.TunnelPacketLimits
 import java.io.Closeable
 import java.net.InetAddress
+import java.util.UUID
 import java.util.concurrent.ThreadLocalRandom
 
 class MigaVpnService : VpnService() {
@@ -68,6 +72,51 @@ class MigaVpnService : VpnService() {
     private var installed: SessionSettings? = null
 
     internal fun usesProfile(id: String) = installed?.profiles?.containsKey(id) == true
+
+    internal fun adminTarget(profileId: String, expected: VpnIdentity): VpnAdminTarget? {
+        val profile = installed?.profiles?.get(profileId) ?: return null
+        val (_, key, client) = profile.loginKey.split('/').takeIf { it.size == 3 } ?: return null
+        val identity = VpnIdentity(profile.serverAddress, key)
+        if (identity != expected || transports[profileId]?.sessionReady() != true) return null
+        return VpnAdminTarget(profileId, identity, client)
+    }
+
+    private fun administrationTransport(target: VpnAdminTarget): ProtocolV2Transport? =
+        transports[target.profileId]?.takeIf {
+            current === this && adminTarget(target.profileId, target.identity) == target
+        }
+
+    internal suspend fun requestSessionAdmin(target: VpnAdminTarget, operation: UUID, command: JSONObject,
+                                             isCurrent: () -> Boolean): JSONObject {
+        val payload = command.toString().toByteArray(Charsets.UTF_8)
+        return withContext(Dispatchers.Main.immediate) {
+            requireAdministrationRoute(isCurrent)
+            val transport = administrationTransport(target)
+                ?: throw AdministrationPreflightError("session_not_ready")
+            val response = withContext(Dispatchers.IO) { transport.requestSessionAdmin(operation, payload, isCurrent) }
+            if (administrationTransport(target) !== transport)
+                throw AdministrationError("session_changed")
+            response
+        }
+    }
+
+    internal suspend fun checkAdministrationUdp(target: VpnAdminTarget, ticket: JSONObject, confirmEntry: Boolean,
+                                                isCurrent: () -> Boolean): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            requireAdministrationRoute(isCurrent)
+            val transport = administrationTransport(target) ?: throw AdministrationError("session_changed")
+            val confirmed = withContext(Dispatchers.IO) { transport.checkAdministrationUdp(ticket, confirmEntry, isCurrent) }
+            if (administrationTransport(target) !== transport) throw AdministrationError("session_changed")
+            confirmed
+        }
+
+    internal fun updateControlPorts(profileId: String, profile: ServerSession, saved: SavedSettings) {
+        val previous = installed ?: return
+        if (!previous.profiles.containsKey(profileId)) return
+        transports[profileId]?.setControlPorts(profile)
+        installed = previous.withControlPorts(profileId, profile, saved)
+        VpnState.applied(saved)
+    }
 
     internal fun forgetUnusedProfile(id: String) {
         val previous = installed ?: return
@@ -546,6 +595,7 @@ class MigaVpnService : VpnService() {
         (this ushr 24).toByte(), (this ushr 16).toByte(), (this ushr 8).toByte(), toByte()))
 
     companion object {
+        @Volatile
         internal var current: MigaVpnService? = null
             private set
         const val ACTION_STOP = "org.miga.android.STOP"

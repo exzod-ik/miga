@@ -40,6 +40,7 @@ public partial class ManagedServerViewModel
     private void ResetLifecycle()
     {
         installation = null;
+        editingDnsBaseline = editingLogBaseline = null;
         managementRestored = false;
         NotifyLifecycle();
     }
@@ -60,6 +61,8 @@ public partial class ManagedServerViewModel
     private void InvalidateManagementBinding()
     {
         managementRestored = false;
+        editingDnsBaseline = editingLogBaseline = null;
+        pendingServerSettings = null;
         legacyManagement = null;
         ManagementInspectionOnly = true;
         AcceptedManagement = null;
@@ -86,34 +89,40 @@ public partial class ManagedServerViewModel
         ManagementInspectionOnly = false;
         AcceptedManagement = VerifiedManagement = observed;
         managementRestored = true;
-        ServerLogLevel = LogLevels.Contains(reply.Log ?? "") ? reply.Log! : "none";
-        DnsServer = reply.Dns ?? "";
+        editingDnsBaseline = editingLogBaseline = null;
+        ObserveServerSettings(reply.Dns, reply.Log);
         NotifyLifecycle();
     }
 
     private async Task RestoreManagementAsync()
     {
         IsBusy = true;
+        const string title = "Восстановление управления";
+        var notification = _dialogService.ShowPersistent(title);
         try
         {
             var reply = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
             if (reply.Status != "installed" || reply.Invitations is null || reply.Ports is not { Length: 2 })
             {
-                _dialogService.ShowError(ServerLifecycle.Failure(reply.Reason ?? (reply.Status == "clean" ? "changed" : null)));
+                _dialogService.ClosePersistent(notification, title, ServerLifecycle.Failure(reply.Reason ?? (reply.Status == "clean" ? "changed" : null)), isError: true);
                 await UpdateServerDemoStatusAsync();
                 return;
             }
             AdoptInstallation(reply);
             await UpdateServerDemoStatusAsync();
-            if (!CanManageInstalled) return;
-            _dialogService.ShowInfo(
+            if (!CanManageInstalled)
+            {
+                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, isError: true);
+                return;
+            }
+            _dialogService.ClosePersistent(notification, title,
                 $"Управление сервером восстановлено. UDP {reply.Ports[0]}–{reply.Ports[1]}, действующих приглашений {reply.Invitations}, лимит сессий {reply.MaxSessions}. " +
                 "Существующие клиенты сохранены. Локальные правила и секреты клиентов на этом ПК управляются в разделе «Серверы»." +
                 (reply.PendingPorts ? "\nЗавершите восстановление портов в настройках." : ""));
         }
         catch
         {
-            _dialogService.ShowError("Не удалось прочитать данные установки. Проверьте SSH и повторите восстановление.");
+            _dialogService.ClosePersistent(notification, title, "Не удалось прочитать данные установки. Проверьте SSH и повторите восстановление.", isError: true);
         }
         finally { IsBusy = false; }
     }
@@ -125,21 +134,29 @@ public partial class ManagedServerViewModel
     {
         if (!IsNotBusy || !CanManageInstalled || !CheckConnectedIdentity()) return;
         bool sent = false;
+        const string title = "Удаление службы";
         IsBusy = true;
+        var notification = _dialogService.ShowPersistent(title);
         try
         {
             string host = ConnectedHost();
+            _dialogService.UpdatePersistent(notification, title, "Проверка состава установки…");
             var preview = await ServerLifecycle.ExecuteAsync(_sshManager, "preview");
             if (!ServerLifecycle.CanConfirmRemoval(preview))
             {
-                _dialogService.ShowError(ServerLifecycle.Failure(preview.Reason));
+                _dialogService.ClosePersistent(notification, title, ServerLifecycle.Failure(preview.Reason), isError: true);
                 return;
             }
             var confirmation = new RemoveMigaWindow(host, preview,
                 () => ServerLifecycle.ExecuteAsync(_sshManager, "preview-full"))
                 { Owner = Application.Current.MainWindow };
-            if (confirmation.ShowDialog() != true || !CheckConnectedIdentity()) return;
+            if (confirmation.ShowDialog() != true || !CheckConnectedIdentity())
+            {
+                _dialogService.ClosePersistent(notification, title, "Удаление отменено.");
+                return;
+            }
             sent = true;
+            _dialogService.UpdatePersistent(notification, title, "Удаление компонентов на VPS…");
             var reply = await ServerLifecycle.ExecuteAsync(_sshManager,
                 confirmation.FullRemoval ? "remove-full" : "remove", confirmation.Token);
             if (reply.Status == "removed")
@@ -147,20 +164,20 @@ public partial class ManagedServerViewModel
                 InvalidateManagementBinding();
                 ResetLifecycle();
                 await UpdateServerDemoStatusAsync();
-                _dialogService.ShowInfo(confirmation.FullRemoval
+                _dialogService.ClosePersistent(notification, title, confirmation.FullRemoval
                     ? "Компоненты и резервные копии MIGA удалены с сервера."
                     : "Служба удалена с сервера. Запись осталась в списке.");
                 return;
             }
             if (reply.Status != "partial")
             {
-                _dialogService.ShowError(ServerLifecycle.Failure(reply.Reason));
+                _dialogService.ClosePersistent(notification, title, ServerLifecycle.Failure(reply.Reason), isError: true);
                 return;
             }
             ResetLifecycle();
             SetServerState(ServerState.InstallationCheckFailed);
             ServerDemoStatus = "Удаление не завершено. Этап — " + ServerLifecycle.Partial(reply.Reason) + ".";
-            _dialogService.ShowError(ServerDemoStatus + " Проверьте состояние сервера через диагностику перед дальнейшими действиями.");
+            _dialogService.ClosePersistent(notification, title, ServerDemoStatus + " Проверьте состояние сервера через диагностику перед дальнейшими действиями.", isError: true);
         }
         catch
         {
@@ -169,9 +186,9 @@ public partial class ManagedServerViewModel
                 ResetLifecycle();
                 SetServerState(ServerState.InstallationCheckFailed);
             }
-            _dialogService.ShowError(sent
+            _dialogService.ClosePersistent(notification, title, sent
                 ? "Результат удаления не получен. Проверьте состояние сервера перед повтором."
-                : "Не удалось получить состав установки. Проверьте SSH и повторите проверку.");
+                : "Не удалось получить состав установки. Проверьте SSH и повторите проверку.", isError: true);
         }
         finally { IsBusy = false; }
     }

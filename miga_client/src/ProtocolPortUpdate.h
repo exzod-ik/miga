@@ -5,7 +5,7 @@
 #include <sodium.h>
 
 namespace miga::v2 {
-inline bool ApplyControlPortUpdate(const nlohmann::json& update, Invitation& invitation)
+inline bool ApplyControlPortUpdate(const nlohmann::json& update, Invitation& invitation, bool allowCurrent = false)
 {
     try {
         if (!update.is_object() || update.size() != 6 || !update.at("version").is_number_integer() ||
@@ -26,7 +26,11 @@ inline bool ApplyControlPortUpdate(const nlohmann::json& update, Invitation& inv
         };
         uint16_t oldStart, oldEnd, nextStart, nextEnd;
         if (!readRange(update.at("old_ports"), oldStart, oldEnd) || !readRange(update.at("new_ports"), nextStart, nextEnd) ||
-            oldStart != invitation.portStart || oldEnd != invitation.portEnd || (oldStart == nextStart && oldEnd == nextEnd))
+            (oldStart == nextStart && oldEnd == nextEnd))
+            return false;
+        const bool previous = oldStart == invitation.portStart && oldEnd == invitation.portEnd;
+        const bool current = allowCurrent && nextStart == invitation.portStart && nextEnd == invitation.portEnd;
+        if (!previous && !current)
             return false;
         const auto message = std::string(ControlPortDomain) + host + "\n" + key + "\n" +
             std::to_string(oldStart) + ":" + std::to_string(oldEnd) + "\n" + std::to_string(nextStart) + ":" + std::to_string(nextEnd);

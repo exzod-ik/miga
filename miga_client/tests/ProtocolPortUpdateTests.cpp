@@ -47,6 +47,9 @@ int main()
     assert(result.host == original.host && result.serverKey == original.serverKey && result.serverSecret == original.serverSecret &&
            result.clientId == original.clientId && result.clientSecret == original.clientSecret);
     assert(!ApplyControlPortUpdate(update, result));
+    assert(!ApplyControlPortUpdate(forged, result, true));
+    assert(ApplyControlPortUpdate(update, result, true));
+    assert(result.portStart == 16000 && result.portEnd == 16001);
     for (int trial = 0; trial < 32; ++trial) {
         assert(NoiseHandshake::GenerateKeypair(privateKey, original.serverKey));
         assert(SignControlPorts(privateKey, message, genuine));

@@ -15,6 +15,12 @@ constexpr size_t MaxControl = 1200;
 constexpr size_t MaxInner = 65499;
 constexpr size_t MaxKeepalivePlaintext = 256 - 8;
 constexpr uint64_t DataProbeCapability = uint64_t{1} << 63;
+constexpr uint64_t SessionAdminCapability = uint64_t{1} << 62;
+constexpr size_t MinAdminDatagram = 192;
+constexpr size_t MaxAdminDatagram = 1200;
+constexpr size_t AdminRecordHeader = 1 + sizeof(uint64_t) * 3 + Id{}.size() + sizeof(uint16_t);
+constexpr size_t AdminDatagramOverhead = 8 + AdminRecordHeader + 16;
+constexpr size_t MaxAdminPayload = MaxAdminDatagram - AdminDatagramOverhead;
 constexpr uint64_t GenerationMask = (uint64_t{1} << 62) - 1;
 enum class Operation : uint16_t { Hello = 1, HelloReply, Open, OpenReply, Bind, Ready, AddAddress, AddressReply, Resume, Close, Status, Error, DiagnosticOpen, DiagnosticReply, Bootstrap, BootstrapReply, FreshHello, ServiceBootstrap, ServiceBootstrapReply };
 enum class ControlVersion : uint16_t { V20 = 0x0002, V21 = 0x0201 };
@@ -39,6 +45,7 @@ constexpr uint16_t Revision20 = 0x0200, Revision21 = 0x0201;
 struct SessionKeys {
     ~SessionKeys();
     Key dataC2S{}, dataS2C{}, controlC2S{}, controlS2C{}, resume{};
+    Key adminC2S{}, adminS2C{};
     Prefix prefixC2S{}, prefixS2C{};
 };
 struct Hello { Id client{}; uint64_t time = 0; Bytes noise; Key proof{}; };
@@ -95,7 +102,18 @@ bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_
 bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output);
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token);
 bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output);
-enum class DataRecordKind { Unknown, IPv4, Keepalive, ProbeRequest, ProbeReply };
+enum class DataRecordKind { Unknown, IPv4, Keepalive, ProbeRequest, ProbeReply, AdminRequest, AdminReply };
+struct AdminRecord {
+    Id operation{};
+    Bytes payload;
+    uint64_t sequence = 0;
+    uint64_t requestSequence = 0;
+    uint16_t replyBudget = MaxAdminDatagram;
+};
+bool EncryptAdminRecord(const SessionKeys& keys, bool reply, uint64_t generation, uint64_t sequence,
+                        const AdminRecord& record, Bytes& output, size_t maximumPayload = MaxAdminDatagram);
+bool ReadAdminRecord(const SessionKeys& keys, const Bytes& plaintext, bool reply, uint64_t generation,
+                     ReplayWindow& replay, AdminRecord& record);
 DataRecordKind ClassifyDataRecord(uint8_t firstByte);
 bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool& keepalive);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);

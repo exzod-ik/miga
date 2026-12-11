@@ -15,6 +15,18 @@ struct ProtocolV2SessionTestAccess {
         Random(state->keys.dataS2C.data(), state->keys.dataS2C.size());
         session.Publish(state);
     }
+    static void ReadyAdmin(ProtocolV2Session& session, uint16_t port) {
+        auto state = std::make_shared<SessionSnapshot>();
+        state->port = port;
+        state->version = ControlVersion::V21;
+        state->keys = DeriveSession(Key{1}, Key{2}, Id{3}, Id{4});
+        Message ready;
+        Put64(ready.body, 0);
+        Put64(ready.body, SessionAdminCapability | uint64_t{1});
+        session.ConfigureReady(*state, ready);
+        session.Publish(state);
+        session.state_.store(ProtocolV2Session::State::Ready);
+    }
     static void SetControl(ProtocolV2Session& session, uint16_t localPort, uint16_t remotePort) {
         session.controlLocal_.store(localPort);
         session.dailyCurrent_.store(remotePort);
@@ -225,6 +237,109 @@ struct NetworkRuntimeTests {
         for (const auto& server : runtime->config->servers)
             runtime->routes[server.transport->id] = {{htonl(0xc0000201)}, 1500, runtime->windowsRoutes.Revision(), Clock::now()};
         return runtime;
+    }
+    static void AdminLifecycle(Logger& logger, ConfigManager& source) {
+        using namespace miga::v2;
+        const auto open = [] {
+            const auto fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            sockaddr_in local{};
+            local.sin_family = AF_INET;
+            local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(fd != INVALID_SOCKET && ::bind(fd, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0);
+            return fd;
+        };
+        const auto peer = open();
+        sockaddr_in address{};
+        int size = sizeof(address);
+        assert(getsockname(peer, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+        const auto port = ntohs(address.sin_port);
+        const auto runtime = Fixture(logger, source);
+        runtime->running.store(true);
+        const auto newTransport = [&] {
+            auto path = std::make_shared<Transport>();
+            path->reservation = open();
+            path->session = std::make_shared<ProtocolV2Session>(Invitation{}, htonl(INADDR_LOOPBACK), path->reservation);
+            ProtocolV2SessionTestAccess::ReadyAdmin(*path->session, port);
+            return path;
+        };
+        const std::string profile(32, 'a');
+        const auto publish = [&](const std::shared_ptr<Transport>& path) {
+            auto next = std::make_shared<Configuration>();
+            if (path) {
+                ServerConfig rules;
+                rules.profileId = profile;
+                next->servers.push_back({std::move(rules), path});
+            }
+            runtime->PublishConfiguration(next);
+        };
+        const auto receive = [&](long milliseconds) {
+            fd_set read;
+            FD_ZERO(&read);
+            FD_SET(peer, &read);
+            timeval timeout{milliseconds / 1000, (milliseconds % 1000) * 1000};
+            const auto ready = select(0, &read, nullptr, nullptr, &timeout);
+            assert(ready != SOCKET_ERROR);
+            return ready != 0;
+        };
+        const auto begin = [&](unsigned index) {
+            return std::async(std::launch::async, [&, index] {
+                const auto command = std::string(R"({"operation":"capabilities"})");
+                return runtime->RequestProfileAdmin(profile, Id{static_cast<uint8_t>(index)},
+                                                     Bytes(command.begin(), command.end()));
+            });
+        };
+        auto path = newTransport();
+        publish(path);
+        const Key wrongFingerprint{0xff};
+        const Id wrongInitiator{0xff};
+        const Id initiator{};
+        const std::string command = R"({"operation":"capabilities"})";
+        const Bytes commandBytes(command.begin(), command.end());
+        assert(runtime->RequestProfileAdmin(profile, Id{1}, commandBytes, &wrongFingerprint, &initiator) ==
+               R"({"error":"admin_identity_changed"})");
+        constexpr Key emptyKeyFingerprint{0x66, 0x68, 0x7a, 0xad, 0xf8, 0x62, 0xbd, 0x77,
+            0x6c, 0x8f, 0xc1, 0x8b, 0x8e, 0x9f, 0x8e, 0x20, 0x08, 0x97, 0x14, 0x85, 0x6e, 0xe2, 0x33, 0xb3,
+            0x90, 0x2a, 0x59, 0x1d, 0x0d, 0x5f, 0x29, 0x25};
+        assert(runtime->RequestProfileAdmin(profile, Id{1}, commandBytes, &emptyKeyFingerprint, &wrongInitiator) ==
+               R"({"error":"admin_identity_changed"})");
+        assert(!receive(40));
+        auto pending = std::async(std::launch::async, [&] {
+            return runtime->RequestProfileAdmin(profile, Id{1}, commandBytes, &emptyKeyFingerprint, &initiator);
+        });
+        assert(receive(1200));
+        uint8_t datagram[MaxAdminDatagram]{};
+        const auto count = recv(peer, reinterpret_cast<char*>(datagram), sizeof(datagram), 0);
+        const auto state = path->session->Snapshot();
+        Bytes plaintext;
+        AdminRecord request;
+        ReplayWindow replay;
+        assert(count > 0 && DecryptData(state->keys.dataC2S, state->keys.prefixC2S, datagram, count, plaintext));
+        assert(ReadAdminRecord(state->keys, plaintext, false, state->wireGeneration, replay, request));
+        publish(path);
+        assert(pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready);
+        const std::string reply = R"({"client_roles":true})";
+        Bytes input;
+        assert(EncryptAdminRecord(state->keys, true, state->wireGeneration, 1,
+                                  AdminRecord{request.operation, Bytes(reply.begin(), reply.end()), 0, request.sequence}, input));
+        assert(DecryptData(state->keys.dataS2C, state->keys.prefixS2C, input.data(), input.size(), plaintext));
+        assert(path->session->ReceiveSessionAdmin(*state, plaintext));
+        assert(pending.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready && pending.get() == reply);
+
+        for (unsigned index = 2; index <= 4; ++index) {
+            path = newTransport();
+            publish(path);
+            pending = begin(index);
+            assert(receive(1200));
+            assert(recv(peer, reinterpret_cast<char*>(datagram), sizeof(datagram), 0) > 0);
+            if (index == 2) publish({});
+            if (index == 3) publish(newTransport());
+            if (index == 4) runtime->Stop();
+            assert(pending.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready);
+            assert(pending.get() == R"({"error":"session_changed"})");
+            assert(!receive(500));
+        }
+        closesocket(peer);
+        std::cout << "Windows session administration: same-transport reload, removal, replacement and stop passed\n";
     }
     static void RouteRefresh(Logger& logger, ConfigManager& source) {
         using Access = miga::v2::ProtocolV2SessionTestAccess;
@@ -832,6 +947,44 @@ struct NetworkRuntimeTests {
         runtime->bootstrapDnsTuple.store(0);
         Receive(*runtime, query);
         assert(submissions.size() == before + 2);
+
+        auto& first = runtime->config->servers[0];
+        auto& second = runtime->config->servers[1];
+        first.rules.profileId = std::string(32, 'a');
+        second.rules.profileId = std::string(32, 'b');
+        first.rules.credentialId = std::string(32, 'c');
+        second.rules.credentialId = std::string(32, 'd');
+        first.rules.serverIP = "vps.example";
+        second.rules.serverIP = "second.example";
+        first.transport->destination = htonl(0xc0000222);
+        second.transport->destination = htonl(0xcb007110);
+        miga::v2::ProtocolV2SessionTestAccess::ReadyAdmin(*first.transport->session, 20001);
+        miga::v2::ProtocolV2SessionTestAccess::ReadyAdmin(*second.transport->session, 20002);
+        runtime->running.store(true);
+        assert(runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.credentialId, first.rules.serverIP));
+        assert(!runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.profileId, first.rules.serverIP));
+        assert(!runtime->MatchesOnlinePortsTarget(first.rules.profileId, second.rules.credentialId, first.rules.serverIP));
+        assert(!runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.credentialId, second.rules.serverIP));
+        second.rules.profileId = first.rules.profileId;
+        assert(!runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.credentialId, first.rules.serverIP));
+        second.rules.profileId = std::string(32, 'b');
+        assert(runtime->ControlEntryAddresses("192.0.2.34", {}) == std::vector<uint32_t>{0xc0000222u});
+        assert(runtime->ControlEntryAddresses("198.18.1.2", {}).empty());
+        assert(runtime->ControlEntryAddresses("VPS.EXAMPLE.", first.rules.profileId) == std::vector<uint32_t>{0xc0000222u});
+        assert(runtime->ControlEntryAddresses("second.example", second.rules.profileId) == std::vector<uint32_t>{0xcb007110u});
+        assert(runtime->ControlEntryAddresses("second.example", first.rules.profileId).empty());
+        assert(runtime->ControlEntryAddresses("vps.example", std::string(32, 'c')).empty());
+        first.rules.serverIP = "192.0.2.34";
+        assert(runtime->ControlEntryAddresses("192.0.2.34", first.rules.profileId) == std::vector<uint32_t>{0xc0000222u});
+        first.transport->destination = htonl(0xc6336401);
+        assert(runtime->ControlEntryAddresses("192.0.2.34", first.rules.profileId).empty());
+        first.rules.serverIP = "vps.example";
+        first.transport->destination = htonl(0xc6120001);
+        assert(runtime->ControlEntryAddresses("vps.example", first.rules.profileId).empty());
+        runtime->running.store(false);
+        assert(!runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.credentialId, first.rules.serverIP));
+        assert(runtime->ControlEntryAddresses("192.0.2.34", {}).empty());
+        assert(runtime->ControlEntryAddresses("vps.example", first.rules.profileId).empty());
     }
     static void FullRoutingDiagnosticTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
@@ -1043,6 +1196,52 @@ struct NetworkRuntimeTests {
         runtime->diagnostics.Clear();
         checkTunnel(stun, 20002);
 
+        auto entry = MakePacket(false, 5203, 21000);
+        auto scheduled = MakePacket(false, 5203, 21001);
+        auto challenge = MakePacket(false, 5203, 21002);
+        const auto replyTo = [&](uint16_t port, uint16_t local) {
+            auto reply = MakePacket(false, port, local);
+            Write32(reply.bytes->data() + 12, entry.view.tuple.remoteIp);
+            Write32(reply.bytes->data() + 16, entry.view.tuple.localIp);
+            reply.address.Outbound = 0;
+            return reply;
+        };
+        checkTunnel(entry, 20002);
+        const auto assertInboundDropped = [&](Packet reply) {
+            const auto before = submissions.size();
+            Receive(*runtime, reply);
+            assert(submissions.size() == before);
+        };
+        assertInboundDropped(replyTo(21000, 5203));
+        runtime->diagnostics.directProbeOwner_ = Identity(1202, "MIGA.exe");
+        runtime->diagnostics.directProbeTuple_ = entry.view.tuple;
+        runtime->diagnostics.directProbeRemotePorts_ = {21000, 21001, 21002};
+        runtime->diagnostics.directProbeExpires_ = Clock::now() + std::chrono::seconds(8);
+        runtime->diagnostics.directProbePort_.store(5203);
+        for (auto packet : {entry, scheduled, challenge}) {
+            const auto before = submissions.size();
+            Receive(*runtime, packet);
+            assert(submissions.size() == before + 1 && submissions.back() == *packet.bytes);
+            auto reply = replyTo(packet.view.tuple.remotePort, 5203);
+            Receive(*runtime, reply);
+            assert(submissions.size() == before + 2 && submissions.back() == *reply.bytes);
+        }
+        checkTunnel(MakePacket(false, 5203, 21003), 20002);
+        checkTunnel(MakePacket(false, 5204, 21000), 20002);
+        auto otherHost = MakePacket(false, 5203, 21000);
+        Write32(otherHost.bytes->data() + 16, entry.view.tuple.remoteIp ^ 1u);
+        assert(otherHost.view.Read(otherHost.bytes->data(), otherHost.bytes->size()));
+        checkTunnel(otherHost, 20002);
+        assertInboundDropped(replyTo(21003, 5203));
+        assertInboundDropped(replyTo(21000, 5204));
+        runtime->diagnostics.directProbeExpires_ = Clock::now();
+        checkTunnel(entry, 20002);
+        assertInboundDropped(replyTo(21000, 5203));
+        runtime->diagnostics.directProbeExpires_ = Clock::now() + std::chrono::seconds(8);
+        runtime->diagnostics.ClearDirectProbe();
+        checkTunnel(entry, 20002);
+        assertInboundDropped(replyTo(21000, 5203));
+
         WSADATA winsock{};
         assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
         const SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -1063,6 +1262,9 @@ struct NetworkRuntimeTests {
         assert(runtime->diagnostics.DirectProbeMatches(boundTuple));
         runtime->diagnostics.ClearDirectProbe();
         assert(!runtime->diagnostics.DirectProbeMatches(boundTuple));
+        auto entryRegistration = registration;
+        entryRegistration["remote_ports"] = {3478, 21000};
+        assert(!runtime->diagnostics.RegisterDirectProbe(GetCurrentProcessId(), entryRegistration, true));
         closesocket(udp);
         WSACleanup();
 
@@ -1272,8 +1474,30 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories("Build/tests/runtime");
     assert(SetCurrentDirectoryW(L"Build/tests/runtime"));
     const std::string_view option = argc == 2 ? argv[1] : "";
+    if (option == "--session-admin") {
+        WSADATA winsock{};
+        assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+        Logger logger;
+        ConfigManager source(&logger);
+        NetworkRuntimeTests::AdminLifecycle(logger, source);
+        WSACleanup();
+        return 0;
+    }
     if (option == "--packet-delay") {
         NetworkRuntimeTests::PacketDelayTests();
+        return 0;
+    }
+    if (option == "--full-routing" || option == "--control-entry-target") {
+        Logger logger;
+        logger.enable(LOGGER_LEVEL_NONE, false);
+        ConfigManager source(&logger);
+        NetworkRuntimeTests::BootstrapDnsTests(logger, source);
+        if (option == "--full-routing") {
+            NetworkRuntimeTests::FullRoutingTests(logger, source);
+            std::cout << "Windows full routing and scoped direct UDP probes passed\n";
+        } else {
+            std::cout << "Windows control entry address and active credential binding passed\n";
+        }
         return 0;
     }
     if (option == "--benchmark" || option == "--benchmark-valid-checksums") {

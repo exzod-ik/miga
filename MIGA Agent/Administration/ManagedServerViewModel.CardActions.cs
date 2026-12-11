@@ -1,9 +1,49 @@
+using System.Text.Json;
 using MIGA_Agent.Services;
 
 namespace MIGA_Agent.ViewModels;
 
 public partial class ManagedServerViewModel
 {
+    internal Func<string, int, string, bool> VerifyCardPin { get; set; } = SshManager.MatchesPinnedIdentity;
+
+    internal string? CardFingerprint => IsCardBinding(AcceptedManagement ?? VerifiedManagement)
+        ? (AcceptedManagement ?? VerifiedManagement)!.VpnFingerprint.ToUpperInvariant()
+        : null;
+
+    internal bool HasLiveCardBinding(string fingerprint) =>
+        AcceptedManagement is { } binding && IsCardBinding(binding) &&
+        string.Equals(binding.VpnFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) &&
+        _sshManager.IsConnected && IsSshConnected && connectedHost == binding.SshHost && connectedUser == binding.SshUser &&
+        string.Equals(_sshManager.ConnectedHostFingerprint, binding.SshFingerprint, StringComparison.OrdinalIgnoreCase);
+
+    private bool IsCardBinding(VerifiedVpsManagement? binding) =>
+        !ManagementInspectionOnly && binding is not null && binding.SshHost == ServerIp && binding.SshUser == ServerSshUser &&
+        binding.SshPort == DefaultSshPort && binding.VpnFingerprint is { Length: 64 } && binding.VpnFingerprint.All(char.IsAsciiHexDigit) &&
+        binding.SshFingerprint is { Length: 64 } && binding.SshFingerprint.All(char.IsAsciiHexDigit) &&
+        VerifyCardPin(binding.SshHost, binding.SshPort, binding.SshFingerprint);
+
+    internal async Task<ServerAdminChannel?> ReadLiveCardChannelAsync(string fingerprint)
+    {
+        if (!HasLiveCardBinding(fingerprint)) return null;
+        var inspection = await ServerLifecycle.ExecuteAsync(_sshManager, "inspect");
+        if (!HasLiveCardBinding(fingerprint) || inspection.Status != "installed" ||
+            !string.Equals(inspection.ServerFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var request = ServerAdministration.ViaSsh(_sshManager, () => HasLiveCardBinding(fingerprint));
+        JsonElement features;
+        try { features = await request(Guid.Empty, "client", "capabilities", null); }
+        catch (SshCommandFailure error) when (error.ServerErrorCode is "unknown_scope" or "unknown_operation" ||
+            (error.ExitStatus == 1 && error.ServerErrorCode == null))
+        {
+            features = JsonSerializer.SerializeToElement(new { });
+        }
+        if (!HasLiveCardBinding(fingerprint) || features.ValueKind != JsonValueKind.Object) return null;
+        return new("SSH", "ssh", ConnectedHost(), features, request, this, SshServiceActive: inspection.Active);
+    }
+
+    internal ISshManager CardSshManager => _sshManager;
+
     private async Task RunCardActionAsync(string key, Func<Task> execute)
     {
         if (!ShowVpsActions) return;

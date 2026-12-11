@@ -42,18 +42,30 @@ void DiagnosticSession::Clear() {
     targetPid_.store(0); owner_.reset(); registrations_.clear(); flows_.clear(); server_ = 0; force_ = mss_ = false; probePort_ = 0;
 }
 
-bool DiagnosticSession::RegisterDirectProbe(DWORD pid, const Json& request) {
+bool DiagnosticSession::RegisterDirectProbe(DWORD pid, const Json& request, bool controlEntry) {
     const auto localIp = request.at("local_ip").get<int64_t>();
     const auto localPort = request.at("local_port").get<int64_t>();
     const auto remoteIp = request.at("remote_ip").get<int64_t>();
     if (localIp <= 0 || localIp > UINT32_MAX || localPort <= 0 || localPort > UINT16_MAX ||
         remoteIp <= 0 || remoteIp > UINT32_MAX) return false;
-    auto process = LoadWindowsProcessIdentity(pid);
+    std::vector<uint16_t> ports;
+    if (controlEntry) {
+        const auto& requested = request.at("remote_ports");
+        if (!requested.is_array() || requested.empty() || requested.size() > 3) return false;
+        for (const auto& value : requested) {
+            if (!value.is_number_integer() || value.get<uint64_t>() < 1024 || value.get<uint64_t>() > UINT16_MAX)
+                return false;
+            const auto port = value.get<uint16_t>();
+            if (std::find(ports.begin(), ports.end(), port) != ports.end()) return false;
+            ports.push_back(port);
+        }
+    }
+    auto process = controlEntry ? LoadInstalledMigaAgentIdentity(pid) : LoadWindowsProcessIdentity(pid);
     if (!process || !process->isAlive()) return false;
     miga::runtime::WindowsSnapshot snapshot;
     if (snapshot.Read(true) != NO_ERROR) return false;
     const auto ownsSocket = std::any_of(snapshot.entries.begin(), snapshot.entries.end(), [&](const auto& entry) {
-        return entry.pid == pid && entry.tuple.localPort == localPort &&
+        return entry.pid == pid && entry.tuple.protocol == 17 && entry.tuple.localPort == localPort &&
             (!entry.tuple.localIp || entry.tuple.localIp == localIp);
     });
     if (!ownsSocket) return false;
@@ -62,6 +74,9 @@ bool DiagnosticSession::RegisterDirectProbe(DWORD pid, const Json& request) {
     directProbeOwner_ = std::move(process);
     directProbeTuple_ = {17, static_cast<uint32_t>(localIp), static_cast<uint16_t>(localPort),
         static_cast<uint32_t>(remoteIp), 3478};
+    directProbeRemotePorts_ = std::move(ports);
+    directProbeExpires_ = controlEntry ? miga::runtime::Clock::now() + std::chrono::seconds(8) :
+        (miga::runtime::Clock::time_point::max)();
     directProbePort_.store(directProbeTuple_.localPort, std::memory_order_release);
     return true;
 }
@@ -71,14 +86,21 @@ void DiagnosticSession::ClearDirectProbe() {
     directProbePort_.store(0, std::memory_order_release);
     directProbeOwner_.reset();
     directProbeTuple_ = {};
+    directProbeRemotePorts_.clear();
+    directProbeExpires_ = (miga::runtime::Clock::time_point::max)();
 }
 
 bool DiagnosticSession::DirectProbeMatches(const SocketTuple& tuple) {
     const auto port = directProbePort_.load(std::memory_order_acquire);
     if (!port || tuple.protocol != 17 || tuple.localPort != port) return false;
     std::lock_guard lock(mutex_);
-    return FlowKey::From(tuple) == FlowKey::From(directProbeTuple_) &&
-        directProbeOwner_ && directProbeOwner_->isAlive();
+    if (!directProbeOwner_ || tuple.localIp != directProbeTuple_.localIp ||
+        tuple.remoteIp != directProbeTuple_.remoteIp || tuple.localPort != directProbeTuple_.localPort ||
+        !directProbeOwner_->isAlive()) return false;
+    if (directProbeRemotePorts_.empty()) return tuple.remotePort == directProbeTuple_.remotePort;
+    return miga::runtime::Clock::now() < directProbeExpires_ &&
+        std::find(directProbeRemotePorts_.begin(), directProbeRemotePorts_.end(), tuple.remotePort) !=
+        directProbeRemotePorts_.end();
 }
 
 void DiagnosticSession::MarkPort(uint8_t protocol, uint16_t port) {
@@ -248,6 +270,8 @@ void DiagnosticSession::Serve(Begin begin) {
                         if (command == "begin" && !enabled.load()) result = begin(pid, request);
                         else if (command == "direct_probe_register")
                             result = {{"ok", RegisterDirectProbe(pid, request)}};
+                        else if (command == "control_entry_register")
+                            result = {{"ok", RegisterDirectProbe(pid, request, true)}};
                         else if (command == "direct_probe_end") {
                             ClearDirectProbe(); result = {{"ok", true}};
                         }

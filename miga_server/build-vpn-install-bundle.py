@@ -14,7 +14,7 @@ SERVER = ROOT / "miga_server"
 DEPENDENCIES = ROOT / "dependencies"
 DISTRIBUTION_NAME = "miga-server-linux-x86_64.tar.gz"
 SERVER_FILES = (
-    "ServerVersion.inc", "install-v2.sh", "install.sh", "prepare-dependencies.sh",
+    "ServerVersion.inc", "install-v2.sh", "install.sh", "prepare-dependencies.sh", "update-v2.py",
 )
 
 

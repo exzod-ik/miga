@@ -5,6 +5,8 @@
   <DockPanel Margin="16">
     <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,12">
       <Button x:Name="AddVps" Content="Добавить сервер" Click="Add_Click" Padding="12,6" Margin="0,0,8,0"/>
+      <Button x:Name="ImportAdminInvitation" Content="Импорт приглашения" Click="ImportAdminInvitation_Click"
+              Visibility="{Binding Visibility, ElementName=AddVps}" Padding="12,6" Margin="0,0,8,0"/>
       <TextBlock x:Name="BackToVpsHost" Margin="0,4" VerticalAlignment="Center" Visibility="Collapsed">
         <Hyperlink x:Name="BackToVps" Click="BackToVps_Click">← К списку серверов</Hyperlink>
       </TextBlock>
@@ -13,29 +15,6 @@
     <TextBlock x:Name="ProjectLinkFooter" DockPanel.Dock="Bottom" TextAlignment="Right" Margin="0,8,0,0">
       <Hyperlink NavigateUri="https://github.com/exzod-ik/miga" RequestNavigate="ProjectLink_RequestNavigate">GitHub</Hyperlink>
     </TextBlock>
-    <ListBox x:Name="Notifications" DockPanel.Dock="Bottom" MaxHeight="60" Margin="0,8,0,0"
-             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-             ScrollViewer.VerticalScrollBarVisibility="Auto" VirtualizingPanel.ScrollUnit="Pixel">
-      <ListBox.Style>
-        <Style TargetType="ListBox" BasedOn="{StaticResource {x:Type ListBox}}">
-          <Style.Triggers>
-            <Trigger Property="HasItems" Value="False">
-              <Setter Property="Visibility" Value="Collapsed"/>
-            </Trigger>
-          </Style.Triggers>
-        </Style>
-      </ListBox.Style>
-      <ListBox.ItemContainerStyle>
-        <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
-          <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-        </Style>
-      </ListBox.ItemContainerStyle>
-      <ListBox.ItemTemplate>
-        <DataTemplate>
-          <TextBlock Text="{Binding Message}" TextWrapping="Wrap"/>
-        </DataTemplate>
-      </ListBox.ItemTemplate>
-    </ListBox>
     <Grid>
       <ListView x:Name="VpsTable" AutomationProperties.Name="Управляемые серверы" SizeChanged="VpsTable_SizeChanged" MouseDoubleClick="VpsTable_DoubleClick"
                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
@@ -74,21 +53,21 @@
             </GridViewColumn>
             <GridViewColumn x:Name="VpsUserColumn" Header="Пользователь" Width="108">
               <GridViewColumn.CellTemplate><DataTemplate>
-                <TextBlock Text="{Binding ServerSshUser}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ServerSshUser}"/>
+                <TextBlock Text="{Binding Ssh.ServerSshUser}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Ssh.ServerSshUser}"/>
               </DataTemplate></GridViewColumn.CellTemplate>
             </GridViewColumn>
             <GridViewColumn x:Name="VpsSshColumn" Header="SSH" Width="127">
               <GridViewColumn.CellTemplate><DataTemplate>
                 <StackPanel>
-                  <TextBlock Text="{Binding SshRowStatus}" TextWrapping="Wrap"/>
-                  <TextBlock Text="{Binding SavedSshPasswordLabel}" FontSize="12" TextWrapping="Wrap"
-                             Visibility="{Binding HasSavedSshPassword, Converter={StaticResource ShowWhenAuthorized}}"/>
+                  <TextBlock Text="{Binding SshStatus}" TextWrapping="Wrap"/>
+                  <TextBlock Text="{Binding Ssh.SavedSshPasswordLabel}" FontSize="12" TextWrapping="Wrap"
+                             Visibility="{Binding Ssh.HasSavedSshPassword, Converter={StaticResource ShowWhenAuthorized}}"/>
                 </StackPanel>
               </DataTemplate></GridViewColumn.CellTemplate>
             </GridViewColumn>
             <GridViewColumn x:Name="VpsManagementColumn" Header="Управление службой" Width="156">
               <GridViewColumn.CellTemplate><DataTemplate>
-                <TextBlock Text="{Binding ManagementCheckStatus}" TextWrapping="Wrap" ToolTip="{Binding ServerDemoStatus}"/>
+                <TextBlock Text="{Binding ListStatus}" TextWrapping="Wrap"/>
               </DataTemplate></GridViewColumn.CellTemplate>
             </GridViewColumn>
             <GridViewColumn x:Name="VpsActionsColumn" Header="Действия" Width="200">
@@ -98,16 +77,18 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="40"/>
                   </Grid.ColumnDefinitions>
-                  <Button Click="VpsRowSsh_Click" IsEnabled="{Binding IsNotBusy}" MinWidth="0" MinHeight="32"
+                  <Button Click="VpsRowSsh_Click" IsEnabled="{Binding IsAvailable}" MinWidth="0" MinHeight="32"
                           Padding="6,5" Margin="0,0,4,0" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}">
                     <Button.ContentTemplate>
                       <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center"/></DataTemplate>
                     </Button.ContentTemplate>
                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
                       <Setter Property="Content" Value="Подключиться по SSH"/>
-                      <Style.Triggers><DataTrigger Binding="{Binding IsSshConnected}" Value="True">
+                      <Style.Triggers><DataTrigger Binding="{Binding HasIdentity}" Value="True">
                         <Setter Property="Content" Value="Открыть управление"/>
-                      </DataTrigger><DataTrigger Binding="{Binding CanInstallFromSsh}" Value="True">
+                      </DataTrigger><DataTrigger Binding="{Binding Ssh.IsSshConnected}" Value="True">
+                        <Setter Property="Content" Value="Открыть управление"/>
+                      </DataTrigger><DataTrigger Binding="{Binding Ssh.CanInstallFromSsh}" Value="True">
                         <Setter Property="Content" Value="Установить службу"/>
                       </DataTrigger></Style.Triggers>
                     </Style></Button.Style>
@@ -126,29 +107,67 @@
           <ContentControl.ContentTemplate><DataTemplate>
           <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly">
             <StackPanel TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
-              <TextBlock Text="{Binding DisplayName}" AutomationProperties.Name="{Binding DisplayName}"
-                         FontSize="22" FontWeight="SemiBold" TextWrapping="Wrap"/>
-              <TextBlock Text="{Binding SshEndpointLabel}" FontSize="13" TextWrapping="Wrap" Margin="0,2,0,14"/>
-              <StackPanel IsEnabled="{Binding IsNotBusy}">
-              <Grid Margin="0,0,0,10">
+              <DockPanel Margin="0,0,0,20">
+                <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="10,0,0,0">
+                  <Button Content="Подключить это устройство" Click="ConnectCardDevice_Click" IsEnabled="{Binding IsAvailable}"
+                          Padding="12,6" MinHeight="34" Margin="0,0,8,0">
+                    <Button.Style>
+                      <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding HasHiddenRouteProfiles}" Value="True">
+                            <Setter Property="Visibility" Value="Visible"/>
+                          </DataTrigger>
+                          <DataTrigger Binding="{Binding Ssh.ShowConnectThisDevice}" Value="True">
+                            <Setter Property="Visibility" Value="Visible"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Button.Style>
+                  </Button>
+                  <Button Content="Поделиться" Click="ShareCardInvitation_Click" IsEnabled="{Binding IsAvailable}" ToolTip="Поделиться доступом"
+                          Visibility="{Binding HasHiddenRouteProfiles, Converter={StaticResource ShowWhenAuthorized}}"
+                          Padding="12,6" MinHeight="34"/>
+                </WrapPanel>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="{Binding DisplayName}" AutomationProperties.Name="{Binding DisplayName}"
+                             FontSize="24" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                  <TextBlock Text="{Binding ServerIp}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0"
+                             Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                             Visibility="{Binding HasNoSsh, Converter={StaticResource ShowWhenAuthorized}}"/>
+                  <TextBlock Text="{Binding Ssh.SshEndpointLabel}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0"
+                             Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                             Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}"/>
+                </StackPanel>
+              </DockPanel>
+              <ComboBox Margin="0,0,0,10" HorizontalAlignment="Left" MinWidth="190" ItemsSource="{Binding SshRecords}"
+                        SelectedItem="{Binding Ssh}" DisplayMemberPath="SshEndpointLabel"
+                        AutomationProperties.Name="Запись SSH"
+                        Visibility="{Binding HasSeveralSshRecords, Converter={StaticResource ShowWhenAuthorized}}"/>
+              <StackPanel Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}"
+                          DataContext="{Binding Ssh}" IsEnabled="{Binding IsNotBusy}">
+              <Grid Margin="0,0,0,6">
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="1*"/><ColumnDefinition Width="1.12*"/><ColumnDefinition Width="0.9*"/><ColumnDefinition Width="1.3*"/></Grid.ColumnDefinitions>
                 <TextBlock Text="Название сервера" Margin="0,0,10,0"/>
                 <TextBlock Grid.Column="1" Text="Адрес сервера" Margin="0,0,10,0"/>
                 <TextBlock Grid.Column="2" Text="Пользователь SSH" Margin="0,0,10,0"/>
                 <TextBlock Grid.Column="3" Text="Пароль SSH"/>
-                <TextBox Grid.Row="1" Text="{Binding ConnectionName, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,10,0"/>
+                <TextBox Grid.Row="1" Text="{Binding ConnectionName, UpdateSourceTrigger=PropertyChanged}" Margin="0,4,10,0" MinHeight="34"/>
                 <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding ServerIp, UpdateSourceTrigger=PropertyChanged}"
-                         IsReadOnly="{Binding IsSshConnected}" Margin="0,4,10,0"/>
+                         IsReadOnly="{Binding IsSshConnected}" Margin="0,4,10,0" MinHeight="34"/>
                 <TextBox Grid.Row="1" Grid.Column="2" Text="{Binding ServerSshUser, UpdateSourceTrigger=PropertyChanged}"
-                         IsReadOnly="{Binding IsSshConnected}" Margin="0,4,10,0"/>
-                <Grid Grid.Row="1" Grid.Column="3" Margin="0,4,0,0">
+                         IsReadOnly="{Binding IsSshConnected}" Margin="0,4,10,0" MinHeight="34"/>
+                <Grid Grid.Row="1" Grid.Column="3" Margin="0,4,0,0" MinHeight="34">
                   <PasswordBox x:Name="VpsSshPassword" helpers:PasswordBoxAssistant.BindPassword="true"
                                helpers:PasswordBoxAssistant.BoundPassword="{Binding ServerSshPassword, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                Visibility="{Binding ShowSshPasswordInput, Converter={StaticResource ShowWhenAuthorized}}"/>
                   <Grid Visibility="{Binding ShowSavedSshPassword, Converter={StaticResource ShowWhenAuthorized}}">
                     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock Text="••••••••" AutomationProperties.Name="{Binding SavedSshPasswordLabel}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <Border Background="{DynamicResource ControlFillColorDefaultBrush}" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="1" CornerRadius="4" Margin="0,0,6,0" Padding="9,0">
+                      <TextBlock Text="••••••••" AutomationProperties.Name="{Binding SavedSshPasswordLabel}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    </Border>
                     <Button Grid.Column="1" Content="Изменить" Command="{Binding EditSshPasswordCommand}" VerticalAlignment="Stretch"
                             IsEnabled="{Binding CanEditSavedSshPassword}"
                             ToolTip="Для замены пароля завершите текущий сеанс SSH" ToolTipService.ShowOnDisabled="True"/>
@@ -161,29 +180,74 @@
                 <TextBlock Text="Новый пароль сохранится после успешного входа по SSH." TextWrapping="Wrap"/>
                 <Button Content="Отменить замену" Command="{Binding CancelSshPasswordEditCommand}" HorizontalAlignment="Left" Margin="0,4,0,0"/>
               </StackPanel>
-              <TextBlock Text="{Binding SshRowStatus}" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,0,0,4"/>
-              <TextBlock TextWrapping="Wrap" Margin="0,0,0,6">
-                <Run Text="{Binding CardStatus, Mode=OneWay}"/><InlineUIContainer BaselineAlignment="Center">
-                  <Button Command="{Binding CheckCardStatusCommand}" ToolTip="Проверить состояние"
-                          AutomationProperties.Name="Проверить состояние" Style="{StaticResource CompactRefreshButtonStyle}"
-                          Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}"/>
-                </InlineUIContainer>
-              </TextBlock>
-              <WrapPanel Margin="0,0,0,8">
-                <Button Content="Сохранить сервер" Click="SaveServer_Click" Visibility="{Binding ShowSaveServer, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
-                <Button Content="{Binding CardSshButtonText}" Click="CardSsh_Click" Padding="12,6" Margin="0,0,8,0"/>
-                <Button Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}" Visibility="{Binding ShowServerLifecycleAction, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6"/>
-                <Button Content="Переустановить службу…" Command="{Binding ReinstallFoundCommand}" Visibility="{Binding CanReinstallFound, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="8,0,0,0"/>
+              </StackPanel>
+              <StackPanel Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}">
+                <Border BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Margin="0,10,0,12"/>
+                <WrapPanel DataContext="{Binding SshActionServer}" IsEnabled="{Binding IsNotBusy}" Margin="0,0,0,9">
+                <StackPanel Orientation="Horizontal" Margin="0,0,12,0" VerticalAlignment="Center">
+                  <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,8,0">
+                    <Ellipse.Style>
+                      <Style TargetType="Ellipse">
+                        <Setter Property="Fill" Value="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding IsSshConnected}" Value="True">
+                            <Setter Property="Fill" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Ellipse.Style>
+                  </Ellipse>
+                  <TextBlock Text="{Binding SshRowStatus}" TextWrapping="Wrap" FontWeight="SemiBold"/>
+                </StackPanel>
+                <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center">
+                  <Run Text="{Binding CardStatus, Mode=OneWay}"/><InlineUIContainer BaselineAlignment="Center">
+                    <Button Command="{Binding CheckCardStatusCommand}" ToolTip="Проверить состояние"
+                            AutomationProperties.Name="Проверить состояние" Style="{StaticResource CompactRefreshButtonStyle}"
+                            Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}"/>
+                  </InlineUIContainer>
+                </TextBlock>
+                </WrapPanel>
+              </StackPanel>
+              <WrapPanel IsEnabled="{Binding IsAvailable}" Margin="0,0,0,4"
+                         ItemHeight="36">
+                <Button DataContext="{Binding Ssh}" Content="Сохранить сервер" Click="SaveServer_Click"
+                        Visibility="{Binding ShowSaveServer, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="{Binding SshActionServer.CardSshButtonText}" Click="CardSsh_Click"
+                        Visibility="{Binding ShowSshSession, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button DataContext="{Binding SshActionServer}" Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}"
+                        Visibility="{Binding ShowServerLifecycleAction, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button DataContext="{Binding SshActionServer}" Content="Переустановить службу…" Command="{Binding ReinstallFoundCommand}"
+                        Visibility="{Binding CanReinstallFound, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                <Button Content="{Binding DirectSessionAction}" Click="ToggleDirectAdmin_Click"
+                        Visibility="{Binding ShowDirectSession, Converter={StaticResource ShowWhenAuthorized}}"
+                        Padding="12,6"/>
               </WrapPanel>
+              <StackPanel Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}">
+              <StackPanel DataContext="{Binding Ssh}" IsEnabled="{Binding IsNotBusy}">
+              <StackPanel Visibility="{Binding Content.LegacyActions, RelativeSource={RelativeSource AncestorType=ContentControl}, Converter={StaticResource ShowWhenAuthorized}}">
               <WrapPanel Margin="0,0,0,8" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}">
-                <Button Content="Подключить это устройство" Command="{Binding ConnectThisDeviceCommand}" Visibility="{Binding ShowConnectThisDevice, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button Content="Приглашения" Command="{Binding ManageClientsCommand}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button Content="Диагностика сервера" Command="{Binding OpenDiagnosticsCommand}" Padding="12,6"/>
               </WrapPanel>
               <Expander Header="Технические настройки" Margin="0,0,0,8" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}">
                 <Button Content="Порты службы…" Command="{Binding OpenControlPortsCommand}" HorizontalAlignment="Left" Padding="12,6" Margin="0,6,0,6"/>
               </Expander>
-              <GroupBox Header="Настройки службы" Visibility="{Binding CanManageInstalled, Converter={StaticResource ShowWhenAuthorized}}">
+              </StackPanel>
+              <GroupBox Header="Настройки службы">
+                <GroupBox.Style>
+                  <Style TargetType="GroupBox" BasedOn="{StaticResource {x:Type GroupBox}}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers>
+                      <MultiDataTrigger>
+                        <MultiDataTrigger.Conditions>
+                          <Condition Binding="{Binding CanManageInstalled}" Value="True"/>
+                          <Condition Binding="{Binding Content.ShowLegacySshSettings, RelativeSource={RelativeSource AncestorType=ContentControl}}" Value="True"/>
+                        </MultiDataTrigger.Conditions>
+                        <Setter Property="Visibility" Value="Visible"/>
+                      </MultiDataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </GroupBox.Style>
                 <StackPanel Margin="10">
                   <StackPanel.Style>
                     <Style TargetType="StackPanel">
@@ -210,13 +274,38 @@
                     </StackPanel>
                   </Grid>
 
-                  <Button Content="Применить настройки службы" Command="{Binding ApplyServerSettingsCommand}" HorizontalAlignment="Left" Padding="12,6"/>
+                  <Button Content="Применить настройки службы" Click="ApplyCardLegacySettings_Click" HorizontalAlignment="Left" Padding="12,6"/>
                 </StackPanel>
               </GroupBox>
               <GroupBox Header="Удаление с сервера" Visibility="{Binding ShowVpsActions, Converter={StaticResource ShowWhenAuthorized}}" Margin="0,12,0,0">
                 <Button Content="Удалить службу с сервера…" Command="{Binding RemoveFromVpsCommand}"
                         HorizontalAlignment="Left" Margin="10" Padding="12,6"/>
               </GroupBox>
+              </StackPanel>
+              </StackPanel>
+              <StackPanel Visibility="{Binding HasIdentity, Converter={StaticResource ShowWhenAuthorized}}" Margin="0,8,0,0">
+                <StackPanel IsEnabled="{Binding IsAvailable}"
+                            Visibility="{Binding ShowOperations, Converter={StaticResource ShowWhenAuthorized}}">
+                  <WrapPanel Margin="0,0,0,8">
+                    <Button Content="Приглашения" Tag="clients" Click="OpenAdminSection_Click" Padding="12,6" Margin="0,0,8,0"/>
+                    <Button Content="Диагностика сервера" Tag="diagnostics" Click="OpenAdminSection_Click" Padding="12,6"/>
+                  </WrapPanel>
+                  <Expander Header="Технические настройки" Margin="0,0,0,8">
+                    <Button Content="Порты службы…" Tag="ports" Click="OpenAdminSection_Click" HorizontalAlignment="Left" Padding="12,6" Margin="0,6,0,6"/>
+                  </Expander>
+                  <GroupBox Header="Настройки службы" Visibility="{Binding ShowModernSettings, Converter={StaticResource ShowWhenAuthorized}}">
+                    <Button Content="Открыть настройки…" Tag="settings" Click="OpenAdminSection_Click" HorizontalAlignment="Left" Padding="12,6" Margin="10"/>
+                  </GroupBox>
+                </StackPanel>
+                <StackPanel IsEnabled="{Binding IsAvailable}" Margin="0,8,0,0"
+                            Visibility="{Binding HasPending, Converter={StaticResource ShowWhenAuthorized}}">
+                  <TextBlock Text="{Binding PendingStatus}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                  <WrapPanel>
+                    <Button Content="{Binding PendingAction}" Click="CheckAdminOutcome_Click" Padding="12,6" Margin="0,0,8,0"/>
+                    <Button Content="Следующая операция" Click="NextAdminOutcome_Click" Padding="12,6"
+                            Visibility="{Binding HasSeveralPending, Converter={StaticResource ShowWhenAuthorized}}"/>
+                  </WrapPanel>
+                </StackPanel>
               </StackPanel>
             </StackPanel>
           </ScrollViewer>

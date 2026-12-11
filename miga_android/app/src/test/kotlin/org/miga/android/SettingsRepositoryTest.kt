@@ -81,6 +81,90 @@ class SettingsRepositoryTest {
         assertFalse(twice.sameRoutes(checkNotNull(installed.source)))
     }
 
+    @Test fun deletingAdminInvitationsPreservesRoutingProfilesAndDraft() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val persistent = SettingsRepository(store, secrets) { false }
+        suspend fun add(name: String, address: String, hidden: Boolean = false): ServerProfile =
+            persistent.saveProfile(null, name, address, "12000", "12000", InvitationSecret(testInvitation(address)),
+                deviceRequest = if (hidden) java.util.UUID.randomUUID().toString() else null,
+                hiddenAdmin = hidden).profiles.single { it.name == name }
+
+        val route = add("Route", "9.9.9.9")
+        val ruled = add("Ruled", "8.8.4.4")
+        val admin = add("Admin", "8.8.8.8", hidden = true)
+        val live = add("Live", "1.1.1.1", hidden = true)
+        persistent.configureRouting(route.id, false)
+        persistent.editRules(ruled.id, RouteTab.DOMAINS, setOf("retained.example"), true)
+        val before = persistent.setRouteVisibility(ruled.id, true)
+        val editor = SettingsEditor(secrets)
+        editor.load(store.read())
+        val draft = SettingsRepository(editor, editor) { false }
+        val edited = draft.renameProfile(route.id, "Pending", route.address)
+
+        val targets = before.profiles.associate { it.id to it.secretRef }
+        val committed = persistent.deleteAdministrationInvitations(targets) { it != live.id }
+        assertEquals(before.copy(profiles = before.profiles - admin), committed)
+        assertEquals(edited.copy(profiles = edited.profiles - admin), editor.removeCommittedProfiles(committed, setOf(admin.id)))
+        editor.discard()
+        assertEquals(committed, editor.read().decode())
+        assertThrows(SecretUnavailable::class.java) { runBlocking { secrets.get(admin.secretRef) } }
+        assertEquals(testInvitation(route.address), secrets.get(route.secretRef).invitation)
+        assertEquals(testInvitation(ruled.address), secrets.get(ruled.secretRef).invitation)
+    }
+
+    @Test fun hiddenAdminCommitPreservesDraftAndRestoresSameRulesAndSecret() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        var running = false
+        val persistent = SettingsRepository(store, secrets) { running }
+        val normal = persistent.saveProfile(null, "Regular", "9.9.9.9", "12000", "12000",
+            InvitationSecret(testInvitation("9.9.9.9"))).profiles.single().id
+        persistent.configureRouting(normal, true)
+        val editor = SettingsEditor(secrets)
+        editor.load(store.read())
+        val draft = SettingsRepository(editor, editor) { false }
+        draft.renameProfile(normal, "Pending", "9.9.9.9")
+        running = true
+
+        val request = java.util.UUID.randomUUID().toString()
+        suspend fun saveAdmin() = persistent.saveProfile(null, "Admin", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation()), deviceRequest = request, hiddenAdmin = true)
+        val committed = saveAdmin()
+        assertEquals(committed, saveAdmin())
+        val admin = committed.vpnProfiles.single { it.hiddenFromRoutes }
+        val merged = editor.addCommittedProfile(committed, request)
+        assertEquals(request, admin.id)
+        assertFalse(admin.enabled)
+        assertEquals("Pending", merged.routeProfiles.single().name)
+        assertEquals("Regular", committed.routeProfiles.single().name)
+        assertEquals(setOf(normal), persistent.snapshot(emptySet(), true).profiles.keys)
+        assertEquals(normal, committed.primaryVpnProfile?.id)
+        assertTrue(editor.hasChanges)
+
+        draft.setRouteVisibility(admin.id, false)
+        draft.configureRouting(normal, false)
+        draft.editRules(normal, RouteTab.DOMAINS, setOf("normal.example"), true)
+        draft.editRules(admin.id, RouteTab.APPS, setOf("org.example.admin"), true)
+        draft.editRules(admin.id, RouteTab.IP, setOf("8.8.4.4"), true)
+        draft.editRules(admin.id, RouteTab.DOMAINS, setOf("admin.example"), true)
+        draft.configureRouting(admin.id, true)
+        val hidden = draft.setRouteVisibility(admin.id, true)
+        assertEquals(normal, hidden.primaryVpnProfile?.id)
+        val split = draft.configureRouting(normal, false)
+        val snapshot = draft.snapshot(setOf("org.example.admin"), true, split)
+        assertEquals(setOf(normal), snapshot.profiles.keys)
+        assertTrue(snapshot.assignments.isEmpty())
+        assertEquals(admin.id, hidden.assignments["org.example.admin"])
+        assertEquals(admin.id, hidden.ipv4Rules.single().profileId)
+        assertTrue(hidden.domainRules.any { it.profileId == admin.id })
+        val restored = draft.setRouteVisibility(admin.id, false)
+        assertEquals(admin.copy(enabled = true, hiddenFromRoutes = false),
+            restored.vpnProfiles.single { it.id == admin.id })
+        assertEquals(setOf(normal, admin.id), draft.snapshot(setOf("org.example.admin"), true).profiles.keys)
+        assertEquals(testInvitation(), draft.exportInvitation(admin.id))
+    }
+
     @Test fun homeSelectionAndBulkRulesPersistAtomically() = runBlocking {
         val store = MemorySettings()
         var connected = false

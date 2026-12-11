@@ -43,15 +43,10 @@ public partial class ManagedServerViewModel
                 }, CredentialsAsync,
                 async inspection =>
                 {
-                    bool firstCheck = !CanManageInstalled;
                     installation = inspection;
                     managementRestored = true;
                     VerifiedManagement = accepted;
-                    if (firstCheck)
-                    {
-                        ServerLogLevel = LogLevels.Contains(inspection.Log ?? "") ? inspection.Log! : "none";
-                        DnsServer = inspection.Dns ?? "";
-                    }
+                    ObserveServerSettings(inspection.Dns, inspection.Log);
                     SetServerState(inspectedState);
                     await execute(inspection);
                 },

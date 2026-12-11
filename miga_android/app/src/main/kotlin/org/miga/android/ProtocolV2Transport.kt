@@ -17,27 +17,36 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.BooleanSupplier
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 import org.miga.core.DatagramTransport
 import org.miga.core.ReceivedDatagram
 import org.miga.core.SessionCodec
 
 internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
 
-internal class ProtocolV2Transport(private val service: VpnService, initialNetwork: Network, profile: ServerSession) : DatagramTransport, SessionCodec {
+internal class ProtocolV2Transport(private val context: Context, initialNetwork: Network, initialProfile: ServerSession) : DatagramTransport, SessionCodec {
+    private val service = context as? VpnService
+    @Volatile private var profile = initialProfile
     @Volatile private var data = DatagramSocket(null)
     @Volatile private var control = DatagramSocket(null)
     private val receiveBuffer = ByteArray(65508)
     private val receivePacket = DatagramPacket(receiveBuffer, receiveBuffer.size)
     private val server = InetAddress.getByAddress(profile.serverAddress.split('.').map { it.toInt().toByte() }.toByteArray())
-    private val routeProbePort = profile.firstPort
+    private val routeProbePort get() = profile.firstPort
     private val lock = Any()
+    private val administrationLock = Mutex()
     private val serverIp = profile.serverIp
     private val health = DataPathHealth()
     private var handle = 0L
+    private var boundNetwork = initialNetwork
     @Volatile private var closed = false
-    private val policy = service.getSharedPreferences("login_policy", 0)
-    private val connectivity: ConnectivityManager? = service.getSystemService(ConnectivityManager::class.java)
+    private val policy = context.getSharedPreferences("login_policy", 0)
+    private val connectivity: ConnectivityManager? = context.getSystemService(ConnectivityManager::class.java)
     private val identity = profile.loginKey
     private val pin = challengePin(identity)
     private val legacy = profile.protocol != "2.1" && (identity.isEmpty() || !policy.getBoolean(pin, false))
@@ -65,6 +74,41 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
 
     fun sessionReady(): Boolean = synchronized(lock) {
         confirmedPort() != 0 && ProtocolV2Native.ready(handle)
+    }
+
+    suspend fun requestSessionAdmin(operation: java.util.UUID, command: ByteArray,
+                                    isCurrent: () -> Boolean): JSONObject = administrationLock.withLock {
+        val dispatch = IntArray(1)
+        val authorization = BooleanSupplier(isCurrent)
+        val (session, datagramLimit) = synchronized(lock) {
+            if (closed || handle == 0L) throw AdministrationPreflightError("session_not_ready")
+            val link = connectivity?.getLinkProperties(boundNetwork)
+            val mtu = link?.mtu?.takeIf { it > 0 }
+                ?: link?.interfaceName?.let { runCatching { NetworkInterface.getByName(it)?.mtu }.getOrNull() }
+                ?: 0
+            val limit = if (mtu > 0) (mtu - 28).coerceAtLeast(0) else -1
+            requireAdministrationRoute(isCurrent)
+            ProtocolV2Native.retainAdminSession(handle) to limit
+        }
+        if (session == 0L) throw AdministrationPreflightError("session_not_ready")
+        val response = ProtocolV2Native.sessionAdmin(session, operation.mostSignificantBits, operation.leastSignificantBits,
+            datagramLimit, command, authorization, dispatch)
+        val parsed = response?.let { runCatching { JSONObject(it.toString(Charsets.UTF_8)) }.getOrNull() }
+        sessionAdminReply(dispatch.single(), parsed)
+    }
+
+    fun setControlPorts(updated: ServerSession) = synchronized(lock) {
+        profile = updated
+        if (handle != 0L) ProtocolV2Native.setControlPorts(handle, updated.firstPort, updated.lastPort)
+    }
+
+    fun checkAdministrationUdp(ticket: JSONObject, confirmEntry: Boolean, isCurrent: () -> Boolean): Boolean {
+        val network = synchronized(lock) { if (closed) return false else boundNetwork }
+        return checkAdministrationUdp(server, ticket, confirmEntry, routeProbePort, isCurrent) { socket ->
+            requireAdministrationRoute(isCurrent)
+            check((service ?: MigaVpnService.current)?.protect(socket) != false)
+            network.bindSocket(socket)
+        }
     }
 
     fun refusal(): SessionRefusal? = synchronized(lock) {
@@ -114,7 +158,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             freshData.soTimeout = 150
             for (socket in listOf(freshData, freshControl)) {
                 socket.bind(InetSocketAddress(0))
-                check(service.protect(socket)) { "VPN socket protection failed" }
+                check(service?.protect(socket) ?: true) { "VPN socket protection failed" }
                 if (BIND_TO_NETWORK) {
                     try {
                         target.bindSocket(socket)
@@ -126,7 +170,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             val path = measuredPhysicalEgress(target)
             val egress = path?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
-            val warmup = udpWarmupConfig(service)
+            val warmup = udpWarmupConfig(context)
             synchronized(lock) {
                 check(!closed) { "Retired VPN capture" }
                 check(handle != 0L) { "Retired VPN capture" }
@@ -142,6 +186,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
                 previousControl = control
                 data = freshData
                 control = freshControl
+                boundNetwork = target
                 retiredPath = previousPath
                 pathGate.confirm(path)
                 health.usePath(0L)
@@ -161,7 +206,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
         val manager = connectivity ?: return null
         return try {
             val source = protectedRouteSource(target)
-            val candidates = manager.allNetworks.mapNotNull { candidate ->
+            val candidates = manager.availableNetworks().mapNotNull { candidate ->
                 val caps = manager.getNetworkCapabilities(candidate) ?: return@mapNotNull null
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
                     !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
@@ -192,8 +237,9 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             val socket = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM, 0)
             try {
                 ParcelFileDescriptor.dup(socket).use { fd ->
-                    if (!service.protect(fd.fd)) return null
-                    if (BIND_TO_NETWORK) runCatching { target.bindSocket(fd.fileDescriptor) }
+                    if ((service ?: MigaVpnService.current)?.protect(fd.fd) == false) return null
+                    if (service == null) target.bindSocket(fd.fileDescriptor)
+                    else if (BIND_TO_NETWORK) runCatching { target.bindSocket(fd.fileDescriptor) }
                     Os.connect(fd.fileDescriptor, server, routeProbePort)
                     (Os.getsockname(fd.fileDescriptor) as? InetSocketAddress)?.address
                         ?.takeUnless { it.isAnyLocalAddress }
@@ -214,8 +260,9 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             data.soTimeout = 150
             for (socket in listOf(data, control)) {
                 socket.bind(InetSocketAddress(0))
-                check(service.protect(socket)) { "VPN socket protection failed" }
-                if (BIND_TO_NETWORK) {
+                check((service ?: MigaVpnService.current)?.protect(socket) != false) { "VPN socket protection failed" }
+                if (service == null) initialNetwork.bindSocket(socket)
+                else if (BIND_TO_NETWORK) {
                     try {
                         initialNetwork.bindSocket(socket)
                     } catch (error: Throwable) {
@@ -227,7 +274,7 @@ internal class ProtocolV2Transport(private val service: VpnService, initialNetwo
             pathGate.confirm(initialPath)
             val egress = initialPath?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
-            val warmup = udpWarmupConfig(service)
+            val warmup = udpWarmupConfig(context)
             Log.i(TAG, "sockets ready bindToNetwork=$BIND_TO_NETWORK network=$initialNetwork " +
                 "egress=${egress.label} egress_handle=${initialPath?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
             val effectiveBuffer = try { data.receiveBufferSize } catch (_: SocketException) { null }

@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MIGA_Agent;
+using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
 using MIGA_Agent.Views;
@@ -98,10 +99,10 @@ internal static class MigaIncomingDataTests
             pngEncoder.Frames.Add(BitmapFrame.Create(white));
             using (var stream = File.Create(blank)) pngEncoder.Save(stream);
 
-            async Task DriveAddAsync(string? file, string? expected, string? errorText = null)
+            async Task DriveAddAsync(string? file, string? expected, string? errorText = null, bool administration = false)
             {
                 int picks = 0;
-                var add = new MigaAddServerWindow(window, _ => { picks++; return file; });
+                var add = new MigaAddServerWindow(window, _ => { picks++; return file; }, administration);
                 Exception? failure = null;
                 _ = add.Dispatcher.InvokeAsync(async () =>
                 {
@@ -110,6 +111,8 @@ internal static class MigaIncomingDataTests
                         Button ButtonNamed(string label) => Elements(add).OfType<Button>()
                             .Single(button => Equals(button.Content, label));
                         Check(ButtonNamed("Добавить по QR").IsVisible, "the QR input is missing");
+                        Check(Elements(add).OfType<Button>().Any(button => Equals(button.Content, "Новый сервер")) != administration,
+                            "the administration import should only offer invitation inputs");
                         var fileButton = ButtonNamed("Приглашение");
                         fileButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if (expected == null)
@@ -128,12 +131,16 @@ internal static class MigaIncomingDataTests
                 string? result = add.Read()?.Payload;
                 if (failure != null) throw failure;
                 Check(result == expected && picks == 1, "add entry picked a file again or misread input");
-                if (result != null)
+                if (result != null && administration)
+                    Check(MigaIncomingData.DecodeInvitation(result).Invitation == vpn, "administration input changed the invitation");
+                else if (result != null)
                     await VerifyPreviewAsync(() => window.OpenUserPackageAsync(result), "Импорт .miga");
             }
 
             await DriveAddAsync(Path.Combine(dir, "vpn.miga"), vpn);
             await DriveAddAsync(Path.Combine(dir, "vpn.png"), vpn);
+            await DriveAddAsync(Path.Combine(dir, "vpn.miga"), vpn, administration: true);
+            await DriveAddAsync(Path.Combine(dir, "vpn.png"), vpn, administration: true);
             await DriveAddAsync(blank, null, "QR-код не найден.");
             await DriveAddAsync(null, null);
 
@@ -192,7 +199,98 @@ internal static class MigaIncomingDataTests
                 "reading or cancelling a preview saved a profile or grant");
         }
         finally { window.Close(); }
+        await VerifyAdministrativeImportAsync(dir, vpn);
         Console.WriteLine("MIGA inputs: settings/VPN .miga, VPN PNG QR, correct WPF previews, Add Server file and QR choices, non-QR and cancellation passed");
+    }
+
+    private static async Task VerifyAdministrativeImportAsync(string directory, string invitation)
+    {
+        const string route = "Existing route";
+        string routeId = new('a', 32);
+        string importedId = new('b', 32);
+        var config = new ClientConfigService(Path.Combine(directory, "administrative-import.json"));
+        var admin = new AdminConfigService(Path.Combine(directory, "administrative-import-ssh.json"));
+        var access = new AdministrativeImportAccess(routeId, importedId);
+        var dialogs = DispatchProxy.Create<IDialogService, MockDialogs>();
+        var messages = (MockDialogs)(object)dialogs;
+        var before = new ClientConfig
+        {
+            PrimaryProfileId = routeId,
+            Servers = [new() { ProfileId = routeId, ConnectionName = route, ServerIp = "192.0.2.11",
+                RedirectDomains = ["keep.example"] }]
+        };
+        await config.SaveAsync(before);
+        var model = new MainViewModel(new Offline(), config, dialogs, access);
+        await model.Initialization;
+        var window = new MainWindow(model, new NotificationCenter(), dialogs, admin);
+        window.Show();
+        try
+        {
+            OpenSection("NavServers");
+            OpenSection("ManagedServersTab");
+            var panel = (AdminPanel)((ContentControl)window.FindName("ManagedServersPane")).Content;
+            var table = (ListView)panel.FindName("VpsTable");
+            var button = (Button)panel.FindName("ImportAdminInvitation");
+            await WaitAsync(() => panel.RecordsLoaded && table.Items.Count == 1);
+
+            await ImportAsync("vpn.miga", confirmed: false);
+            Check((await config.LoadAsync()).Servers.Count == 1 && access.Imports == 0,
+                "cancelling the administrative confirmation saved an invitation");
+            await ImportAsync("settings.miga", confirmed: false, invalid: true);
+            Check((await config.LoadAsync()).Servers.Count == 1 && access.Imports == 0,
+                "the administrative entry imported a settings package");
+            await ImportAsync("vpn.miga", confirmed: true);
+            await WaitAsync(() => table.Items.Cast<ServerAdministrationCard>()
+                .Any(card => card.Profiles.Any(row => row.Id == importedId)));
+            await ImportAsync("vpn.png", confirmed: true);
+
+            var settings = await config.LoadAsync();
+            var hidden = settings.Servers.Single(entry => entry.ProfileId == importedId);
+            var knownRoute = settings.Servers.Single(entry => entry.ProfileId == routeId);
+            Check(settings.Servers.Count == 2 && hidden.HiddenFromRoutes && !hidden.Enabled &&
+                settings.PrimaryProfileId == routeId && knownRoute.Enabled && knownRoute.RedirectDomains.SequenceEqual(["keep.example"]) &&
+                access.Imports == 1 && access.Values[importedId] == invitation && !File.Exists(admin.FilePath),
+                "import changed routing, replaced an SSH record or duplicated a hidden invitation");
+            OpenSection("VpnServersTab");
+            window.UpdateLayout();
+            var routes = (Grid)window.FindName("VpnServersPane");
+            Check(Elements(routes).OfType<TextBlock>().Any(text => text.IsVisible && text.Text == route) &&
+                Elements(routes).OfType<TextBlock>().All(text => !text.IsVisible || text.Text != hidden.ConnectionName),
+                "the imported administration card appeared in My Servers");
+
+            void OpenSection(string id) => ((RadioButton)window.FindName(id)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            async Task ImportAsync(string file, bool confirmed, bool invalid = false)
+            {
+                int prompts = messages.Prompts, successes = messages.Successes, warnings = messages.Warnings;
+                messages.Confirm = confirmed;
+                panel.PickAdministrativeInvitationFile = _ => Path.Combine(directory, file);
+                var choose = window.Dispatcher.InvokeAsync(() =>
+                {
+                    var dialog = window.OwnedWindows.OfType<MigaAddServerWindow>().Single(child => child.IsVisible);
+                    var input = Elements(dialog).OfType<Button>().Single(item => Equals(item.Content, "Приглашение"));
+                    input.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }, DispatcherPriority.Background);
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await choose;
+                await WaitAsync(() => invalid ? messages.Warnings > warnings :
+                    confirmed ? messages.Successes > successes : messages.Prompts > prompts);
+            }
+        }
+        finally { window.Close(); }
+
+        var reopened = new MainViewModel(new Offline(), config, dialogs, access);
+        await reopened.Initialization;
+        Check((await reopened.ReadAdminCardProfilesAsync()).Any(row => row.Id == importedId) &&
+            reopened.RouteClientProfiles.Select(profile => profile.ProfileId).SequenceEqual([routeId]),
+            "reopening MIGA lost the administration card or exposed it in routing");
+
+        static async Task WaitAsync(Func<bool> ready)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!ready() && DateTime.UtcNow < deadline) await Task.Delay(15);
+            Check(ready(), "administrative import did not reach the expected screen");
+        }
     }
 
     private static async Task<bool> ForwardFromSecondProcessAsync(MainWindow window, string path, string expectedPayload)
@@ -211,15 +309,20 @@ internal static class MigaIncomingDataTests
         }, stopping.Token, pipeName);
         try
         {
-            var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+            var start = new ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
+            };
             start.ArgumentList.Add("--forward-miga");
             start.ArgumentList.Add(path);
             start.ArgumentList.Add(pipeName);
             using var child = Process.Start(start) ?? throw new InvalidOperationException("could not launch the second process");
+            var diagnostic = child.StandardError.ReadToEndAsync(stopping.Token);
             try
             {
                 await child.WaitForExitAsync(stopping.Token);
-                Check(child.ExitCode == 0, $"the second process did not receive an acknowledgement ({child.ExitCode})");
+                if (child.ExitCode != 0)
+                    throw new InvalidOperationException($"the second process did not receive an acknowledgement ({child.ExitCode})\n{await diagnostic}");
                 return await preview.Task.WaitAsync(stopping.Token);
             }
             finally
@@ -262,10 +365,36 @@ internal static class MigaIncomingDataTests
 
     public class MockDialogs : DispatchProxy
     {
+        internal bool Confirm { get; set; }
+        internal int Prompts { get; private set; }
+        internal int Successes { get; private set; }
+        internal int Warnings { get; private set; }
+
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             if (method?.Name == nameof(IDialogService.ShowError)) throw new InvalidOperationException((string?)args?[0]);
+            if (method?.Name == nameof(IDialogService.ShowYesNo)) { Prompts++; return Confirm; }
+            if (method?.Name == nameof(IDialogService.ShowInfo)) Successes++;
+            if (method?.Name == nameof(IDialogService.ShowWarning)) Warnings++;
             return method?.ReturnType == typeof(bool) ? false : null;
         }
+    }
+
+    private sealed class AdministrativeImportAccess(string routeId, string importedId) : IClientProfileAccess
+    {
+        internal Dictionary<string, string> Values { get; } = new()
+        {
+            [routeId] = QuickVpsTests.MakeInvitation("192.0.2.11", 5, 1)
+        };
+        internal int Imports { get; private set; }
+        public Task<string> ExportAccessAsync(string profileId) => Task.FromResult(Values[profileId]);
+        public Task<string> GetStatusAsync(string profileId) => throw new InvalidOperationException("The tunnel should stay disconnected");
+        public Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
+        {
+            Values.Add(importedId, invitation);
+            Imports++;
+            return Task.FromResult(importedId);
+        }
+        public Task RemoveUnreferencedAccessAsync(string profileId) => throw new InvalidOperationException("Import removed an invitation");
     }
 }

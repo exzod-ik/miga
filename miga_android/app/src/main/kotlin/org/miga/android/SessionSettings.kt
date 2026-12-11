@@ -1,6 +1,5 @@
 package org.miga.android
 
-import org.miga.core.PublicRoutes
 import org.miga.core.StaticIpv4Rule
 import org.miga.core.DomainRule
 import java.util.Base64
@@ -42,6 +41,11 @@ class SessionSettings(
         return SessionSettings(profileSnapshot, assignmentSnapshot, dnsProfileId, captureMode,
             rulesSnapshot, domainsSnapshot, strictFullMode, source?.withoutProfile(id))
     }
+    internal fun withControlPorts(id: String, profile: ServerSession, saved: SavedSettings): SessionSettings {
+        require(id in profileSnapshot)
+        return SessionSettings(profileSnapshot + (id to profile), assignmentSnapshot, dnsProfileId, captureMode,
+            rulesSnapshot, domainsSnapshot, strictFullMode, saved)
+    }
     // Compatibility accessors for the single-profile validator and its regression tests.
     private val first: ServerSession get() = profiles.values.first()
     val serverAddress: String get() = first.serverAddress
@@ -79,8 +83,6 @@ object SessionValidator {
     fun endpoint(address: String, first: String, last: String): Triple<String, Int, Int> {
         val octets = address.trim().split('.')
         require(octets.size == 4 && octets.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) && it.toIntOrNull() in 0..255 }) { "Enter a numeric IPv4 server address" }
-        val ip = octets.fold(0) { result, part -> (result shl 8) or part.toInt() }
-        require(PublicRoutes.isPublic(ip)) { "Server must have a public IPv4 address" }
         val start = first.toIntOrNull()
         val end = last.toIntOrNull()
         require(start != null && end != null && start in 1..65535 && end in start..65535) { "Enter a valid UDP port range" }

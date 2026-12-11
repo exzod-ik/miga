@@ -340,6 +340,16 @@ int main() {
         TunnelRouteCache::Route route;
         Check(routes.Resolve(htonl(INADDR_LOOPBACK), route) == NO_ERROR && route.path.source == htonl(INADDR_LOOPBACK) &&
             route.path.interfaceLuid != 0, "source and interface route lookup");
+        NET_LUID loopback{};
+        loopback.Value = route.path.interfaceLuid;
+        NET_IFINDEX index = 0;
+        Check(ConvertInterfaceLuidToIndex(&loopback, &index) == NO_ERROR && index != 0,
+            "loopback interface index from Windows");
+        const auto tunnelInterface = index == 1 ? 2u : 1u;
+        Check(routes.LocalInterface(htonl(INADDR_LOOPBACK), tunnelInterface) == index,
+            "the local destination interface takes precedence over the tunnel interface");
+        Check(routes.LocalInterface(0, tunnelInterface) == tunnelInterface,
+            "an unknown local destination preserves the captured interface");
         routes.Stop();
         Check(routes.Start() == NO_ERROR, "route notification restart");
         std::cout << "Tunnel send tests passed\n";

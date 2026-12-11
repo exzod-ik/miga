@@ -122,7 +122,7 @@ public partial class MainViewModel
             Protocol = entry.Protocol, ProfileId = entry.ProfileId, CredentialId = entry.CredentialId,
             SharedId = entry.SharedId, RequiresInvitation = entry.RequiresInvitation,
             PackageImportSources = entry.PackageImportSources?.ToList(),
-            Enabled = entry.Enabled, ConnectionName = entry.ConnectionName, ServerIp = entry.ServerIp,
+            Enabled = entry.Enabled, HiddenFromRoutes = entry.HiddenFromRoutes, ConnectionName = entry.ConnectionName, ServerIp = entry.ServerIp,
             ControlPorts = entry.ControlPorts
         }).ToList()
     };
@@ -218,6 +218,8 @@ public partial class MainViewModel
 
         var desired = CaptureClientConfig();
         ClientConfigCodec.Validate(desired);
+        bool applyToService = !saveOnly || previous.Config.Servers.Any(old => old.ProfileId != null &&
+            desired.Servers.Any(entry => entry.ProfileId == old.ProfileId && entry.HiddenFromRoutes != old.HiddenFromRoutes));
         var imported = new Dictionary<string, string>(StringComparer.Ordinal);
         bool committed = false;
         try
@@ -234,12 +236,16 @@ public partial class MainViewModel
                 throw new IOException("Конфигурация изменилась во время сохранения. Правки остались в открытом окне.");
             var written = new ClientConfigSnapshot(desired, revision, false);
 
-            if (!saveOnly)
+            if (applyToService)
             {
                 await UpdateServiceStatusAsync(reportError: false);
                 bool reconnect = _localState == ServiceControllerStatus.Running && ReconnectRequired &&
                     previous.Config.Servers.Any(HasVpnAccess);
-                bool success = reconnect
+                bool stopWithoutRoute = _localState == ServiceControllerStatus.Running &&
+                    previous.Config.Servers.Any(HasVpnAccess) && !desired.Servers.Any(HasVpnAccess) &&
+                    desired.Servers.Any(entry => entry.HiddenFromRoutes && previous.Config.Servers.Any(old =>
+                        old.ProfileId == entry.ProfileId && HasVpnAccess(old)));
+                bool success = stopWithoutRoute ? await StopLocalServiceAsync() : reconnect
                     ? await RestartTunnelAsync(revision)
                     : _localState == ServiceControllerStatus.Stopped || _localState == ServiceControllerStatus.Running &&
                         await ReloadLocalServiceAsync(expectedRevision: revision, reportOutcome: false);
@@ -249,7 +255,7 @@ public partial class MainViewModel
                     {
                         var priorRevision = await _configService.TrySaveWithRevisionAsync(previous.Config, written) ??
                             throw new IOException("Не удалось восстановить действующую конфигурацию. Правки остались в открытом окне.");
-                        if (reconnect)
+                        if (reconnect || stopWithoutRoute && _localState == ServiceControllerStatus.Stopped)
                             _exchangeNeedsReload = !await RestartTunnelAsync(priorRevision);
                         else if (_localState == ServiceControllerStatus.Running)
                             _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: priorRevision, reportOutcome: false);
@@ -292,7 +298,7 @@ public partial class MainViewModel
             ApplyPreparedError = "";
             UpdatePendingEdits();
 
-            if (!saveOnly || _localState == ServiceControllerStatus.Stopped)
+            if (applyToService || _localState == ServiceControllerStatus.Stopped)
                 await RemoveUnusedAccessAsync(desired, previous.Config.Servers.Select(entry => entry.StoredCredentialId).ToArray());
             return true;
         }

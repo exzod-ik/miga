@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Data;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.Win32;
+using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
 using MIGA_Agent.Views.Dialogs;
 
@@ -170,7 +171,7 @@ public partial class RoutingAssignmentsWindow : Window
         }
         else
         {
-            Status.Text = report;
+            if (!string.IsNullOrWhiteSpace(report)) Notifications.Center.Show("Маршрутизация", report, NotificationKind.Warning);
         }
     }
 

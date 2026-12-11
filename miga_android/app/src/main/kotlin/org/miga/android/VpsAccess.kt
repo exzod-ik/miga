@@ -13,18 +13,56 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.UUID
 
-internal data class VpnIdentity(val host: String, val publicKey: String)
+private val adminCommands = mapOf(
+    "client" to setOf("capabilities", "list", "add", "update", "disconnect", "revoke"),
+    "session" to setOf("list", "disconnect"),
+    "server" to setOf("status", "version", "network", "time", "sync_time"),
+    "settings" to setOf("get", "set"),
+    "udp_probe" to setOf("prepare"),
+    "control_ports" to setOf("get", "check", "begin", "status", "package"),
+)
+private val adminOptions = mapOf(
+    "id" to "--id", "after" to "--after", "name" to "--name", "limit" to "--limit", "role" to "--role",
+    "revision" to "--revision", "dns_server" to "--dns-server", "log_level" to "--log-level",
+    "max_sessions" to "--max-sessions", "first_port" to "--first-port", "last_port" to "--last-port",
+)
+
+internal fun adminCliArguments(id: UUID, command: JSONObject): List<String> {
+    val scope = command.optString("scope", "client")
+    val operation = command.getString("operation")
+    require(adminCommands[scope]?.contains(operation) == true)
+    return buildList {
+        add(scope)
+        add(operation)
+        if (scope == "client" && operation == "list") add("--page")
+        add("--json")
+        add("--request-id")
+        add(id.toString().replace("-", ""))
+        command.keys().asSequence().sorted().forEach { key ->
+            if (key != "scope" && key != "operation") {
+                add(adminOptions.getValue(key))
+                val value = command.get(key)
+                require(value is String || value is Int || value is Long)
+                add(value.toString())
+            }
+        }
+    }
+}
 
 internal object VpsAccess {
     class UnknownHostKey(val fingerprint: String) : IllegalStateException()
+    class HostKeyChanged : IllegalStateException("Отпечаток SSH-хоста не совпал")
+    class AuthenticationRejected : IllegalStateException("Сервер отклонил вход по паролю")
 
     fun confirmed(context: Context): Set<VpnIdentity> {
         val prefs = context.getSharedPreferences("vps_directory", 0)
         val rows = JSONArray(prefs.getString("servers", "[]"))
         return (0 until rows.length()).mapNotNull { index ->
             val row = rows.getJSONObject(index)
-            if (row.optBoolean("verified", true) && row.has("vpnHost") && row.has("vpnKey")) VpnIdentity(row.getString("vpnHost"), row.getString("vpnKey")) else null
+            if (row.optBoolean("verified", true) && row.optString("pin").isNotBlank() &&
+                row.has("vpnHost") && row.has("vpnKey")) VpnIdentity(row.getString("vpnHost"), row.getString("vpnKey")) else null
         }.toSet()
     }
 
@@ -56,7 +94,98 @@ internal object VpsAccess {
 
         suspend fun refreshService(): Connection = inspectService(session)
 
-        suspend fun installVpn(context: Context, host: String): JSONObject = withContext(Dispatchers.IO) {
+        private fun requireIdentity(expected: VpnIdentity): String {
+            check(connected)
+            val arguments = encodedArguments(listOf(expected.host, expected.publicKey))
+            return readIdentity.substringBefore("print(json.dumps") + """
+                import subprocess, sys
+                expected = json.loads(base64.b64decode("$arguments"))
+                if [config["host"], public] != expected:
+                    print(json.dumps(dict(error="identity_changed")))
+                    sys.exit(0)
+            """.trimIndent() + "\n"
+        }
+
+        suspend fun admin(expected: VpnIdentity, id: UUID, command: JSONObject,
+                          isCurrent: () -> Boolean): JSONObject = withContext(Dispatchers.IO) {
+            requireAdministrationRoute(isCurrent)
+            if (!connected) throw AdministrationPreflightError("admin_connection_unavailable")
+            if (identity != null && identity != expected) throw AdministrationPreflightError("identity_changed")
+            val arguments = encodedArguments(adminCliArguments(id, command))
+            val script = requireIdentity(expected) + """
+                if subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", "miga_server.service"]).returncode != 0:
+                    print(json.dumps(dict(preflight="server_not_running")))
+                else:
+                    socket = os.path.join(config.get("state_directory", "/var/lib/miga"), "admin.sock")
+                    if not os.path.exists(socket) or not stat.S_ISSOCK(os.lstat(socket).st_mode):
+                        print(json.dumps(dict(preflight="admin_connection_unavailable")))
+                    else:
+                        result = subprocess.run(["/usr/local/bin/miga-server"] + json.loads(base64.b64decode("$arguments")),
+                                                stdout=subprocess.PIPE)
+                        try:
+                            print(json.dumps(dict(result=json.loads(result.stdout))))
+                        except ValueError:
+                            print(json.dumps(dict(error="admin_response_unavailable")))
+            """.trimIndent()
+            val answer = execute(session, script, probeRights = true, timeoutMillis = 35000, maxReplyBytes = 128 * 1024) {
+                requireAdministrationRoute(isCurrent)
+            }
+            answer.optJSONObject("result")?.let { return@withContext it }
+            if (answer.optString("state") == "denied") throw AdministrationPreflightError("permission_denied")
+            if (answer.optString("error") == "identity_changed") throw AdministrationPreflightError("identity_changed")
+            answer.optString("preflight").takeIf { it.isNotEmpty() }?.let { throw AdministrationPreflightError(it) }
+            throw AdministrationError("admin_response_unavailable")
+        }
+
+        private fun lifecycleSource(context: Context) =
+            context.assets.open("ssh-lifecycle.py").use { Base64.getEncoder().encodeToString(it.readBytes()) }
+
+        private suspend fun lifecycleRequest(context: Context, id: UUID, command: String? = null,
+                                             timeoutMillis: Long = 10000): JSONObject {
+            val runner = lifecycleSource(context)
+            val work = Base64.getEncoder().encodeToString(command.orEmpty().encodeToByteArray())
+            val operation = id.toString().replace("-", "")
+            val mode = if (command == null) "recover" else "run"
+            return execute(session, """
+                import base64, json
+                exec(compile(base64.b64decode("$runner"), "ssh-lifecycle.py", "exec"))
+                receipt = lifecycle("$mode", "$operation", "$work")
+                print(json.dumps(receipt))
+            """.trimIndent(), timeoutMillis = timeoutMillis, maxReplyBytes = 16384)
+        }
+
+        suspend fun recoverLifecycle(context: Context, id: UUID): VpsLifecycleResult = withContext(Dispatchers.IO) {
+            VpsLifecycleResult.read(lifecycleRequest(context, id))
+        }
+
+        suspend fun controlService(context: Context, expected: VpnIdentity, action: String, id: UUID): JSONObject =
+            withContext(Dispatchers.IO) {
+            require(action in setOf("start", "stop", "restart"))
+            lifecycleRequest(context, id, requireIdentity(expected) + """
+                subprocess.run(["/usr/bin/flock", "-n", "/run/miga-update.lock", "/usr/bin/systemctl",
+                                "$action", "miga_server.service"], check=True)
+                print(json.dumps(dict(ok=True)))
+            """.trimIndent(), timeoutMillis = 65000)
+        }
+
+        suspend fun lifecycle(context: Context, expected: VpnIdentity, operation: String,
+                              token: String? = null, id: UUID? = null): JSONObject = withContext(Dispatchers.IO) {
+            require(operation in setOf("inspect", "preview", "remove"))
+            require(if (operation == "remove") token?.matches(Regex("[0-9a-f]{64}")) == true else token == null)
+            val arguments = encodedArguments(listOfNotNull(operation, token))
+            val script = context.assets.open("server-lifecycle.py").use {
+                Base64.getEncoder().encodeToString(it.readBytes())
+            }
+            val command = requireIdentity(expected) + """
+                subprocess.run(["/usr/bin/python3", "-"] + json.loads(base64.b64decode("$arguments")),
+                               input=base64.b64decode("$script"), check=True)
+            """.trimIndent()
+            if (operation == "remove") lifecycleRequest(context, checkNotNull(id), command, timeoutMillis = 300000)
+            else execute(session, command, timeoutMillis = 30000, maxReplyBytes = 16384)
+        }
+
+        suspend fun installVpn(context: Context, host: String, update: VpnIdentity? = null,
+                               id: UUID = UUID.randomUUID()): JSONObject = withContext(Dispatchers.IO) {
             val prefix = "vpn-server/"
             val filename = "server-bundle.dat"
             val archive = context.assets.open(prefix + filename).use { it.readBytes() }
@@ -67,7 +196,7 @@ internal object VpsAccess {
                 .joinToString("") { "%02x".format(it) }
             check(checksum.matches(Regex("[0-9a-f]{64}")) && checksum == actual) { "Хеш комплекта MIGA не совпал" }
             val address = SessionValidator.endpoint(host, "1024", "1024").first
-            val precondition = """
+            val precondition = if (update != null) requireIdentity(update) else """
                 import json, os, stat
                 if os.geteuid() != 0: raise ValueError()
                 if any(os.path.lexists(path) for path in ("/etc/miga/config.json","/var/lib/miga/identity",
@@ -90,6 +219,17 @@ internal object VpsAccess {
             try {
                 upload.connect(8000)
                 archive.inputStream().use { upload.put(it, "$stage/package.tar.gz") }
+                val installer = if (update != null) """
+                    subprocess.run(["python3", private + "/update-v2.py", clean], check=True,
+                                   stdout=subprocess.DEVNULL)
+                    result = dict(state="installed")
+                """.trimIndent() else """
+                    installed = subprocess.check_output(["bash", private + "/install.sh", "--protocol-v2", clean, "",
+                                                         "--install-receipt"])
+                    marker = b"miga_install_receipt="
+                    proof, = [line[len(marker):] for line in installed.splitlines() if line.startswith(marker)]
+                    result = dict(state="installed", vpn_identity=json.loads(proof))
+                """.trimIndent()
                 val apply = precondition + """
                     import hashlib,subprocess,tempfile
                     stage="STAGE_EXPECTED"
@@ -103,12 +243,10 @@ internal object VpsAccess {
                         payload=private + "/package.tar.gz"
                         with open(payload,"wb") as f: f.write(archive)
                         subprocess.run(["tar","-xzf",payload,"-C",private],check=True)
-                        subprocess.run(["bash",private + "/install.sh","--protocol-v2",clean,""],
-                                       check=True,stdout=subprocess.DEVNULL)
-                    print(json.dumps(dict(state="installed")))
-                """.trimIndent().replace("CLEAN_ADDRESS", address)
+                """.trimIndent() + "\n" + installer.prependIndent("    ") + "\nprint(json.dumps(result))"
+                val script = apply.replace("CLEAN_ADDRESS", address)
                     .replace("STAGE_EXPECTED", stage).replace("HASH_EXPECTED", actual)
-                execute(session, apply, timeoutMillis = 420_000)
+                lifecycleRequest(context, id, script, timeoutMillis = if (update == null) 420_000 else 900_000)
             } finally {
                 upload.disconnect()
                 runCatching { execute(session, """
@@ -119,19 +257,19 @@ internal object VpsAccess {
             }
         }
 
-        suspend fun issue(request: String): ServerQr = withContext(Dispatchers.IO) {
+        suspend fun issue(context: Context, request: String, admin: Boolean = false): ServerQr = withContext(Dispatchers.IO) {
             require(request.matches(Regex("[0-9a-f]{32}")) && ready)
             val identity = requireNotNull(identity)
-            val script = readIdentity.substringBefore("print(json.dumps") + """
-                import subprocess
-                if public != "SERVER_KEY_EXPECTED" or config["host"] != "SERVER_HOST_EXPECTED": raise ValueError()
-                subprocess.run(["systemctl", "is-active", "--quiet", "miga_server.service"], check=True)
-                cli = "/usr/local/miga_server"
-                capability = json.loads(subprocess.check_output([cli, "client", "capabilities", "--json"]))
-                if capability.get("add_request_id") is not True: raise ValueError()
-                subprocess.run([cli, "client", "add", "--name", "Android", "--limit", "1", "--request-id", "$request", "--json"], check=True)
-            """.trimIndent().replace("SERVER_KEY_EXPECTED", identity.publicKey).replace("SERVER_HOST_EXPECTED", identity.host)
+            val runner = lifecycleSource(context)
+            val arguments = encodedArguments(listOf(identity.host, identity.publicKey, request))
+            val script = """
+                import base64, json
+                exec(compile(base64.b64decode("$runner"), "ssh-lifecycle.py", "exec"))
+                result = issue_bound_invitation(*json.loads(base64.b64decode("$arguments")), ${if (admin) "True" else "False"})
+                print(json.dumps(result))
+            """.trimIndent()
             val result = execute(session, script)
+            if (result.has("error")) throw AdministrationError(result.getString("error"))
             val field = if (result.has("versioned_invitation")) "versioned_invitation" else "invitation"
             val qr = parseServerQr(result.getString(field))
             check(result.getString("id") == qr.clientId) { "Идентификатор выданного доступа не совпал" }
@@ -170,16 +308,18 @@ internal object VpsAccess {
             if (digest.isNotEmpty()) session.setPassword(password)
             session.timeout = 8000
             session.connect(8000)
+            session.serverAliveInterval = 15_000
+            session.serverAliveCountMax = 3
             withContext(Dispatchers.Main.immediate) { onAuthenticated() }
             inspectService(session)
         } catch (e: com.jcraft.jsch.JSchException) {
             session.disconnect()
             val fingerprint = observedFingerprint
             if (digest.isEmpty() && fingerprint != null) throw UnknownHostKey("SHA256:" + fingerprint)
+            if (fingerprint != null && fingerprint != digest) throw HostKeyChanged()
             val message = e.message.orEmpty()
+            if (message.contains("Auth fail", ignoreCase = true)) throw AuthenticationRejected()
             error(when {
-                fingerprint != null && fingerprint != digest -> "Отпечаток SSH-хоста не совпал"
-                message.contains("Auth fail", ignoreCase = true) -> "Сервер отклонил вход по паролю"
                 message.contains("Algorithm negotiation", ignoreCase = true) -> "Не удалось согласовать алгоритмы SSH с VPS"
                 e.cause is java.net.ConnectException -> "SSH-порт недоступен"
                 e.cause is java.net.SocketTimeoutException -> "Истекло время ожидания SSH"
@@ -223,23 +363,29 @@ internal object VpsAccess {
         catch (_: Exception) { Connection(session, null, false, "SSH подключён · Не удалось проверить состояние службы MIGA") }
     }
 
-    private suspend fun execute(session: Session, script: String, probeRights: Boolean = false, timeoutMillis: Long = 10_000): JSONObject {
+    private fun encodedArguments(arguments: List<String>): String =
+        Base64.getEncoder().encodeToString(JSONArray(arguments).toString().toByteArray(Charsets.UTF_8))
+
+    private suspend fun execute(session: Session, script: String, probeRights: Boolean = false,
+                                timeoutMillis: Long = 10_000, maxReplyBytes: Int = 8192,
+                                beforeDispatch: () -> Unit = {}) : JSONObject {
         val channel = session.openChannel("exec") as ChannelExec
         try {
-            val invoke = "python3 -c '" + script + "'"
+            val invoke = "python3 -c '" + script.replace("'", "'\"'\"'") + "'"
             val unprivileged = if (probeRights) {
                 "if ! command -v sudo >/dev/null || ! sudo -n -l -- $invoke >/dev/null 2>&1; then echo '{\"state\":\"denied\"}'; else sudo -n $invoke; fi"
             } else "sudo -n $invoke"
             channel.setCommand("if [ \"\$(id -u)\" = 0 ]; then $invoke; else $unprivileged; fi")
             channel.setInputStream(null)
             val input = channel.inputStream
+            beforeDispatch()
             channel.connect(8000)
             val stop = android.os.SystemClock.elapsedRealtime() + timeoutMillis
             val buf = java.io.ByteArrayOutputStream()
             while (true) {
                 val available = input.available()
                 if (available > 0) {
-                    require(available <= 8192 - buf.size()) { "Недопустимый ответ VPS" }
+                    require(available <= maxReplyBytes - buf.size()) { "Недопустимый ответ VPS" }
                     val bytes = ByteArray(available); val n = input.read(bytes)
                     if (n > 0) buf.write(bytes, 0, n)
                 } else if (channel.isClosed) break

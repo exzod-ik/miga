@@ -232,7 +232,7 @@ namespace MIGA_Agent.ViewModels
             var tab = new ServerTabViewModel(
                 _localService,
                 _dialogService,
-                StageInvitationForTabAsync, StagePortUpdate);
+                StageInvitationForTabAsync, RefreshControlPortsForImportAsync, StagePortUpdate);
 
             HookTabHandlers(tab);
             return tab;

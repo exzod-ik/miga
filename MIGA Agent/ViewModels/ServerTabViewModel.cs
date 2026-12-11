@@ -25,6 +25,7 @@ namespace MIGA_Agent.ViewModels
         private const string PendingInvitationsStatus = "Туннели отключены до применения настроек. Добавьте приглашения для остальных включённых подключений или отключите их.";
 
         private readonly Func<ServerTabViewModel, string, Task> _stageInvitation;
+        private readonly Func<ServerTabViewModel, Task> _refreshControlPorts;
         private readonly Action<string, JsonElement> _stagePortUpdate;
 
         [RelayCommand]
@@ -51,13 +52,14 @@ namespace MIGA_Agent.ViewModels
                     throw new InvalidDataException("Файл приглашения слишком большой.");
                 var value = (await File.ReadAllTextAsync(dialog.FileName)).Trim();
                 if (Path.GetExtension(dialog.FileName).Equals(".miga-ports", StringComparison.OrdinalIgnoreCase))
-                    StageControlPortUpdate(value);
+                    await StageControlPortUpdateAsync(value);
                 else
                     await ApplyInvitationAsync(value);
             }
             catch (Exception error)
             {
-                _dialogService.ShowError(error is InvalidDataException ? error.Message : "Не удалось импортировать приглашение. Проверьте доступность локальной службы и права администратора.");
+                _dialogService.ShowError(error is InvalidDataException or ControlPortsProfileException ? error.Message :
+                    "Не удалось импортировать приглашение. Проверьте доступность локальной службы и права администратора.");
             }
             finally { IsBusy = false; }
         }
@@ -186,6 +188,7 @@ namespace MIGA_Agent.ViewModels
             nameof(ServerIp),
             nameof(ConnectionName),
             nameof(Enabled),
+            nameof(HiddenFromRoutes),
             nameof(ProfileId),
             nameof(RequiresInvitation),
             nameof(ControlPortsStart),
@@ -197,11 +200,13 @@ namespace MIGA_Agent.ViewModels
         public ServerTabViewModel(
             ILocalServiceManager localService,
             IDialogService dialogService,
-            Func<ServerTabViewModel, string, Task> stageInvitation, Action<string, JsonElement> stagePortUpdate)
+            Func<ServerTabViewModel, string, Task> stageInvitation, Func<ServerTabViewModel, Task> refreshControlPorts,
+            Action<string, JsonElement> stagePortUpdate)
         {
             _localService = localService;
             _dialogService = dialogService;
             _stageInvitation = stageInvitation;
+            _refreshControlPorts = refreshControlPorts;
             _stagePortUpdate = stagePortUpdate;
 
             LogLevels = new List<string> { "none", "error", "warning", "info", "debug" };
@@ -219,6 +224,10 @@ namespace MIGA_Agent.ViewModels
         [NotifyPropertyChangedFor(nameof(CanUseForFullRouting))]
         [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus))]
         private bool _enabled = true;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(CanUseForFullRouting))]
+        private bool _hiddenFromRoutes;
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(DisplayName))]
@@ -239,7 +248,7 @@ namespace MIGA_Agent.ViewModels
 
         public string InvitationMenuTitle => RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Добавить приглашение" : "Изменить приглашение";
         public bool CanShareProfile => RequiresInvitation || !string.IsNullOrWhiteSpace(ProfileId);
-        public bool CanUseForFullRouting => Enabled && !RequiresInvitation && !string.IsNullOrWhiteSpace(ProfileId);
+        public bool CanUseForFullRouting => Enabled && !HiddenFromRoutes && !RequiresInvitation && !string.IsNullOrWhiteSpace(ProfileId);
 
         partial void OnProfileIdChanged(string? value)
         {
@@ -324,7 +333,8 @@ namespace MIGA_Agent.ViewModels
             try
             {
                 _protocol = entry.Protocol;
-                Enabled = entry.Enabled;
+                HiddenFromRoutes = entry.HiddenFromRoutes;
+                Enabled = entry.Enabled && !HiddenFromRoutes;
                 ProfileId = entry.ProfileId;
                 CredentialId = entry.CredentialId;
                 SharedId = entry.SharedId;
@@ -359,7 +369,8 @@ namespace MIGA_Agent.ViewModels
         public ServerEntry ToServerEntry(bool includeRules = true) => new()
         {
             Protocol = _protocol,
-            Enabled = Enabled,
+            Enabled = Enabled && !HiddenFromRoutes,
+            HiddenFromRoutes = HiddenFromRoutes,
             ProfileId = ProfileId,
             CredentialId = CredentialId,
             SharedId = SharedId,

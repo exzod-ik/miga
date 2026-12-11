@@ -48,7 +48,7 @@ internal fun tunnelOn(phase: Phase) = phase in activePhases
 
 private enum class Page { TUNNEL, PRIMARY_SERVER, SERVERS, SERVER_DETAILS, VPS, TRANSFER, ROUTES, SETTINGS, DIAGNOSTICS, ABOUT }
 internal enum class RouteTab { APPS, DOMAINS, IP }
-internal enum class Editor { NONE, ADD, SERVER, IP, DOMAIN }
+internal enum class Editor { NONE, ADD, ADD_ADMIN, SERVER, IP, DOMAIN }
 
 @Composable
 internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvailable: Boolean,
@@ -110,7 +110,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     val page = Page.valueOf(pageName)
     val editor = Editor.entries.firstOrNull { it.name == editorName } ?: Editor.NONE
     val locked = editsLocked(status.phase)
-    val selectedServer = saved?.profiles?.firstOrNull { it.id == serverDetailsId }
+    val selectedServer = saved?.routeProfiles?.firstOrNull { it.id == serverDetailsId }
     LaunchedEffect(page, selectedServer?.id, saved != null) {
         if (page == Page.SERVER_DETAILS && saved != null && selectedServer == null) pageName = Page.SERVERS.name
     }
@@ -203,20 +203,29 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
             }
         ) { padding ->
             val base = Modifier.fillMaxSize().padding(padding)
-            if (editor in setOf(Editor.ADD, Editor.SERVER) && saved != null) {
+            if (editor in setOf(Editor.ADD, Editor.ADD_ADMIN, Editor.SERVER) && saved != null) {
                 fun leave() { onFileConsumed(); editorName = Editor.NONE.name }
                 BackHandler { leave() }
                 PageColumn(base) {
                     val target = saved!!.profiles.firstOrNull { it.id == editingId }.takeIf { editor == Editor.SERVER }
-                    Header(if (target == null) "Добавить сервер" else "Изменить приглашение", onBack = ::leave)
+                    val administration = editor == Editor.ADD_ADMIN
+                    Header(when {
+                        administration -> "Импорт административного приглашения"
+                        target != null -> "Изменить приглашение"
+                        else -> "Добавить сервер"
+                    }, onBack = ::leave)
                     PackageActions(saved!!, applying, model, adding = true, replacing = target, externalFile = externalFile,
-                        onNewServer = if (target == null && externalFile == null) ({
+                        importingAdmin = administration,
+                        onNewServer = if (!administration && target == null && externalFile == null) ({
                             leave()
                             sshVpsId = null
                             newSshServer = true
                             pageName = Page.VPS.name
                         }) else null,
-                        onFinish = { leave(); if (target == null) pageName = Page.SERVERS.name }, onFileConsumed = onFileConsumed)
+                        onFinish = {
+                            leave()
+                            if (target == null) pageName = if (administration) Page.VPS.name else Page.SERVERS.name
+                        }, onFileConsumed = onFileConsumed)
                 }
             } else if (editor != Editor.NONE && saved != null) {
                 EditScreen(editor, editingId, saved!!, applying, model,
@@ -230,7 +239,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                             val settings = saved
                             when {
                                 settings == null -> scope.launch { snack.showSnackbar(startFailed) }
-                                settings.vpnProfiles.isEmpty() -> addConnection()
+                                settings.routeProfiles.isEmpty() -> addConnection()
                                 settings.full.enabled -> {
                                     val selected = settings.primaryVpnProfile
                                     when {
@@ -265,12 +274,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    saved?.profiles?.find { it.id == openedProfile && it.id != saved?.primaryVpnProfile?.id }?.let {
+                    saved?.routeProfiles?.find { it.id == openedProfile && it.id != saved?.primaryVpnProfile?.id }?.let {
                         Text("Открыто подключение: " + it.name, Modifier.align(Alignment.CenterHorizontally))
                     }
                     if (saved?.profiles?.any { it.requiresInvitation } == true) Text(stringResource(R.string.migration_rules_kept))
                     saved?.let { settings ->
-                        if (settings.vpnProfiles.isEmpty()) {
+                        if (settings.routeProfiles.isEmpty()) {
                             Text("Добавьте приглашение MIGA, чтобы подключиться к VPN.")
                         } else {
                             HomeRouting(settings, status.phase, applying, directAvailable, model::configureRouting,
@@ -280,7 +289,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     }
                     if (applyError.isNotEmpty()) Text(applyError, color = MaterialTheme.colorScheme.error)
                     if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if (shownSettings?.let { it.vpnProfiles.isNotEmpty() && !it.full.enabled } == true) {
+                    if (shownSettings?.let { it.enabledVpnProfiles.isNotEmpty() && !it.full.enabled } == true) {
                         TextButton(onClick = { pageName = Page.ROUTES.name }) {
                             Text("Выбрать, что направить через VPN")
                         }
@@ -328,6 +337,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     if (settings != null && profile != null) key(profile.id) {
                         ServerDetails(settings, profile, applying, model,
                             onEditInvitation = { editingId = profile.id; editorName = Editor.SERVER.name },
+                            onAdministration = { sshVpsId = "profile:${profile.id}"; pageName = Page.VPS.name },
                             onRoutes = {
                                 routeProfile = profile.id
                                 routeProfileChosen = true
@@ -349,10 +359,10 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     else {
                         VpsDirectory(settings, model, selectedId = sshVpsId, onSelect = { sshVpsId = it },
                             createRequested = newSshServer, onCreateShown = { newSshServer = false },
+                            onImportInvitation = { editorName = Editor.ADD_ADMIN.name },
                             onNavigate = { scope.launch { vpsScroll.scrollTo(0) } },
                             onOpen = { id -> openedProfile = id; sshVpsId = null; pageName = Page.TUNNEL.name },
-                            canDelete = !applying,
-                            onDelete = onDeleteConnection)
+                            canEditProfiles = !applying)
                         if (sshVpsId == null) PortUpdateImport(model)
                     }
                 }
@@ -371,7 +381,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         }
                         if (advanced) TextButton(onClick = { advanced = false }) { Text("Вернуться к простому списку") }
                         if (!advanced) SimpleRoutes(saved!!, catalog, applying, directAvailable, model,
-                            if (routeProfileChosen) routeProfile else saved?.primaryVpnProfile?.id ?: saved?.profiles?.firstOrNull()?.id,
+                            if (routeProfileChosen) routeProfile else saved?.primaryVpnProfile?.id ?: saved?.routeProfiles?.firstOrNull()?.id,
                             { routeProfile = it; routeProfileChosen = true }, routeStatus, onAdvanced = { advanced = true },
                             onTunnel = if (fullMode) ({ pageName = Page.TUNNEL.name }) else null)
                         else {
@@ -472,7 +482,7 @@ private fun pageIcon(page: Page) = when (page) {
     Page.TRANSFER -> "Импорт / Экспорт"
     Page.TUNNEL -> stringResource(R.string.tunnel)
     Page.SERVERS -> stringResource(R.string.servers)
-    Page.VPS -> "Администрирование серверов"
+    Page.VPS -> "Администрирование"
     Page.ROUTES -> "Маршрутизация"
     Page.SETTINGS -> stringResource(R.string.settings)
     Page.DIAGNOSTICS -> stringResource(R.string.diagnostics)
@@ -543,7 +553,7 @@ private fun pageIcon(page: Page) = when (page) {
         else -> "Подключиться"
     }
     val colors = MaterialTheme.colorScheme
-    if (!on && !waiting && !stopping && saved?.vpnProfiles?.isEmpty() == true) {
+    if (!on && !waiting && !stopping && saved?.routeProfiles?.isEmpty() == true) {
         VariantPrimaryButton("Добавить сервер", onStart, enabled = !applying, modifier = modifier)
         return
     }
@@ -567,11 +577,12 @@ private fun pageIcon(page: Page) = when (page) {
     }
 }
 
-@Composable internal fun LocalDeleteDialog(profile: ServerProfile, disconnect: Boolean, close: () -> Unit,
+@Composable internal fun LocalDeleteDialog(profile: ServerProfile, disconnect: Boolean, hide: Boolean, close: () -> Unit,
                                           onDeleteConnection: (String, Boolean) -> Unit) {
     AlertDialog(onDismissRequest = close,
         title = { Text("Удалить подключение «${profile.name}»?") },
-        text = { Text("При применении изменений с устройства удалятся сервер и его правила маршрутизации." +
+        text = { Text((if (hide) "При применении изменений подключение исчезнет из списка маршрутов. Приглашение и правила сохранятся."
+            else "При применении изменений с устройства удалятся сервер и его правила маршрутизации.") +
             if (disconnect) " Возможно, потребуется переподключение VPN." else "") },
         confirmButton = { TextButton(onClick = {
             close()
@@ -587,17 +598,17 @@ private fun pageIcon(page: Page) = when (page) {
             color = MaterialTheme.colorScheme.primary)
     }) {
         Tab(selected = !administration, onClick = { select(false) }, text = { Text("Мои серверы") })
-        Tab(selected = administration, onClick = { select(true) }, text = { Text("Администрирование серверов", maxLines = 2) })
+        Tab(selected = administration, onClick = { select(true) }, text = { Text("Администрирование", maxLines = 2) })
     }
 }
 
 @Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, onOpen: (String) -> Unit) {
-    if (saved.profiles.isEmpty()) {
+    if (saved.routeProfiles.isEmpty()) {
         Text(stringResource(R.string.no_servers))
         return
     }
     VariantPanel {
-        saved.profiles.forEachIndexed { index, profile -> key(profile.id) {
+        saved.routeProfiles.forEachIndexed { index, profile -> key(profile.id) {
             if (index != 0) HorizontalDivider()
             val server = status.servers[profile.id]
             val state = when {
@@ -615,7 +626,8 @@ private fun pageIcon(page: Page) = when (page) {
 }
 
 @Composable private fun ServerDetails(saved: SavedSettings, profile: ServerProfile, applying: Boolean, model: MigaViewModel,
-    onEditInvitation: () -> Unit, onRoutes: () -> Unit, onDeleteConnection: (String, Boolean) -> Unit) {
+    onEditInvitation: () -> Unit, onAdministration: () -> Unit, onRoutes: () -> Unit,
+    onDeleteConnection: (String, Boolean) -> Unit) {
     var name by rememberSaveable(profile.id) { mutableStateOf(profile.name) }
     var sharing by remember { mutableStateOf(false) }
     var more by remember { mutableStateOf(false) }
@@ -651,6 +663,10 @@ private fun pageIcon(page: Page) = when (page) {
         HorizontalDivider()
         VariantRow(if (profile.requiresInvitation) "Добавить приглашение" else "Изменить приглашение",
             enabled = !applying, onClick = onEditInvitation)
+        if (!profile.requiresInvitation) {
+            HorizontalDivider()
+            VariantRow("Управление VPS", enabled = !applying, onClick = onAdministration)
+        }
     }
     Box {
         TextButton(onClick = { more = true }, enabled = !applying) { Text("Дополнительные действия") }
@@ -660,8 +676,15 @@ private fun pageIcon(page: Page) = when (page) {
         }
     }
     if (sharing) PackageActions(saved, applying, model, sharing = profile, onFinish = { sharing = false })
-    if (confirmRemoval) LocalDeleteDialog(profile, MigaVpnService.current?.usesProfile(profile.id) == true,
-        { confirmRemoval = false }, onDeleteConnection)
+    if (confirmRemoval) {
+        val hide by produceState<Boolean?>(null, profile.id) {
+            try { value = model.administers(profile.id) }
+            catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (error: Exception) { model.report(error); confirmRemoval = false }
+        }
+        hide?.let { LocalDeleteDialog(profile, MigaVpnService.current?.usesProfile(profile.id) == true,
+            it, { confirmRemoval = false }, onDeleteConnection) }
+    }
 }
 
 @Composable private fun RoutesScreen(saved: SavedSettings, catalog: AppCatalogState, locked: Boolean,
@@ -726,10 +749,11 @@ private fun pageIcon(page: Page) = when (page) {
                             }
                             else -> {
                                 val visible = catalog.apps.map { it.first }.toSet()
-                                val unavailable = (saved.selectedPackages - visible)
-                                    .filter { !assignedOnly || it in saved.assignments }
+                                val routeIds = saved.routeProfiles.mapTo(HashSet()) { it.id }
+                                val shownAssignments = saved.assignments.filterValues { it in routeIds }
+                                val unavailable = (shownAssignments.keys - visible).toList()
                                 val filtered = catalog.apps.filter { (name, label) ->
-                                    (!assignedOnly || name in saved.assignments) &&
+                                    (!assignedOnly || name in shownAssignments) &&
                                         (search.isBlank() || name.contains(search, true) || label.contains(search, true))
                                 }
                                 LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -755,7 +779,7 @@ private fun pageIcon(page: Page) = when (page) {
                                             }
                                             if (name in sharedUidConflict) Text(stringResource(R.string.shared_uid_conflict),
                                                 color = MaterialTheme.colorScheme.error)
-                                            ProfileSelector(saved, saved.assignments[name], locked, includeNone = true) {
+                                            ProfileSelector(saved, shownAssignments[name], locked, includeNone = true) {
                                                 val transfers = it?.let { target -> saved.ruleTransfers(RouteTab.APPS, setOf(name), target) }.orEmpty()
                                                 if (it != null && transfers.isNotEmpty()) transferApp = Triple(name, it, transfers)
                                                 else model.assignPackage(name, it)
@@ -768,7 +792,7 @@ private fun pageIcon(page: Page) = when (page) {
                     }
                     RouteTab.IP -> {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            saved.ipv4Rules.forEach { rule -> RuleRow(rule.expression, saved.profiles.firstOrNull { it.id == rule.profileId }?.name.orEmpty(),
+                            saved.ipv4Rules.filter { rule -> saved.routeProfiles.any { it.id == rule.profileId } }.forEach { rule -> RuleRow(rule.expression, saved.profiles.firstOrNull { it.id == rule.profileId }?.name.orEmpty(),
                             locked, { onEdit(Editor.IP, rule.id) }, { model.deleteIpv4Rule(rule.id) }) }
                             Button(onClick = { onEdit(Editor.IP, null) }, enabled = !locked) { Text(stringResource(R.string.add_rule)) }
                         }
@@ -776,7 +800,7 @@ private fun pageIcon(page: Page) = when (page) {
                     RouteTab.DOMAINS -> {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(stringResource(R.string.domain_note), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            saved.domainRules.forEach { rule -> RuleRow(rule.pattern, saved.profiles.firstOrNull { it.id == rule.profileId }?.name.orEmpty(),
+                            saved.domainRules.filter { rule -> saved.routeProfiles.any { it.id == rule.profileId } }.forEach { rule -> RuleRow(rule.pattern, saved.profiles.firstOrNull { it.id == rule.profileId }?.name.orEmpty(),
                             locked, { onEdit(Editor.DOMAIN, rule.id) }, { model.deleteDomainRule(rule.id) }) }
                             Button(onClick = { onEdit(Editor.DOMAIN, null) }, enabled = !locked) { Text(stringResource(R.string.add_rule)) }
                         }
@@ -804,11 +828,11 @@ private fun pageIcon(page: Page) = when (page) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(onClick = { expanded = true }, enabled = !locked, modifier = Modifier.heightIn(min = 48.dp)) {
-            Text(saved.profiles.firstOrNull { it.id == selected }?.name ?: stringResource(R.string.unassigned))
+            Text(saved.routeProfiles.firstOrNull { it.id == selected }?.name ?: stringResource(R.string.unassigned))
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
             if (includeNone) DropdownMenuItem(text = { Text(stringResource(R.string.unassigned)) }, onClick = { expanded = false; onSelect(null) })
-            saved.profiles.forEach { profile -> DropdownMenuItem(text = { Text(profile.name) }, onClick = { expanded = false; onSelect(profile.id) }) }
+            saved.routeProfiles.forEach { profile -> DropdownMenuItem(text = { Text(profile.name) }, onClick = { expanded = false; onSelect(profile.id) }) }
         }
     }
 }

@@ -10,6 +10,7 @@
 #include "nlohmann/json.hpp"
 #include <filesystem>
 #include <fstream>
+#include <sodium.h>
 
 namespace {
 std::filesystem::path Root() {
@@ -92,11 +93,18 @@ bool WriteProfile(const std::filesystem::path& root, const std::string& text, co
 ProtocolProfiles::~ProtocolProfiles() {
     Stop();
 }
-void ProtocolProfiles::Start(Status status, Diagnostic diagnostic, Compatibility compatibility) {
+void ProtocolProfiles::Start(Status status, Diagnostic diagnostic, Compatibility compatibility, Admin admin,
+                             PortsUpdated portsUpdated, ControlEntryTarget controlEntryTarget, OnlinePortsTarget onlinePortsTarget,
+                             BoundAdmin boundAdmin) {
     Stop();
     status_ = std::move(status);
     diagnostic_ = std::move(diagnostic);
     compatibility_ = std::move(compatibility);
+    admin_ = std::move(admin);
+    boundAdmin_ = std::move(boundAdmin);
+    portsUpdated_ = std::move(portsUpdated);
+    controlEntryTarget_ = std::move(controlEntryTarget);
+    onlinePortsTarget_ = std::move(onlinePortsTarget);
     stopping_.store(false);
     thread_ = std::thread([this] { Serve(); });
 }
@@ -287,13 +295,22 @@ void ProtocolProfiles::Serve() {
                     if (Save(invitation, id))
                         response = {{"ok", true}, {"profile_id", id}};
                     SecureZeroMemory(invitation.data(), invitation.size());
-                } else if (operation == "update_ports") {
-                    const auto profile = request.value("profile_id", "");
+                } else if (operation == "update_ports" || operation == "control_ports_target") {
+                    const auto credential = request.value("profile_id", "");
+                    const bool online = request.contains("session_profile_id");
+                    const auto session = request.value("session_profile_id", "");
+                    const bool bound = online && !session.empty() && ValidId(credential) && onlinePortsTarget_ &&
+                        onlinePortsTarget_(session, credential, request.value("host", ""));
                     miga::v2::Invitation invitation;
-                    if (Load(profile, invitation) && miga::v2::ApplyControlPortUpdate(request.at("update"), invitation)) {
+                    if (operation == "control_ports_target") {
+                        response = {{"ok", bound}};
+                    } else if ((!online || bound) && Load(credential, invitation) &&
+                        miga::v2::ApplyControlPortUpdate(request.at("update"), invitation, bound)) {
                         auto text = miga::v2::FormatInvitation(invitation);
-                        if (WriteProfile(Root(), text, profile, true))
+                        if (WriteProfile(Root(), text, credential, true)) {
+                            if (portsUpdated_) portsUpdated_(credential, invitation.portStart, invitation.portEnd);
                             response = {{"ok", true}};
+                        }
                         SecureZeroMemory(text.data(), text.size());
                     }
                 } else if (operation == "export") {
@@ -301,6 +318,50 @@ void ProtocolProfiles::Serve() {
                     miga::v2::Invitation invitation;
                     if (ValidId(profile) && Load(profile, invitation))
                         response = {{"ok", true}, {"invitation", miga::v2::FormatInvitation(invitation)}};
+                } else if (operation == "session_admin" || operation == "session_admin_bound") {
+                    const bool bound = operation == "session_admin_bound";
+                    const auto profile = request.value("profile_id", "");
+                    const auto operationId = request.value("operation_id", "");
+                    miga::v2::Id id{};
+                    const auto& command = request.at("command");
+                    miga::v2::Key fingerprint{};
+                    miga::v2::Id client{};
+                    bool targetValid = true;
+                    if (bound) {
+                        const auto hashText = request.value("server_key_sha256", "");
+                        const auto clientText = request.value("client_id", "");
+                        targetValid = hashText.size() == fingerprint.size() * 2 && ValidId(clientText) &&
+                            sodium_hex2bin(fingerprint.data(), fingerprint.size(), hashText.data(), hashText.size(),
+                                           nullptr, nullptr, nullptr) == 0 &&
+                            sodium_hex2bin(client.data(), client.size(), clientText.data(), clientText.size(),
+                                           nullptr, nullptr, nullptr) == 0;
+                    }
+                    if (targetValid && ValidId(profile) && ValidId(operationId) && command.is_object() &&
+                        (bound ? bool(boundAdmin_) : bool(admin_)) &&
+                        sodium_hex2bin(id.data(), id.size(), operationId.data(), operationId.size(),
+                                       nullptr, nullptr, nullptr) == 0 && id != miga::v2::Id{}) {
+                        const auto payload = command.dump();
+                        const miga::v2::Bytes bytes(payload.begin(), payload.end());
+                        auto result = bound ? boundAdmin_(profile, id, bytes, fingerprint, client) : admin_(profile, id, bytes);
+                        response = {{"profile_id", profile}, {"result", nlohmann::json::parse(result)}};
+                        SecureZeroMemory(result.data(), result.size());
+                    } else {
+                        response = {{"ok", false}, {"error", "invalid_request"}};
+                    }
+                } else if (operation == "control_entry_target") {
+                    const auto profile = request.value("profile_id", "");
+                    const auto host = request.value("host", "");
+                    ULONG pid = 0;
+                    if (!controlEntryTarget_ || !GetNamedPipeClientProcessId(pipe, &pid) || host.empty() ||
+                        host.size() > 254 ||
+                        (!profile.empty() && !ValidId(profile))) {
+                        response = {{"ok", false}, {"error", "control_entry_target_unavailable"}};
+                    } else {
+                        auto ipv4 = controlEntryTarget_(pid, host, profile);
+                        response = ipv4.empty() ?
+                            nlohmann::json{{"ok", false}, {"error", "control_entry_target_unavailable"}} :
+                            nlohmann::json{{"ok", true}, {"ipv4", std::move(ipv4)}};
+                    }
                 } else if (operation == "diagnostics") {
                     const auto profile = request.value("profile_id", "");
                     const auto result = ValidId(profile) && diagnostic_ ? diagnostic_(profile) : std::string();
@@ -312,6 +373,10 @@ void ProtocolProfiles::Serve() {
                     {
                         response = {{"ok", true}, {"state", detail.state},
                             {"login_action", compatibility_ ? compatibility_(profile, "") : std::string()}};
+                        if (!detail.protocol.empty()) {
+                            response["protocol"] = detail.protocol;
+                            response["session_admin_ready"] = detail.adminReady;
+                        }
                         if (!detail.reason.empty())
                         {
                             response["reason"] = detail.reason;
@@ -330,9 +395,12 @@ void ProtocolProfiles::Serve() {
             auto text = response.dump() + "\n";
             WriteFile(pipe, text.data(), static_cast<DWORD>(text.size()), &count, nullptr);
             SecureZeroMemory(text.data(), text.size());
-            if (response.contains("invitation") && response["invitation"].is_string()) {
-                auto& invitationText = response["invitation"].get_ref<std::string&>();
-                SecureZeroMemory(invitationText.data(), invitationText.size());
+            auto& privateResult = response.contains("result") ? response["result"] : response;
+            for (const auto* field : {"invitation", "versioned_invitation"}) {
+                if (privateResult.contains(field) && privateResult[field].is_string()) {
+                    auto& invitationText = privateResult[field].get_ref<std::string&>();
+                    SecureZeroMemory(invitationText.data(), invitationText.size());
+                }
             }
             response.clear();
         }

@@ -188,15 +188,20 @@ internal static class ProfileRemovalTests
             baseline == await File.ReadAllTextAsync(config.ConfigFilePath), "admin cancellation changed live state or didn't explain interruption");
         checks.Accept = true;
         Check(await model.RemoveLocalProfileAsync(affected, hasManagement: true) && runtime.Stops == 0 &&
-            !model.Servers.Contains(affected) && baseline == await File.ReadAllTextAsync(config.ConfigFilePath),
-            "confirmed deletion changed the tunnel before Apply");
-        Check(await model.SaveAndApplyConfigurationAsync(), "explicit apply did not remove the active profile");
+            model.Servers.Contains(affected) && affected.HiddenFromRoutes && !affected.Enabled &&
+            baseline == await File.ReadAllTextAsync(config.ConfigFilePath),
+            "confirmed removal did not stage hiding while preserving the live tunnel");
+        Check(await model.SaveAndApplyConfigurationAsync(), "explicit apply did not hide the active profile");
         disk = await config.LoadAsync();
+        var hidden = disk.Servers.Single(row => row.ProfileId == (full ? primary : secondary));
+        Check(hidden.HiddenFromRoutes && !hidden.Enabled && profiles.Removed.SequenceEqual([unused]) &&
+            (full ? hidden.RedirectProcesses.Contains("primary.exe") : hidden.RedirectDomains.Contains("active.example")),
+            "hiding did not preserve the saved profile, credentials, and rules");
         Check(disk.RoutingMode == (full ? "full" : "split") && disk.PrimaryProfileId == (full ? secondary : primary),
             "active deletion left invalid primary or mode");
         if (!full)
             Check(await model.RemoveLocalProfileAsync(first, hasManagement: false) && await model.SaveAndApplyConfigurationAsync() &&
-                (await config.LoadAsync()).Servers.Count == 0 && model.HomeNeedsProfile,
+                (await config.LoadAsync()).Servers.Single().HiddenFromRoutes && model.HomeNeedsProfile,
                 "last profile can't be removed or empty tunnel didn't offer add");
     }
 

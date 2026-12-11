@@ -18,7 +18,7 @@ public static class ServerConfigUpdate
             throw new System.IO.InvalidDataException("Укажите DNS-сервер в виде IPv4-адреса или оставьте поле пустым.");
     }
 
-    public static string? Prepare(string currentJson, ServerConfig desired)
+    public static string? Prepare(string currentJson, ServerConfig desired, bool editDns = true, bool editLog = true)
     {
         Validate(desired);
         var current = JsonNode.Parse(currentJson) as JsonObject
@@ -29,6 +29,7 @@ public static class ServerConfigUpdate
         bool changed = false;
         foreach (var property in next)
         {
+            if ((property.Key == "dns_server" && !editDns) || (property.Key == "log_level" && !editLog)) continue;
             if (JsonNode.DeepEquals(current[property.Key], property.Value)) continue;
             current[property.Key] = property.Value?.DeepClone();
             changed = true;

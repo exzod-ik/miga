@@ -1,5 +1,6 @@
 using Microsoft.Win32;
 using MIGA_Agent.Models;
+using MIGA_Agent.Services;
 using QRCoder;
 using System.IO;
 using System.Text;
@@ -13,10 +14,10 @@ namespace MIGA_Agent.Views.Dialogs;
 public sealed class InvitationWindow : Window
 {
     private readonly TextBox invitation = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxLength = 4096 };
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Image image = new() { MaxWidth = 304, MaxHeight = 304, Stretch = Stretch.Uniform, Margin = new Thickness(0, 8, 0, 0) };
 
-    public InvitationWindow(Func<string, Task>? apply, bool sharing, string value = "", bool openInClient = false)
+    public InvitationWindow(Func<string, Task>? apply, bool sharing, string value = "", bool openInClient = false,
+        bool administrative = false)
     {
         Title = sharing ? "Поделиться приглашением MIGA" : "Применить приглашение MIGA";
         Width = sharing ? 560 : 520;
@@ -25,20 +26,14 @@ public sealed class InvitationWindow : Window
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
-        var instructions = new TextBlock { Text = sharing
+        var instructions = new TextBlock { Text = administrative
+            ? "Приглашение даёт сетевой доступ и право администрировать сервер через MIGA. Передавайте его только получателю."
+            : sharing
             ? "Это приглашение даёт сетевой доступ своему владельцу, без административных прав. Для другого устройства создайте отдельное приглашение в разделе «Серверы» при наличии доступа к серверу. Правила перенаправления в приглашение не входят. Передавайте его только получателю."
             : "Вставьте приглашение для текущего подключения. Правила перенаправления сохранятся.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) };
         invitation.Text = value;
         invitation.IsReadOnly = sharing && value.Length > 0;
         var actions = new WrapPanel();
-        var statusView = new ScrollViewer
-        {
-            Content = status,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Visibility = Visibility.Collapsed,
-            MaxHeight = 72
-        };
         Panel panel;
         if (sharing)
         {
@@ -51,7 +46,6 @@ public sealed class InvitationWindow : Window
             sharePanel.Children.Add(instructions);
             sharePanel.Children.Add(invitation);
             sharePanel.Children.Add(actions);
-            sharePanel.Children.Add(statusView);
             panel = sharePanel;
             Content = new ScrollViewer { Content = sharePanel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, PanningMode = PanningMode.VerticalOnly };
         }
@@ -70,21 +64,14 @@ public sealed class InvitationWindow : Window
             actions.VerticalAlignment = VerticalAlignment.Top;
             DockPanel.SetDock(actions, Dock.Left);
             footer.Children.Add(actions);
-            statusView.MaxHeight = 65;
-            statusView.Margin = new Thickness(6, 0, 0, 0);
-            statusView.VerticalAlignment = VerticalAlignment.Center;
-            footer.Children.Add(statusView);
             Grid.SetRow(footer, 2);
             importPanel.Children.Add(footer);
             panel = importPanel;
             Content = importPanel;
         }
-        void SetStatus(string message)
-        {
-            status.Text = message;
-            statusView.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            statusView.ScrollToTop();
-        }
+        var notifications = NotificationHost.Attach(this);
+        void Notify(string message, NotificationKind kind = NotificationKind.Success) =>
+            notifications.Show("Приглашение", message, kind);
         void Add(string caption, Func<Task> action)
         {
             var button = new Button { Content = caption, Padding = new Thickness(11, 5, 11, 5), Margin = sharing ? new Thickness(0, 0, 6, 6) : new Thickness(0, 0, 6, 0) };
@@ -94,8 +81,8 @@ public sealed class InvitationWindow : Window
                 try { await action(); }
                 catch (Exception error)
                 {
-                    SetStatus(error is InvalidDataException or FileNotFoundException or OperationCanceledException || openInClient && error is IOException
-                        ? error.Message : "Не удалось выполнить действие. Проверьте файл, локальную службу и права администратора.");
+                    Notify(error is InvalidDataException or FileNotFoundException or OperationCanceledException || openInClient && error is IOException
+                        ? error.Message : "Не удалось выполнить действие. Проверьте файл, локальную службу и права администратора.", NotificationKind.Error);
                 }
                 finally { panel.IsEnabled = true; }
             };
@@ -104,11 +91,11 @@ public sealed class InvitationWindow : Window
         if (apply != null) Add(openInClient ? "Добавить сервер" : "Применить", async () =>
         {
             await apply(Validated());
-            SetStatus(openInClient ? "Действие выполнено. Результат показан в MIGA." : "Приглашение сохранено, правила сохранены. Результат подключения показан в главном окне.");
+            Notify(openInClient ? "Действие выполнено. Результат показан в MIGA." : "Приглашение сохранено, правила сохранены. Результат подключения показан в главном окне.");
         });
         if (sharing)
         {
-            Add("Копировать", () => { Clipboard.SetText(Validated()); SetStatus("Приглашение скопировано."); return Task.CompletedTask; });
+            Add("Копировать", () => { Clipboard.SetText(Validated()); Notify("Приглашение скопировано."); return Task.CompletedTask; });
             Add("Сохранить файл…", async () =>
             {
                 string payload = Validated();
@@ -122,14 +109,14 @@ public sealed class InvitationWindow : Window
                 if (dialog.ShowDialog(this) == true)
                 {
                     await File.WriteAllTextAsync(dialog.FileName, payload, new UTF8Encoding(false));
-                    SetStatus("Приглашение сохранено. Получатель может загрузить файл или отсканировать QR.");
+                    Notify("Приглашение сохранено. Получатель может загрузить файл или отсканировать QR.");
                 }
             });
             image.Source = CreateQrBitmap(invitation.Text.Trim());
             RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.NearestNeighbor);
             panel.Children.Add(image);
         }
-        invitation.TextChanged += (_, _) => { image.Source = null; SetStatus(""); };
+        invitation.TextChanged += (_, _) => image.Source = null;
         Closed += (_, _) => { invitation.Clear(); image.Source = null; };
     }
 

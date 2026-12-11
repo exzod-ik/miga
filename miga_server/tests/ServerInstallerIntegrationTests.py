@@ -1,3 +1,4 @@
+import base64
 import copy
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import socket
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -54,6 +56,8 @@ def adapter(root, arguments):
             if service == migration.module.SERVICE:
                 state['rules']['filter'] += [['-N', 'MIGA_V2_UDP'], ['-A', 'INPUT', '-j', 'MIGA_V2_UDP'], ['-A', 'MIGA_V2_UDP', '-j', 'ACCEPT']]
                 (root / 'var/lib/miga/new-secret').write_text('fixture')
+                if state.get('install_receipt'):
+                    (root / 'var/lib/miga/identity').write_bytes(bytes(32) + bytes(range(32)) + bytes(32))
                 if failure == 'start':
                     code = 1
         elif operation == 'restart' and service == 'miga-rx-ring.service':
@@ -120,10 +124,21 @@ def embedded_python(root):
     def output(arguments, **kwargs):
         response = execute(arguments, check=True, **kwargs)
         return response.stdout
+    if "miga_install_receipt=" in script:
+        fstat = os.fstat
+
+        def identity_stat(descriptor):
+            native = fstat(descriptor)
+            return SimpleNamespace(st_mode=native.st_mode & ~0o077, st_size=native.st_size, st_uid=0)
+
+        with patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True), patch.object(os, "fstat", identity_stat):
+            exec(compile(script, "actual-installer-receipt", "exec"), {"__name__": "__main__"})
+        return
     admin = MagicMock()
     admin.__enter__.return_value.recv.return_value = b'{"max_sessions":64}'
     with patch.object(subprocess, 'run', side_effect=execute), patch.object(subprocess, 'check_output', side_effect=output), \
-         patch.object(os, 'fchown', create=True), patch.object(socket, 'socket', return_value=admin):
+         patch.object(os, 'fchown', create=True), patch.object(socket, 'AF_UNIX', getattr(socket, 'AF_UNIX', 1), create=True), \
+         patch.object(socket, 'socket', return_value=admin):
         exec(compile(script, 'actual-installer-python', 'exec'), {'__name__': '__main__'})
 
 
@@ -156,7 +171,7 @@ class IntegratedEnvironment(migration.Environment):
         ).encode('utf-8'))
         os.chmod(stage / 'miga_server', 0o755)
         state = dict(active=self.active, enabled=self.enabled, ring=self.ring, forwarding=self.forwarding,
-                     rules=self.rules, failure=self.failure, commands=[])
+                     rules=self.rules, failure=self.failure, commands=[], install_receipt='--install-receipt' in arguments)
         state_path = self.root / 'fixture-state.json'
         state_path.write_text(json.dumps(state))
         invocation = shlex.join([sys.executable.replace('\\', '/'), TEST_SCRIPT.as_posix()])
@@ -195,6 +210,19 @@ class InstallerIntegrationTests(unittest.TestCase):
             self.assertIn('server_ipv4_not_assigned', env.installer_stderr)
             self.assertFalse(any(command[:2] == ['systemctl', 'start'] for command in env.installer_commands))
             self.assertFalse(env.path('/etc/miga/config.json').exists())
+
+    def test_receipt_contains_original_public_key_after_installer_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = IntegratedEnvironment(Path(directory), active=False)
+            for name in env.initial_files:
+                env.path(name).unlink()
+            response = env.install(('bash', 'install-v2.sh', 'server.example', 'ens3', '--install-receipt'))
+            env.path('/var/lib/miga/identity').write_bytes(bytes([170]) * 96)
+            proof, = [json.loads(line.removeprefix('miga_install_receipt='))
+                      for line in response.stdout.splitlines() if line.startswith('miga_install_receipt=')]
+            self.assertEqual(proof, {'host': 'server.example',
+                                     'key': base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip('=')})
+            self.assertNotEqual(proof['key'], base64.urlsafe_b64encode(bytes([170]) * 32).decode().rstrip('='))
 
     def test_fresh_install_interface_selection(self):
         for interface, failure, reason in (

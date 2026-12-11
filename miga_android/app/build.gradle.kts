@@ -14,6 +14,10 @@ val releaseKeyPassword = providers.environmentVariable("MIGA_RELEASE_KEY_PASSWOR
 val qaRelease = providers.gradleProperty("migaQaRelease").orNull == "true"
 val endToEnd = providers.gradleProperty("migaE2e").orNull == "true"
 val serverAssets = providers.gradleProperty("migaServerAssets").map { file(it) }
+val prepareLifecycle = tasks.register<Sync>("prepareLifecycle") {
+    from(rootProject.file("../MIGA Agent/Administration/server-lifecycle.py"))
+    into(layout.buildDirectory.dir("generated/lifecycleAssets"))
+}
 val releaseSigningValues = listOf(releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
 val releaseSigningEnabled = releaseSigningValues.all { !it.isNullOrBlank() }
 check(releaseSigningValues.none { !it.isNullOrBlank() } || releaseSigningEnabled) {
@@ -37,6 +41,7 @@ android {
         }
     }
     sourceSets.getByName("androidTest").kotlin.directories.add(layout.buildDirectory.dir("generated/directTests").get().asFile.absolutePath)
+    sourceSets.getByName("main").assets.directories.add(layout.buildDirectory.dir("generated/lifecycleAssets").get().asFile.absolutePath)
     serverAssets.orNull?.let {
         sourceSets.getByName("main").assets.directories.add(it.absolutePath)
     }
@@ -138,7 +143,42 @@ val verifyProtocolV2Libraries = tasks.register("verifyProtocolV2Libraries") {
         }
     }
 }
-tasks.named("preBuild") { dependsOn(verifyProtocolV2Libraries) }
+tasks.named("preBuild") { dependsOn(verifyProtocolV2Libraries, prepareLifecycle) }
+
+abstract class GenerateServerAssets : Exec() {
+    @get:OutputDirectory
+    abstract val assetsDirectory: DirectoryProperty
+}
+
+if (!serverAssets.isPresent) {
+    val serverBinary = repositoryDir.resolve("Build/miga_server/bin/x64/Release/miga_server")
+    val bundleBuilder = repositoryDir.resolve("miga_server/build-vpn-install-bundle.py")
+    val bundleInputs = rootProject.fileTree("..") {
+        include("miga_server/ServerVersion.inc", "miga_server/install-v2.sh", "miga_server/install.sh")
+        include("miga_server/prepare-dependencies.sh", "miga_server/update-v2.py")
+        include("LICENSE.txt", "MigaInstaller.Wix/OpenSSL-LICENSE.txt")
+        include("dependencies/manifest.json", "dependencies/libsodium-*.tar.gz", "dependencies/noise-c-*.tar.gz")
+    }
+    val generateServerAssets = tasks.register<GenerateServerAssets>("generateServerAssets") {
+        inputs.files(serverBinary, bundleBuilder, bundleInputs)
+        doFirst {
+            check(serverBinary.isFile) {
+                "Missing Linux server ELF at $serverBinary. Build the Linux server in Release configuration first."
+            }
+            commandLine(
+                "python", "-B", bundleBuilder.absolutePath,
+                "--server", serverBinary.absolutePath,
+                "--server-sha256", nativeDigest(serverBinary),
+                "--assets-dir", assetsDirectory.get().asFile.absolutePath,
+            )
+        }
+    }
+    androidComponents.onVariants { variant ->
+        if (variant.buildType == "debug" || (variant.buildType == "release" && qaRelease)) {
+            variant.sources.assets?.addGeneratedSourceDirectory(generateServerAssets, GenerateServerAssets::assetsDirectory)
+        }
+    }
+}
 
 val verifyServerReleaseAssets = tasks.register("verifyServerReleaseAssets") {
     inputs.files(serverAssets.map { root -> listOf(root.resolve("vpn-server/server-bundle.dat"), root.resolve("vpn-server/SHA256SUMS")) }
@@ -154,7 +194,10 @@ val verifyServerReleaseAssets = tasks.register("verifyServerReleaseAssets") {
         }
     }
 }
-tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyServerReleaseAssets) }
+tasks.matching {
+    (it.name == "preReleaseBuild" && (!qaRelease || serverAssets.isPresent)) ||
+        (it.name == "preDebugBuild" && serverAssets.isPresent)
+}.configureEach { dependsOn(verifyServerReleaseAssets) }
 
 val prepareDirectDeviceTests = tasks.register<Sync>("prepareDirectDeviceTests") {
     from("../core/src/test/kotlin") { include("**/LocalDirectSocks*Test.kt") }

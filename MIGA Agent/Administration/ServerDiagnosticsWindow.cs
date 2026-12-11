@@ -38,7 +38,8 @@ internal sealed class ServerDiagnosticsWindow : Window
     private bool _closeAfterUdp;
     private readonly TextBlock _clock = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _ntp = new() { TextWrapping = TextWrapping.Wrap };
-    private readonly TextBlock _operation = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly NotificationCenter notifications;
+    private NotificationEntry? udpProgress;
     private readonly Button _refresh = new() { Content = "Проверить время", Padding = new Thickness(12, 5, 12, 5) };
     private readonly Button _synchronize = new() { Content = "Синхронизировать по NTP", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(8, 0, 0, 0) };
 
@@ -69,7 +70,6 @@ internal sealed class ServerDiagnosticsWindow : Window
         timePanel.Children.Add(_clock);
         timePanel.Children.Add(_ntp);
         timePanel.Children.Add(actions);
-        timePanel.Children.Add(_operation);
         var layout = new Grid { Margin = new Thickness(16) };
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -89,6 +89,7 @@ internal sealed class ServerDiagnosticsWindow : Window
         Grid.SetRow(report, 2);
         layout.Children.Add(report);
         Content = layout;
+        notifications = NotificationHost.Attach(this);
 
         _udpStart.Click += async (_, _) => await RunUdpCheckAsync();
         _udpCancel.Click += (_, _) => CancelUdp();
@@ -102,6 +103,7 @@ internal sealed class ServerDiagnosticsWindow : Window
         ContentRendered += async (_, _) =>
         {
             await RunTimeCheckAsync(false);
+            var progress = notifications.ShowProgress("Отчёт сервера");
             try
             {
                 report.Text = await _sshManager.ExecuteCheckedAsync(
@@ -111,8 +113,9 @@ internal sealed class ServerDiagnosticsWindow : Window
             }
             catch (Exception error)
             {
-                report.Text = $"Не удалось собрать отчёт сервера. {SshCommandErrors.UserMessage(error)}";
+                notifications.Show("Отчёт сервера", $"Не удалось собрать отчёт. {SshCommandErrors.UserMessage(error)}", NotificationKind.Error);
             }
+            finally { notifications.Dismiss(progress); }
         };
         Closing += (_, args) =>
         {
@@ -131,7 +134,7 @@ internal sealed class ServerDiagnosticsWindow : Window
     private void CancelUdp()
     {
         _udpCancel.IsEnabled = false;
-        _udpStatus.Text = "UDP-проверка отменяется…";
+        if (udpProgress is { } progress) notifications.UpdateProgress(progress, "Проверка UDP", "Отмена проверки…");
         _udpCancellation?.Cancel();
     }
 
@@ -139,13 +142,13 @@ internal sealed class ServerDiagnosticsWindow : Window
     {
         if (!_sshManager.IsConnected)
         {
-            _udpStatus.Text = "Подключитесь к серверу по SSH.";
+            notifications.Show("Проверка UDP", "Подключитесь к серверу по SSH.", NotificationKind.Warning);
             return;
         }
         if (!ushort.TryParse(_udpPort.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out ushort port) ||
             port is > 0 and < 1024)
         {
-            _udpStatus.Text = "Укажите 0 для автоматического выбора или UDP-порт от 1024 до 65535.";
+            notifications.Show("Проверка UDP", "Укажите 0 для автоматического выбора или UDP-порт от 1024 до 65535.", NotificationKind.Warning);
             return;
         }
 
@@ -153,7 +156,9 @@ internal sealed class ServerDiagnosticsWindow : Window
         _udpCancellation = cancellation;
         _udpPort.IsEnabled = _udpStart.IsEnabled = _refresh.IsEnabled = _synchronize.IsEnabled = false;
         _udpCancel.IsEnabled = true;
-        _udpStatus.Text = "Запускается временная UDP-проверка…";
+        _udpStatus.Text = "";
+        var notification = notifications.ShowProgress("Проверка UDP");
+        udpProgress = notification;
         try
         {
             var result = await ServerUdpProbe.CheckAsync(_sshManager, _host, port, cancellation.Token);
@@ -165,22 +170,24 @@ internal sealed class ServerDiagnosticsWindow : Window
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            _udpStatus.Text = "UDP-проверка отменена.";
+            notifications.Show("Проверка UDP", "Проверка отменена.", NotificationKind.Information);
         }
         catch (ServerUdpProbe.ProbeException error)
         {
-            _udpStatus.Text = error.Message;
+            notifications.Show("Проверка UDP", error.Message, NotificationKind.Error);
         }
         catch (SocketException error)
         {
-            _udpStatus.Text = $"Ошибка UDP ({error.SocketErrorCode}).";
+            notifications.Show("Проверка UDP", $"Ошибка UDP ({error.SocketErrorCode}).", NotificationKind.Error);
         }
         catch (Exception error)
         {
-            _udpStatus.Text = $"Не удалось проверить UDP. {SshCommandErrors.UserMessage(error)}";
+            notifications.Show("Проверка UDP", SshCommandErrors.UserMessage(error), NotificationKind.Error);
         }
         finally
         {
+            udpProgress = null;
+            notifications.Dismiss(notification);
             _udpCancellation = null;
             _udpCancel.IsEnabled = false;
             _udpPort.IsEnabled = _udpStart.IsEnabled = _refresh.IsEnabled = _synchronize.IsEnabled = true;
@@ -191,30 +198,30 @@ internal sealed class ServerDiagnosticsWindow : Window
     private async Task RunTimeCheckAsync(bool synchronize)
     {
         _refresh.IsEnabled = _synchronize.IsEnabled = _udpStart.IsEnabled = false;
-        _operation.Text = synchronize ? "Запускается синхронизация по NTP…" : "Проверяется время сервера…";
+        string title = synchronize ? "Синхронизация по NTP" : "Проверка времени сервера";
+        var progress = notifications.ShowProgress(title);
         try
         {
-            string result = "";
             if (synchronize)
             {
                 try
                 {
                     await _sshManager.ExecuteCheckedAsync(SynchronizeCommand.ReplaceLineEndings("\n"), CommandTimeout);
-                    result = "Служба NTP приняла запрос на синхронизацию.";
+                    notifications.Show(title, "Служба NTP приняла запрос на синхронизацию.", NotificationKind.Information);
                     await Task.Delay(TimeSpan.FromSeconds(2));
                 }
                 catch (Exception error)
                 {
-                    result = $"Не удалось запустить синхронизацию. {SshCommandErrors.UserMessage(error)}";
+                    notifications.Show(title, $"Не удалось запустить синхронизацию. {SshCommandErrors.UserMessage(error)}", NotificationKind.Error);
                 }
             }
 
             await ReadClockAsync();
             await ReadNtpStatusAsync();
-            _operation.Text = result;
         }
         finally
         {
+            notifications.Dismiss(progress);
             _refresh.IsEnabled = _synchronize.IsEnabled = _udpStart.IsEnabled = true;
         }
     }

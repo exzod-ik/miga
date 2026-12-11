@@ -59,7 +59,15 @@ namespace MIGA_Agent.ViewModels
         });
 
         [RelayCommand]
-        private Task CheckCardStatus() => IsSshConnected ? UpdateServerDemoStatusAsync() : Task.CompletedTask;
+        private async Task CheckCardStatus()
+        {
+            if (!IsSshConnected || !IsNotBusy) return;
+            const string title = "Проверка состояния службы";
+            var notification = _dialogService.ShowPersistent(title);
+            await UpdateServerDemoStatusAsync();
+            _dialogService.ClosePersistent(notification, title, ManagementCheckStatus,
+                serverState is ServerState.Disconnected or ServerState.InstallationCheckFailed or ServerState.ServiceCheckFailed or ServerState.BuildCheckFailed);
+        }
 
         [RelayCommand]
         private Task OpenDiagnostics()
@@ -68,16 +76,49 @@ namespace MIGA_Agent.ViewModels
                 return RunCardActionAsync("diagnostics", ShowAsync);
             return IsSshConnected && CheckConnectedIdentity() ? ShowAsync() : Task.CompletedTask;
 
-            Task ShowAsync()
+            async Task ShowAsync()
             {
+                var request = ServerAdministration.ViaSsh(_sshManager);
+                if (await SupportsUnifiedManagementAsync(request))
+                {
+                    new ServerManagementWindow(request, ConnectedHost(), DisplayName, ImportClientInvitationAsync)
+                    {
+                        Owner = Application.Current.MainWindow
+                    }.ShowDialog();
+                    await UpdateServerDemoStatusAsync();
+                    return;
+                }
                 new ServerDiagnosticsWindow(_sshManager, ConnectedHost()) { Owner = Application.Current.MainWindow }.ShowDialog();
-                return Task.CompletedTask;
+            }
+        }
+
+        private static async Task<bool> SupportsUnifiedManagementAsync(ServerAdminRequest request)
+        {
+            try
+            {
+                var capabilities = await request(Guid.Empty, "client", "capabilities", null);
+                return capabilities.TryGetProperty("management", out var feature) && feature.GetInt32() == 1;
+            }
+            catch (SshCommandFailure error) when (error.ServerErrorCode is "unknown_scope" or "unknown_operation" ||
+                (error.ExitStatus == 1 && error.ServerErrorCode == null))
+            {
+                return false;
             }
         }
 
         [RelayCommand]
         private Task OpenControlPorts() => RunCardActionAsync("ports", async () =>
         {
+            var request = ServerAdministration.ViaSsh(_sshManager);
+            if (await OnlineControlPortsSupported(request))
+            {
+                new OnlineControlPortsWindow(request, ConnectedHost(), null)
+                {
+                    Owner = Application.Current.MainWindow
+                }.ShowDialog();
+                if (_sshManager.IsConnected) await UpdateServerDemoStatusAsync();
+                return;
+            }
             var window = new ServerControlPortsWindow(_sshManager, $"{DisplayName} · {ConnectedHost()}")
             {
                 Owner = Application.Current.MainWindow
@@ -85,6 +126,23 @@ namespace MIGA_Agent.ViewModels
             window.ShowDialog();
             if (window.ApplyAttempted && _sshManager.IsConnected) await UpdateServerDemoStatusAsync();
         });
+
+        internal static async Task<bool> OnlineControlPortsSupported(ServerAdminRequest request, JsonElement? knownCapabilities = null)
+        {
+            try
+            {
+                var capabilities = knownCapabilities ?? await request(Guid.Empty, "client", "capabilities", null);
+                if (!capabilities.TryGetProperty("control_ports", out var feature) || feature.GetInt32() != 1)
+                    return false;
+                var status = await request(Guid.Empty, "server", "status", null);
+                return status.GetProperty("running").GetBoolean();
+            }
+            catch (SshCommandFailure error) when (error.ServerErrorCode is "unknown_scope" or "unknown_operation" ||
+                (error.ExitStatus == 1 && error.ServerErrorCode == null))
+            {
+                return false;
+            }
+        }
 
         private async Task ImportClientInvitationAsync(string invitation)
         {
@@ -152,7 +210,7 @@ namespace MIGA_Agent.ViewModels
         private string _sshButtonText = "Подключиться по SSH";
         public string CardSshButtonText => IsDraft ? "Добавить и подключиться по SSH" :
             IsDirty && !IsSshConnected ? "Сохранить и подключиться по SSH" : SshButtonText;
-        public bool ShowSaveServer => IsDraft || IsDirty;
+        public bool ShowSaveServer => !IsDraft && IsDirty;
         [ObservableProperty]
         private string _sshRowStatus = "SSH отключён";
         [ObservableProperty]
@@ -176,6 +234,20 @@ namespace MIGA_Agent.ViewModels
 
         [ObservableProperty]
         private string _dnsServer = "8.8.8.8";
+        private string? editingDnsBaseline;
+        private string? editingLogBaseline;
+        private PendingServerSettings? pendingServerSettings;
+
+        private sealed record PendingServerSettings(Guid RequestId, VerifiedVpsManagement Binding, ulong Revision,
+            string? Dns, string? LogLevel);
+
+        private void ObserveServerSettings(string? dns, string? log)
+        {
+            if (editingDnsBaseline == null || DnsServer == editingDnsBaseline)
+                DnsServer = editingDnsBaseline = dns ?? "";
+            if (editingLogBaseline == null || ServerLogLevel == editingLogBaseline)
+                ServerLogLevel = editingLogBaseline = LogLevels.Contains(log ?? "") ? log! : "none";
+        }
 
         [ObservableProperty]
         private bool _isBusy = false;
@@ -269,16 +341,14 @@ namespace MIGA_Agent.ViewModels
                 IsBusy = true;
                 SshRowStatus = "Подключаемся по SSH…";
                 ManagementCheckStatus = "Права на управление не проверены";
+                var notification = _dialogService.ShowPersistent("Подключение по SSH");
                 try
                 {
                     string host = ServerIp;
                     string user = ServerSshUser;
                     await _sshManager.ConnectAsync(host, DefaultSshPort, user, password, stored?.Fingerprint);
                     if (host != ServerIp || user != ServerSshUser)
-                    {
-                        DisconnectSsh();
-                        return;
-                    }
+                        throw new InvalidOperationException("Реквизиты SSH изменились во время входа.");
                     if (shouldSave) StageAuthenticatedSshPassword(host, user, password);
                     CancelSshPasswordEdit();
                     connectedHost = host;
@@ -303,9 +373,17 @@ namespace MIGA_Agent.ViewModels
                 }
                 try
                 {
-                    if (IsSshConnected) await UpdateServerDemoStatusAsync();
+                    if (IsSshConnected)
+                    {
+                        await UpdateServerDemoStatusAsync();
+                        await ResumeInstallAdminAsync();
+                    }
                 }
-                finally { IsBusy = false; }
+                finally
+                {
+                    IsBusy = false;
+                    _dialogService.ClosePersistent(notification, "Подключение по SSH", SshRowStatus, !IsSshConnected);
+                }
             }
             else
             {
@@ -379,6 +457,7 @@ namespace MIGA_Agent.ViewModels
                     confirmedLegacy != null && confirmedLegacy == legacyManagement && SameManagementIdentity(confirmedLegacy, observed))
                 {
                     if (!managementRestored) AdoptInstallation(inspected);
+                    else ObserveServerSettings(inspected.Dns, inspected.Log);
                 }
                 else
                 {
@@ -513,12 +592,15 @@ namespace MIGA_Agent.ViewModels
             return connectedHost;
         }
 
-        private async Task UploadServerBinaryAsync(string binary, string target)
+        private async Task UploadServerBinaryAsync(string binary, string target, NotificationEntry notification, string title)
         {
-            using var stream = File.OpenRead(binary);
+            _dialogService.UpdatePersistent(notification, title, "Проверка локального файла miga_server…");
+            using var stream = new FileStream(binary, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
             var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant();
             stream.Position = 0;
+            _dialogService.UpdatePersistent(notification, title, "Передача miga_server по SFTP…");
             await _sshManager.UploadFileAsync(stream, target);
+            _dialogService.UpdatePersistent(notification, title, "Проверка miga_server на VPS…");
             await _sshManager.ExecuteCheckedAsync(
                 $"{{ echo '{hash}  {target}' | sha256sum -c -; }} || {{ echo server_binary_checksum_failed >&2; exit 1; }}; " +
                 $"chmod 755 {target} && " +
@@ -529,7 +611,8 @@ namespace MIGA_Agent.ViewModels
         {
             IsBusy = true;
 
-            var notification = _dialogService.ShowPersistent("Обновление службы");
+            const string title = "Обновление службы";
+            var notification = _dialogService.ShowPersistent(title);
 
             try
             {
@@ -540,17 +623,19 @@ namespace MIGA_Agent.ViewModels
                 foreach (string script in updateFiles)
                     if (!File.Exists(Path.Combine(appDirectory, script)))
                         throw new FileNotFoundException(script + " отсутствует в установке Agent.");
+                _dialogService.UpdatePersistent(notification, title, "Подготовка временной папки на VPS…");
                 await _sshManager.ExecuteCheckedAsync($"mkdir -m 700 {staging}");
                 string result;
                 try
                 {
-                    _dialogService.UpdatePersistent(notification, "Обновление службы", "Загрузка, резервное копирование и проверка запуска...");
-                    await UploadServerBinaryAsync(BundledServerBinary, staging + "/miga_server");
+                    await UploadServerBinaryAsync(BundledServerBinary, staging + "/miga_server", notification, title);
                     foreach (string script in updateFiles)
                     {
+                        _dialogService.UpdatePersistent(notification, title, $"Передача {script} по SFTP…");
                         using var stream = new MemoryStream(Encoding.UTF8.GetBytes((await File.ReadAllTextAsync(Path.Combine(appDirectory, script))).Replace("\r\n", "\n")));
                         await _sshManager.UploadFileAsync(stream, staging + "/" + script);
                     }
+                    _dialogService.UpdatePersistent(notification, title, "Резервное копирование и обновление службы на VPS…");
                     result = await _sshManager.ExecuteCheckedAsync($"cd {staging} && bash prepare-dependencies.sh && python3 update-v2.py {QuoteShell(host)}", TimeSpan.FromMinutes(15));
                 }
                 finally
@@ -630,7 +715,8 @@ namespace MIGA_Agent.ViewModels
 
         private async Task InstallProtocolV2Async(string outgoingInterface)
         {
-            var notification = _dialogService.ShowPersistent("Установка службы");
+            const string title = "Установка службы";
+            var notification = _dialogService.ShowPersistent(title);
 
             try
             {
@@ -646,39 +732,57 @@ namespace MIGA_Agent.ViewModels
                 if (!File.Exists(localInstallScript))
                     throw new FileNotFoundException($"install.sh не найден в {appDirectory}");
 
-                _dialogService.UpdatePersistent(notification, "Установка службы", "Копирование файлов...");
+                _dialogService.UpdatePersistent(notification, title, "Подготовка временной папки на VPS…");
                 string host = ConnectedHost();
                 string staging = "/usr/local/.miga-install-" + Guid.NewGuid().ToString("N");
                 await _sshManager.ExecuteCheckedAsync($"mkdir -m 700 {staging}");
+                string cleanup = $"rm -f {staging}/miga_server {staging}/install.sh {staging}/install-v2.sh {staging}/prepare-dependencies.sh && rmdir {staging}";
+                bool trackedInstall = false;
+                ServerLifecycle.InstallResult? result = null;
                 try
                 {
-                    await UploadServerBinaryAsync(BundledServerBinary, staging + "/miga_server");
-                    using var installStream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(
-                        (await File.ReadAllTextAsync(localInstallScript)).Replace("\r\n", "\n")));
-                    await _sshManager.UploadFileAsync(installStream, staging + "/install.sh");
-                    using var v2Stream = new MemoryStream(Encoding.UTF8.GetBytes((await File.ReadAllTextAsync(localV2Script)).Replace("\r\n", "\n")));
-                    await _sshManager.UploadFileAsync(v2Stream, staging + "/install-v2.sh");
-                    using var dependencyStream = new MemoryStream(Encoding.UTF8.GetBytes((await File.ReadAllTextAsync(dependencyScript)).Replace("\r\n", "\n")));
-                    await _sshManager.UploadFileAsync(dependencyStream, staging + "/prepare-dependencies.sh");
-                    await _sshManager.ExecuteCheckedAsync($"cd {staging} && bash install.sh --protocol-v2 {QuoteShell(host)} {QuoteShell(outgoingInterface)}", TimeSpan.FromMinutes(15));
+                    await UploadServerBinaryAsync(BundledServerBinary, staging + "/miga_server", notification, title);
+                    foreach (var path in new[] { localInstallScript, localV2Script, dependencyScript })
+                    {
+                        string script = Path.GetFileName(path);
+                        _dialogService.UpdatePersistent(notification, title, $"Передача {script} по SFTP…");
+                        using var stream = new MemoryStream(Encoding.UTF8.GetBytes((await File.ReadAllTextAsync(path)).Replace("\r\n", "\n")));
+                        await _sshManager.UploadFileAsync(stream, staging + "/" + script);
+                    }
+                    _dialogService.UpdatePersistent(notification, title, "Установка и запуск службы на VPS…");
+                    string install = $"cd {staging} && bash install.sh --protocol-v2 {QuoteShell(host)} {QuoteShell(outgoingInterface)}";
+                    if (SaveHiddenAdminInvitation != null)
+                    {
+                        string request = BeginInstallAdminIssue(host);
+                        trackedInstall = true;
+                        result = await ServerLifecycle.ExecuteInstallAsync(_sshManager, request, install + " --install-receipt", cleanup);
+                    }
+                    else await _sshManager.ExecuteCheckedAsync(install, TimeSpan.FromMinutes(15));
                 }
                 finally
                 {
-                    try
+                    if (!trackedInstall)
                     {
-                        await _sshManager.ExecuteCheckedAsync($"rm -f {staging}/miga_server {staging}/install.sh {staging}/install-v2.sh {staging}/prepare-dependencies.sh && rmdir {staging}");
-                    }
-                    catch (Exception cleanupError)
-                    {
-                        _dialogService.ShowError("Не удалось удалить временные файлы установки: " + cleanupError.Message);
+                        try { await _sshManager.ExecuteCheckedAsync(cleanup); }
+                        catch (Exception cleanupError)
+                        {
+                            _dialogService.ShowError("Не удалось удалить временные файлы установки: " + cleanupError.Message);
+                        }
                     }
                 }
-                _dialogService.ClosePersistent(notification, "Установка службы", "Установка завершена успешно");
-
-                var installed = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
-                if (installed.Status == "installed") AdoptInstallation(installed);
+                _dialogService.UpdatePersistent(notification, title, "Проверка службы и приглашения администратора…");
+                bool savedAdmin = trackedInstall && await ResumeInstallAdminAsync(result);
+                if (trackedInstall && result?.Receipt != "succeeded")
+                    throw new IOException("Установка не подтверждена. Проверьте её исход по SSH.");
+                if (!trackedInstall)
+                {
+                    var installed = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
+                    if (installed.Status == "installed") AdoptInstallation(installed);
+                }
                 await UpdateServerDemoStatusAsync();
-                _dialogService.ShowInfo("Установка завершилась. Для подключения этого ПК используйте «Подключить это устройство».");
+                _dialogService.ClosePersistent(notification, title, savedAdmin
+                    ? "Служба установлена. Приглашение администратора сохранено."
+                    : "Служба установлена. Проверьте выдачу приглашения для этого устройства.");
             }
             catch (Exception ex)
             {
@@ -689,31 +793,39 @@ namespace MIGA_Agent.ViewModels
 
         private async Task StartServerDemoInternalAsync()
         {
+            if (!CheckConnectedIdentity()) return;
+            const string title = "Запуск службы";
+            var notification = _dialogService.ShowPersistent(title);
             try
             {
-                if (!CheckConnectedIdentity()) return;
+                _dialogService.UpdatePersistent(notification, title, "Ожидаем ответа VPS…");
                 await _sshManager.ExecuteCheckedAsync("set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
                     "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
                     "systemctl start miga_server");
                 await UpdateServerDemoStatusAsync();
+                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, serverState != ServerState.Running);
             }
             catch (Exception ex)
             {
-                _dialogService.ShowError($"Ошибка запуска службы: {ex.Message}");
+                _dialogService.ClosePersistent(notification, title, SshCommandErrors.UserMessage(ex), isError: true);
             }
         }
 
         private async Task StopServerDemoInternalAsync()
         {
+            if (!CheckConnectedIdentity()) return;
+            const string title = "Остановка службы";
+            var notification = _dialogService.ShowPersistent(title);
             try
             {
-                if (!CheckConnectedIdentity()) return;
+                _dialogService.UpdatePersistent(notification, title, "Ожидаем ответа VPS…");
                 await _sshManager.ExecuteCheckedAsync("set -eu; exec 9>>/run/miga-update.lock; flock -n 9; systemctl stop miga_server");
                 await UpdateServerDemoStatusAsync();
+                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, serverState != ServerState.Stopped);
             }
             catch (Exception ex)
             {
-                _dialogService.ShowError($"Ошибка остановки службы: {ex.Message}");
+                _dialogService.ClosePersistent(notification, title, SshCommandErrors.UserMessage(ex), isError: true);
             }
         }
 
@@ -721,27 +833,60 @@ namespace MIGA_Agent.ViewModels
         private async Task ApplyServerSettings()
         {
             if (!CanManageInstalled) return;
-            if (!_dialogService.ShowYesNo("Применить настройки и перезапустить службу?", "MIGA")) return;
             await ApplyServerConfigIfConnectedAsync();
         }
 
         public async Task ApplyServerConfigIfConnectedAsync()
         {
-            if (!_sshManager.IsConnected || !CheckConnectedIdentity())
+            if (!_sshManager.IsConnected || !CheckConnectedIdentity() ||
+                editingDnsBaseline is not { } previousDns || editingLogBaseline is not { } previousLog)
                 return;
 
             try
             {
+                var request = ServerAdministration.ViaSsh(_sshManager);
+                if (pendingServerSettings is { } pending)
+                {
+                    if (SameManagementIdentity(pending.Binding, AcceptedManagement))
+                    {
+                        await SendServerSettingsAsync(request, pending);
+                        return;
+                    }
+                    pendingServerSettings = null;
+                }
+
                 var serverConfig = new ServerConfig
                 {
                     LogLevel = ServerLogLevel,
                     DnsServer = DnsServer
                 };
+                bool editDns = serverConfig.DnsServer != previousDns;
+                bool editLog = serverConfig.LogLevel != previousLog;
+                if (!editDns && !editLog) return;
 
                 ServerConfigUpdate.Validate(serverConfig);
 
+                if (await SupportsUnifiedManagementAsync(request))
+                {
+                    if (AcceptedManagement is not { } binding) return;
+                    var current = await request(Guid.Empty, "settings", "get", null);
+                    if (!SameManagementIdentity(binding, AcceptedManagement) || !CheckConnectedIdentity()) return;
+                    if ((editDns && current.GetProperty("dns_server").GetString() != previousDns) ||
+                        (editLog && current.GetProperty("log_level").GetString() != previousLog))
+                        throw new SshCommandFailure("{\"error\":\"revision_conflict\"}", 1);
+                    pendingServerSettings = new(Guid.NewGuid(), binding, current.GetProperty("revision").GetUInt64(),
+                        editDns ? serverConfig.DnsServer : null, editLog ? serverConfig.LogLevel : null);
+                    await SendServerSettingsAsync(request, pendingServerSettings);
+                    return;
+                }
+                if (!_dialogService.ShowYesNo("Применить настройки и перезапустить службу?", "MIGA")) return;
                 string currentJson = await ExecuteConfigCommandAsync("if test -f /etc/miga/config.json; then cat /etc/miga/config.json; else printf '{}'; fi");
-                string? json = ServerConfigUpdate.Prepare(currentJson, serverConfig);
+                using var currentConfig = JsonDocument.Parse(currentJson);
+                var currentRoot = currentConfig.RootElement;
+                if ((editDns && ReadSetting(currentRoot, "dns_server", "") != previousDns) ||
+                    (editLog && ReadSetting(currentRoot, "log_level", "none") != previousLog))
+                    throw new SshCommandFailure("{\"error\":\"revision_conflict\"}", 1);
+                string? json = ServerConfigUpdate.Prepare(currentJson, serverConfig, editDns, editLog);
                 if (json == null)
                     return;
                 string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(currentJson))).ToLowerInvariant();
@@ -752,13 +897,45 @@ namespace MIGA_Agent.ViewModels
                     "tmp=$(mktemp /etc/miga/config.json.XXXXXX); trap 'rm -f -- \"$tmp\"' EXIT; " +
                     $"printf '%s' {QuoteShell(json)} > \"$tmp\"; mv -f -- \"$tmp\" /etc/miga/config.json; " +
                     "systemctl restart miga_server", TimeSpan.FromSeconds(60));
+                RecordAppliedSettings();
                 await UpdateServerDemoStatusAsync();
                 _dialogService.ShowInfo($"Конфигурация применена на сервере «{DisplayName}». Служба перезапущена.");
+
+                void RecordAppliedSettings()
+                {
+                    if (editDns) editingDnsBaseline = serverConfig.DnsServer;
+                    if (editLog) editingLogBaseline = serverConfig.LogLevel;
+                }
+
+                static string ReadSetting(JsonElement root, string name, string fallback) =>
+                    root.TryGetProperty(name, out var value) ? value.GetString() ?? fallback : fallback;
             }
             catch (Exception ex)
             {
                 _dialogService.ShowError($"Ошибка применения серверной конфигурации ({DisplayName}): {ex.Message}");
             }
+        }
+
+        private async Task SendServerSettingsAsync(ServerAdminRequest request, PendingServerSettings pending)
+        {
+            var fields = new Dictionary<string, object?> { ["revision"] = pending.Revision };
+            if (pending.Dns != null) fields["dns_server"] = pending.Dns;
+            if (pending.LogLevel != null) fields["log_level"] = pending.LogLevel;
+            try
+            {
+                await request(pending.RequestId, "settings", "set", fields);
+            }
+            catch (SshCommandFailure error) when (ServerAdministration.IsDefiniteMutationRejection(error))
+            {
+                if (ReferenceEquals(pending, pendingServerSettings)) pendingServerSettings = null;
+                throw;
+            }
+            if (!ReferenceEquals(pending, pendingServerSettings)) return;
+            pendingServerSettings = null;
+            if (pending.Dns != null) editingDnsBaseline = pending.Dns;
+            if (pending.LogLevel != null) editingLogBaseline = pending.LogLevel;
+            await UpdateServerDemoStatusAsync();
+            _dialogService.ShowInfo($"Конфигурация применена на сервере «{DisplayName}».");
         }
 
         private async Task<string> ExecuteConfigCommandAsync(string command)

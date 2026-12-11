@@ -6,8 +6,8 @@ public partial class MainViewModel
 {
     private bool _hadRoutingRules;
 
-    private bool HasRoutingRules => SavedClientProfiles.Any(tab =>
-        tab.RedirectProcesses.Count > 0 || tab.RedirectDomains.Count > 0 || tab.RedirectIps.Count > 0);
+    private bool HasRoutingRules => RouteClientProfiles.Any(tab => tab.Enabled &&
+        (tab.RedirectProcesses.Count > 0 || tab.RedirectDomains.Count > 0 || tab.RedirectIps.Count > 0));
 
     private void RefreshEditedRouting(bool offerSplit)
     {
@@ -254,7 +254,7 @@ public partial class MainViewModel
         var index = new Dictionary<string, List<(ServerTabViewModel, int)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var server in Servers)
         {
-            if (server == excludeServer) continue;
+            if (server == excludeServer || server.HiddenFromRoutes) continue;
             var items = ItemsOf(server, kind);
             for (int i = 0; i < items.Count; i++)
             {

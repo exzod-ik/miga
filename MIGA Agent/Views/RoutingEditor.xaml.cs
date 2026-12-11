@@ -19,6 +19,7 @@ public partial class RoutingEditor : UserControl
     private bool _loading;
     private bool _editingList;
     private string? _requestedProfile;
+    internal NotificationCenter Notifications { get; set; } = new();
 
     public RoutingEditor() => InitializeComponent();
 
@@ -37,24 +38,24 @@ public partial class RoutingEditor : UserControl
 
     private void ModelChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (IsVisible && e.PropertyName == nameof(MainViewModel.SavedClientProfiles)) RefreshServers();
+        if (IsVisible && e.PropertyName == nameof(MainViewModel.RouteClientProfiles)) RefreshServers();
     }
 
     internal void ShowProfile(string profileKey)
     {
         _requestedProfile = profileKey;
         ResetInput();
-        RefreshServers();
+        if (IsVisible) RefreshServers();
     }
 
     private void RefreshServers()
     {
         if (ServerBox == null || RuleList == null) return;
         var selected = ServerBox.SelectedItem as ServerTabViewModel;
-        var servers = _model?.SavedClientProfiles.ToArray() ?? [];
+        var servers = _model?.RouteClientProfiles.ToArray() ?? [];
         _loading = true;
         ServerBox.ItemsSource = servers;
-        var requested = _requestedProfile is { } key ? servers.FirstOrDefault(server => MainViewModel.RuleProfileKey(server.ToServerEntry()) == key) : null;
+        var requested = _requestedProfile is { } key ? servers.FirstOrDefault(server => MainViewModel.RuleProfileKey(server.ToServerEntry(includeRules: false)) == key) : null;
         _requestedProfile = null;
         ServerBox.SelectedItem = requested ?? (servers.Contains(selected) ? selected :
             servers.Contains(_model?.HomePrimary) ? _model!.HomePrimary : servers.FirstOrDefault());
@@ -95,8 +96,7 @@ public partial class RoutingEditor : UserControl
         DomainTab.Content = $"Домены ({server?.RedirectDomains.Count ?? 0})";
         AddressTab.Content = $"IP ({server?.RedirectIps.Count ?? 0})";
         EditorFields.IsEnabled = server != null;
-        if (server is null && EditorStatus.Text.Length == 0)
-            EditorStatus.Text = "Добавьте сервер на вкладке «Мои серверы».";
+        EditorStatus.Text = server is null ? "Добавьте сервер на вкладке «Мои серверы»." : "";
         RuleColumnTitle.Text = _kind switch
         {
             RedirectKind.Process => "Приложение",
@@ -226,7 +226,7 @@ public partial class RoutingEditor : UserControl
         bool replaced = _model!.ReplaceRoutingRules(_kind, server, AddRuleBox.Text, Confirm, out string report);
         if (replaced || (!declined && report.Length == 0)) SetListEditing(false);
         if (replaced) RefreshRules();
-        EditorStatus.Text = report;
+        Notify(report, replaced ? NotificationKind.Success : NotificationKind.Warning);
     }
 
     private void Delete_Click(object sender, RoutedEventArgs e) => DeleteRules(all: false);
@@ -241,7 +241,7 @@ public partial class RoutingEditor : UserControl
             "Удалить правила", defaultYes: false);
         int removed = _model!.DeleteServerRoutingRules(_kind, server, items, Confirm);
         if (removed == 0) return;
-        EditorStatus.Text = $"Удалено правил: {removed}. Примените изменения для сохранения.";
+        Notify($"Удалено правил: {removed}. Примените изменения для сохранения.", NotificationKind.Success);
         RefreshRules();
     }
 
@@ -270,15 +270,16 @@ public partial class RoutingEditor : UserControl
             .Where(value => RoutingRuleInput.Normalize(_kind, value) == null).ToArray();
         if (invalid.Length != 0)
         {
-            EditorStatus.Text = $"Неверный ввод: {string.Join(", ", invalid.Take(3))}. {AddHelp.Text}";
+            Notify($"Неверный ввод: {string.Join(", ", invalid.Take(3))}. {AddHelp.Text}", NotificationKind.Warning);
             return;
         }
-        if (_model!.AssignRoutingRules(_kind, server, selected, typed, ConfirmTransfer, out string report))
+        bool assigned = _model!.AssignRoutingRules(_kind, server, selected, typed, ConfirmTransfer, out string report);
+        if (assigned)
         {
             AddRuleBox.Clear();
             RefreshRules();
         }
-        EditorStatus.Text = report;
+        Notify(report, assigned ? NotificationKind.Success : NotificationKind.Warning);
     }
 
     private bool ConfirmTransfer(string target, IReadOnlyList<string> rules) => new IssuesDialog("Подтвердите перенос правил",
@@ -293,8 +294,13 @@ public partial class RoutingEditor : UserControl
         if (SelectedServer is not { } server) return;
         var picker = new RoutingAssignmentsWindow(_model!, _kind, server, transferOnly) { Owner = Window.GetWindow(this) };
         if (picker.ShowDialog() != true) return;
-        EditorStatus.Text = picker.Report;
+        Notify(picker.Report, NotificationKind.Success);
         RefreshRules();
+    }
+
+    private void Notify(string message, NotificationKind kind)
+    {
+        if (!string.IsNullOrWhiteSpace(message)) Notifications.Show("Маршрутизация", message, kind);
     }
 
     private sealed class RuleRow(RedirectItemViewModel item)

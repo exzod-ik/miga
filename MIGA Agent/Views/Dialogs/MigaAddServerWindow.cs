@@ -13,10 +13,10 @@ internal sealed class MigaAddServerWindow : Window
 
     private (Method Method, string? Payload)? selection;
 
-    internal MigaAddServerWindow(Window owner, Func<Window, string?>? pickFile = null)
+    internal MigaAddServerWindow(Window owner, Func<Window, string?>? pickFile = null, bool administration = false)
     {
         Owner = owner;
-        Title = "Добавить сервер";
+        Title = administration ? "Импорт административного приглашения" : "Добавить сервер";
         SizeToContent = SizeToContent.WidthAndHeight;
         ResizeMode = ResizeMode.NoResize;
         MaxHeight = SystemParameters.WorkArea.Height;
@@ -38,12 +38,11 @@ internal sealed class MigaAddServerWindow : Window
             actions.Children.Add(button);
             return button;
         }
-        var vps = Add("Новый сервер");
+        var vps = administration ? null : Add("Новый сервер");
         var file = Add("Приглашение");
         var qr = Add("Добавить по QR", 0);
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 280, Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
-        body.Children.Add(status);
         Content = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var notifications = NotificationHost.Attach(this);
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key != Key.Escape) return;
@@ -57,13 +56,12 @@ internal sealed class MigaAddServerWindow : Window
             DialogResult = true;
         }
 
-        vps.Click += (_, _) => Finish(Method.Ssh);
+        if (vps != null) vps.Click += (_, _) => Finish(Method.Ssh);
         file.Click += async (_, _) =>
         {
             string? path = (pickFile ?? PickMigaFile)(this);
             if (path == null) return;
             actions.IsEnabled = false;
-            status.Visibility = Visibility.Collapsed;
             try
             {
                 string value = await ClientFileActivation.ReadSelectedFileAsync(path);
@@ -71,8 +69,8 @@ internal sealed class MigaAddServerWindow : Window
             }
             catch (Exception error)
             {
-                status.Text = error is InvalidDataException ? error.Message : "Не удалось открыть данные MIGA или изображение QR-кода.";
-                status.Visibility = Visibility.Visible;
+                notifications.Show("Приглашение", error is InvalidDataException ? error.Message :
+                    "Не удалось открыть данные MIGA или изображение QR-кода.", NotificationKind.Error);
             }
             finally { actions.IsEnabled = true; }
         };

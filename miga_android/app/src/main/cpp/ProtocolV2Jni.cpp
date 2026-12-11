@@ -12,7 +12,7 @@ namespace {
 using namespace miga::v2;
 struct Context {
     std::atomic<int> data{-1};
-    std::unique_ptr<ProtocolV2Session> session;
+    std::shared_ptr<ProtocolV2Session> session;
     Ipv4Reassembler fragments;
     Id probe{};
     Id probeSession{};
@@ -33,7 +33,10 @@ struct Context {
         }
         return probePath;
     }
-    ~Context() { session.reset(); if (const int fd = data.load(); fd >= 0) close(fd); }
+    ~Context() {
+        if (session) session->Stop();
+        if (const int fd = data.load(); fd >= 0) close(fd);
+    }
 };
 Context* Get(jlong handle) { return reinterpret_cast<Context*>(handle); }
 Bytes Read(JNIEnv* env, jbyteArray input) {
@@ -64,7 +67,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         context->data.store(dup(data));
         const int dataSocket = context->data.load();
         if (dataSocket < 0) return 0;
-        context->session = std::make_unique<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
+        context->session = std::make_shared<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
             legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge,
             mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent);
         context->session->SetMaximumPayload(1408);
@@ -170,6 +173,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         Bytes output;
         if (!DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet.data(), packet.size(), output))
             return nullptr;
+        if (context->session->ReceiveSessionAdmin(*state, output)) return nullptr;
         const auto path = context->UpdateProbePath(*state);
         if (output.empty()) return nullptr;
         if ((output[0] >> 4) != 4) {
@@ -214,6 +218,56 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         return Write(env, output);
     } catch (...) { return nullptr; }
 }
+extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_retainAdminSession(
+    JNIEnv*, jobject, jlong handle) {
+    try {
+        const auto* context = Get(handle);
+        if (!context || !context->session) return 0;
+        return reinterpret_cast<jlong>(new std::shared_ptr<ProtocolV2Session>(context->session));
+    } catch (...) { return 0; }
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_sessionAdmin(
+    JNIEnv* env, jobject, jlong retained, jlong operationHigh, jlong operationLow,
+    jint datagramLimit, jbyteArray input, jobject authorization, jintArray dispatch) {
+    std::unique_ptr<std::shared_ptr<ProtocolV2Session>> session(
+        reinterpret_cast<std::shared_ptr<ProtocolV2Session>*>(retained));
+    if (!dispatch || env->GetArrayLength(dispatch) != 1) return nullptr;
+    auto delivery = SessionAdminDelivery::NotSent;
+    auto send = [&]() -> jbyteArray {
+        if (!session || !*session || !authorization || !input) return nullptr;
+        const jclass type = env->FindClass("java/util/function/BooleanSupplier");
+        if (!type) return nullptr;
+        const jmethodID check = env->GetMethodID(type, "getAsBoolean", "()Z");
+        env->DeleteLocalRef(type);
+        if (!check) return nullptr;
+        Bytes id;
+        Put64(id, static_cast<uint64_t>(operationHigh));
+        Put64(id, static_cast<uint64_t>(operationLow));
+        Id operation{};
+        std::copy(id.begin(), id.end(), operation.begin());
+        const auto budget = datagramLimit < 0 ? MaxAdminDatagram : static_cast<size_t>(datagramLimit);
+        const auto command = Read(env, input);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto result = (*session)->RequestSessionAdmin(operation, command, budget, [&] {
+            const bool allowed = env->CallBooleanMethod(authorization, check) == JNI_TRUE;
+            if (!env->ExceptionCheck()) return allowed;
+            env->ExceptionClear();
+            return false;
+        }, &delivery);
+        return Write(env, Bytes(result.begin(), result.end()));
+    };
+    jbyteArray reply = nullptr;
+    try { reply = send(); } catch (...) {}
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        reply = nullptr;
+    }
+    const auto outcome = static_cast<jint>(delivery);
+    env->SetIntArrayRegion(dispatch, 0, 1, &outcome);
+    return reply;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_rebind(JNIEnv*, jobject, jlong handle, jint data, jint control, jboolean mobile, jint warmupCount, jint warmupSize, jint warmupFill, jint warmupPause, jint warmupContent) {
     auto* context = Get(handle);
     if (!context || !context->session) return JNI_FALSE;
@@ -239,6 +293,13 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_reb
     return JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_close(JNIEnv*, jobject, jlong handle) { delete Get(handle); }
+
+extern "C" JNIEXPORT void JNICALL Java_org_miga_android_ProtocolV2Native_setControlPorts(
+    JNIEnv*, jobject, jlong handle, jint first, jint last)
+{
+    if (auto* context = Get(handle); context && first >= 1024 && last >= first && last <= 65535)
+        context->session->SetControlPortRange(static_cast<uint16_t>(first), static_cast<uint16_t>(last));
+}
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_verifyControlPorts(
         JNIEnv* env, jobject, jbyteArray keyBytes, jbyteArray signedMessage, jbyteArray proofBytes) {

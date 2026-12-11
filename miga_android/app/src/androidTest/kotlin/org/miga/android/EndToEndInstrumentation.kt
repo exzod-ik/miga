@@ -3,13 +3,22 @@ package org.miga.android
 import android.app.Activity
 import android.app.Application
 import android.app.Instrumentation
+import android.content.ClipboardManager
+import android.content.ClipData
+import android.content.ContentValues
 import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.VpnService
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -42,7 +51,16 @@ class EndToEndInstrumentation : Instrumentation() {
         val result = Bundle()
         val status = try {
             check(targetContext.packageName == "org.miga.android.e2e")
-            val config = JSONObject(targetContext.filesDir.resolve("e2e.json").readText())
+            val localFixture = suite == "remove-admin-invitation" || suite == "copy-admin-invitation"
+            val config = if (localFixture || suite == "import-admin-invitation") JSONObject() else
+                JSONObject(targetContext.filesDir.resolve("e2e.json").readText())
+            val fixture = runBlocking {
+                when {
+                    localFixture -> seedAdministrationRemoval(suite == "copy-admin-invitation")
+                    suite == "import-admin-invitation" -> seedAdministrativeImport()
+                    else -> null
+                }
+            }
             activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             runOnMainSync { activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             runBlocking {
@@ -50,6 +68,9 @@ class EndToEndInstrumentation : Instrumentation() {
                     "provision" -> provision(config, expectFailure = false)
                     "reject-unreachable-bind" -> provision(config, expectFailure = true)
                     "transport" -> transport(config)
+                    "remove-admin-invitation" -> verifyAdministrationRemoval(checkNotNull(fixture))
+                    "copy-admin-invitation" -> verifyAdministrationCopy(checkNotNull(fixture))
+                    "import-admin-invitation" -> verifyAdministrationImport(checkNotNull(fixture))
                     else -> error("Unknown suite")
                 }
             }
@@ -57,11 +78,208 @@ class EndToEndInstrumentation : Instrumentation() {
             Activity.RESULT_OK
         } catch (failure: Exception) {
             result.putString("failed", "$stage (${failure.javaClass.simpleName})")
+            if (suite.endsWith("-admin-invitation")) result.putString("detail", failure.message)
             Activity.RESULT_CANCELED
         } finally {
             runOnMainSync { activity?.finish() }
         }
         finish(status, result)
+    }
+
+    private suspend fun seedAdministrationRemoval(multipleInvitations: Boolean): SavedSettings {
+        stage = "seed isolated invitations"
+        val store = DataStoreSettings(targetContext)
+        check(store.read().document == null)
+        val secrets = KeystoreSecretStore(targetContext)
+        val repository = SettingsRepository(store, secrets) { false }
+        val host = "192.0.2.87"
+        fun encode(bytes: ByteArray) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        fun invitation(client: Int): InvitationSecret {
+            val key = encode(ByteArray(32) { (it + 1).toByte() })
+            val id = encode(ByteArray(16) { (it + client).toByte() })
+            val json = JSONObject().put("v", 2).put("host", host).put("ports", JSONArray(listOf(12000, 12000)))
+                .put("server_key", key).put("server_secret", key).put("client_id", id).put("client_secret", key)
+            return InvitationSecret("miga2:" + encode(json.toString().toByteArray(Charsets.UTF_8)))
+        }
+        stage = "seed the route invitation"
+        val route = repository.saveProfile(null, "VPS Route Test", host, "12000", "12000", invitation(1)).profiles.single()
+        stage = "seed the hidden admin invitation"
+        val admin = repository.saveProfile(null, "VPS Admin Test", host, "12000", "12000", invitation(2),
+            deviceRequest = UUID.randomUUID().toString(), hiddenAdmin = true).profiles.single { it.hiddenFromRoutes }
+        if (multipleInvitations) repository.saveProfile(null, "VPS Admin Alternate", host, "12000", "12000", invitation(3),
+            deviceRequest = UUID.randomUUID().toString(), hiddenAdmin = true)
+        stage = "seed the routing rules"
+        repository.configureRouting(route.id, full = false)
+        repository.editRules(route.id, RouteTab.APPS, setOf("org.example.route"), true)
+        repository.editRules(route.id, RouteTab.IP, setOf("8.8.4.4"), true)
+        return repository.editRules(route.id, RouteTab.DOMAINS, setOf("route.example"), true).also {
+            check(it.profiles.contains(admin))
+        }
+    }
+
+    private suspend fun verifyAdministrationRemoval(before: SavedSettings) {
+        val store = DataStoreSettings(targetContext)
+        val secrets = KeystoreSecretStore(targetContext)
+        val admin = before.profiles.single { it.hiddenFromRoutes }
+        val route = before.profiles.single { !it.hiddenFromRoutes }
+        val routeInvitation = secrets.get(route.secretRef)
+        stage = "open the invitation-backed VPS"
+        tap("Серверы")
+        tap("Администрирование")
+        waitForText("Добавить сервер")
+        tap(route.name)
+        stage = "confirm removal through the VPS card"
+        tap("Удалить сервер")
+        waitForText("Удалить сервер «${route.name}»?")
+        tap("Удалить")
+        waitForText("Добавить сервер")
+        check(findText(route.name) == null)
+        stage = "verify saved profile, secret and routing rules"
+        check(store.read().decode() == before.copy(profiles = listOf(route)))
+        check(runCatching { secrets.get(admin.secretRef) }.exceptionOrNull() is SecretUnavailable)
+        check(secrets.get(route.secretRef) == routeInvitation)
+    }
+
+    private suspend fun verifyAdministrationCopy(before: SavedSettings) {
+        val hidden = before.profiles.filter { it.hiddenFromRoutes }
+        val profile = hidden.single { it.name == "VPS Admin Alternate" }
+        val route = before.profiles.single { !it.hiddenFromRoutes }
+        val expected = KeystoreSecretStore(targetContext).get(profile.secretRef).invitation
+        stage = "open administration card without connecting"
+        tap("Серверы")
+        tap("Администрирование")
+        tap(route.name)
+        stage = "copy one of two hidden invitations"
+        tap("Поделиться приглашением")
+        waitForText("Каким приглашением поделиться?")
+        tap(profile.name + " · " + profile.address + " · " + profile.id.take(8))
+        waitForText("Поделиться доступом")
+        waitForText("Сохранить файл .miga")
+        waitForText("Сохранить изображение")
+        tap("Копировать текст")
+        val clipboard = targetContext.getSystemService(ClipboardManager::class.java)
+        try {
+            withTimeout(5000) {
+                var matches = false
+                while (!matches) {
+                    runOnMainSync { matches = clipboard?.primaryClip?.getItemAt(0)?.text?.toString() == expected }
+                    if (!matches) delay(100)
+                }
+            }
+        } finally {
+            runOnMainSync { clipboard?.clearPrimaryClip() }
+        }
+        stage = "verify profile visibility and routing were unchanged"
+        check(DataStoreSettings(targetContext).read().decode() == before)
+    }
+
+    private fun tap(text: String) {
+        val bounds = android.graphics.Rect()
+        waitForText(text).getBoundsInScreen(bounds)
+        check(!bounds.isEmpty)
+        val result = uiAutomation.executeShellCommand("input tap ${bounds.centerX()} ${bounds.centerY()}")
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(result).use { it.readBytes() }
+    }
+
+    private fun administrationImportInvitation(host: String, clientNumber: Int): String {
+        fun encode(bytes: ByteArray) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        val key = encode(ByteArray(32) { (it + clientNumber).toByte() })
+        val client = encode(ByteArray(16) { (it + clientNumber + 1).toByte() })
+        val data = JSONObject().put("v", 2).put("protocol", "2.1").put("host", host)
+            .put("ports", JSONArray(listOf(12000, 12000)))
+            .put("server_key", key).put("server_secret", key).put("client_id", client).put("client_secret", key)
+        return "miga2:" + encode(data.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private suspend fun seedAdministrativeImport(): SavedSettings {
+        val store = DataStoreSettings(targetContext)
+        check(store.read().document == null)
+        val repository = SettingsRepository(store, KeystoreSecretStore(targetContext)) { false }
+        val address = "192.0.2.91"
+        val profile = repository.saveProfile(null, "Existing route", address, "12000", "12000",
+            InvitationSecret(administrationImportInvitation(address, 1))).profiles.single()
+        repository.configureRouting(profile.id, full = false)
+        return repository.editRules(profile.id, RouteTab.DOMAINS, setOf("keep.example"), true)
+    }
+
+    private suspend fun verifyAdministrationImport(before: SavedSettings) {
+        val store = DataStoreSettings(targetContext)
+        val host = "192.0.2.89"
+        val invitation = administrationImportInvitation(host, 2)
+        val clipboard = checkNotNull(targetContext.getSystemService(ClipboardManager::class.java))
+        stage = "open administration import"
+        tap("Серверы")
+        tap("Администрирование")
+        fun openImport() {
+            tap("Импорт приглашения")
+            waitForText("Импорт административного приглашения")
+        }
+        stage = "cancel administrative import"
+        openImport()
+        runOnMainSync { clipboard.setPrimaryClip(ClipData.newPlainText("MIGA test", invitation)) }
+        try {
+            tap("Вставить текст…")
+            tap("Вставить из буфера")
+            tap("Продолжить")
+            waitForText("Импорт приглашения")
+            tap("Отмена")
+        } finally { runOnMainSync { clipboard.clearPrimaryClip() } }
+        check(store.read().decode() == before) { "Cancelling import changed saved settings" }
+        tap(targetContext.getString(R.string.back))
+
+        stage = "import administrative invitation file"
+        openImport()
+        importAdministrationDocument("application/octet-stream", "miga") { it.write(invitation.toByteArray()) }
+        waitForText("Импортировать")
+        tap("Импортировать")
+        waitForText(host)
+
+        stage = "repeat import from an image of the same QR code"
+        openImport()
+        importAdministrationDocument("image/png", "png") { output ->
+            val qr = QRCodeWriter().encode(invitation, BarcodeFormat.QR_CODE, 480, 480)
+            val bitmap = Bitmap.createBitmap(qr.width, qr.height, Bitmap.Config.ARGB_8888)
+            try {
+                for (y in 0 until qr.height) for (x in 0 until qr.width)
+                    bitmap.setPixel(x, y, if (qr[x, y]) Color.BLACK else Color.WHITE)
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            } finally { bitmap.recycle() }
+        }
+        waitForText("Импортировать")
+        tap("Импортировать")
+        waitForText(host)
+
+        stage = "verify hidden profile and unchanged routing"
+        val settings = store.read().decode()
+        val profile = settings.profiles.single { it.hiddenFromRoutes }
+        check(!profile.enabled && settings.copy(profiles = settings.profiles - profile) == before) {
+            "Administrative import changed the existing profile or routing"
+        }
+        check(KeystoreSecretStore(targetContext).get(profile.secretRef).invitation == invitation) { "Stored invitation changed" }
+        tap("Мои серверы")
+        waitForText("Existing route")
+        check(findText(host) == null) { "Administration card appeared in My Servers" }
+    }
+
+    private fun importAdministrationDocument(mime: String, extension: String, write: (java.io.OutputStream) -> Unit) {
+        val resolver = targetContext.contentResolver
+        val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "miga-e2e-${UUID.randomUUID()}.$extension")
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+        }))
+        try {
+            checkNotNull(resolver.openOutputStream(uri)).use(write)
+            val filter = IntentFilter(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                addDataType("*/*")
+            }
+            val monitor = addMonitor(filter, ActivityResult(Activity.RESULT_OK, Intent().setData(uri)), true)
+            try {
+                tap("Приглашение")
+                waitForText("Импортировать")
+                check(monitor.hits == 1) { "The import did not use the document picker" }
+            } finally { removeMonitor(monitor) }
+        } finally { resolver.delete(uri, null, null) }
     }
 
     private suspend fun provision(config: JSONObject, expectFailure: Boolean) {
@@ -150,7 +368,7 @@ class EndToEndInstrumentation : Instrumentation() {
         try {
             check(preferences.edit().putString("servers", JSONArray().put(row).toString()).commit())
             click("Серверы")
-            click("Администрирование серверов")
+            click("Администрирование")
             click(name)
             click("Действия службы")
             repeat(2) {

@@ -101,6 +101,126 @@ public partial class MainViewModel
         updates.Add(update);
     }
 
+    internal async Task CheckOnlineControlPortsTargetAsync(string profileId, string host)
+    {
+        var previous = await _configService.ReadSnapshotAsync();
+        RebaseExternalOptions(previous.Config);
+        var credential = ControlPortsCredential(previous.Config, profileId, host, requireEnabled: true);
+        await _profileAccess.CheckOnlineControlPortsTargetAsync(profileId, credential, host);
+    }
+
+    internal async Task ApplyOnlineControlPortsAsync(string profileId, string host, JsonElement update)
+    {
+        if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning || _serviceTransitionInProgress ||
+            Servers.Any(tab => tab.IsBusy)) throw new InvalidOperationException("Дождитесь завершения текущей операции.");
+        var (_, ports) = ServerTabViewModel.ReadControlPortUpdate(update, host);
+        _exchangeBusy = true;
+        NotifyHomeStatus();
+        try
+        {
+            var previous = await _configService.ReadSnapshotAsync();
+            RebaseExternalOptions(previous.Config);
+            var credential = ControlPortsCredential(previous.Config, profileId, host, requireEnabled: true);
+            await _profileAccess.UpdateOnlineControlPortsAsync(profileId, credential, host, update);
+            await SaveControlPortsMetadataAsync(previous, credential, host, ports, update);
+        }
+        finally
+        {
+            _exchangeBusy = false;
+            NotifyHomeStatus();
+        }
+    }
+
+    private async Task RefreshControlPortsForImportAsync(ServerTabViewModel tab)
+    {
+        if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning || _serviceTransitionInProgress ||
+            !Servers.Contains(tab) || Servers.Any(other => other != tab && other.IsBusy) || tab.ProfileId is not { } profileId)
+            throw new ControlPortsProfileException("Дождитесь завершения текущей операции и повторите импорт.");
+        if (_pendingInvitations.ContainsKey(profileId) || _pendingPortUpdates.ContainsKey(profileId)) return;
+
+        string host = tab.ServerIp;
+        _exchangeBusy = true;
+        NotifyHomeStatus();
+        try
+        {
+            var previous = await _configService.ReadSnapshotAsync();
+            RebaseExternalOptions(previous.Config);
+            var credential = ControlPortsCredential(previous.Config, profileId, host, requireEnabled: false);
+            if (credential != tab.StoredCredentialId)
+                throw new ControlPortsProfileException("Сохранённое приглашение изменилось. Откройте настройки заново.");
+
+            ProtocolV2Invitation invitation;
+            try { invitation = ProtocolV2Invitation.Parse(await _profileAccess.ExportAccessAsync(credential)); }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                throw new ControlPortsProfileException("Не удалось прочитать управляющие порты из сохранённого приглашения.", error);
+            }
+            if (invitation.Host != host)
+                throw new ControlPortsProfileException("Сохранённое приглашение относится к другому серверу.");
+
+            await SaveControlPortsMetadataAsync(previous, credential, host, (invitation.FirstPort, invitation.LastPort));
+        }
+        finally
+        {
+            _exchangeBusy = false;
+            NotifyHomeStatus();
+        }
+    }
+
+    private async Task SaveControlPortsMetadataAsync(ClientConfigSnapshot previous, string credential, string host,
+        (int Start, int End) ports, JsonElement? appliedUpdate = null)
+    {
+        var desired = previous.Config;
+        var aliases = desired.Servers.Where(row => row.StoredCredentialId == credential && row.ServerIp == host).ToArray();
+        try
+        {
+            if (aliases.Any(row => (row.ControlPorts.Start, row.ControlPorts.End) != ports))
+            {
+                desired = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(previous.Config))!;
+                foreach (var row in desired.Servers.Where(row => row.StoredCredentialId == credential && row.ServerIp == host))
+                    row.ControlPorts = new() { Start = ports.Start, End = ports.End };
+                if (await _configService.TrySaveWithRevisionAsync(desired, previous) == null)
+                    throw new IOException("Изменилась ревизия настроек.");
+            }
+            else if ((await _configService.ReadSnapshotAsync()).Revision != previous.Revision)
+                throw new IOException("Изменилась ревизия настроек.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new ControlPortsProfileException("Не удалось согласовать диапазон портов с сохранённым приглашением. Повторите действие.", error);
+        }
+
+        _restoringEdits = true;
+        try
+        {
+            AcceptActiveConfig(desired);
+            foreach (var tab in Servers)
+            {
+                if (tab.ProfileId is not { } id || tab.StoredCredentialId != credential || tab.ServerIp != host ||
+                    !aliases.Any(row => row.ProfileId == id) || _pendingInvitations.ContainsKey(id)) continue;
+                if (_pendingPortUpdates.TryGetValue(id, out var updates))
+                {
+                    if (appliedUpdate is { } update && JsonElement.DeepEquals(updates[0], update)) updates.RemoveAt(0);
+                    if (updates.Count != 0) continue;
+                    _pendingPortUpdates.Remove(id);
+                }
+                tab.ObserveControlPorts(ports.Start, ports.End);
+            }
+        }
+        finally { _restoringEdits = false; }
+        UpdatePendingEdits();
+    }
+
+    private static string ControlPortsCredential(ClientConfig config, string profileId, string host, bool requireEnabled)
+    {
+        var matches = config.Servers.Where(server => !server.RequiresInvitation && server.ProfileId == profileId)
+            .Take(2).ToArray();
+        if (matches.Length != 1 || requireEnabled && !matches[0].Enabled || matches[0].ServerIp != host ||
+            matches[0].StoredCredentialId is not { } credential)
+            throw new ControlPortsProfileException("Сначала примените настройки VPN-подключения для выбранного сервера.");
+        return credential;
+    }
+
     internal void StageThemePreference(string theme)
     {
         _pendingThemePreference = theme == _savedThemePreference ? null : theme;

@@ -10,6 +10,10 @@ namespace MIGA_Agent.Services
 
     public class SshManager : ISshManager
     {
+        private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(45);
+        private static readonly TimeSpan TransferTimeout = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan TransferIdleTimeout = TimeSpan.FromSeconds(30);
         private SshClient? _client;
         private byte[]? _hostKey;
 
@@ -36,6 +40,8 @@ namespace MIGA_Agent.Services
             {
                 _client?.Dispose();
                 _client = new SshClient(host, port, username, password);
+                _client.ConnectionInfo.Timeout = ConnectionTimeout;
+                _client.KeepAliveInterval = TimeSpan.FromSeconds(15);
                 _client.HostKeyReceived += (_, e) =>
                 {
                     string path = PinPath(host, port);
@@ -76,12 +82,14 @@ namespace MIGA_Agent.Services
 
         public async Task<string> ExecuteCommandAsync(string command)
         {
-            if (!IsConnected)
+            var connection = _client;
+            if (connection?.IsConnected != true)
                 throw new InvalidOperationException("SSH not connected");
 
             return await Task.Run(() =>
             {
-                using var cmd = _client!.CreateCommand(command);
+                using var cmd = connection.CreateCommand(command);
+                cmd.CommandTimeout = CommandTimeout;
                 string result = cmd.Execute();
                 return result;
             });
@@ -92,11 +100,8 @@ namespace MIGA_Agent.Services
             if (!IsConnected)
                 throw new InvalidOperationException("SSH not connected");
 
-            await Task.Run(() =>
-            {
-                using var sftp = OpenSftp();
-                sftp.UploadFile(localStream, remotePath);
-            });
+            await TransferAsync((sftp, transferred, token) =>
+                sftp.UploadFileAsync(localStream, remotePath, new TransferProgress<UploadFileProgressReport>(transferred), token));
         }
 
         public async Task UploadFileAsync(string localPath, string remotePath)
@@ -110,11 +115,8 @@ namespace MIGA_Agent.Services
             if (!IsConnected)
                 throw new InvalidOperationException("SSH not connected");
 
-            await Task.Run(() =>
-            {
-                using var sftp = OpenSftp();
-                sftp.DownloadFile(remotePath, localStream);
-            });
+            await TransferAsync((sftp, transferred, token) =>
+                sftp.DownloadFileAsync(remotePath, localStream, new TransferProgress<DownloadFileProgressReport>(transferred), token));
         }
 
         public async Task DownloadFileAsync(string remotePath, string localPath)
@@ -128,26 +130,48 @@ namespace MIGA_Agent.Services
             Disconnect();
         }
 
-        private SftpClient OpenSftp()
+        private sealed class TransferProgress<T>(Action transferred) : IProgress<T>
+        {
+            public void Report(T _) => transferred();
+        }
+
+        private Task TransferAsync(Func<SftpClient, Action, CancellationToken, Task> transfer)
         {
             var connection = _client ?? throw new InvalidOperationException("SSH отключён.");
             var key = _hostKey ?? throw new InvalidOperationException("Нет ключа SSH-соединения.");
-            var sftp = new SftpClient(connection.ConnectionInfo);
-            sftp.HostKeyReceived += (_, e) => e.CanTrust = key.AsSpan().SequenceEqual(e.HostKey);
-            try { sftp.Connect(); return sftp; }
-            catch { sftp.Dispose(); throw; }
+            return Task.Run(async () =>
+            {
+                using var deadline = new CancellationTokenSource(TransferTimeout);
+                using var idle = new CancellationTokenSource(TransferIdleTimeout);
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, idle.Token);
+                using var sftp = new SftpClient(connection.ConnectionInfo) { OperationTimeout = TransferIdleTimeout };
+                sftp.HostKeyReceived += (_, e) => e.CanTrust = key.AsSpan().SequenceEqual(e.HostKey);
+                try
+                {
+                    await sftp.ConnectAsync(stop.Token);
+                    idle.CancelAfter(TransferIdleTimeout);
+                    await transfer(sftp, () => idle.CancelAfter(TransferIdleTimeout), stop.Token);
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Истекло время передачи файла по SFTP.");
+                }
+            });
         }
 
         public async Task<string> ExecuteCheckedAsync(string command, TimeSpan? timeout = null)
         {
             var connection = _client;
             if (connection?.IsConnected != true) throw new Renci.SshNet.Common.SshConnectionException("SSH отключён.");
-            using var cmd = connection.CreateCommand(command);
-            if (timeout.HasValue) cmd.CommandTimeout = timeout.Value;
-            await cmd.ExecuteAsync();
-            if (cmd.ExitStatus != 0)
-                throw new SshCommandFailure(cmd.Result, cmd.ExitStatus, cmd.Error);
-            return cmd.Result;
+            return await Task.Run(async () =>
+            {
+                using var cmd = connection.CreateCommand(command);
+                cmd.CommandTimeout = timeout ?? CommandTimeout;
+                await cmd.ExecuteAsync();
+                if (cmd.ExitStatus != 0)
+                    throw new SshCommandFailure(cmd.Result, cmd.ExitStatus, cmd.Error);
+                return cmd.Result;
+            });
         }
 
         public Task<string> ExecuteCheckedAsync(string command, TimeSpan timeout,

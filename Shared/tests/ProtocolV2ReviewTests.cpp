@@ -300,6 +300,52 @@ void ControlVersions() {
     Require(!DecodeMessage(invalid, received), "unknown operation accepted");
 }
 
+void AdminRecords() {
+    const Id operation{7};
+    const auto keys = DeriveSession(KeyFrom(21), KeyFrom(42), Id{1}, Id{2});
+    const AdminRecord request{operation, Bytes(MaxAdminPayload, 0x5a), 0, 0, 972};
+    Bytes datagram, plaintext;
+    Require(EncryptAdminRecord(keys, false, 3, 1, request, datagram) && datagram.size() == MaxAdminDatagram,
+        "admin datagram exceeded its wire budget");
+    Require(DecryptData(keys.dataC2S, keys.prefixC2S, datagram.data(), datagram.size(), plaintext) &&
+        ClassifyDataRecord(plaintext.front()) == DataRecordKind::AdminRequest, "admin outer envelope");
+    ReplayWindow replay;
+    AdminRecord parsed;
+    auto tampered = plaintext;
+    tampered[9] ^= 0x80;
+    Require(!ReadAdminRecord(keys, tampered, false, 3, replay, parsed) && replay.highest == 0,
+        "altered sequence spent replay state");
+    tampered = plaintext;
+    tampered[AdminRecordHeader - 1] ^= 1;
+    Require(!ReadAdminRecord(keys, tampered, false, 3, replay, parsed) && replay.highest == 0,
+        "unauthenticated reply budget accepted");
+    tampered = plaintext;
+    tampered.back() ^= 1;
+    Require(!ReadAdminRecord(keys, tampered, false, 3, replay, parsed), "altered admin payload accepted");
+    tampered = plaintext;
+    tampered.pop_back();
+    Require(!ReadAdminRecord(keys, tampered, false, 3, replay, parsed), "truncated admin payload accepted");
+    Require(!ReadAdminRecord(keys, plaintext, true, 3, replay, parsed) &&
+        !ReadAdminRecord(keys, plaintext, false, 4, replay, parsed), "wrong direction or generation accepted");
+    Require(ReadAdminRecord(keys, plaintext, false, 3, replay, parsed) &&
+        parsed.operation == operation && parsed.payload == request.payload && parsed.sequence == 1 &&
+        parsed.replyBudget == 972 &&
+        !ReadAdminRecord(keys, plaintext, false, 3, replay, parsed), "admin request replay protection");
+    const AdminRecord reply{operation, {0x9f}, 0, 1};
+    ReplayWindow replies;
+    for (const auto sequence : {5u, 3u, 4u}) {
+        Require(EncryptAdminRecord(keys, true, 3, sequence, reply, datagram, 200) &&
+            datagram.size() == AdminDatagramOverhead + 1, "admin response was padded");
+        Require(DecryptData(keys.dataS2C, keys.prefixS2C, datagram.data(), datagram.size(), plaintext) &&
+            ReadAdminRecord(keys, plaintext, true, 3, replies, parsed) && parsed.sequence == sequence &&
+            parsed.requestSequence == 1, "admin response reorder or correlation failed");
+    }
+    Require(!EncryptAdminRecord(keys, false, 3, 2, request, datagram, MaxAdminDatagram - 1) &&
+        !EncryptAdminRecord(keys, false, 3, 2, AdminRecord{operation, Bytes(MaxAdminPayload + 1)}, datagram) &&
+        !EncryptAdminRecord(keys, false, 3, 0, request, datagram) &&
+        !EncryptAdminRecord(keys, false, 3, 2, AdminRecord{Id{}, {1}}, datagram), "invalid admin datagram encoded");
+}
+
 void BusyRefusal() {
     static_assert(uint16_t(Operation::Error) == 12, "ERROR ordinal is a released-client contract");
     static_assert(uint16_t(Operation::ServiceBootstrapReply) == 19, "released clients reject newer operations");
@@ -336,6 +382,6 @@ void BusyRefusal() {
 }
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); ControlVersions(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); ControlVersions(); AdminRecords(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

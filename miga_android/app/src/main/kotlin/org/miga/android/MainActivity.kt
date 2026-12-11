@@ -148,7 +148,7 @@ class MainActivity : ComponentActivity() {
             return null
         }
         if (live.full == next.full && live.sameRoutes(next) &&
-            live.profiles.map { it.copy(name = "") } == next.profiles.map { it.copy(name = "") }) return null
+            live.routeProfiles.map { it.copy(name = "") } == next.routeProfiles.map { it.copy(name = "") }) return null
         if (next.enabledVpnProfiles.isEmpty()) {
             stopRequested()
             val stopped = kotlinx.coroutines.withTimeoutOrNull(15000) { VpnState.status.first { !editsLocked(it.phase) } }

@@ -9,6 +9,18 @@ using namespace miga::v2;
 using Clock = std::chrono::steady_clock;
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
+    static void ReadyForAdmin(ProtocolV2Session& client, uint16_t port, bool supportsAdmin = true) {
+        auto state = std::make_shared<SessionSnapshot>();
+        state->port = port;
+        state->version = ControlVersion::V21;
+        state->keys = DeriveSession(Key{1}, Key{2}, Id{3}, Id{4});
+        Message ready;
+        Put64(ready.body, 0);
+        Put64(ready.body, (supportsAdmin ? SessionAdminCapability : uint64_t{0}) | uint64_t{1});
+        client.ConfigureReady(*state, ready);
+        client.Publish(state);
+        client.state_.store(ProtocolV2Session::State::Ready);
+    }
 #ifdef _WIN32
     static void SetSuspendedMillis(ProtocolV2Session& session, int64_t (*clock)()) {
         session.suspendedMillis_ = clock;
@@ -70,6 +82,110 @@ uint16_t Port(SOCKET socket) {
 }
 void Send(SOCKET socket, const sockaddr_in& peer, const Bytes& bytes) {
     Require(sendto(socket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == static_cast<int>(bytes.size()), "sendto");
+}
+
+void AdminDeliveryBeforeFirstSuccessfulSend() {
+    ProtocolV2Session client(Invitation{}, htonl(INADDR_LOOPBACK), INVALID_SOCKET);
+    SessionAdminDelivery delivery = SessionAdminDelivery::Reply;
+    const Id operation{1};
+    const Bytes command{1};
+    Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, {}, &delivery) ==
+            R"({"error":"session_not_ready"})" && delivery == SessionAdminDelivery::NotSent,
+            "not ready must report no admin send");
+    ProtocolV2SessionTestAccess::ReadyForAdmin(client, 20001, false);
+    Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, {}, &delivery) ==
+            R"({"error":"session_admin_unsupported"})" && delivery == SessionAdminDelivery::NotSent,
+            "unsupported session must report no admin send");
+    ProtocolV2SessionTestAccess::ReadyForAdmin(client, 20001);
+    Require(client.RequestSessionAdmin(operation, command, MinAdminDatagram - 1, {}, &delivery) ==
+            R"({"error":"admin_path_mtu_too_small"})" && delivery == SessionAdminDelivery::NotSent,
+            "MTU rejection must report no admin send");
+    Require(client.RequestSessionAdmin(operation, Bytes(MaxAdminPayload, 1), MinAdminDatagram, {}, &delivery) ==
+            R"({"error":"admin_payload_too_large"})" && delivery == SessionAdminDelivery::NotSent,
+            "encoding rejection must report no admin send");
+    Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, {}, &delivery) ==
+            R"({"error":"admin_send_failed"})" && delivery == SessionAdminDelivery::NotSent,
+            "unsuccessful datagram syscalls must report no admin send");
+    client.DisableSessionAdmin();
+    Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, {}, &delivery) ==
+            R"({"error":"session_changed"})" && delivery == SessionAdminDelivery::NotSent,
+            "retired session must report no admin send");
+}
+
+void AdminRetransmissionStopsWhenSshTakesPriority() {
+    const auto sender = BoundSocket();
+    const auto receiver = BoundSocket();
+    {
+        ProtocolV2Session client(Invitation{}, htonl(INADDR_LOOPBACK), sender);
+        ProtocolV2SessionTestAccess::ReadyForAdmin(client, Port(receiver));
+        const Id operation{1, 2, 3};
+        const std::string json = R"({"operation":"revoke","id":"AQIDAAAAAAAAAAAAAAAAAA"})";
+        const Bytes command(json.begin(), json.end());
+        const auto state = client.Snapshot();
+        ReplayWindow replay;
+        size_t packets = 0;
+        auto drain = [&](long timeoutMs = 0) {
+            while (true) {
+                fd_set readable;
+                FD_ZERO(&readable);
+                FD_SET(receiver, &readable);
+                timeval timeout{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+                timeoutMs = 0;
+#ifdef _WIN32
+                const auto ready = select(0, &readable, nullptr, nullptr, &timeout);
+#else
+                const auto ready = select(receiver + 1, &readable, nullptr, nullptr, &timeout);
+#endif
+                Require(ready >= 0, "admin receiver select");
+                if (!ready) return;
+                std::array<uint8_t, MaxAdminDatagram> data{};
+                sockaddr_in peer{}; SocketLength peerSize = sizeof(peer);
+                const auto length = recvfrom(receiver, reinterpret_cast<char*>(data.data()),
+                                             static_cast<int>(data.size()), 0,
+                                             reinterpret_cast<sockaddr*>(&peer), &peerSize);
+                AdminRecord record;
+                Bytes plaintext;
+                Require(length > 0 && DecryptData(state->keys.dataC2S, state->keys.prefixC2S, data.data(),
+                                   static_cast<size_t>(length), plaintext) &&
+                        ReadAdminRecord(state->keys, plaintext, false, state->wireGeneration, replay, record),
+                        "admin request packet decode");
+                Require(record.operation == operation && record.payload == command, "admin retry changed command or operation");
+                ++packets;
+            }
+        };
+        SessionAdminDelivery delivery = SessionAdminDelivery::Reply;
+        Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, [] { return false; }, &delivery) ==
+                R"({"error":"admin_route_changed"})" && delivery == SessionAdminDelivery::NotSent,
+                "invalid route before first admin send");
+        drain();
+        Require(packets == 0, "admin packet sent on already superseded VPN channel");
+
+        unsigned checks = 0;
+        auto changeChannel = [&] {
+            ++checks;
+            if (checks == 1) return true;
+            drain(500);
+            return false;
+        };
+        Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, changeChannel, &delivery) ==
+                R"({"error":"operation_outcome_unknown"})" && delivery == SessionAdminDelivery::Sent,
+                "lost admin answer must remain unresolved after SSH becomes active");
+        drain();
+        Require(checks == 2, "admin policy was not checked before retry");
+        Require(packets == 1, packets == 0 ? "admin receiver missed the first packet"
+                                           : "native admin loop retransmitted after the route changed");
+        auto shrinkPath = [&] {
+            client.SetMaximumPayload(MinAdminDatagram - 1);
+            return true;
+        };
+        Require(client.RequestSessionAdmin(operation, command, MaxAdminDatagram, shrinkPath, &delivery) ==
+                R"({"error":"admin_path_mtu_too_small"})" && delivery == SessionAdminDelivery::Sent,
+                "a new MTU error cannot invalidate an already sent admin request");
+        drain(500);
+        Require(packets == 2, "admin attempt before an MTU change should send one packet");
+    }
+    closesocket(receiver);
+    closesocket(sender);
 }
 struct Responder {
     enum class ResumeMode { Accept, Reject, RejectConfirmation };
@@ -754,6 +870,9 @@ int main(int argc, char** argv) {
 #endif
     if (!Initialize()) return 1;
     try {
+        AdminDeliveryBeforeFirstSuccessfulSend();
+        AdminRetransmissionStopsWhenSshTakesPriority();
+        std::puts("Session admin: per-datagram route check suppressed retransmission after SSH took priority");
         BootstrapReplyCorrelation();
         std::puts("Bootstrap: stale replies, rejection and current authenticated response passed");
 #ifdef _WIN32

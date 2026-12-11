@@ -19,7 +19,7 @@ internal sealed class ServerControlPortsWindow : Window
     private readonly StackPanel startBox;
     private readonly StackPanel endBox;
     private readonly TextBlock current = Paragraph("");
-    private readonly TextBlock status = Paragraph("Читаем настройки сервера…");
+    private readonly NotificationCenter notifications;
     private readonly Button read = MakeButton("Перечитать"),
         check = MakeButton("Проверить порты"), apply = MakeButton("Применить"), close = MakeButton("Закрыть");
     private readonly Button recover = MakeButton("Восстановить"), local = MakeButton("Проверить с сервера"),
@@ -55,11 +55,11 @@ internal sealed class ServerControlPortsWindow : Window
         pane.Children.Add(range);
         pane.Children.Add(Paragraph("Допустимый диапазон UDP-портов 1024–65535. Порты сессий выделяются из свободных портов вне управляющего диапазона. Порты SSH и диагностики настраиваются отдельно."));
         pane.Children.Add(Paragraph("Для записи или восстановления сначала остановите службу. Активные клиенты потеряют соединение. Просмотр и проверка не меняют состояние службы."));
-        pane.Children.Add(status);
         var actions = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
         foreach (Button button in new[] { read, check, apply, recover, local, external, export, close }) actions.Children.Add(button);
         pane.Children.Add(actions);
         Content = new ScrollViewer { Content = pane, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        notifications = NotificationHost.Attach(this);
 
         mode.SelectionChanged += (_, _) => InvalidateCheck();
         start.TextChanged += (_, _) => InvalidateCheck();
@@ -106,28 +106,33 @@ internal sealed class ServerControlPortsWindow : Window
     private void InvalidateCheck()
     {
         checkedRange = null;
-        if (!busy) status.Text = "Проверьте занятость портов и резерв для сессий.";
         UpdateButtons();
     }
 
     private async Task WithStatusAsync(string message, Func<Task> work, string? transportFailure = null)
     {
         busy = true;
-        status.Text = message;
+        const string title = "Управляющие порты";
+        var progress = notifications.ShowProgress(title);
+        notifications.UpdateProgress(progress, title, message);
         UpdateButtons();
         try { await work(); }
         catch (Exception error)
         {
             checkedRange = null;
             if (transportFailure is not null) { loaded = null; update = null; current.Text = "Текущее состояние сервера не подтверждено."; }
-            status.Text = (transportFailure ?? "Операция по SSH не завершилась.") + "\n" + error.Message;
+            Notify((transportFailure ?? "Операция по SSH не завершилась.") + "\n" + error.Message, NotificationKind.Error);
         }
         finally
         {
+            notifications.Dismiss(progress);
             busy = false;
             UpdateButtons();
         }
     }
+
+    private void Notify(string message, NotificationKind kind = NotificationKind.Information) =>
+        notifications.Show("Управляющие порты", message, kind);
 
     private async Task LoadAsync()
     {
@@ -143,10 +148,10 @@ internal sealed class ServerControlPortsWindow : Window
             {
                 pendingRecovery = true;
                 current.Text = "Незавершённое изменение портов. Служба " + (reply.Active ? "работает." : "остановлена.");
-                status.Text = "Восстановление выполняется при остановленной службе. Журнал сохранён в " + reply.Backup;
+                Notify("Восстановление выполняется при остановленной службе. Журнал сохранён в " + reply.Backup);
                 return;
             }
-            if (reply.Status != "loaded") { status.Text = Failure(reply); return; }
+            if (reply.Status != "loaded") { Notify(Failure(reply), NotificationKind.Error); return; }
             loaded = reply;
             update = reply.Update is { ValueKind: JsonValueKind.Object } value ? value : null;
             var ports = new PortRange(reply.Start, reply.End);
@@ -155,7 +160,7 @@ internal sealed class ServerControlPortsWindow : Window
             start.Text = reply.Start.ToString(CultureInfo.InvariantCulture);
             end.Text = reply.End.ToString(CultureInfo.InvariantCulture);
             mode.SelectedIndex = ports == Default ? 0 : ports.Start == ports.End ? 1 : 2;
-            status.Text = reply.CanChange ? "Проверьте занятость портов и резерв для сессий." : Failure(new Result("error", "upgrade_required"));
+            if (!reply.CanChange) Notify(Failure(new Result("error", "upgrade_required")), NotificationKind.Warning);
         });
     }
 
@@ -176,18 +181,18 @@ internal sealed class ServerControlPortsWindow : Window
         PortRange ports = Proposal();
         if (!ports.IsValid)
         {
-            status.Text = Failure(new Result("error", "range"));
+            Notify(Failure(new Result("error", "range")), NotificationKind.Warning);
             UpdateButtons();
             return;
         }
         await WithStatusAsync("Проверяем занятость UDP-портов и резерв…", async () =>
         {
             Result reply = await ExecuteAsync(ssh, "check", selected.Digest, ports);
-            if (reply.Status != "checked") { status.Text = Failure(reply); return; }
+            if (reply.Status != "checked") { Notify(Failure(reply), NotificationKind.Error); return; }
             loaded = selected with { Active = reply.Active };
             if (ports != new PortRange(selected.Start, selected.End)) checkedRange = ports;
-            status.Text = $"UDP {ports} свободен. Вне диапазона доступно {reply.Free} портов при требуемом резерве {reply.Required}." +
-                (checkedRange is null ? " Диапазон уже настроен." : reply.Active ? " Для применения дождитесь выхода пользователей и остановите службу." : "");
+            Notify($"UDP {ports} свободен. Вне диапазона доступно {reply.Free} портов при требуемом резерве {reply.Required}." +
+                (checkedRange is null ? " Диапазон уже настроен." : reply.Active ? " Для применения дождитесь выхода пользователей и остановите службу." : ""));
         });
     }
 
@@ -213,17 +218,18 @@ internal sealed class ServerControlPortsWindow : Window
                 case "applied":
                     current.Text = $"Текущие порты UDP {ports}.";
                     update = reply.Update;
-                    status.Text = "Конфигурация сохранена. Служба осталась остановленной. Сохраните пакет обновления портов.";
+                    Notify("Конфигурация сохранена. Служба осталась остановленной. Сохраните пакет обновления портов.");
                     break;
                 case "rolled_back":
-                    status.Text = Failure(reply) + "\nПрежняя конфигурация и исходное состояние службы проверены.";
+                    Notify(Failure(reply) + "\nПрежняя конфигурация и исходное состояние службы проверены.", NotificationKind.Warning);
                     break;
                 case "rollback_failed":
-                    status.Text = Failure(reply) + "\nОткат не подтверждён. Проверьте службу перед повтором." +
-                        (reply.Backup is null ? "" : "\nРезервная копия сохранена в " + reply.Backup);
+                    Notify(Failure(reply) + "\nОткат не подтверждён. Проверьте службу перед повтором." +
+                        (reply.Backup is null ? "" : "\nРезервная копия сохранена в " + reply.Backup), NotificationKind.Error);
                     break;
                 default:
-                    status.Text = reply.Status == "unchanged" ? "Диапазон уже настроен." : Failure(reply);
+                    if (reply.Status == "unchanged") Notify("Диапазон уже настроен.");
+                    else Notify(Failure(reply), NotificationKind.Error);
                     break;
             }
         }, "Результат не получен по SSH. Перечитайте настройки сервера перед повтором.");
@@ -237,9 +243,9 @@ internal sealed class ServerControlPortsWindow : Window
             if (reply.Status is "rolled_back" or "nothing_to_recover")
             {
                 pendingRecovery = false;
-                status.Text = "Состояние подтверждено. Перечитайте конфигурацию сервера.";
+                Notify("Состояние подтверждено. Перечитайте конфигурацию сервера.");
             }
-            else status.Text = Failure(reply);
+            else Notify(Failure(reply), NotificationKind.Error);
         });
     }
 
@@ -251,14 +257,14 @@ internal sealed class ServerControlPortsWindow : Window
             if (fromWindows)
             {
                 await ProbeFromWindowsAsync(ssh, host, selected.Start);
-                status.Text = "Получен UDP-ответ с этого ПК. VPN-сессия и подключение клиентов отдельно не проверены.";
+                Notify("Получен UDP-ответ с этого ПК. VPN-сессия и подключение клиентов отдельно не проверены.");
             }
             else
             {
                 Result reply = await ExecuteAsync(ssh, "probe");
-                status.Text = reply.Status == "verified_local"
-                    ? "Получен локальный UDP-ответ с самого сервера. Для проверки внешнего пути запустите проверку из Windows."
-                    : Failure(reply);
+                if (reply.Status == "verified_local")
+                    Notify("Получен локальный UDP-ответ с самого сервера. Для проверки внешнего пути запустите проверку из Windows.");
+                else Notify(Failure(reply), NotificationKind.Error);
             }
         });
     }
@@ -272,7 +278,7 @@ internal sealed class ServerControlPortsWindow : Window
         await WithStatusAsync("Сохраняем пакет…", async () =>
         {
             await File.WriteAllTextAsync(picker.FileName, package.GetRawText() + "\n");
-            status.Text = "Пакет сохранён. Откройте его в настройках нужного сервера в MIGA для Windows.";
+            Notify("Пакет сохранён. Откройте его в настройках нужного сервера в MIGA для Windows.");
         });
     }
 }

@@ -12,7 +12,13 @@ namespace MIGA_Agent.Views.Dialogs;
 
 public sealed class ProtocolV2ClientsWindow : Window
 {
-    private readonly ISshManager ssh;
+    private readonly ISshManager? ssh;
+    private readonly bool managedByCard;
+    private readonly Action<Guid>? invitationDisplayed;
+    private bool running;
+    private bool issuanceInFlight;
+    private bool closed;
+    private readonly ServerAdminRequest request;
     private readonly Func<string, Task> applyInvitation;
     private readonly Func<IReadOnlySet<string>, Task>? syncLocalInvitations;
     private readonly ListBox clients = new()
@@ -27,21 +33,45 @@ public sealed class ProtocolV2ClientsWindow : Window
     };
     private readonly TextBox maxSessions = new() { Text = "64", Width = 80 };
     private readonly TextBox name = new();
-    private readonly TextBox limit = new() { Text = "1", Width = 80, HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+    private readonly TextBox limit = new() { Text = "1", Width = 96, HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly CheckBox role = new() { Content = "Администратор сервера", IsChecked = false };
+    private readonly StackPanel roleField = new() { Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+    private readonly TextBlock roleHint = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private ServerAdminChannel? observedChannel;
+    private string? roleRestriction;
+    private readonly TextBlock clientIdentity = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+    private bool supportsClientRoles;
+    private ulong? settingsRevision;
+    private bool modern;
+    private bool idempotentIssuance;
+    private readonly NotificationCenter notifications;
+    private readonly Grid root = new() { Margin = new Thickness(16) };
     private readonly WrapPanel actions = new() { Margin = new Thickness(0, 8, 0, 4) };
     private readonly List<Button> selectedActions = [];
     private Button create = null!;
     private readonly TextBlock editorTitle = new() {Text = "Новое приглашение", FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 6)};
-    private sealed record ClientRow(string Id, string Name, int Limit, int Sessions)
+    private sealed record ClientRow(string Id, string Name, uint Limit, int Sessions, string Role, ulong? Revision)
     {
-        public string Display => $"{Name} — подключений: {Sessions}, лимит: {(Limit == 0 ? "общий лимит сервера" : Limit.ToString(CultureInfo.InvariantCulture))}";
+        public string Display => $"{Name} — подключений: {Sessions}, лимит: {(Limit == 0 ? "общий лимит сервера" : Limit.ToString(CultureInfo.InvariantCulture))}" +
+            (Role == "admin" ? " · Администратор сервера" : " · Пользователь");
     }
 
     public ProtocolV2ClientsWindow(ISshManager ssh, Func<string, Task> applyInvitation, bool sharing = false, string? server = null, Func<Task>? connectThisDevice = null,
         Func<IReadOnlySet<string>, Task>? syncLocalInvitations = null)
+        : this(ServerAdministration.ViaSsh(ssh), applyInvitation, sharing, server, connectThisDevice, syncLocalInvitations, ssh)
+    {
+    }
+
+    internal ProtocolV2ClientsWindow(ServerAdminRequest request, Func<string, Task> applyInvitation, bool sharing = false, string? server = null,
+        Func<Task>? connectThisDevice = null, Func<IReadOnlySet<string>, Task>? syncLocalInvitations = null,
+        ISshManager? ssh = null, bool managedByCard = false, Action<Guid>? invitationDisplayed = null)
     {
         this.ssh = ssh;
+        this.managedByCard = managedByCard;
+        this.invitationDisplayed = invitationDisplayed;
+        Closing += (_, args) => args.Cancel |= issuanceInFlight;
+        Closed += (_, _) => closed = true;
+        this.request = managedByCard ? request : ServerAdministration.WithMutationRetries(request);
         this.applyInvitation = applyInvitation;
         this.syncLocalInvitations = syncLocalInvitations;
         Title = sharing ? "Поделиться — создать приглашение для устройства" : "Приглашения" + (string.IsNullOrWhiteSpace(server) ? "" : " — " + server);
@@ -51,7 +81,6 @@ public sealed class ProtocolV2ClientsWindow : Window
         MinHeight = 365;
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        var root = new Grid { Margin = new Thickness(16) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition());
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -115,8 +144,18 @@ public sealed class ProtocolV2ClientsWindow : Window
                 editorTitle.Text = "Изменить приглашение";
                 name.Text = row.Name;
                 limit.Text = row.Limit.ToString(CultureInfo.InvariantCulture);
+                role.IsChecked = row.Role == "admin";
+                clientIdentity.Text = row.Revision is { } revision ? $"ID {row.Id} · ревизия {revision}" : $"ID {row.Id}";
             }
-            else { editorTitle.Text = "Новое приглашение"; name.Clear(); limit.Text = "1"; }
+            else
+            {
+                editorTitle.Text = "Новое приглашение";
+                clientIdentity.Text = "";
+                name.Clear();
+                limit.Text = "1";
+                role.IsChecked = false;
+            }
+            UpdateRoleEditor();
             foreach (var button in selectedActions) button.IsEnabled = clients.SelectedItem is ClientRow;
             create.Content = clients.SelectedItem == null ? "Выдать доступ" : "Новое приглашение";
         };
@@ -124,6 +163,7 @@ public sealed class ProtocolV2ClientsWindow : Window
         Grid.SetColumn(fields, 1);
         columns.Children.Add(fields);
         fields.Children.Add(editorTitle);
+        fields.Children.Add(clientIdentity);
         var identity = new Grid();
         identity.ColumnDefinitions.Add(new ColumnDefinition());
         identity.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -138,6 +178,11 @@ public sealed class ProtocolV2ClientsWindow : Window
         Grid.SetColumn(limitField, 1);
         identity.Children.Add(limitField);
         fields.Children.Add(identity);
+        roleField.Children.Add(role);
+        roleField.Children.Add(roleHint);
+        role.Checked += (_, _) => UpdateRoleEditor();
+        role.Unchecked += (_, _) => UpdateRoleEditor();
+        fields.Children.Add(roleField);
         fields.Children.Add(actions);
         create = AddButton("Выдать доступ", () =>
         {
@@ -146,15 +191,59 @@ public sealed class ProtocolV2ClientsWindow : Window
             name.Focus();
             return Task.CompletedTask;
         });
-        selectedActions.Add(AddButton("Изменить лимит и имя", UpdateAsync));
+        selectedActions.Add(AddButton("Сохранить изменения", UpdateAsync));
         selectedActions.Add(AddButton("Отключить текущие сеансы…", () => SelectedAsync("disconnect")));
         selectedActions.Add(AddButton("Отозвать доступ…", () => SelectedAsync("revoke")));
         foreach (var button in selectedActions) button.IsEnabled = false;
 
-        status.Margin = new Thickness(0, 8, 0, 0);
-        Grid.SetRow(status, 2);
-        root.Children.Add(status);
-        Loaded += async (_, _) => await RunAsync(RefreshAsync);
+        notifications = NotificationHost.Attach(this);
+        Loaded += async (_, _) => await RunAsync(async () =>
+        {
+            try
+            {
+                var features = await this.request(Guid.Empty, "client", "capabilities", null);
+                modern = features.TryGetProperty("management", out var management) && management.GetInt32() == 1;
+                idempotentIssuance = features.TryGetProperty("add_request_id", out var issuance) && issuance.GetBoolean();
+                if (observedChannel == null)
+                {
+                    supportsClientRoles = features.TryGetProperty("client_roles", out var roles) && roles.ValueKind == JsonValueKind.True;
+                    if (supportsClientRoles && ssh != null)
+                    {
+                        try
+                        {
+                            var service = await this.request(Guid.Empty, "server", "status", null);
+                            if (!service.GetProperty("running").GetBoolean())
+                                roleRestriction = "Изменение роли по SSH доступно при запущенной службе MIGA.";
+                        }
+                        catch (SshCommandFailure)
+                        {
+                            roleRestriction = "Не удалось подтвердить доступность изменения роли по SSH.";
+                        }
+                    }
+                    UpdateRoleEditor();
+                }
+            }
+            catch (SshCommandFailure) when (ssh != null) { }
+            settings.Visibility = modern || ssh != null ? Visibility.Visible : Visibility.Collapsed;
+            await RefreshAsync();
+        });
+    }
+
+    internal void ObserveChannel(ServerAdminChannel channel)
+    {
+        observedChannel = channel;
+        supportsClientRoles = channel.Supports("client_roles");
+        roleRestriction = channel.ClientRoleRestriction;
+        UpdateRoleEditor();
+    }
+
+    private void UpdateRoleEditor()
+    {
+        bool canClearDraft = (role.IsChecked == true) != (clients.SelectedItem is ClientRow { Role: "admin" });
+        roleField.Visibility = supportsClientRoles || canClearDraft ? Visibility.Visible : Visibility.Collapsed;
+        role.IsEnabled = roleRestriction == null || canClearDraft;
+        roleHint.Text = roleRestriction ?? "";
+        roleHint.Visibility = roleRestriction != null ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private Button AddButton(string text, Func<Task> action, Panel? panel = null)
@@ -167,45 +256,55 @@ public sealed class ProtocolV2ClientsWindow : Window
 
     private async Task RunAsync(Func<Task> action)
     {
-        ((UIElement)Content).IsEnabled = false;
-        status.Text = "Выполняется…";
-        status.Visibility = Visibility.Visible;
-        try
+        if (running) return;
+        running = true;
+        root.IsEnabled = false;
+        var progress = notifications.ShowProgress("Приглашения");
+        try { await action(); }
+        catch (Exception error) { notifications.Show("Приглашения", SshCommandErrors.UserMessage(error), NotificationKind.Error); }
+        finally
         {
-            await action();
-            status.Text = string.Empty;
-            status.Visibility = Visibility.Collapsed;
+            notifications.Dismiss(progress);
+            running = false;
+            root.IsEnabled = true;
         }
-        catch (Exception error) { status.Text = SshCommandErrors.UserMessage(error); }
-        finally { ((UIElement)Content).IsEnabled = true; }
     }
 
     private async Task RefreshAsync()
     {
+        await RefreshClientsAsync();
+        if (modern || ssh != null)
+        {
+            var configuration = await request(Guid.Empty, "settings", "get", null);
+            settingsRevision = configuration.TryGetProperty("revision", out var currentRevision) ? currentRevision.GetUInt64() : null;
+            maxSessions.Text = configuration.GetProperty("max_sessions").GetInt32().ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    private async Task RefreshClientsAsync(bool syncInvitations = true)
+    {
         var rows = new List<ClientRow>();
+        var activeIds = syncInvitations && syncLocalInvitations != null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
         do
         {
-            string options = cursor is null ? "" : " --after " + Quote(cursor);
-            string json;
-            int responseLimit = 128 * 1024;
-            try
-            {
-                json = await ssh.ExecuteCheckedAsync("miga-server client list --page --json" + options);
-            }
-            catch (SshCommandFailure error) when (cursor is null && error.ExitStatus == 1)
-            {
-                json = await ssh.ExecuteCheckedAsync("miga-server client list --json");
-                responseLimit = 1024 * 1024;
-            }
-            if (json.Length > responseLimit) throw new InvalidDataException();
-            using var document = JsonDocument.Parse(json);
-            var response = document.RootElement;
+            var response = await request(Guid.Empty, "client", "list",
+                cursor is null ? null : new Dictionary<string, object?> { ["after"] = cursor });
             bool legacy = cursor is null && response.ValueKind == JsonValueKind.Array;
             var page = legacy ? response : response.GetProperty("clients");
             foreach (var item in page.EnumerateArray())
-                rows.Add(new(item.GetProperty("id").GetString() ?? "", item.GetProperty("name").GetString() ?? "", item.GetProperty("limit").GetInt32(), item.GetProperty("sessions").GetInt32()));
+            {
+                string id = item.GetProperty("id").GetString() ?? "";
+                activeIds?.Add(ProtocolV2Invitation.ParseClientId(id));
+                if (item.TryGetProperty("name_unavailable", out _)) continue;
+                string label = item.TryGetProperty("name", out var clientName) ? clientName.GetString() ?? "" :
+                    System.Text.Encoding.UTF8.GetString(ServerAdministration.DecodeBase64Url(item.GetProperty("name_b64").GetString() ?? ""));
+                rows.Add(new(id, label, item.GetProperty("limit").GetUInt32(),
+                    item.GetProperty("sessions").GetInt32(),
+                    item.TryGetProperty("role", out var clientRole) ? clientRole.GetString() ?? "user" : "user",
+                    item.TryGetProperty("revision", out var revision) ? revision.GetUInt64() : null));
+            }
             cursor = legacy ? null : response.GetProperty("next").GetString();
             if (cursor is not null && !cursors.Add(cursor)) throw new InvalidDataException();
         }
@@ -215,49 +314,64 @@ public sealed class ProtocolV2ClientsWindow : Window
         clients.ItemsSource = rows;
         emptyList.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         if (selectedId != null) clients.SelectedItem = rows.FirstOrDefault(row => row.Id == selectedId);
-        if (syncLocalInvitations is { } sync)
-        {
-            var activeIds = rows.Select(row => ProtocolV2Invitation.ParseClientId(row.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            await sync(activeIds);
-        }
-        string settings = await ssh.ExecuteCheckedAsync("miga-server settings get --json");
-        if (settings.Length > 8192) throw new InvalidDataException();
-        using var configuration = JsonDocument.Parse(settings);
-        maxSessions.Text = configuration.RootElement.GetProperty("max_sessions").GetInt32().ToString(CultureInfo.InvariantCulture);
+        if (syncLocalInvitations is { } sync && activeIds != null) await sync(activeIds);
     }
 
     private async Task SaveSettingsAsync()
     {
         if (!int.TryParse(maxSessions.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int count) || count is < 1 or > 512)
             throw new InvalidDataException();
-        await ssh.ExecuteCheckedAsync("miga-server settings set --max-sessions " + count.ToString(CultureInfo.InvariantCulture));
+        var patch = new Dictionary<string, object?> { ["max_sessions"] = count };
+        if (settingsRevision.HasValue) patch["revision"] = settingsRevision.Value;
+        await request(modern ? Guid.NewGuid() : Guid.Empty, "settings", "set", patch);
         await RefreshAsync();
     }
 
-    private string Options()
+    private Dictionary<string, object?> Options(ClientRow? row = null)
     {
-        if (string.IsNullOrWhiteSpace(name.Text) || name.Text.Length > 256 || name.Text.Contains('\0') || !int.TryParse(limit.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int count) || count < 0)
+        if (string.IsNullOrWhiteSpace(name.Text) || name.Text.Length > 256 || name.Text.Contains('\0') ||
+            !uint.TryParse(limit.Text, NumberStyles.None, CultureInfo.InvariantCulture, out uint count))
             throw new InvalidDataException();
-        return " --name " + Quote(name.Text) + " --limit " + count.ToString(CultureInfo.InvariantCulture);
+        var fields = new Dictionary<string, object?>();
+        if (row is null || row.Name != name.Text) fields["name"] = name.Text;
+        if (row is null || row.Limit != count) fields["limit"] = count;
+        string selectedRole = role.IsChecked == true ? "admin" : "user";
+        if ((row is null && selectedRole == "admin") || (row is not null && row.Role != selectedRole))
+        {
+            if (roleRestriction != null) throw new ServerAdminAccessException(roleRestriction);
+            fields["role"] = selectedRole;
+        }
+        return fields;
     }
 
     private async Task AddAsync()
     {
-        string json = await ssh.ExecuteCheckedAsync("miga-server client add" + Options() + " --json");
-        if (json.Length > 8192) throw new InvalidDataException();
-        using var document = JsonDocument.Parse(json);
-        string value = ProtocolV2Invitation.ReadIssuedInvitation(document.RootElement);
+        Guid id = managedByCard || modern || idempotentIssuance || ssh == null ? Guid.NewGuid() : Guid.Empty;
+        bool administrative = role.IsChecked == true;
+        var options = Options();
+        JsonElement result;
+        issuanceInFlight = true;
+        try { result = await request(id, "client", "add", options); }
+        finally { issuanceInFlight = false; }
+        string value = ProtocolV2Invitation.ReadIssuedInvitation(result);
         ProtocolV2Invitation.Parse(value);
+        if (closed) return;
+
         clients.SelectedItem = null;
-        new InvitationWindow(applyInvitation, true, value, true) { Owner = this }.ShowDialog();
+        var invitation = new InvitationWindow(applyInvitation, true, value, true, administrative) { Owner = this };
+        invitation.ContentRendered += (_, _) => invitationDisplayed?.Invoke(id);
+        invitation.ShowDialog();
         await RefreshAsync();
     }
 
     private async Task UpdateAsync()
     {
         if (clients.SelectedItem is not ClientRow row) return;
-        await ssh.ExecuteCheckedAsync("miga-server client update --id " + Quote(row.Id) + Options());
-        await RefreshAsync();
+        var patch = Options(row);
+        if (patch.Count == 0) return;
+        patch["id"] = row.Id;
+        if (row.Revision.HasValue) patch["revision"] = row.Revision.Value;
+        await MutateSelectionAsync("update", patch, patch);
     }
 
     private async Task SelectedAsync(string operation)
@@ -266,13 +380,43 @@ public sealed class ProtocolV2ClientsWindow : Window
         if (!MessageDialog.Confirm(this, operation == "revoke"
             ? "Отозвать доступ и закрыть все его подключения? Повторный вход по этому приглашению станет невозможен."
             : "Отключить текущие сеансы? Устройство сможет подключиться снова.", Title)) return;
-        await ssh.ExecuteCheckedAsync("miga-server client " + operation + " --id " + Quote(row.Id));
-        await RefreshAsync();
+        var fields = new Dictionary<string, object?> { ["id"] = row.Id };
+        if (operation == "revoke" && row.Revision.HasValue) fields["revision"] = row.Revision.Value;
+        await MutateSelectionAsync(operation, fields, OptionsForDraft(row));
     }
 
-    private static string Quote(string value)
+    private Dictionary<string, object?> OptionsForDraft(ClientRow row)
     {
-        if (value.Contains('\0')) throw new InvalidDataException();
-        return "'" + value.Replace("'", "'\"'\"'") + "'";
+        var draft = new Dictionary<string, object?>();
+        if (name.Text != row.Name) draft["name"] = name.Text;
+        if (limit.Text != row.Limit.ToString(CultureInfo.InvariantCulture)) draft["limit"] = limit.Text;
+        if ((role.IsChecked == true) != (row.Role == "admin"))
+            draft["role"] = role.IsChecked == true ? "admin" : "user";
+        return draft;
+    }
+
+    private async Task MutateSelectionAsync(string operation, Dictionary<string, object?> fields,
+        IReadOnlyDictionary<string, object?> draft)
+    {
+        try
+        {
+            await request(modern || ssh == null ? Guid.NewGuid() : Guid.Empty, "client", operation, fields);
+        }
+        catch (SshCommandFailure error) when (error.ServerErrorCode == "revision_conflict")
+        {
+            await RefreshClientsAsync(syncInvitations: false);
+            if (clients.SelectedItem is not ClientRow latest)
+            {
+                notifications.Show("Приглашения", "Приглашение больше недоступно. Проверьте обновлённый список.", NotificationKind.Warning);
+                return;
+            }
+            if (draft.TryGetValue("name", out var editedName)) name.Text = editedName?.ToString() ?? "";
+            if (draft.TryGetValue("limit", out var editedLimit)) limit.Text = Convert.ToString(editedLimit, CultureInfo.InvariantCulture) ?? "";
+            if (draft.TryGetValue("role", out var editedRole)) role.IsChecked = editedRole as string == "admin";
+            notifications.Show("Приглашения", $"На сервере изменилось приглашение. Актуальная ревизия {latest.Revision}. {latest.Display}. " +
+                "Ваши правки сохранены в полях. Проверьте их перед повторным сохранением.", NotificationKind.Warning);
+            return;
+        }
+        await RefreshAsync();
     }
 }

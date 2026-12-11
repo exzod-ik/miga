@@ -17,9 +17,9 @@ public sealed record ManagedServerEntry(string Name, string Host, string User,
         VerifiedManagement is { } proof && proof.SshHost == Host && proof.SshUser == User &&
         proof.SshPort == 22 && proof.VpnFingerprint is { Length: 64 } && proof.VpnFingerprint.All(char.IsAsciiHexDigit) &&
         proof.SshFingerprint is { Length: 64 } && proof.SshFingerprint.All(char.IsAsciiHexDigit) &&
-        (Matches(proof.VpnHost, endpoint) || Matches(Host, endpoint)) && verifyPin(Host, proof.SshPort, proof.SshFingerprint);
+        (SameHost(proof.VpnHost, endpoint) || SameHost(Host, endpoint)) && verifyPin(Host, proof.SshPort, proof.SshFingerprint);
 
-    private static bool Matches(string? left, string right)
+    internal static bool SameHost(string? left, string right)
     {
         if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right)) return false;
         left = left.Trim().TrimEnd('.');
@@ -33,6 +33,8 @@ public sealed record ManagedServerEntry(string Name, string Host, string User,
         catch (ArgumentException) { return false; }
     }
 }
+
+internal sealed record AdminDirectory(List<ManagedServerEntry> Servers, string[] RemovedProfileIds);
 
 public sealed class AdminConfigService
 {
@@ -64,20 +66,27 @@ public sealed class AdminConfigService
         return new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     }
 
-    internal async Task<List<ManagedServerEntry>?> ReadExistingAsync()
+    internal async Task<List<ManagedServerEntry>?> ReadExistingAsync() => (await ReadDirectoryAsync())?.Servers;
+
+    internal async Task<AdminDirectory?> ReadDirectoryAsync()
     {
         string json;
         try { json = await File.ReadAllTextAsync(FilePath); }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
-        var entries = JsonSerializer.Deserialize<List<ManagedServerEntry>>(json);
-        if (entries == null || entries.Any(entry => entry == null || entry.Name == null || entry.Host == null || entry.User == null ||
+        using var document = JsonDocument.Parse(json);
+        var directory = document.RootElement.ValueKind == JsonValueKind.Array
+            ? new AdminDirectory(document.RootElement.Deserialize<List<ManagedServerEntry>>()!, [])
+            : document.RootElement.Deserialize<AdminDirectory>();
+        if (directory?.Servers is not { } entries || directory.RemovedProfileIds is not { } removed ||
+            removed.Any(id => id is not { Length: 32 } || id.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))) ||
+            entries.Any(entry => entry == null || entry.Name == null || entry.Host == null || entry.User == null ||
             entry.Host.Contains('\0') || entry.User.Contains('\0')))
             throw new InvalidDataException("Повреждён список серверов.");
         var credentialIds = new HashSet<Guid>();
         if (entries.Any(entry => entry.SshCredentialId is { } id && (id == Guid.Empty || !credentialIds.Add(id))))
             throw new InvalidDataException("Повреждены ссылки на сохранённые пароли SSH.");
-        return entries;
+        return directory;
     }
 
     public async Task<List<ManagedServerEntry>> LoadAsync(string? legacyPath = null)
@@ -108,13 +117,17 @@ public sealed class AdminConfigService
         return result;
     }
 
-    public async Task SaveAsync(IEnumerable<ManagedServerEntry> servers)
+    public Task SaveAsync(IEnumerable<ManagedServerEntry> servers) => SaveAsync(servers, []);
+
+    internal async Task SaveAsync(IEnumerable<ManagedServerEntry> servers, IReadOnlyCollection<string> removedProfileIds)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(FilePath))!);
         string temporary = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(servers, new JsonSerializerOptions { WriteIndented = true }));
+            object directory = removedProfileIds.Count == 0 ? servers :
+                new AdminDirectory(servers.ToList(), removedProfileIds.Order(StringComparer.OrdinalIgnoreCase).ToArray());
+            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(directory, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temporary, FilePath, true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }

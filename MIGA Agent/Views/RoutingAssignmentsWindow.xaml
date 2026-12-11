@@ -1,6 +1,7 @@
 <Window x:Class="MIGA_Agent.Views.RoutingAssignmentsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:views="clr-namespace:MIGA_Agent.Views"
         Width="780" Height="560" MinWidth="630" MinHeight="470"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
         TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
@@ -55,5 +56,6 @@
             <TextBlock x:Name="SaveHelp" Text="Примените изменения для сохранения правил."
                        TextWrapping="Wrap" VerticalAlignment="Center"/>
         </DockPanel>
+        <views:NotificationHost x:Name="Notifications" Grid.RowSpan="4"/>
     </Grid>
 </Window>

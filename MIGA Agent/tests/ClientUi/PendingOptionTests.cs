@@ -1,11 +1,14 @@
 using System.IO;
 using System.Reflection;
 using System.ServiceProcess;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows.Controls;
 using MIGA_Agent;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
 using MIGA_Agent.ViewModels;
+using MIGA_Agent.Views;
 
 internal static class PendingOptionTests
 {
@@ -32,7 +35,8 @@ internal static class PendingOptionTests
         await store.SaveAsync(original);
         var runtime = new Runtime(store, ServiceControllerStatus.Running);
         var access = new Profiles();
-        var model = new MainViewModel(runtime, store, DispatchProxy.Create<IDialogService, Decisions>(), access);
+        var dialogs = DispatchProxy.Create<IDialogService, Decisions>();
+        var model = new MainViewModel(runtime, store, dialogs, access);
         await model.Initialization;
         var tab = model.Servers.Single();
         var invitation = QuickVpsTests.MakeInvitation("test.example", 1, 2);
@@ -55,6 +59,127 @@ internal static class PendingOptionTests
             await model.ReadExchangeAccessAsync(id) == invitation, "replacement lost rules, selection, access or agent state");
         await model.RefreshHomeAsync();
         Check(model.HomeSessionConfirmed && access.LastStatusId == id, "session status stopped using the stable profile ID");
+        await CheckOnlinePortUpdateAsync(store, runtime, model, access, dialogs, id, saved.Servers.Single().CredentialId!);
+    }
+
+    private static async Task CheckOnlinePortUpdateAsync(ClientConfigService store, Runtime runtime, MainViewModel model,
+        Profiles access, IDialogService dialogs, string id, string credential)
+    {
+        const string host = "test.example";
+        var ab = PortPackage(41000, 41010, 42000, 42009);
+        var bc = PortPackage(42000, 42009, 43000, 43009);
+        var cd = PortPackage(43000, 43009, 44000, 44009);
+        var tab = model.Servers.Single();
+        tab.ConnectionName = "Local draft";
+        tab.RedirectDomains.Add(new("local-draft.example"));
+        model.TunnelMaxMss = "1300";
+        model.AddServerCommand.Execute(null);
+        var other = model.SelectedServer!;
+        string otherInvitation = QuickVpsTests.MakeInvitation("other.example", 2, 3);
+        await other.ApplyInvitationAsync(otherInvitation);
+        string otherId = other.ProfileId!;
+        int reloads = runtime.Applied;
+        var previous = await store.ReadSnapshotAsync();
+
+        access.ActiveCredential = id;
+        await Rejected(() => model.CheckOnlineControlPortsTargetAsync(id, host));
+        access.ActiveCredential = credential;
+        await model.CheckOnlineControlPortsTargetAsync(id, host);
+        access.FailNextPortWrite = true;
+        await Rejected(() => model.ApplyOnlineControlPortsAsync(id, host, ab));
+        Check((await store.ReadSnapshotAsync()).Revision == previous.Revision && tab.ControlPortsStart == 41000 &&
+            (await ReadStored()).FirstPort == 41000, "failed protected write changed a port range");
+
+        await RejectWithLockedConfig(ab);
+        Check((await store.ReadSnapshotAsync()).Revision == previous.Revision && tab.ControlPortsStart == 41000 &&
+            (await ReadStored()).FirstPort == 42000 && access.ActivePorts == (42000, 42009),
+            "failed config write missed runtime convergence or advanced the saved baseline");
+
+        await model.ApplyOnlineControlPortsAsync(id, host, ab);
+        var after = await store.ReadSnapshotAsync();
+        var saved = after.Config.Servers.Single();
+        Check(saved.ProfileId == id && saved.CredentialId == credential && saved.ControlPorts.Start == 42000 &&
+            saved.ControlPorts.End == 42009 && saved.ConnectionName != tab.ConnectionName &&
+            saved.RedirectDomains.SequenceEqual(["rule.example"]) && after.Config.TunnelMaxMss == previous.Config.TunnelMaxMss &&
+            tab.ControlPortsStart == 42000 && tab.ControlPortsEnd == 42009 && model.HasUnsavedChanges &&
+            tab.RedirectDomains.Any(rule => rule.Value == "local-draft.example") && model.TunnelMaxMss == "1300" &&
+            model.SelectedServer == other && await model.ReadExchangeAccessAsync(otherId) == otherInvitation && runtime.Applied == reloads,
+            "online update changed profile identity, saved a draft, or failed to synchronize known ports");
+        await model.ApplyOnlineControlPortsAsync(id, host, ab);
+        Check((await store.ReadSnapshotAsync()).Revision == after.Revision && model.HasUnsavedChanges &&
+            access.ActivePorts == (42000, 42009), "replaying the same package changed the saved revision or cleared other edits");
+
+        await RejectWithLockedConfig(bc);
+        Check((await store.ReadSnapshotAsync()).Revision == after.Revision && tab.ControlPortsStart == 42000 &&
+            (await ReadStored()).FirstPort == 43000 && access.ActivePorts == (43000, 43009) && model.HasUnsavedChanges,
+            "the restart fixture did not stop between the protected write and the config commit");
+
+        ((Decisions)(object)dialogs).CloseDecision = UnsavedChangesDecision.Discard;
+        var interruptedWindow = new MainWindow(model, new NotificationCenter(), dialogs);
+        var closed = new TaskCompletionSource();
+        interruptedWindow.Closed += (_, _) => closed.TrySetResult();
+        interruptedWindow.Show();
+        interruptedWindow.Close();
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reopened = new MainViewModel(runtime, store, DispatchProxy.Create<IDialogService, Decisions>(), access);
+        await reopened.Initialization;
+        var restored = reopened.Servers.Single();
+        Check(restored.ProfileId == id && restored.StoredCredentialId == credential && restored.ControlPortsStart == 42000 &&
+            !reopened.HasUnsavedChanges && (await ReadStored()).FirstPort == 43000, "the reopened model did not retain the split state fixture");
+        reopened.TunnelMaxMss = "1300";
+        restored.RedirectDomains.Add(new("reopened-draft.example"));
+        access.BeforeNextExport = () => throw new IOException("simulated protected read failure");
+        await Rejected(() => restored.StageControlPortUpdateAsync(cd.GetRawText()));
+        Check((await store.ReadSnapshotAsync()).Revision == after.Revision && restored.ControlPortsStart == 42000 &&
+            reopened.HasUnsavedChanges, "failed protected read changed the saved range or cleared the draft");
+
+        access.BeforeNextExport = async () =>
+        {
+            var external = await store.LoadAsync();
+            external.LogLevel = "warning";
+            await store.SaveAsync(external);
+        };
+        await Rejected(() => restored.StageControlPortUpdateAsync(cd.GetRawText()));
+        Check((await store.LoadAsync()).LogLevel == "warning" && restored.ControlPortsStart == 42000 &&
+            restored.RedirectDomains.Any(rule => rule.Value == "reopened-draft.example"),
+            "recovery overwrote a racing config or changed the draft on conflict");
+
+        await restored.StageControlPortUpdateAsync(cd.GetRawText());
+        var reconciled = await store.LoadAsync();
+        Check(reconciled.Servers.Single().ControlPorts.Start == 43000 && reconciled.Servers.Single().ControlPorts.End == 43009 &&
+            reconciled.LogLevel == "warning" && reopened.LogLevel == "warning" && reopened.TunnelMaxMss == "1300" &&
+            reconciled.TunnelMaxMss == previous.Config.TunnelMaxMss && reconciled.Servers.Single().RedirectDomains.SequenceEqual(["rule.example"]) &&
+            restored.ControlPortsStart == 44000 && reopened.HasUnsavedChanges && access.ActivePorts == (43000, 43009),
+            "import did not repair the persisted baseline and keep the next range and rules staged");
+
+        runtime.AfterReload = access.ActivateAsync;
+        Check(await reopened.SaveAndApplyConfigurationAsync(), "subsequent .miga-ports import did not apply after recovery");
+        var next = (await store.LoadAsync()).Servers.Single();
+        var stored = ProtocolV2Invitation.Parse(await reopened.ReadExchangeAccessAsync(id));
+        Check(next.ProfileId == id && next.CredentialId != credential && next.ControlPorts.Start == 44000 &&
+            next.ControlPorts.End == 44009 && stored.FirstPort == 44000 && stored.LastPort == 44009 &&
+            access.ActivePorts == (44000, 44009) && next.RedirectDomains.Contains("reopened-draft.example") && !reopened.HasUnsavedChanges,
+            "ordinary import did not reload the new ports with the same logical ID and saved draft");
+        Console.WriteLine("Online port update: credential binding, write failures, replay, reopen before config commit, conflict and next import passed");
+
+        async Task RejectWithLockedConfig(JsonElement update)
+        {
+            using var writeLock = new FileStream(store.ConfigFilePath + ".write-lock", FileMode.CreateNew, FileAccess.ReadWrite,
+                FileShare.None, 1, FileOptions.DeleteOnClose);
+            await Rejected(() => model.ApplyOnlineControlPortsAsync(id, host, update));
+        }
+        async Task<ProtocolV2Invitation> ReadStored() => ProtocolV2Invitation.Parse(await access.ExportAccessAsync(credential));
+        JsonElement PortPackage(int first, int last, int nextFirst, int nextLast) => JsonSerializer.SerializeToElement(new
+        {
+            version = 2, host, server_key = "key", old_ports = new[] { first, last },
+            new_ports = new[] { nextFirst, nextLast }, proof = "delegated-to-service"
+        });
+        static async Task Rejected(Func<Task> operation)
+        {
+            try { await operation(); }
+            catch (ControlPortsProfileException) { return; }
+            throw new Exception("the injected failure was not reported");
+        }
     }
 
     private static async Task CheckFirstRuleDoesNotReconnectAsync(string directory)
@@ -124,11 +249,12 @@ internal static class PendingOptionTests
         await ssh.SaveAsync([new("Initial", "test.example", "root")]);
         var runtime = new Runtime(config, ServiceControllerStatus.Running);
         var dialogs = DispatchProxy.Create<IDialogService, Decisions>();
-        using var panel = new AdminPanel(dialogs, new NotificationCenter(), _ => Task.FromResult(false), ssh);
+        using var panel = new AdminPanel(dialogs, _ => Task.FromResult(false), ssh);
         await panel.ActivateAsync();
         var model = await OpenAsync(runtime, config, dialogs);
         Check(!model.HasUnsavedChanges && !model.ApplyConfigurationCommand.CanExecute(null), "opening the SSH list marked unchanged records as edited");
-        var row = ((ListView)panel.FindName("VpsTable")).Items.Cast<ManagedServerViewModel>().Single();
+        var card = ((ListView)panel.FindName("VpsTable")).Items.Cast<ServerAdministrationCard>().Single();
+        var row = card.Ssh ?? throw new InvalidOperationException("SSH card lost its saved record.");
         row.ConnectionName = "Edited";
         Check(!model.NeedsCloseConfirmation && !model.ApplyConfigurationCommand.CanExecute(null) &&
             (await ssh.LoadAsync()).Single().Name == "Initial", "an unconfirmed SSH edit affected the VPN Apply button or was written");
@@ -317,6 +443,7 @@ internal static class PendingOptionTests
         public int Stops { get; private set; }
         public bool FailNextStart { get; set; }
         public bool FailNextReload { get; set; }
+        public Func<ServerEntry, Task>? AfterReload { get; set; }
         public async Task<bool> HasAppliedConfigurationAsync(string path, string revision) =>
             _status == ServiceControllerStatus.Running && (await config.ReadSnapshotAsync()).Revision == revision;
         public Task<string?> ReadAppliedRoutingModeAsync(string path) => Task.FromResult(Started?.RoutingMode);
@@ -337,13 +464,15 @@ internal static class PendingOptionTests
         public void ReloadConfig() => throw new InvalidOperationException();
         public async Task ReloadAndWaitForAppliedConfigurationAsync(string path, string revision, CancellationToken token)
         {
-            Check((await config.ReadSnapshotAsync()).Revision == revision, "service received the wrong config revision");
+            var snapshot = await config.ReadSnapshotAsync();
+            Check(snapshot.Revision == revision, "service received the wrong config revision");
             if (FailNextReload)
             {
                 FailNextReload = false;
                 throw new IOException("synthetic reload failure");
             }
             Applied++;
+            if (AfterReload != null) await AfterReload(snapshot.Config.Servers.Single());
         }
     }
 
@@ -353,6 +482,10 @@ internal static class PendingOptionTests
         private char _nextId = 'b';
         public List<string> Removed { get; } = [];
         public string? LastStatusId { get; private set; }
+        public string? ActiveCredential { get; set; }
+        public bool FailNextPortWrite { get; set; }
+        public (int, int) ActivePorts { get; private set; }
+        public Func<Task>? BeforeNextExport { get; set; }
         public Task<string> GetStatusAsync(string id)
         {
             LastStatusId = id;
@@ -364,7 +497,54 @@ internal static class PendingOptionTests
             _invitations.Add(id, value);
             return Task.FromResult(id);
         }
-        public Task<string> ExportAccessAsync(string id) => Task.FromResult(_invitations[id]);
+        public async Task<string> ExportAccessAsync(string id)
+        {
+            var before = BeforeNextExport;
+            BeforeNextExport = null;
+            if (before != null) await before();
+            return _invitations[id];
+        }
+        public async Task ActivateAsync(ServerEntry row)
+        {
+            ActiveCredential = row.StoredCredentialId;
+            var invitation = ProtocolV2Invitation.Parse(await ExportAccessAsync(ActiveCredential!));
+            ActivePorts = (invitation.FirstPort, invitation.LastPort);
+        }
+        public Task CheckOnlineControlPortsTargetAsync(string id, string credential, string host)
+        {
+            if (id != new string('a', 32) || credential != ActiveCredential ||
+                ProtocolV2Invitation.Parse(_invitations[credential]).Host != host)
+                throw new ControlPortsProfileException("simulated session binding mismatch");
+            return Task.CompletedTask;
+        }
+        public async Task UpdateOnlineControlPortsAsync(string id, string credential, string host, JsonElement update)
+        {
+            await CheckOnlineControlPortsTargetAsync(id, credential, host);
+            if (FailNextPortWrite)
+            {
+                FailNextPortWrite = false;
+                throw new ControlPortsProfileException("simulated protected profile write failure");
+            }
+            ActivePorts = ApplyPortPackage(credential, update, allowCurrent: true);
+        }
+        public Task UpdateControlPortsAsync(string id, JsonElement update)
+        {
+            ApplyPortPackage(id, update, allowCurrent: false);
+            return Task.CompletedTask;
+        }
+        private (int, int) ApplyPortPackage(string id, JsonElement update, bool allowCurrent)
+        {
+            string encoded = _invitations[id][6..].Replace('-', '+').Replace('_', '/');
+            byte[] json = Convert.FromBase64String(encoded.PadRight((encoded.Length + 3) / 4 * 4, '='));
+            JsonNode invitation = JsonNode.Parse(json)!;
+            var previous = (invitation["ports"]![0]!.GetValue<int>(), invitation["ports"]![1]!.GetValue<int>());
+            var (oldPorts, newPorts) = ServerTabViewModel.ReadControlPortUpdate(update, invitation["host"]!.GetValue<string>());
+            Check(previous == oldPorts || allowCurrent && previous == newPorts, "port package was sent to the wrong credential or range");
+            invitation["ports"] = new JsonArray(newPorts.Start, newPorts.End);
+            _invitations[id] = "miga2:" + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(invitation))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            return newPorts;
+        }
         public Task RemoveUnreferencedAccessAsync(string id)
         {
             Removed.Add(id);

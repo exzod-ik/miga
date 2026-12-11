@@ -22,20 +22,18 @@ internal sealed class PackageExchangeWindow : Window
     {
         Visibility = Visibility.Collapsed, MaxHeight = 115, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
     };
-    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) };
+    private readonly NotificationCenter notifications;
     private readonly Button _review = new() { Content = "Предпросмотр", Padding = new Thickness(12, 6, 12, 6) };
     private readonly Button _confirm = new() { IsEnabled = false, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(8, 0, 8, 0) };
     private readonly WrapPanel _buttons = new() { HorizontalAlignment = HorizontalAlignment.Right };
     private bool _working;
 
-    private PackageExchangeWindow(Window owner, string title, string confirm)
+    private PackageExchangeWindow(Window owner, string title, string confirm, bool showPreview = true)
     {
         Owner = owner;
         Title = title;
         Width = 740;
-        Height = 510;
         MinWidth = 560;
-        MinHeight = 390;
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         _confirm.Content = confirm;
@@ -43,24 +41,37 @@ internal sealed class PackageExchangeWindow : Window
         _buttons.Children.Add(_confirm);
         _buttons.Children.Add(new Button { Content = "Отмена", IsCancel = true, Padding = new Thickness(12, 6, 12, 6) });
         var footer = new StackPanel();
-        footer.Children.Add(_status);
         footer.Children.Add(_buttons);
-        var grid = new DockPanel { Margin = new Thickness(20) };
+        var grid = new DockPanel { Margin = new Thickness(20), LastChildFill = showPreview };
         DockPanel.SetDock(_options, Dock.Top);
         DockPanel.SetDock(footer, Dock.Bottom);
         grid.Children.Add(_options);
         grid.Children.Add(footer);
-        var item = new FrameworkElementFactory(typeof(TextBlock));
-        item.SetBinding(TextBlock.TextProperty, new Binding());
-        item.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
-        _details.ItemTemplate = new DataTemplate { VisualTree = item };
-        ScrollViewer.SetHorizontalScrollBarVisibility(_details, ScrollBarVisibility.Disabled);
-        var body = new DockPanel();
-        DockPanel.SetDock(_mapping, Dock.Top);
-        body.Children.Add(_mapping);
-        body.Children.Add(_details);
-        grid.Children.Add(body);
         Content = grid;
+        if (showPreview)
+        {
+            Height = 510;
+            MinHeight = 390;
+            var item = new FrameworkElementFactory(typeof(TextBlock));
+            item.SetBinding(TextBlock.TextProperty, new Binding());
+            item.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            _details.ItemTemplate = new DataTemplate { VisualTree = item };
+            ScrollViewer.SetHorizontalScrollBarVisibility(_details, ScrollBarVisibility.Disabled);
+            var body = new DockPanel();
+            DockPanel.SetDock(_mapping, Dock.Top);
+            body.Children.Add(_mapping);
+            body.Children.Add(_details);
+            grid.Children.Add(body);
+            notifications = NotificationHost.Attach(this);
+        }
+        else
+        {
+            SizeToContent = SizeToContent.Height;
+            _review.Visibility = Visibility.Collapsed;
+            var host = new NotificationHost { Margin = new Thickness(0) };
+            footer.Children.Add(host);
+            notifications = host.Center;
+        }
         Closing += (_, e) => { if (_working) e.Cancel = true; };
     }
 
@@ -165,7 +176,6 @@ internal sealed class PackageExchangeWindow : Window
             };
             dialog._confirm.IsEnabled = false;
             dialog._details.ItemsSource = sourceLabels;
-            dialog._status.Text = string.Empty;
         }
 
         matchingMode.SelectionChanged += (_, _) => { UpdateMappingControls(); Invalidate(); };
@@ -186,7 +196,7 @@ internal sealed class PackageExchangeWindow : Window
                 {
                     dialog._details.ItemsSource = sourceLabels.Select((label, index) =>
                         $"{label} · {(targets[index] == null ? "выберите цель: " + matching.Rows[index].Reason : "цель определена")}").ToArray();
-                    dialog._status.Text = "Выберите цели для оставшихся строк и снова откройте предпросмотр.";
+                    dialog.notifications.Show("Импорт .miga", "Выберите цели для оставшихся строк и снова откройте предпросмотр.", NotificationKind.Warning);
                     return;
                 }
                 preview = await UserPackageExchange.PlanAsync(context.Current, package,
@@ -205,12 +215,12 @@ internal sealed class PackageExchangeWindow : Window
                 string primaryName = primary != null ? $"«{UserPackageExchange.DisplayName(primary)}»" : "не выбран";
                 messages.Insert(0, $"После применения: основной сервер {primaryName}, режим {(result.RoutingMode == "split" ? "раздельный" : "полный")}.");
                 dialog._details.ItemsSource = messages;
-                dialog._status.Text = "После импорта нажмите «Применить изменения» в главном окне, чтобы записать конфигурацию.";
+                dialog.notifications.Show("Импорт .miga", "После импорта нажмите «Применить изменения» в главном окне, чтобы записать конфигурацию.", NotificationKind.Information);
             }
             catch (Exception error)
             {
                 preview = null;
-                dialog._status.Text = error.Message;
+                dialog.notifications.Show("Импорт .miga", error.Message, NotificationKind.Error);
             }
             finally
             {
@@ -223,10 +233,10 @@ internal sealed class PackageExchangeWindow : Window
         return dialog.ShowDialog() == true ? preview : null;
     }
 
-    internal static PackageExchangeWindow ShareAccess(Window owner, MainViewModel model, ServerEntry server, Action saved)
+    internal static PackageExchangeWindow ShareAccess(Window owner, MainViewModel model, ServerEntry server, Action saved,
+        Func<Task<string>>? readAccess = null)
     {
-        var dialog = new PackageExchangeWindow(owner, "Поделиться текущим доступом", "Сохранить файл…");
-        dialog._review.Visibility = Visibility.Collapsed;
+        var dialog = new PackageExchangeWindow(owner, "Поделиться текущим доступом", "Сохранить файл…", showPreview: false);
         dialog._options.Children.Add(new TextBlock
         {
             Text = $"{UserPackageExchange.DisplayName(server)} · {server.ServerIp}:{server.ControlPorts.Start}–{server.ControlPorts.End}",
@@ -241,7 +251,8 @@ internal sealed class PackageExchangeWindow : Window
             Text = "QR, текст и файл .miga передают доступ к этому серверу. Лимит подключений и отзыв общие с исходным приглашением.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0)
         });
-        bool canShare = server.Enabled && !server.RequiresInvitation && !string.IsNullOrWhiteSpace(server.ProfileId);
+        bool canShare = (server.Enabled || readAccess != null) && !server.RequiresInvitation &&
+            !string.IsNullOrWhiteSpace(server.ProfileId);
         qr.IsEnabled = copy.IsEnabled = dialog._confirm.IsEnabled = canShare;
 
         async Task SendAsync(Func<string, Task> send)
@@ -249,12 +260,12 @@ internal sealed class PackageExchangeWindow : Window
             dialog.SetWorking(true);
             try
             {
-                string invitation = await model.ReadExchangeAccessAsync(server.ProfileId!);
+                string invitation = await (readAccess?.Invoke() ?? model.ReadExchangeAccessAsync(server.ProfileId!));
                 ProtocolV2Invitation.Parse(invitation);
                 await send(invitation);
             }
-            catch (DataTooLongException) { dialog._status.Text = "Приглашение слишком велико для QR-кода. Используйте текст или файл .miga."; }
-            catch (Exception) { dialog._status.Text = "Не удалось открыть или передать сохранённый VPN-доступ."; }
+            catch (DataTooLongException) { dialog.notifications.Show("Приглашение", "Приглашение слишком велико для QR-кода. Используйте текст или файл .miga.", NotificationKind.Warning); }
+            catch (Exception) { dialog.notifications.Show("Приглашение", "Не удалось открыть или передать сохранённый VPN-доступ.", NotificationKind.Error); }
             finally
             {
                 dialog.SetWorking(false);
@@ -270,7 +281,7 @@ internal sealed class PackageExchangeWindow : Window
         copy.Click += async (_, _) => await SendAsync(invitation =>
         {
             Clipboard.SetText(invitation);
-            dialog._status.Text = "VPN-приглашение скопировано.";
+            dialog.notifications.Show("Приглашение", "VPN-приглашение скопировано.", NotificationKind.Success);
             return Task.CompletedTask;
         });
         dialog._confirm.Click += async (_, _) =>
@@ -306,7 +317,7 @@ internal sealed class PackageExchangeWindow : Window
         });
         body.Children.Add(new TextBlock
         {
-            Text = "QR передаёт только VPN-доступ. Копия делит лимит подключений и отзыв с исходным приглашением. Показывайте QR только получателю.",
+            Text = "QR передаёт приглашение к этому серверу. Копия делит лимит подключений и отзыв с исходным приглашением. Показывайте QR только получателю.",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 8, 0, 8)
         });

@@ -276,10 +276,10 @@ std::optional<uint32_t> NetworkRuntime::Impl::BootstrapHosts(std::string_view co
     return std::nullopt;
 }
 
-std::optional<uint32_t> NetworkRuntime::Impl::ResolveBootstrapHostname(std::string_view host) {
+std::vector<uint32_t> NetworkRuntime::Impl::ResolveBootstrapIpv4(std::string_view host) {
     const auto name = NormalizeSyntheticDnsName(host);
     if (!name)
-        return std::nullopt;
+        return {};
     wchar_t systemDirectory[MAX_PATH]{};
     const auto size = GetSystemDirectoryW(systemDirectory, MAX_PATH);
     if (size && size < MAX_PATH) {
@@ -291,11 +291,12 @@ std::optional<uint32_t> NetworkRuntime::Impl::ResolveBootstrapHostname(std::stri
             hosts.seekg(0);
             if (hosts.read(contents.data(), static_cast<std::streamsize>(contents.size()))) {
                 if (const auto address = BootstrapHosts(contents, *name))
-                    return address;
+                    return {*address};
             }
         }
     }
 
+    std::lock_guard lock(bootstrapDnsMutex);
     for (const auto server : BootstrapDnsServers()) {
         if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT)
             break;
@@ -333,11 +334,51 @@ std::optional<uint32_t> NetworkRuntime::Impl::ResolveBootstrapHostname(std::stri
         const auto parsed = ReadSyntheticDnsResponse(std::span(response).first(static_cast<size_t>(received)));
         if (!parsed || parsed->name != *name)
             continue;
+        std::vector<uint32_t> addresses;
         for (const auto& [address, ttl] : parsed->addresses)
-            if (BootstrapAddress(address))
-                return address;
+            if (BootstrapAddress(address) && std::find(addresses.begin(), addresses.end(), address) == addresses.end()) {
+                addresses.push_back(address);
+                if (addresses.size() == 4) break;
+            }
+        if (!addresses.empty())
+            return addresses;
     }
-    return std::nullopt;
+    return {};
+}
+
+std::vector<uint32_t> NetworkRuntime::Impl::ControlEntryAddresses(std::string_view host, const std::string& profile) {
+    if (!running.load() || host.empty())
+        return {};
+    if (host.back() == '.') host.remove_suffix(1);
+    const auto name = NormalizeSyntheticDnsName(host);
+    if (!name)
+        return {};
+    in_addr ipv4{};
+    const auto numeric = inet_pton(AF_INET, name->c_str(), &ipv4) == 1;
+    if (profile.empty()) {
+        if (numeric) {
+            const auto address = ntohl(ipv4.s_addr);
+            return BootstrapAddress(address) ? std::vector<uint32_t>{address} : std::vector<uint32_t>{};
+        }
+        return ResolveBootstrapIpv4(*name);
+    }
+    const auto active = published.load();
+    std::optional<uint32_t> address;
+    if (active) for (const auto& server : active->servers) {
+        if (server.rules.profileId != profile)
+            continue;
+        auto configuredHost = std::string_view(server.rules.serverIP);
+        if (!configuredHost.empty() && configuredHost.back() == '.') configuredHost.remove_suffix(1);
+        if (address || NormalizeSyntheticDnsName(configuredHost) != name ||
+            !server.transport->session || server.transport->session->Status() != "ready")
+            return {};
+        const auto peer = ntohl(server.transport->destination);
+        if (!BootstrapAddress(peer) || (numeric && peer != ntohl(ipv4.s_addr)))
+            return {};
+        address = peer;
+    }
+    return address && running.load() && published.load() == active ?
+        std::vector<uint32_t>{*address} : std::vector<uint32_t>{};
 }
 
 std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<ServerConfig>& servers, uint16_t mss, int level,
@@ -364,9 +405,9 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
             in_addr address{};
             if (inet_pton(AF_INET, rules.serverIP.c_str(), &address) != 1) {
                 if (dnsResolverReservedThrough || (previous && previous->dnsResolverReserveRange)) {
-                    const auto resolved = ResolveBootstrapHostname(rules.serverIP);
-                    if (!resolved) { Error("tunnel_endpoint_dns_failed", WSAHOST_NOT_FOUND); return {}; }
-                    address.s_addr = htonl(*resolved);
+                    const auto resolved = ResolveBootstrapIpv4(rules.serverIP);
+                    if (resolved.empty()) { Error("tunnel_endpoint_dns_failed", WSAHOST_NOT_FOUND); return {}; }
+                    address.s_addr = htonl(resolved.front());
                 } else {
                     addrinfo hint{}; hint.ai_family = AF_INET; hint.ai_socktype = SOCK_DGRAM;
                     addrinfo* resolved = nullptr;
@@ -1037,14 +1078,15 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     }
     const auto serverId = remote->transport->id;
     const bool secondaryInFullRouting = config->fullRoutingServerId && serverId != config->fullRoutingServerId;
-    if (secondaryInFullRouting && !diagnostics.enabled.load(std::memory_order_relaxed)) {
+    const auto length = Read16(bytes + view.header + 4) - 8;
+    auto* inner = bytes + view.header + 8;
+    const auto decodedState = remote->transport->session->Snapshot();
+    const bool adminOnly = secondaryInFullRouting && !diagnostics.enabled.load(std::memory_order_relaxed);
+    if (adminOnly && (!decodedState || !decodedState->admin || length > miga::v2::MaxAdminDatagram)) {
         Drop("full_routing_wrong_server");
         return;
     }
-    const auto length = Read16(bytes + view.header + 4) - 8;
-    auto* inner = bytes + view.header + 8;
     if (length < 28) {Drop("invalid_tunnel_payload"); return;}
-    const auto decodedState = remote->transport->session->Snapshot();
     {
         const auto& state = decodedState;
         if (!state || view.tuple.localPort != state->port ||
@@ -1052,6 +1094,8 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
             Drop("v2_invalid_payload");
             return;
         }
+        if (remote->transport->session->ReceiveSessionAdmin(*state, decryptedV2)) return;
+        if (adminOnly) {Drop("full_routing_wrong_server"); return;}
         inner = decryptedV2.data();
         if (decryptedV2.size() < 20 || (inner[0] >> 4) != 4) {Drop("v2_invalid_response"); return;}
         const auto virtualIp = miga::v2::Get32(inner + 16);
@@ -1072,6 +1116,11 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     }
     PacketView decoded;
     if (!decoded.Read(inner, innerLength)) {Drop("invalid_inner_packet"); return;}
+    const auto interfaceIndex = windowsRoutes.LocalInterface(htonl(decoded.tuple.remoteIp), address.Network.IfIdx);
+    if (interfaceIndex != address.Network.IfIdx) {
+        address.Network.IfIdx = interfaceIndex;
+        address.Network.SubIfIdx = 0;
+    }
     if (secondaryInFullRouting && !diagnostics.MatchesForcedFlow(decoded.IncomingTuple(), serverId)) {
         Drop("full_routing_wrong_server");
         return;
@@ -1315,6 +1364,61 @@ bool NetworkRuntime::Impl::Issue(Receive& receive) {
     return true;
 }
 
+void NetworkRuntime::Impl::PublishConfiguration(std::shared_ptr<const Configuration> next) {
+    std::lock_guard lock(publicationMutex);
+    if (const auto previous = published.load()) {
+        for (const auto& server : previous->servers) {
+            if (!server.transport->session) continue;
+            const auto kept = next && std::any_of(next->servers.begin(), next->servers.end(), [&](const auto& replacement) {
+                return replacement.transport == server.transport && replacement.rules.profileId == server.rules.profileId;
+            });
+            if (!kept) server.transport->session->DisableSessionAdmin();
+        }
+    }
+    if (next && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) {
+        for (const auto& server : next->servers)
+            if (server.transport->session) server.transport->session->DisableSessionAdmin();
+        next.reset();
+    }
+    published.store(std::move(next));
+}
+
+std::shared_ptr<Transport> NetworkRuntime::Impl::FindAdminTransport(const std::string& profile) const {
+    if (const auto active = published.load()) {
+        for (const auto& server : active->servers)
+            if (server.rules.profileId == profile && server.transport->session)
+                return server.transport;
+    }
+    return {};
+}
+
+bool NetworkRuntime::Impl::MatchesOnlinePortsTarget(const std::string& profile, const std::string& credential,
+                                                     const std::string& host) const {
+    if (!running.load()) return false;
+    const auto active = published.load();
+    bool matched = false;
+    if (active) for (const auto& server : active->servers) {
+        if (server.rules.profileId != profile) continue;
+        if (matched || server.rules.credentialId != credential || server.rules.serverIP != host || !server.transport->session)
+            return false;
+        matched = true;
+    }
+    return matched && running.load() && published.load() == active;
+}
+
+std::string NetworkRuntime::Impl::RequestProfileAdmin(const std::string& profile, const miga::v2::Id& operation,
+                                                      const miga::v2::Bytes& command, const miga::v2::Key* fingerprint,
+                                                      const miga::v2::Id* initiator) {
+    if (!running.load()) return R"({"error":"session_changed"})";
+    const auto transport = FindAdminTransport(profile);
+    if (!transport) return R"({"error":"profile_not_configured"})";
+    if (fingerprint && (!initiator || !transport->session->MatchesAdminIdentity(*fingerprint, *initiator)))
+        return R"({"error":"admin_identity_changed"})";
+    const auto result = transport->session->RequestSessionAdmin(operation, command);
+    if (!running.load() || FindAdminTransport(profile) != transport) return R"({"error":"session_changed"})";
+    return result;
+}
+
 void NetworkRuntime::Impl::ApplyPrepared() {
     if (!prepared) return;
     tunnel.Reap(); reinject.Reap();
@@ -1345,7 +1449,7 @@ void NetworkRuntime::Impl::ApplyPrepared() {
     }
     restartMss = config->mss; restartLogLevel = config->logLevel;
     restartDnsResolverEnabled = config->dnsResolverEnabled;
-    published.store(config);
+    PublishConfiguration(config);
     if (auto sessions = preparingSessions.load()) {
         const auto active = [&](const auto& candidate) {
             const auto session = candidate.lock();
@@ -1551,10 +1655,13 @@ bool NetworkRuntime::Impl::Start() {
             {
                 const auto& session = server.transport->session;
                 const auto refusal = session->LastRefusal();
+                const auto snapshot = session->Snapshot();
                 return ProtocolProfiles::ProfileStatus{
                     session->Status(),
                     refusal.present ? std::string(miga::v2::BusyReasonName(refusal.reason)) : std::string(),
-                    refusal.present ? refusal.nextRetryMs : 0};
+                    refusal.present ? refusal.nextRetryMs : 0,
+                    snapshot ? (snapshot->version == miga::v2::ControlVersion::V21 ? "2.1" : "2.0") : "",
+                    snapshot && session->HasReadySessionAdmin(*snapshot)};
             }
         return ProtocolProfiles::ProfileStatus{};
     }, [this](const std::string& profile) {
@@ -1581,6 +1688,26 @@ bool NetworkRuntime::Impl::Start() {
             if (session->RequestCompatibility(action == "try_legacy")) return std::string("accepted");
         }
         return std::string();
+    }, [this](const std::string& profile, const miga::v2::Id& operation, const miga::v2::Bytes& command) {
+        return RequestProfileAdmin(profile, operation, command);
+    }, [this](const std::string& profile, uint16_t first, uint16_t last) {
+        const auto active = published.load();
+        if (active) for (const auto& server : active->servers)
+            if (server.rules.credentialId == profile && server.transport->session)
+                server.transport->session->SetControlPortRange(first, last);
+    }, [this](uint32_t pid, const std::string& host, const std::string& profile) {
+        const auto owner = LoadInstalledMigaAgentIdentity(pid);
+        std::vector<std::string> result;
+        if (!owner || !owner->isAlive())
+            return result;
+        for (const auto address : ControlEntryAddresses(host, profile))
+            result.push_back(Ip(address));
+        return result;
+    }, [this](const std::string& profile, const std::string& credential, const std::string& host) {
+        return MatchesOnlinePortsTarget(profile, credential, host);
+    }, [this](const std::string& profile, const miga::v2::Id& operation, const miga::v2::Bytes& command,
+              const miga::v2::Key& fingerprint, const miga::v2::Id& initiator) {
+        return RequestProfileAdmin(profile, operation, command, &fingerprint, &initiator);
     });
     diagnostics.Start([this](DWORD pid, const DiagnosticSession::Json& request) {
         using Json = DiagnosticSession::Json;
@@ -1613,8 +1740,9 @@ bool NetworkRuntime::Impl::Start() {
 void NetworkRuntime::Impl::Stop() {
     const bool active = running.load() || network != INVALID_HANDLE_VALUE || socket != INVALID_HANDLE_VALUE;
     running.store(false);
-    profiles.Stop();
     SetEvent(stop);
+    PublishConfiguration({});
+    profiles.Stop();
     networkCommands.Close(); classifierCommands.Close(); windowsCommands.Close(); socketCommands.Close();
     if (network != INVALID_HANDLE_VALUE) api.shutdown(network, WINDIVERT_SHUTDOWN_RECV);
     if (socket != INVALID_HANDLE_VALUE) api.shutdown(socket, WINDIVERT_SHUTDOWN_RECV);
@@ -1633,7 +1761,6 @@ void NetworkRuntime::Impl::Stop() {
     sessionWaiting.clear(); sessionWaitingBytes = 0; reassembler.Clear(); innerReassembler.Clear();
     dropSamples.clear();
     flows.Clear(); directory.Clear(); dns.Clear(); routes.clear(); routeCache.clear(); routeWaiting.clear(); routePendingBytes = 0; prepared.reset(); config.reset();
-    published.store({});
     preparingSessions.store({});
     syntheticDns.Stop();
     if (winsock) {WSACleanup(); winsock = false;}

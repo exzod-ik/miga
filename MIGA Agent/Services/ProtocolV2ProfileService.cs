@@ -1,7 +1,9 @@
 using System.IO;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.IO.Pipes;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using MIGA_Agent.Models;
@@ -22,12 +24,69 @@ public sealed partial class ProtocolV2ProfileService
         return value;
     }
 
+    public Task<JsonElement> RunSessionAdminAsync(string profileId, Guid operationId, JsonElement command,
+        CancellationToken cancellationToken = default) =>
+        RunSessionAdminAsync(profileId, operationId, command, null, null, cancellationToken);
+
+    internal async Task<JsonElement> RunSessionAdminAsync(string profileId, Guid operationId, JsonElement command,
+        string? expectedFingerprint, string? expectedClientId, CancellationToken cancellationToken = default)
+    {
+        if (profileId.Length != 32 || !profileId.All(char.IsAsciiHexDigitLower) || operationId == Guid.Empty ||
+            command.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Неверный запрос управления приглашениями.");
+        var request = new Dictionary<string, object?>
+        {
+            ["operation"] = expectedFingerprint is null ? "session_admin" : "session_admin_bound",
+            ["profile_id"] = profileId,
+            ["operation_id"] = operationId.ToString("N"),
+            ["command"] = command
+        };
+        if (expectedFingerprint is not null)
+        {
+            if (expectedFingerprint.Length != 64 || !expectedFingerprint.All(char.IsAsciiHexDigit) ||
+                expectedClientId is not { Length: 32 } || !expectedClientId.All(char.IsAsciiHexDigit))
+                throw new InvalidDataException("Неверная идентичность сеанса администрирования.");
+            request["server_key_sha256"] = expectedFingerprint.ToLowerInvariant();
+            request["client_id"] = expectedClientId.ToLowerInvariant();
+        }
+        using var reply = await RequestAsync(JsonSerializer.Serialize(request), TimeSpan.FromSeconds(10), cancellationToken, 8192);
+        if (!reply.RootElement.TryGetProperty("profile_id", out var profile) || profile.GetString() != profileId ||
+            !reply.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+            throw new IOException("Локальная служба не вернула результат для выбранного профиля.");
+        return result.Clone();
+    }
+
     public async Task<System.Text.Json.Nodes.JsonObject> OpenDiagnosticsAsync(string profileId, CancellationToken cancellationToken = default)
     {
         using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = "diagnostics", profile_id = profileId }), TimeSpan.FromSeconds(14), cancellationToken);
         if (!reply.RootElement.GetProperty("ok").GetBoolean())
             throw new IOException("Серверная диагностика недоступна. Дождитесь подключения и убедитесь, что сервер обновлён.");
         return System.Text.Json.Nodes.JsonNode.Parse(reply.RootElement.GetRawText())!.AsObject();
+    }
+
+    internal static async Task<IPAddress[]> ResolveControlEntryAddressesAsync(string host, string? profileId,
+        CancellationToken cancellationToken)
+    {
+        if (profileId == null)
+            host = IPAddress.TryParse(host, out var literal) ? literal.ToString() : new IdnMapping().GetAscii(host);
+        using var reply = await RequestAsync(JsonSerializer.Serialize(new
+        {
+            operation = "control_entry_target",
+            host,
+            profile_id = profileId ?? ""
+        }), TimeSpan.FromSeconds(8), cancellationToken);
+        var result = reply.RootElement;
+        if (!result.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True ||
+            !result.TryGetProperty("ipv4", out var ipv4) || ipv4.ValueKind != JsonValueKind.Array || ipv4.GetArrayLength() > 4)
+            return [];
+        var addresses = new List<IPAddress>();
+        foreach (var entry in ipv4.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.String || !IPAddress.TryParse(entry.GetString(), out var address))
+                return [];
+            addresses.Add(address);
+        }
+        return addresses.ToArray();
     }
     public async Task<string> GetStatusAsync(string profileId, CancellationToken cancellationToken = default) =>
         (await GetSessionStatusAsync(profileId, cancellationToken)).State;
@@ -50,7 +109,13 @@ public sealed partial class ProtocolV2ProfileService
             retryValue.ValueKind == JsonValueKind.Number && retryValue.TryGetUInt32(out var parsedRetry) &&
             parsedRetry <= 300_000)
             retryAfterMs = parsedRetry;
-        return new(state, action is "try_legacy" or "reset_challenge" ? action : null, reason, retryAfterMs);
+        string? protocol = reply.RootElement.TryGetProperty("protocol", out var version) ? version.GetString() : null;
+        return new(state, action is "try_legacy" or "reset_challenge" ? action : null, reason, retryAfterMs)
+        {
+            Protocol = protocol is "2.0" or "2.1" ? protocol : null,
+            AdminReady = state == "ready" && protocol == "2.1" &&
+                reply.RootElement.TryGetProperty("session_admin_ready", out var admin) && admin.ValueKind == JsonValueKind.True
+        };
     }
 
     public async Task<bool> RequestCompatibilityAsync(string profileId, string action, CancellationToken cancellationToken = default)
@@ -62,7 +127,8 @@ public sealed partial class ProtocolV2ProfileService
         return reply.RootElement.GetProperty("ok").GetBoolean();
     }
 
-    private static async Task<JsonDocument> RequestAsync(string request, TimeSpan duration, CancellationToken cancellationToken)
+    private static async Task<JsonDocument> RequestAsync(string request, TimeSpan duration, CancellationToken cancellationToken,
+        int responseLimit = 4096)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(duration);
@@ -74,17 +140,17 @@ public sealed partial class ProtocolV2ProfileService
         await writer.WriteLineAsync(request.AsMemory(), timeout.Token);
         var response = new StringBuilder();
         var buffer = new char[1];
-        while (response.Length <= 4096)
+        while (response.Length <= responseLimit)
         {
             if (await reader.ReadAsync(buffer.AsMemory(), timeout.Token) == 0) throw new IOException("Локальная служба закрыла канал импорта.");
             if (buffer[0] == '\n') break;
             response.Append(buffer[0]);
         }
-        if (response.Length > 4096) throw new IOException("Неверный ответ локальной службы.");
+        if (response.Length > responseLimit) throw new IOException("Неверный ответ локальной службы.");
         return JsonDocument.Parse(response.ToString());
     }
 
-    private static void VerifyServerIdentity(NamedPipeClientStream pipe)
+    internal static void VerifyServerIdentity(NamedPipeClientStream pipe)
     {
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint pipeProcess) || pipeProcess == 0)
             throw new IOException("Не удалось проверить локальную службу.");

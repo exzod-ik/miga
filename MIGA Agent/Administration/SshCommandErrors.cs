@@ -9,17 +9,30 @@ public sealed class SshCommandFailure : IOException
 {
     public int? ExitStatus { get; }
     internal string? ServerErrorCode { get; }
+    internal bool PageOptionUnsupported { get; }
 
     public SshCommandFailure(string response, int? exitStatus = null, string diagnostic = "")
-        : this(exitStatus, diagnostic, ReadServerErrorCode(response))
+        : this(exitStatus, diagnostic, ReadServerError(response))
     {
     }
 
-    private SshCommandFailure(int? exitStatus, string diagnostic, string? serverErrorCode)
-        : base(FormatMessage(serverErrorCode, exitStatus, diagnostic))
+    private SshCommandFailure(int? exitStatus, string diagnostic, (string? Code, bool PageOptionUnsupported) serverError)
+        : base(FormatMessage(serverError.Code, exitStatus, diagnostic))
     {
         ExitStatus = exitStatus;
-        ServerErrorCode = serverErrorCode;
+        ServerErrorCode = serverError.Code;
+        PageOptionUnsupported = serverError.PageOptionUnsupported ||
+            (serverError.Code == null && exitStatus is 1 or 2 && ReportsUnsupportedPageOption(diagnostic));
+    }
+
+    private static bool ReportsUnsupportedPageOption(string diagnostic)
+    {
+        var message = diagnostic.AsSpan().Trim();
+        if (message.StartsWith("miga-server: ", StringComparison.Ordinal) ||
+            message.StartsWith("miga_server: ", StringComparison.Ordinal))
+            message = message["miga-server: ".Length..];
+        return message is "unknown option --page" or "unknown option: --page" or
+            "unknown option '--page'" or "unrecognized option '--page'" or "unsupported option --page";
     }
 
     private static readonly HashSet<string> KnownReasons = new(StringComparer.Ordinal)
@@ -94,17 +107,24 @@ public sealed class SshCommandFailure : IOException
         return string.Join(" ", details);
     }
 
-    private static string? ReadServerErrorCode(string response)
+    private static (string? Code, bool PageOptionUnsupported) ReadServerError(string response)
     {
-        if (response.Length > 1024 * 1024) return null;
+        if (response.Length > 1024 * 1024) return default;
         try
         {
             using var document = JsonDocument.Parse(response);
             var root = document.RootElement;
-            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var error) &&
-                error.ValueKind == JsonValueKind.String ? error.GetString() : null;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("error", out var error) ||
+                error.ValueKind != JsonValueKind.String)
+                return default;
+            string? code = error.GetString();
+            bool unsupported = code == "pagination_unavailable" ||
+                ((code is "unknown_option" or "unsupported_option") &&
+                root.TryGetProperty("option", out var option) && option.ValueKind == JsonValueKind.String &&
+                option.GetString() == "--page");
+            return (code, unsupported);
         }
-        catch (JsonException) { return null; }
+        catch (JsonException) { return default; }
     }
 
     private static string? ServerMessage(string? code)
@@ -117,6 +137,26 @@ public sealed class SshCommandFailure : IOException
             "client_add_failed" or "client_update_failed" or "client_revoke_failed" or "database_unavailable" => "Сервер не смог записать данные клиентов. Проверьте доступность базы и свободное место на сервере.",
             "config_read_failed" or "config_write_failed" or "config_sync_failed" => "Сервер не смог сохранить настройки. Проверьте права и свободное место на сервере.",
             "invalid_request" or "unknown_operation" or "unknown_scope" => "Сервер не поддерживает запрос. Обновите приложение и службу до совместимых версий.",
+            "permission_denied" => "Для управления нужна действующая роль администратора сервера.",
+            "admin_identity_changed" => "Идентичность выбранного подключения изменилась. Проверьте сервер и права перед командой.",
+            "revision_conflict" => "Данные на сервере изменились. Обновите их перед повторным редактированием.",
+            "admin_timeout" or "admin_response_unavailable" or "operation_outcome_unknown" => "Сервер не подтвердил результат команды. Повтор того же запроса сохранит его идентификатор.",
+            "session_not_ready" or "session_changed" or "profile_not_configured" => "Подключение к выбранному серверу недоступно. Дождитесь активного VPN-сеанса.",
+            "session_admin_unsupported" => "Управление через VPN доступно на сервере с поддержкой протокола 2.1.",
+            "dns_apply_failed" or "dns_reconcile_pending" => "Сервер не подтвердил применение DNS. Обновите состояние службы перед повторной попыткой.",
+            "request_conflict" => "Идентификатор уже использован для другой команды.",
+            "admin_busy" => "Сервер занят другой административной операцией. Проверьте её состояние.",
+            "server_not_running" => "Служба MIGA остановлена.",
+            "control_ports_too_narrow" => "Новый диапазон должен содержать минимум три порта UDP.",
+            "control_ports_unchanged" => "Этот диапазон уже действует.",
+            "control_ports_busy" or "settings_update_busy" => "На сервере уже выполняется изменение конфигурации.",
+            "control_port_occupied" or "control_port_unavailable" => "Один из портов занят или недоступен.",
+            "control_ports_session_reserve" => "Недостаточно свободных портов для рабочих сеансов.",
+            "control_ports_entry_unavailable" or "control_ports_check_failed" => "Сервер не смог подготовить проверку нового входа.",
+            "control_entry_route_unavailable" => "Локальная служба не подтвердила прямой маршрут проверки управляющих портов.",
+            "control_entry_target_unavailable" => "Не удалось получить реальный IPv4 выбранного сервера для проверки управляющих портов.",
+            "control_ports_operation_not_found" or "control_ports_update_unavailable" => "Обновите состояние. Пакет операции пока недоступен.",
+            "response_too_large" => "Текущий маршрут не позволяет получить ответ управления. Выберите сеть с большим MTU.",
             "unsupported_time_service" => "Для активной службы NTP запуск синхронизации из MIGA недоступен.",
             _ => null
         };
@@ -128,6 +168,7 @@ public static class SshCommandErrors
 {
     public static string UserMessage(Exception error) => error switch
     {
+        ServerAdminAccessException or ServerAdminOutcomeUnknownException => error.Message,
         SshCommandFailure failure => failure.Message,
         SshOperationTimeoutException or TimeoutException or OperationCanceledException => "Истекло время ожидания сервера. Отключитесь и подключитесь к серверу повторно перед следующей командой.",
         InvalidDataException => "Проверьте имя клиента и лимиты. Если значения корректны, обновите приложение и службу до совместимых версий.",

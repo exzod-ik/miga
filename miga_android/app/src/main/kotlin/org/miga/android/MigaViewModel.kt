@@ -1,16 +1,26 @@
 package org.miga.android
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 
 class MigaViewModel(application: Application) : AndroidViewModel(application) {
     private val savedStore = DataStoreSettings(application)
@@ -24,6 +34,8 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     private val editLock = Mutex()
     private val mutableSettings = MutableStateFlow<SavedSettings?>(null)
     val settings = mutableSettings.asStateFlow()
+    private val mutableVpnDirectoryProfiles = MutableStateFlow(VpnDirectoryProfiles())
+    internal val vpnDirectoryProfiles = mutableVpnDirectoryProfiles.asStateFlow()
     private val mutableDirty = MutableStateFlow(false)
     internal val dirty = mutableDirty.asStateFlow()
     private val mutableTheme = MutableStateFlow(ThemeChoice.SYSTEM)
@@ -37,6 +49,104 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal val startCoordinator = StartCoordinator()
     internal var queuedRequestId: Long? = null
     internal var preparedSettings: SessionSettings? = null
+    internal val vpsConnections = SshSessionService.connections
+    internal val directAdministration = mutableStateMapOf<String, AdministrationRoute.Direct>()
+    internal val authenticatingVps = mutableStateMapOf<String, Any>()
+    internal val vpsOutcomes = mutableStateMapOf<String, String>()
+    private val adminJournal = application.getSharedPreferences("server_admin_operations", 0)
+    private val lifecycleStorage = application.getSharedPreferences("vps_lifecycle_operations", 0)
+    internal val lifecycleJournal = VpsLifecycleJournal(lifecycleStorage.all.values.filterIsInstance<String>()
+        .map(VpsLifecycleAttempt::decode)) { endpointId, attempt ->
+        val edit = lifecycleStorage.edit()
+        if (attempt == null) edit.remove(endpointId) else edit.putString(endpointId, attempt.encode())
+        check(edit.commit()) { "Не удалось сохранить состояние действия со службой" }
+    }
+    private val adminOperations = mutableMapOf<String, AdminOperationIds>()
+    private val administrationScreens = mutableMapOf<String, AdministrationScreenState>()
+
+    internal fun adminOperations(cardId: String) = adminOperations.getOrPut(cardId) {
+        AdminOperationIds(cardId, read = { key ->
+            withContext(Dispatchers.IO) { adminJournal.getString(key, null) }
+        }, write = { key, value ->
+            withContext(NonCancellable + Dispatchers.IO) {
+                val edit = adminJournal.edit()
+                if (value == null) edit.remove(key) else edit.putString(key, value)
+                check(edit.commit()) { "Не удалось сохранить состояние команды управления" }
+            }
+        })
+    }
+    internal fun administrationScreen(cardId: String) = administrationScreens.getOrPut(cardId, ::AdministrationScreenState)
+    internal fun closeAdministration(cardId: String) { administrationScreens.remove(cardId) }
+
+    override fun onCleared() {
+        directAdministration.values.toList().forEach { it.transport.close() }
+        super.onCleared()
+    }
+
+    internal suspend fun connectHiddenAdministration(id: String, identity: VpnIdentity) {
+        val target = checkNotNull(persistent.administrationTarget(id)) { "VPN-профиль изменился" }
+        check(target.identity == identity) { "VPN-профиль изменился" }
+        val profile = persistent.hiddenAdministrationSession(id)
+        val context = getApplication<Application>()
+        val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+        fun physical(network: android.net.Network) = manager.getNetworkCapabilities(network)?.let {
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } == true
+        val network = manager.activeNetwork?.takeIf(::physical)
+            ?: manager.availableNetworks().firstOrNull(::physical)
+            ?: error("Нет доступной сети для подключения к серверу")
+        var opening: ProtocolV2Transport? = null
+        try {
+            withContext(Dispatchers.IO) { opening = ProtocolV2Transport(context, network, profile) }
+        } catch (error: Throwable) {
+            opening?.close()
+            throw error
+        }
+        val transport = checkNotNull(opening)
+        val route = AdministrationRoute.Direct(target, transport)
+        val reader = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                while (isActive) {
+                    val datagram = transport.receive() ?: break
+                    if (datagram.sourceIp == profile.serverIp && datagram.sourcePort == transport.port)
+                        transport.decode(datagram.bytes, datagram.sourcePort)
+                }
+            } catch (error: CancellationException) { throw error }
+            catch (_: java.io.IOException) { }
+            finally {
+                transport.close()
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (directAdministration[identity.cardId] === route) directAdministration.remove(identity.cardId)
+                }
+            }
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            check(withTimeoutOrNull(12_000) {
+                while (!transport.sessionReady()) {
+                    check(reader.isActive) { "Соединение с сервером закрыто" }
+                    delay(100)
+                }
+                true
+            } == true) { "Сервер не ответил на подключение MIGA 2.1" }
+            val reply = route.request(java.util.UUID.randomUUID(), JSONObject().put("operation", "capabilities")) { reader.isActive }
+            check(reply.optInt("management") == 1) { "Сервер не подтвердил права администратора по этому приглашению" }
+            check(persistent.administrationTarget(id) == target && mutableSettings.value?.profiles?.any {
+                it.id == id && it.hiddenFromRoutes
+            } == true && reader.isActive) { "Скрытый профиль изменился" }
+            directAdministration.put(identity.cardId, route)?.transport?.close()
+        } catch (error: Throwable) {
+            reader.cancel()
+            transport.close()
+            throw error
+        }
+    }
+
+    internal fun disconnectHiddenAdministration(cardId: String) {
+        directAdministration.remove(cardId)?.transport?.close()
+    }
 
     init { viewModelScope.launch {
         try {
@@ -70,9 +180,6 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     fun renameProfile(id: String, name: String, address: String, onSuccess: () -> Unit, onFailure: (String) -> Unit) =
         change(onSuccess, onFailure) { repository.renameProfile(id, name, address) }
 
-    internal suspend fun vpnIdentities(profiles: List<ServerProfile>): Map<String, VpnIdentity> =
-        profiles.filterNot { it.requiresInvitation }.associate { it.id to checkNotNull(repository.invitationIdentity(it.id)) }
-
     private val pendingDevices = application.getSharedPreferences("pending_device_issuance", 0)
     private val pendingSecrets = KeystoreSecretStore(application)
     private fun key(identity: VpnIdentity) = identity.host + "/" + identity.publicKey
@@ -84,6 +191,17 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         editLock.withLock { publish(repository.applyPorts(profileId, update)) }
     }
 
+    internal suspend fun applyOnlinePorts(profileId: String, text: String) {
+        val update = withContext(Dispatchers.IO) { PortUpdate.parse(text) }
+        editLock.withLock {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                val (saved, profile) = persistent.applyOnlinePorts(profileId, update)
+                MigaVpnService.current?.updateControlPorts(profileId, profile, saved)
+                publish(editor.updateControlPorts(profileId, saved))
+            }
+        }
+    }
+
     internal suspend fun deviceInvitation(identity: VpnIdentity, connection: VpsAccess.Connection?): ServerQr {
         val previous = pendingDevice(identity)
         val request = previous ?: java.util.UUID.randomUUID().toString().also {
@@ -93,7 +211,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         val cached = try { pendingSecrets.get(request) } catch (_: SecretUnavailable) { null }
         val qr = if (cached == null) {
             check(connection?.connected == true && connection.identity == identity && connection.ready) { "Для продолжения подключитесь к этому VPS" }
-            connection.issue(request.replace("-", "")).also { pendingSecrets.put(request, InvitationSecret(it.invitation)) }
+            connection.issue(getApplication(), request.replace("-", "")).also { pendingSecrets.put(request, InvitationSecret(it.invitation)) }
         } else parseServerQr(cached.invitation)
         check(VpnIdentity(qr.address, qr.publicKey) == identity) { "Приглашение относится к другому VPS" }
         return qr
@@ -106,6 +224,62 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             publish(repository.saveProfile(null, name, qr.address, qr.firstPort.toString(),
                 qr.lastPort.toString(), InvitationSecret(qr.invitation), firstInvitation = true, deviceRequest = request))
         }
+    }
+
+    internal suspend fun saveInstalledAdmin(name: String, identity: VpnIdentity, connection: VpsAccess.Connection,
+                                            installRequest: java.util.UUID) {
+        val request = installRequest.toString()
+        check(connection.connected && connection.ready && connection.identity == identity)
+        val qr = connection.issue(getApplication(), request.replace("-", ""), admin = true)
+        check(isAdminClient(qr.clientId) { command ->
+            connection.admin(identity, java.util.UUID.randomUUID(), command) {
+                connection.connected && connection.identity == identity
+            }
+        }) { "Сервер не подтвердил роль выданного приглашения" }
+        saveHiddenAdminProfile(name, qr, request)
+    }
+
+    internal suspend fun importAdministrativeInvitation(name: String, invitation: String) =
+        saveHiddenAdminProfile(name, parseServerQr(invitation), java.util.UUID.randomUUID().toString(), checkDraft = true)
+
+    private suspend fun saveHiddenAdminProfile(name: String, qr: ServerQr, request: String, checkDraft: Boolean = false) {
+        editLock.withLock {
+            if (checkDraft) {
+                val committedRefs = persistent.load().profiles.associate { it.id to it.secretRef }
+                val identity = VpnIdentity(qr.address, qr.publicKey)
+                val pending = editor.read().decode().profiles.filter {
+                    !it.requiresInvitation && it.address == qr.address && committedRefs[it.id] != it.secretRef
+                }
+                require(pending.none {
+                    repository.administrationTarget(it.id)?.let { target ->
+                        target.identity == identity && target.clientId == qr.clientId
+                    } == true
+                }) { "Это приглашение уже добавлено в несохранённые изменения." }
+            }
+            val committed = persistent.saveProfile(null, name, qr.address, qr.firstPort.toString(),
+                qr.lastPort.toString(), InvitationSecret(qr.invitation), deviceRequest = request, hiddenAdmin = true)
+            publish(editor.addCommittedProfile(committed, request))
+        }
+    }
+
+    internal suspend fun restoreRouteProfile(id: String, identity: VpnIdentity) {
+        editLock.withLock {
+            check(repository.administrationTarget(id)?.identity == identity) { "VPN-профиль изменился" }
+            publish(normalize(repository.setRouteVisibility(id, hidden = false)))
+        }
+    }
+
+    internal suspend fun removeAdministrationInvitations(profiles: List<ServerProfile>): Set<String> = editLock.withLock {
+        val draft = editor.read().decode()
+        val candidates = draft.profiles.filter {
+            it in profiles && draft.administrationOnly(it) && MigaVpnService.current?.usesProfile(it.id) != true
+        }.associate { it.id to it.secretRef }
+        if (candidates.isEmpty()) return@withLock emptySet()
+        val committed = persistent.deleteAdministrationInvitations(candidates) { MigaVpnService.current?.usesProfile(it) != true }
+        val retained = committed.profiles.mapTo(HashSet()) { it.id }
+        val deleted = candidates.keys - retained
+        publish(editor.removeCommittedProfiles(committed, deleted))
+        deleted
     }
 
     internal suspend fun finishDevice(identity: VpnIdentity) {
@@ -121,7 +295,10 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         return repository.invitationIdentity(id) in known
     }
 
-    internal fun deleteConnection(id: String) = change { repository.deleteConnection(id) { true } }
+    internal fun deleteConnection(id: String) = change {
+        if (administers(id)) repository.setRouteVisibility(id, hidden = true)
+        else repository.deleteConnection(id) { true }
+    }
     fun setFullMode(enabled: Boolean) = change { repository.setFullMode(enabled) }
     fun setFullProfile(id: String) = change { repository.setFullProfile(id) }
     fun setStrictFullMode(strict: Boolean) = change { repository.setStrictFullMode(strict) }
@@ -149,7 +326,8 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
                            success: () -> Unit, failure: (String) -> Unit, approved: Map<String, String> = emptyMap()) =
         change(success, failure) { repository.editRules(profile, type, values, add, approved) }
 
-    internal suspend fun exportInvitation(id: String) = repository.exportInvitation(id)
+    internal suspend fun exportInvitation(id: String, expectedHiddenSecretRef: String? = null) =
+        repository.exportInvitation(id, expectedHiddenSecretRef)
     internal var pendingPackageExport: ByteArray? = null
     internal suspend fun suggestPackageTargets(pack: UserPackage) = repository.suggestPackageTargets(pack)
     internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean,
@@ -203,7 +381,16 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         return updated
     }
 
-    private fun publish(settings: SavedSettings) {
+    private suspend fun publish(settings: SavedSettings) {
+        directAdministration.filterValues { route ->
+            val before = mutableSettings.value?.profiles?.find { it.id == route.target.profileId }
+            settings.profiles.none { it.id == route.target.profileId && it.hiddenFromRoutes && it == before }
+        }.keys.forEach(::disconnectHiddenAdministration)
+        mutableVpnDirectoryProfiles.value = mutableVpnDirectoryProfiles.value.refresh(settings.profiles) { id ->
+            try { repository.invitationIdentity(id) }
+            catch (_: SecretUnavailable) { null }
+            catch (_: IllegalArgumentException) { null }
+        }
         mutableSettings.value = settings
         mutableTheme.value = editor.theme
         mutableDirty.value = settings != routingDefaults(editor.original) || editor.theme != editor.originalTheme
@@ -220,7 +407,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
                 editLock.withLock {
                     editor.saveTheme(choice, savedStore::writeTheme)
                     mutableTheme.value = choice
-                    mutableSettings.value?.let(::publish)
+                    mutableSettings.value?.let { publish(it) }
                 }
                 if (mutableSettings.value != null) mutableMessage.value = ""
             } catch (ex: CancellationException) { throw ex }

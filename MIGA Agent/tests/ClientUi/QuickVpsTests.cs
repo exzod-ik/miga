@@ -64,9 +64,229 @@ internal static class QuickVpsTests
             Console.WriteLine("VPS r8 CLI: actual offline ELF response passed Windows issuance and import retries");
         }
         await CheckResumedImportRemovalAsync(root);
+        await CheckHiddenAdministrationProfileAsync(root);
+        await CheckAdministrativeInvitationImportAsync(root);
+        await CheckSupersededInstallationAsync(root);
+        await CheckRouteVisibilityOnCloseAsync(root);
         await CheckNavigationAsync(root, split: false);
         await CheckNavigationAsync(root, split: true);
-        Console.WriteLine("VPS r8: confirmed issuance resumes, unknown results are discarded, and WPF navigation preserves the live profile");
+        Console.WriteLine("VPS issuance resumes with the original request ID and WPF navigation preserves the live profile");
+    }
+
+    private static async Task CheckAdministrativeInvitationImportAsync(string root)
+    {
+        string id = new('a', 32);
+        string value = MakeInvitation(Host, 3, 1);
+        var source = MigaIncomingData.DecodeInvitation("\uFEFF " + value + "\r\n");
+        var config = new ClientConfigService(Path.Combine(root, "admin-invitation-import", "client.json"));
+        await config.SaveAsync(new ClientConfig());
+        var access = new Profiles { ImportedId = id };
+        var dialogs = DispatchProxy.Create<IDialogService, UnifiedServersTests.TestDialogs>();
+        var model = new MainViewModel(new RunningService(), config, dialogs, access);
+        await model.Initialization;
+        Check(await model.SaveHiddenAdminInvitationAsync(source.Invitation!, source.Name, replaceObsolete: false) &&
+            await model.SaveHiddenAdminInvitationAsync(source.Invitation!, source.Name, replaceObsolete: false),
+            "administrative invitation could not be imported");
+        var settings = await config.LoadAsync();
+        var profile = settings.Servers.Single();
+        Check(profile.ProfileId == id && profile.HiddenFromRoutes && !profile.Enabled && access.Imports == 1 &&
+            settings.PrimaryProfileId.Length == 0 && settings.FullRoutingProfileId.Length == 0 &&
+            !model.RouteClientProfiles.Any() && (await model.ReadAdminCardProfilesAsync()).Single().Id == id,
+            "administrative import created a route or duplicated the saved profile");
+    }
+
+    private static async Task CheckSupersededInstallationAsync(string root)
+    {
+        string oldAdmin = new('a', 32);
+        string route = new('b', 32);
+        string hiddenWithRules = new('c', 32);
+        string edited = new('d', 32);
+        string differentPort = new('e', 32);
+        string newAdmin = new('f', 32);
+        var config = new ClientConfigService(Path.Combine(root, "replacement-installation", "client.json"));
+        var old = new ClientConfig
+        {
+            PrimaryProfileId = route,
+            Servers = [
+                Hidden(oldAdmin),
+                new() { ProfileId = route, ServerIp = Host, RedirectDomains = ["route.example"],
+                    ControlPorts = new() { Start = 41000, End = 41010 } },
+                Hidden(hiddenWithRules), Hidden(edited), Hidden(differentPort, 42000, 42010)
+            ]
+        };
+        old.Servers[2].RedirectIps.Add("192.0.2.10");
+        await config.SaveAsync(old);
+        var access = new Profiles { ImportedId = newAdmin };
+        for (int index = 0; index < old.Servers.Count; index++)
+        {
+            var row = old.Servers[index];
+            access.Values[row.ProfileId!] = MakeInvitation(Host, 4, (byte)index, row.ControlPorts.Start, row.ControlPorts.End);
+        }
+        var dialogs = DispatchProxy.Create<IDialogService, UnifiedServersTests.TestDialogs>();
+        var model = new MainViewModel(new RunningService(), config, dialogs, access);
+        await model.Initialization;
+        var editedProfile = model.SavedClientProfiles.Single(row => row.ProfileId == edited);
+        editedProfile.RedirectDomains.Add(new("draft.example"));
+        string current = MakeInvitation(Host, 5, 1);
+        Check(await model.SaveHiddenAdminInvitationAsync(current, "Replacement", replaceObsolete: false) && access.Removed.Count == 0,
+            "a regular admin issuance removed an older installation profile without a successful installation receipt");
+        Check(await model.SaveHiddenAdminInvitationAsync(current, "Replacement", replaceObsolete: true),
+            "an already-saved current invitation prevented cleanup after completed installation");
+        var after = await config.LoadAsync();
+        var expected = old.Servers.Where(row => row.ProfileId != oldAdmin).ToArray();
+        Check(after.PrimaryProfileId == route && after.Servers.Count == 5 && access.Imports == 1 && access.Removed.SequenceEqual([oldAdmin]) &&
+            JsonSerializer.Serialize(after.Servers.Where(row => row.ProfileId != newAdmin).ToArray()) == JsonSerializer.Serialize(expected) &&
+            model.Servers.Contains(editedProfile) && editedProfile.RedirectDomains.Single().Value == "draft.example",
+            "superseded invitation cleanup changed routing settings, a different endpoint, or a draft");
+
+        static ServerEntry Hidden(string id, int first = 41000, int last = 41010) => new()
+        {
+            ProfileId = id, ServerIp = Host, HiddenFromRoutes = true, Enabled = false,
+            ControlPorts = new() { Start = first, End = last }
+        };
+    }
+
+    private static async Task CheckHiddenAdministrationProfileAsync(string root)
+    {
+        string directory = Path.Combine(root, "hidden-admin");
+        var config = new ClientConfigService(Path.Combine(directory, "client.json"));
+        var normalId = new string('a', 32);
+        var adminId = new string('b', 32);
+        await config.SaveAsync(new ClientConfig
+        {
+            RoutingMode = "full", FullRoutingProfileId = normalId, PrimaryProfileId = normalId,
+            Servers = [new() { ProfileId = normalId, ServerIp = OtherHost, ConnectionName = "Regular", RedirectDomains = ["normal.example"] }]
+        });
+        var access = new Profiles { ImportedId = adminId };
+        access.Values[normalId] = MakeInvitation(OtherHost, 2, 3);
+        var runtime = new RunningService { StopChangesStatus = true };
+        var dialogs = DispatchProxy.Create<IDialogService, UnifiedServersTests.TestDialogs>();
+        var model = new MainViewModel(runtime, config, dialogs, access);
+        await model.Initialization;
+        var normal = model.HomePrimary!;
+        normal.ConnectionName = "Pending";
+        var remote = new Remote { Supports = true, LoseNextReply = true, AdminIssue = true, LoseInstallReply = true };
+        var transport = DispatchProxy.Create<ISshManager, TestSsh>();
+        ((TestSsh)(object)transport).Remote = remote;
+        var server = CreateServer(transport);
+        await server.ToggleSshCommand.ExecuteAsync(null);
+        string request = server.BeginInstallAdminIssue(Host);
+        string journal = Directory.GetFiles(Path.Combine(directory, "device-issues"), "*.install.json").Single();
+        try
+        {
+            await ServerLifecycle.ExecuteInstallAsync(transport, request, "synthetic install", "synthetic cleanup");
+            throw new InvalidOperationException("remote install fixture did not sever SSH");
+        }
+        catch (IOException) { }
+        Check(File.Exists(journal) && remote.InstallRequestId == request && remote.Requests.Count == 0,
+            "SSH loss before recover lost the installation journal");
+        remote.ObservedFingerprint = new string('c', 64);
+        var changed = CreateNewServer();
+        await changed.ToggleSshCommand.ExecuteAsync(null);
+        Check(remote.Requests.Count == 0, "replacement installation received the original admin request");
+        changed.DisconnectSsh();
+        remote.ObservedFingerprint = null;
+        remote.ReplaceBeforeAdminIssue = true;
+        var swapped = CreateNewServer();
+        await swapped.ToggleSshCommand.ExecuteAsync(null);
+        Check(File.Exists(journal) && remote.Requests.Count == 0 && access.Imports == 0,
+            "replacement while waiting for the lock received an admin invitation");
+        swapped.DisconnectSsh();
+        var reopened = CreateNewServer();
+        await reopened.ToggleSshCommand.ExecuteAsync(null);
+        Check(File.Exists(journal) && access.Imports == 0 && remote.Requests.SequenceEqual([request]),
+            "lost issuance reply cleared the installation journal");
+        reopened.DisconnectSsh();
+        reopened = CreateNewServer();
+        await reopened.ToggleSshCommand.ExecuteAsync(null);
+        Check(remote.Requests.SequenceEqual([request, request]) && remote.Created.Count == 1 &&
+            access.Imports == 1 && !File.Exists(journal), "retry duplicated admin issuance or left a pending journal");
+        reopened.DisconnectSsh();
+
+        ManagedServerViewModel CreateServer(ISshManager ssh)
+        {
+            var vm = new ManagedServerViewModel(dialogs, ssh, _ => Task.FromResult(false))
+            {
+                ServerIp = Host, ServerSshUser = "root", ServerSshPassword = "synthetic",
+                VerifyCardPin = (_, _, _) => true, SaveHiddenAdminInvitation = model.SaveHiddenAdminInvitationAsync
+            };
+            vm.ConfigureQuickDevice(Path.Combine(directory, "admin.json"), null);
+            return vm;
+        }
+
+        ManagedServerViewModel CreateNewServer()
+        {
+            var ssh = DispatchProxy.Create<ISshManager, TestSsh>();
+            ((TestSsh)(object)ssh).Remote = remote;
+            return CreateServer(ssh);
+        }
+        var saved = (await config.ReadSnapshotAsync()).Config;
+        var admin = (await model.ReadAdminCardProfilesAsync()).Single(row => row.Id == adminId);
+        Check(saved.Servers.Single(row => row.ProfileId == adminId) is { HiddenFromRoutes: true, Enabled: false } &&
+            saved.Servers.Single(row => row.ProfileId == normalId).ConnectionName == "Regular" &&
+            normal.ConnectionName == "Pending" && model.RouteClientProfiles.SequenceEqual([normal]) &&
+            model.HomePrimary == normal && runtime.Changes == 0, "admin import changed the draft or active tunnel");
+        Check(model.StageRouteVisibility(admin, false) && model.RouteClientProfiles.Contains(admin.Profile), "local restoration failed");
+        admin.Profile.RedirectDomains.Add(new("admin.example"));
+        Check(await model.ChooseHomeProfileAsync(admin.Profile), "could not choose restored profile as primary");
+        Check(await model.SaveAndApplyConfigurationAsync(), "could not apply restored profile: " + model.ApplyPreparedError);
+        Check(model.StageRouteVisibility(admin, true) && model.HomePrimary == normal && !model.RouteClientProfiles.Contains(admin.Profile),
+            "hiding a profile changed the incorrect primary");
+        Check(await model.SaveAndApplyConfigurationAsync(), "could not apply profile hiding");
+        Check((await config.ReadSnapshotAsync()).Config.Servers.Single(row => row.ProfileId == adminId).RedirectDomains.SequenceEqual(["admin.example"]),
+            "hiding removed the profile's domain rule");
+        var normalCard = (await model.ReadAdminCardProfilesAsync()).Single(row => row.Id == normalId);
+        Check(model.StageRouteVisibility(normalCard, true) && await model.SaveAndApplyConfigurationAsync() &&
+            runtime.GetStatus() == ServiceControllerStatus.Stopped && !model.HomeProfiles.Any(),
+            "hiding the last route left the local capture running");
+        Check(model.StageRouteVisibility(admin, false) && await model.SaveAndApplyConfigurationAsync() &&
+            access.Imports == 1 && admin.Profile.StoredCredentialId == adminId &&
+            admin.Profile.RedirectDomains.Single().Value == "admin.example", "restoring replaced profile access or rules");
+    }
+
+    private static async Task CheckRouteVisibilityOnCloseAsync(string root)
+    {
+        foreach (string scenario in new[] { "split", "full", "ip", "domain", "disabled" })
+        {
+            bool sole = scenario == "full";
+            var config = new ClientConfigService(Path.Combine(root, "hide-close-" + scenario, "client.json"));
+            var first = new string('a', 32);
+            var second = new string('b', 32);
+            var owner = new ServerEntry { ProfileId = first, ServerIp = Host };
+            if (scenario == "ip") owner.RedirectIps.Add("198.51.100.1");
+            else owner.RedirectDomains.Add("original.example");
+            var candidate = new ServerEntry { ProfileId = second, ServerIp = OtherHost };
+            if (scenario == "split") candidate.RedirectProcesses.Add("fallback.exe");
+            var third = new string('c', 32);
+            var disabled = new ServerEntry { ProfileId = third, ServerIp = "disabled.example", Enabled = false, RedirectIps = ["198.51.100.4"] };
+            await config.SaveAsync(new ClientConfig
+            {
+                RoutingMode = sole ? "full" : "split", FullRoutingProfileId = sole ? first : "", PrimaryProfileId = first,
+                Servers = sole ? [owner] : scenario == "disabled" ? [owner, candidate, disabled] : [owner, candidate]
+            });
+            var access = new Profiles();
+            access.Values[first] = MakeInvitation(Host, 1, 2);
+            access.Values[second] = MakeInvitation(OtherHost, 2, 3);
+            access.Values[third] = MakeInvitation("disabled.example", 3, 4);
+            var runtime = new RunningService { StopChangesStatus = true, AcceptAnyRevision = true };
+            var model = new MainViewModel(runtime, config, DispatchProxy.Create<IDialogService, TestDialogs>(), access);
+            await model.Initialization;
+            var profile = (await model.ReadAdminCardProfilesAsync()).Single(row => row.Id == first);
+            Check(model.StageRouteVisibility(profile, true), "could not stage route hiding " + scenario);
+            Check(await model.ConfirmClosingAsync(), "close could not apply route hiding " + scenario);
+            var saved = (await config.ReadSnapshotAsync()).Config;
+            Check(saved.Servers.Single(row => row.ProfileId == first) is { Enabled: false, HiddenFromRoutes: true },
+                "close did not save the hidden profile " + scenario);
+            if (sole)
+                Check(runtime.GetStatus() == ServiceControllerStatus.Stopped && runtime.Stops == 1 && runtime.Reloads == 0,
+                    "closing while hiding the only profile left capture running");
+            else if (scenario == "split")
+                Check(saved.RoutingMode == "split" && saved.PrimaryProfileId == second && runtime.Reloads == 1 && runtime.Stops == 0,
+                    "closing with another split route did not reload the applied rules");
+            else
+                Check(saved.RoutingMode == "full" && saved.FullRoutingProfileId == second && runtime.Stops == 1 && runtime.Starts == 1,
+                    "a hidden sole " + scenario + " rule prevented full mode on the remaining route");
+        }
     }
 
     private static async Task CheckIssueAsync(string root, bool loseReply, string? wrongId = null, string? realResponse = null, bool revokePrior = false)
@@ -90,43 +310,27 @@ internal static class QuickVpsTests
             "interrupted operation changed profile state or hid the connection action");
         string journalDirectory = Path.Combine(directory, "device-issues");
         string journal = Path.Combine(journalDirectory, remote.Fingerprint.ToLowerInvariant() + ".json");
-        if (loseReply || wrongId != null)
+        string stored = await File.ReadAllTextAsync(journal);
+        using (var document = JsonDocument.Parse(stored))
         {
-            Check(!Directory.Exists(journalDirectory), "unconfirmed issuance wrote a record");
-        }
-        else
-        {
-            string stored = await File.ReadAllTextAsync(journal);
-            using var document = JsonDocument.Parse(stored);
+            var issuedClient = document.RootElement.GetProperty("ClientId").GetString();
             Check(document.RootElement.GetProperty("RequestId").GetString() == remote.Requests[0] &&
-                !string.IsNullOrEmpty(document.RootElement.GetProperty("ClientId").GetString()) && !stored.Contains("miga2:"),
-                "confirmed issuance did not record its identities or stored an invitation secret");
+                (loseReply || wrongId != null ? issuedClient == null : !string.IsNullOrEmpty(issuedClient)) &&
+                !stored.Contains("miga2:"), "issuance did not keep its original request ID or stored an invitation secret");
         }
         vm.DisconnectSsh();
         Check(importAttempts == (loseReply || wrongId != null ? 0 : 1), "wrong CLI id reached import or valid response was rejected");
         if (wrongId != null) return;
 
-        if (revokePrior)
-        {
-            remote.RevokedRequest = remote.Requests.Single();
-            if (loseReply)
-            {
-                Directory.CreateDirectory(journalDirectory);
-                await File.WriteAllTextAsync(journal, JsonSerializer.Serialize(new
-                {
-                    RequestId = remote.RevokedRequest,
-                    Name = "Synthetic device"
-                }));
-            }
-        }
+        if (revokePrior) remote.RevokedRequest = remote.Requests.Single();
 
         vm = await OpenAsync(invitation =>
         {
             imported++;
-            profiles.Add(new("Imported", ProtocolV2Invitation.Parse(invitation).ClientId, () => { }, () => Task.CompletedTask));
+            profiles.Add(new("Imported", ProtocolV2Invitation.Parse(invitation).ClientId, () => { }));
             return Task.FromResult(true);
         });
-        if (revokePrior && !loseReply)
+        if (revokePrior)
         {
             await vm.ConnectThisDeviceCommand.ExecuteAsync(null);
             Check(imported == 0 && !File.Exists(journal) && vm.ShowConnectThisDevice &&
@@ -134,8 +338,8 @@ internal static class QuickVpsTests
                 "a revoked invitation should retire its pending request without issuing or importing another");
         }
         await vm.ConnectThisDeviceCommand.ExecuteAsync(null);
-        int expectedRequests = revokePrior && !loseReply ? 3 : 2;
-        int expectedClients = loseReply || revokePrior ? 2 : 1;
+        int expectedRequests = revokePrior ? 3 : 2;
+        int expectedClients = revokePrior ? 2 : 1;
         Check(imported == 1 && remote.Requests.Count == expectedRequests &&
             remote.Requests.Distinct().Count() == expectedClients && remote.Created.Count == expectedClients &&
             !vm.ShowConnectThisDevice && !File.Exists(journal), "retry did not finish issuance with the expected request");
@@ -291,7 +495,7 @@ internal static class QuickVpsTests
             {
                 var binding = new VerifiedVpsManagement(Host, Key, Host, 22, "root", Pin);
                 var profiles = await model.FindVpsProfilesAsync(new(name, Host, "root", binding), (_, _, _) => true);
-                return profiles?.Select(row => new VpsQuickProfile(row.Profile.DisplayName, row.ClientId, () => { }, () => Task.CompletedTask)).ToArray();
+                return profiles?.Select(row => new VpsQuickProfile(row.Profile.DisplayName, row.ClientId, () => { })).ToArray();
             }, cancelImport ? (_, _) => Task.FromResult(false) : window.ImportDeviceInvitationAsync);
             await vm.ToggleSshCommand.ExecuteAsync(null);
             await vm.DynamicDemoCommand.ExecuteAsync(null);
@@ -377,11 +581,11 @@ internal static class QuickVpsTests
         finally { window.Close(); resources.Remove(pages); resources.Remove(fluent); }
     }
 
-    internal static string MakeInvitation(string host, byte key, byte client)
+    internal static string MakeInvitation(string host, byte key, byte client, int first = 41000, int last = 41010)
     {
         return "miga2:" + Base64Url(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            v = 2, host, ports = new[] { 41000, 41010 },
+            v = 2, host, ports = new[] { first, last },
             server_key = Base64Url(Enumerable.Repeat(key, 32).ToArray()), server_secret = Base64Url(new byte[32]),
             client_id = Base64Url(Enumerable.Repeat(client, 16).ToArray()), client_secret = Base64Url(new byte[32])
         }));
@@ -393,6 +597,11 @@ internal static class QuickVpsTests
     {
         public bool Supports { get; set; }
         public bool LoseNextReply { get; set; }
+        public bool AdminIssue { get; init; }
+        public bool LoseInstallReply { get; init; }
+        public string? InstallRequestId { get; set; }
+        public string? ObservedFingerprint { get; set; }
+        public bool ReplaceBeforeAdminIssue { get; set; }
         public string? RevokedRequest { get; set; }
         public List<string> Requests { get; } = [];
         public HashSet<string> Created { get; } = [];
@@ -425,16 +634,60 @@ internal static class QuickVpsTests
                 case nameof(ISshManager.Disconnect):
                 case nameof(ISshManager.Dispose): connected = false; return null;
                 case nameof(ISshManager.ExecuteCheckedAsync) when args is [string command, ..]:
+                    if (command.Contains("python3 - run-install") || command.Contains("python3 - recover-install"))
+                    {
+                        var match = Regex.Match(command, "lifecycle\\(\"(?:run|recover)\", \"([0-9a-f]{32})\"");
+                        Check(Remote.AdminIssue && match.Success, "install receipt was not requested");
+                        string request = match.Groups[1].Value;
+                        if (command.Contains("python3 - run-install"))
+                        {
+                            Check(Remote.InstallRequestId == null, "installation was dispatched twice");
+                            Remote.InstallRequestId = request;
+                            if (Remote.LoseInstallReply)
+                            {
+                                connected = false;
+                                return Task.FromException<string>(new IOException("simulated SSH loss before recover"));
+                            }
+                        }
+                        Check(request == Remote.InstallRequestId, "installation recovery changed the durable request ID");
+                        return Task.FromResult(JsonSerializer.Serialize(new { receipt = "succeeded",
+                            vpn_identity = new { host = Remote.Host, key = Remote.Fingerprint.ToLowerInvariant() } }));
+                    }
+                    if (Remote.AdminIssue && Remote.LoseInstallReply && Remote.InstallRequestId == null && command.Contains("python3 - inspect"))
+                        return Task.FromResult("""{"status":"clean"}""");
                     if (command.Contains("python3 - inspect") || command.Contains("python3 - recover"))
-                        return Task.FromResult(JsonSerializer.Serialize(new { status = "installed", host = Remote.Host, server_fingerprint = Remote.Fingerprint,
+                        return Task.FromResult(JsonSerializer.Serialize(new { status = "installed", host = Remote.Host,
+                            server_fingerprint = Remote.ObservedFingerprint ?? Remote.Fingerprint,
                             version = "1.3.0.1", active = true, ports = new[] { 41000, 41010 }, invitations = 0 }));
                     if (command.Contains("client capabilities"))
-                        return Task.FromResult(JsonSerializer.Serialize(new { add_request_id = Remote.Supports }));
-                    if (command.Contains("client add"))
+                        return Task.FromResult(JsonSerializer.Serialize(new { add_request_id = Remote.Supports, client_roles = Remote.AdminIssue }));
+                    if (Remote.AdminIssue && command.Contains("client list"))
+                        return Task.FromResult(JsonSerializer.Serialize(new { clients = new[] { new { id = Base64Url(Enumerable.Repeat((byte)255, 16).ToArray()), role = "admin" } }, next = (string?)null }));
+                    bool admin = command.Contains("python3 - issue-admin");
+                    if (admin || command.Contains("client add"))
                     {
-                        var match = Regex.Match(command, "--request-id ([0-9a-f]{32}) ");
-                        if (!Remote.Supports || !match.Success) throw new InvalidOperationException("unsafe creation");
-                        string request = match.Groups[1].Value;
+                        string request;
+                        if (admin)
+                        {
+                            var match = Regex.Match(command, """result = issue_bound_invitation\(\*json.loads\(base64.b64decode\("([A-Za-z0-9+/=]+)"\)\), True\)""");
+                            Check(Remote.AdminIssue && match.Success && command.Contains("/run/miga-update.lock"),
+                                "wrong administrative command or missing installation lock");
+                            var values = JsonSerializer.Deserialize<string[]>(Convert.FromBase64String(match.Groups[1].Value))!;
+                            Check(values.Length == 3 && values[0] == Remote.Host &&
+                                values[1] == Remote.Fingerprint.ToLowerInvariant(), "issuance lost the original installation key");
+                            request = values[2];
+                            if (Remote.ReplaceBeforeAdminIssue)
+                            {
+                                Remote.ReplaceBeforeAdminIssue = false;
+                                return Task.FromException<string>(new SshCommandFailure("""{"error":"identity_changed"}""", 1));
+                            }
+                        }
+                        else
+                        {
+                            var match = Regex.Match(command, "--request-id ([0-9a-f]{32}) ");
+                            if (!Remote.Supports || !match.Success) throw new InvalidOperationException("unsafe creation");
+                            request = match.Groups[1].Value;
+                        }
                         Remote.Requests.Add(request);
                         if (string.Equals(Remote.RevokedRequest, request, StringComparison.Ordinal))
                             return Task.FromException<string>(new SshCommandFailure("""{"error":"client_revoked"}""", 1));
@@ -483,15 +736,22 @@ internal static class QuickVpsTests
     private sealed class RunningService : ILocalServiceManager
     {
         public int Changes { get; private set; }
+        public bool StopChangesStatus { get; init; }
+        public bool AcceptAnyRevision { get; init; }
+        public int Starts { get; private set; }
+        public int Stops { get; private set; }
+        public int Reloads { get; private set; }
+        private bool stopped;
         public string? AppliedRevision { get; init; }
-        public Task<bool> HasAppliedConfigurationAsync(string path, string revision) => Task.FromResult(AppliedRevision == revision);
-        public ServiceControllerStatus? GetStatus() => ServiceControllerStatus.Running;
-        public void Start() => Changes++;
-        public void Stop() => Changes++;
+        public Task<bool> HasAppliedConfigurationAsync(string path, string revision) => Task.FromResult(AcceptAnyRevision || AppliedRevision == revision);
+        public ServiceControllerStatus? GetStatus() => stopped ? ServiceControllerStatus.Stopped : ServiceControllerStatus.Running;
+        public void Start() { Changes++; Starts++; stopped = false; }
+        public void Stop() { Changes++; Stops++; stopped = StopChangesStatus; }
         public void ReloadConfig() => Changes++;
         public Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token)
         {
             Changes++;
+            Reloads++;
             return Task.CompletedTask;
         }
     }

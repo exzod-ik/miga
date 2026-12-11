@@ -11,6 +11,8 @@ namespace miga::v2 {
 namespace {
 constexpr uint8_t KeepaliveMarker = 0x60;
 constexpr uint8_t ProbeRequestMarker = 0x71;
+constexpr uint8_t AdminRequestMarker = 0x73;
+constexpr uint8_t AdminReplyMarker = 0x74;
 constexpr uint8_t ProbeReplyMarker = 0x72;
 template <size_t N> void Append(Bytes &out, const std::array<uint8_t, N> &value) {
     out.insert(out.end(), value.begin(), value.end());
@@ -53,6 +55,8 @@ SessionKeys::~SessionKeys() {
     sodium_memzero(controlC2S.data(), controlC2S.size());
     sodium_memzero(controlS2C.data(), controlS2C.size());
     sodium_memzero(resume.data(), resume.size());
+    sodium_memzero(adminC2S.data(), adminC2S.size());
+    sodium_memzero(adminS2C.data(), adminS2C.size());
 }
 OpenReply::~OpenReply() {
     sodium_memzero(secret.data(), secret.size());
@@ -235,6 +239,8 @@ SessionKeys DeriveSession(const Key &secret, const Key &hash, const Id &client, 
     keys.controlC2S = ExpandKey(secret, "miga-v2/control/c2s", context);
     keys.controlS2C = ExpandKey(secret, "miga-v2/control/s2c", context);
     keys.resume = ExpandKey(secret, "miga-v2/resume", context);
+    keys.adminC2S = ExpandKey(secret, "miga-v2/admin/c2s", context);
+    keys.adminS2C = ExpandKey(secret, "miga-v2/admin/s2c", context);
     auto prefix = Hkdf(secret, "miga-v2/prefix/c2s", context, 4);
     std::copy(prefix.begin(), prefix.end(), keys.prefixC2S.begin());
     prefix = Hkdf(secret, "miga-v2/prefix/s2c", context, 4);
@@ -556,6 +562,8 @@ DataRecordKind ClassifyDataRecord(uint8_t firstByte) {
     if ((firstByte & 0xf0) == KeepaliveMarker) return DataRecordKind::Keepalive;
     if (firstByte == ProbeRequestMarker) return DataRecordKind::ProbeRequest;
     if (firstByte == ProbeReplyMarker) return DataRecordKind::ProbeReply;
+    if (firstByte == AdminRequestMarker) return DataRecordKind::AdminRequest;
+    if (firstByte == AdminReplyMarker) return DataRecordKind::AdminReply;
     return DataRecordKind::Unknown;
 }
 bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &keepalive) {
@@ -566,6 +574,9 @@ bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &kee
     const auto kind = ClassifyDataRecord(p[0]);
     if (kind == DataRecordKind::Unknown ||
         (kind == DataRecordKind::Keepalive && available > MaxKeepalivePlaintext))
+        return false;
+    if ((kind == DataRecordKind::AdminRequest || kind == DataRecordKind::AdminReply) &&
+        (available + 8 <= AdminDatagramOverhead || available > MaxAdminDatagram - 8))
         return false;
     if (kind != DataRecordKind::IPv4) {
         keepalive = true;
@@ -664,6 +675,64 @@ bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token
     if (sodium_memcmp(tag.data(), plaintext.data() + header, tag.size()) != 0)
         return false;
     std::copy_n(plaintext.data() + 1, token.size(), token.begin());
+    return true;
+}
+bool EncryptAdminRecord(const SessionKeys& keys, bool reply, uint64_t generation, uint64_t sequence,
+                        const AdminRecord& record, Bytes& output, size_t maximumPayload) {
+    output.clear();
+    const auto ceiling = (std::min)(maximumPayload, MaxAdminDatagram);
+    if (!generation || generation > GenerationMask || !sequence || record.operation == Id{} ||
+        (record.requestSequence != 0) != reply ||
+        (!reply && (record.replyBudget < MinAdminDatagram || record.replyBudget > MaxAdminDatagram)) ||
+        record.payload.empty() || ceiling <= AdminDatagramOverhead ||
+        record.payload.size() > ceiling - AdminDatagramOverhead)
+        return false;
+
+    Bytes plaintext{static_cast<uint8_t>(reply ? AdminReplyMarker : AdminRequestMarker)};
+    Put64(plaintext, generation);
+    Put64(plaintext, sequence);
+    Append(plaintext, record.operation);
+    Put64(plaintext, record.requestSequence);
+    Put16(plaintext, reply ? 0 : record.replyBudget);
+    plaintext.resize(plaintext.size() + record.payload.size() + crypto_aead_chacha20poly1305_ietf_ABYTES);
+    std::array<uint8_t, crypto_aead_chacha20poly1305_ietf_NPUBBYTES> nonce{};
+    std::copy_n(plaintext.data() + 9, 8, nonce.data() + 4);
+    const auto& adminKey = reply ? keys.adminS2C : keys.adminC2S;
+    unsigned long long length = 0;
+    if (crypto_aead_chacha20poly1305_ietf_encrypt(
+            plaintext.data() + AdminRecordHeader, &length, record.payload.data(), record.payload.size(),
+            plaintext.data(), AdminRecordHeader, nullptr, nonce.data(), adminKey.data()) != 0 ||
+        length != plaintext.size() - AdminRecordHeader)
+        return false;
+    return EncryptData(reply ? keys.dataS2C : keys.dataC2S, reply ? keys.prefixS2C : keys.prefixC2S,
+                       plaintext.data(), plaintext.size(), output, plaintext.size() + 8) && output.size() <= ceiling;
+}
+bool ReadAdminRecord(const SessionKeys& keys, const Bytes& plaintext, bool reply, uint64_t generation,
+                     ReplayWindow& replay, AdminRecord& record) {
+    if (plaintext.size() + 8 <= AdminDatagramOverhead || plaintext.size() > MaxAdminDatagram - 8 ||
+        plaintext[0] != (reply ? AdminReplyMarker : AdminRequestMarker) || !generation ||
+        generation > GenerationMask || Get64(plaintext.data() + 1) != generation)
+        return false;
+    AdminRecord decoded;
+    decoded.sequence = Get64(plaintext.data() + 9);
+    std::copy_n(plaintext.data() + 17, decoded.operation.size(), decoded.operation.begin());
+    decoded.requestSequence = Get64(plaintext.data() + 17 + decoded.operation.size());
+    decoded.replyBudget = Get16(plaintext.data() + AdminRecordHeader - sizeof(uint16_t));
+    if (!decoded.sequence || decoded.operation == Id{} || (decoded.requestSequence != 0) != reply ||
+        (reply && decoded.replyBudget) ||
+        (!reply && (decoded.replyBudget < MinAdminDatagram || decoded.replyBudget > MaxAdminDatagram)))
+        return false;
+    std::array<uint8_t, crypto_aead_chacha20poly1305_ietf_NPUBBYTES> nonce{};
+    std::copy_n(plaintext.data() + 9, 8, nonce.data() + 4);
+    const auto& adminKey = reply ? keys.adminS2C : keys.adminC2S;
+    decoded.payload.resize(plaintext.size() + 8 - AdminDatagramOverhead);
+    unsigned long long length = 0;
+    if (crypto_aead_chacha20poly1305_ietf_decrypt(
+            decoded.payload.data(), &length, nullptr, plaintext.data() + AdminRecordHeader,
+            plaintext.size() - AdminRecordHeader, plaintext.data(), AdminRecordHeader, nonce.data(), adminKey.data()) != 0 ||
+        length != decoded.payload.size() || !replay.Accept(decoded.sequence))
+        return false;
+    record = std::move(decoded);
     return true;
 }
 bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, size_t length, Bytes &output) {

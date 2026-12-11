@@ -29,8 +29,7 @@ public sealed class DiagnosticsWindow : Window
     private readonly TextBlock resultServer = new() {FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
         Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 4)};
     private readonly TextBlock resultHint = new() {Text = "Здесь появятся результаты после запуска проверки.", TextWrapping = TextWrapping.Wrap};
-    private readonly TextBlock measurementStatus = new() {TextWrapping = TextWrapping.Wrap};
-    private readonly TextBlock current = new() {Text = "Готово к запуску", TextWrapping = TextWrapping.Wrap};
+    private readonly NotificationCenter notifications;
     private readonly StackPanel observations = new();
     private readonly List<(string key, CheckBox check)> steps = [];
     private readonly Button start = new() {Content = "Запустить", Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0)};
@@ -175,26 +174,11 @@ public sealed class DiagnosticsWindow : Window
         buttons.Children.Add(copy);
         DockPanel.SetDock(buttons, Dock.Left);
         footer.Children.Add(buttons);
-        var progress = new StackPanel();
-        progress.Children.Add(current);
-        progress.Children.Add(measurementStatus);
-        var measurementStatusStyle = new Style(typeof(TextBlock));
-        var emptyStatus = new Trigger {Property = TextBlock.TextProperty, Value = ""};
-        emptyStatus.Setters.Add(new Setter(VisibilityProperty, Visibility.Collapsed));
-        measurementStatusStyle.Triggers.Add(emptyStatus);
-        measurementStatus.Style = measurementStatusStyle;
-        footer.Children.Add(new ScrollViewer
-        {
-            Content = progress,
-            MaxHeight = 54,
-            Margin = new Thickness(14, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
-        });
         DockPanel.SetDock(footer, Dock.Bottom);
         root.Children.Add(footer);
         root.Children.Add(pages);
         Content = root;
+        notifications = NotificationHost.Attach(this);
         start.Click += async (_, _) => await Run();
         stop.Click += (_, _) => Cancel();
         Closed += (_, _) => Cancel();
@@ -289,13 +273,15 @@ public sealed class DiagnosticsWindow : Window
         serverBox.IsEnabled = false; mode.IsEnabled = false; pid.IsEnabled = false;
         cancellation = new CancellationTokenSource(); start.IsEnabled = false; stop.IsEnabled = true;
         foreach (var item in steps) item.check.IsEnabled = false;
-        measurementSettings.IsEnabled = false; measurementStatus.Text = "";
+        measurementSettings.IsEnabled = false;
         observations.Children.Clear(); report.Clear(); report.AppendLine($"MIGA diagnostics {DateTimeOffset.Now:O}; server={server}");
         resultServer.Text = label;
         resultServer.Visibility = Visibility.Visible;
         resultHint.Text = "Результаты появятся по мере завершения проверок.";
         resultHint.Visibility = Visibility.Visible;
         pages.SelectedItem = resultsPage;
+        const string title = "Проверка туннеля и трафика";
+        var notification = notifications.ShowProgress(title);
         try
         {
             var executable = Path.Combine(AppContext.BaseDirectory, "miga_diagnostics.exe");
@@ -315,14 +301,14 @@ public sealed class DiagnosticsWindow : Window
                 {
                     case "progress":
                         var step = message["step"]!.GetValue<string>();
-                        current.Text = $"Шаг {Array.IndexOf(selected, step) + 1} из {selected.Length} · {StepName(step)}";
+                        notifications.UpdateProgress(notification, title, $"Шаг {Array.IndexOf(selected, step) + 1} из {selected.Length} · {StepName(step)}");
                         break;
                     case "result":
                         AddResult(message["step"]!.GetValue<string>(), message["status"]!.GetValue<string>(), message["detail"]!.GetValue<string>());
                         if (message["series"] is JsonArray series) AddPingGraph(series);
                         break;
-                    case "load_progress": current.Text = message["detail"]!.GetValue<string>(); break;
-                    case "ping_progress": measurementStatus.Text = message["detail"]!.GetValue<string>(); break;
+                    case "load_progress":
+                    case "ping_progress": notifications.UpdateProgress(notification, title, message["detail"]!.GetValue<string>()); break;
                     case "control":
                         JsonObject response;
                         try {response = await Control(message["request"]!.AsObject(), profileId, cancellation.Token);}
@@ -333,10 +319,19 @@ public sealed class DiagnosticsWindow : Window
             await helper.WaitForExitAsync(cancellation.Token);
             var errors = await stderr;
             if (errors.Length > 0) AddResult("process", "info", errors);
-            current.Text = helper.ExitCode == 0 ? "Сеанс завершён" : "Сеанс завершён с ошибкой";
+            notifications.CompleteProgress(notification, title, helper.ExitCode == 0 ? "Сеанс завершён" : "Сеанс завершён с ошибкой", helper.ExitCode != 0);
         }
-        catch (OperationCanceledException) {current.Text = "Сеанс остановлен"; AddResult("session", "cancelled", "Сохранён частичный отчёт. Временный маршрут снят при закрытии диагностического процесса.");}
-        catch (Exception error) {current.Text = "Ошибка сеанса"; AddResult("session", "failed", error.Message);}
+        catch (OperationCanceledException)
+        {
+            notifications.Dismiss(notification);
+            notifications.Show(title, "Сеанс остановлен", NotificationKind.Information);
+            AddResult("session", "cancelled", "Сохранён частичный отчёт. Временный маршрут снят при закрытии диагностического процесса.");
+        }
+        catch (Exception error)
+        {
+            notifications.CompleteProgress(notification, title, error.Message, isError: true);
+            AddResult("session", "failed", error.Message);
+        }
         finally
         {
             StopHelper();

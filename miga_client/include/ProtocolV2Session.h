@@ -35,12 +35,16 @@ struct AndroidSendActivity {
     std::atomic<int64_t> lastData{0};
     std::atomic<int64_t> lastKeepalive{0};
 };
+struct SessionAdminExchange;
+enum class SessionAdminDelivery : uint8_t { NotSent = 1, Sent, Reply };
 struct SessionSnapshot {
     Id session{};
     SessionKeys keys{};
     uint16_t port = 0;
     uint64_t generation = 0;
     bool dataProbeSupported = false;
+    uint64_t wireGeneration = 0;
+    std::shared_ptr<SessionAdminExchange> admin;
     ControlVersion version = ControlVersion::V20;
     bool upgraded = false;
 #ifdef __ANDROID__
@@ -71,9 +75,15 @@ public:
     std::string Status() const;
     bool HasNegotiatedUpgrade() const { return protocolUpgraded_.load(); }
     Refusal LastRefusal() const;
+    bool MatchesAdminIdentity(const Key& fingerprint, const Id& initiator) const;
+    bool HasReadySessionAdmin(const SessionSnapshot& snapshot) const;
     bool MayTryLegacy() const;
     bool RequestAddress(uint32_t localAddress);
     Bytes OpenDiagnostics();
+    std::string RequestSessionAdmin(const Id& operation, const Bytes& payload, size_t pathLimit = MaxAdminDatagram,
+                                    const std::function<bool()>& canSend = {}, SessionAdminDelivery* delivery = nullptr);
+    void DisableSessionAdmin();
+    bool ReceiveSessionAdmin(const SessionSnapshot& state, const Bytes& plaintext);
     void MarkActivity();
 #ifdef __ANDROID__
     bool AndroidSendStale(const SessionSnapshot& session) const;
@@ -91,11 +101,13 @@ public:
     bool RequestCompatibility(bool legacy);
 #endif
     void SetMaximumPayload(size_t payload);
+    void SetControlPortRange(uint16_t first, uint16_t last);
     bool IsControlTuple(uint32_t remoteIp, uint16_t remotePort, uint16_t localPort, bool outbound = false) const;
 private:
     using Clock = std::chrono::steady_clock;
     enum class PathStage { None, Bootstrap, Hello, Bind, MobileBind, Resume };
     void Publish(std::shared_ptr<const SessionSnapshot> state);
+    void ConfigureReady(SessionSnapshot& pending, const Message& response);
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
     bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort = 0);
@@ -130,6 +142,8 @@ private:
     enum class State { Connecting, Busy, Unavailable, Ready, Recovering };
     std::atomic<State> state_{State::Connecting};
     Invitation invitation_;
+    std::atomic<uint32_t> controlPortRange_;
+    std::pair<uint16_t, uint16_t> ControlPorts() const;
     std::atomic<LoginMode> loginMode_;
     bool upgradingProtocol_ = false;
     std::atomic<bool> protocolUpgraded_{false};
@@ -183,6 +197,7 @@ private:
     std::atomic<int64_t> busyUntil_{0};
     std::atomic<uint32_t> busyStreak_{0};
     std::atomic<size_t> maximumPayload_{65507};
+    std::atomic<bool> sessionAdminEnabled_{true};
 #if defined(__cpp_lib_atomic_shared_ptr)
     std::atomic<std::shared_ptr<const SessionSnapshot>> snapshot_;
 #else

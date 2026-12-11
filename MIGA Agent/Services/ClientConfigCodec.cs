@@ -68,6 +68,7 @@ public static class ClientConfigCodec
         {
             Protocol = transport,
             Enabled = ReadBoolean(element, "enabled", true),
+            HiddenFromRoutes = !legacy && ReadBoolean(element, "hidden_from_routes", false),
             ServerIp = ReadString(element, "server_ip", ""),
             ConnectionName = ReadString(element, "connection_name", ""),
             ProfileId = legacy || !element.TryGetProperty("profile_id", out _) ? null : ReadString(element, "profile_id", ""),
@@ -100,6 +101,7 @@ public static class ClientConfigCodec
                 server.ServerIp.Length > 253 || server.ConnectionName == null || server.ControlPorts == null ||
                 server.ControlPorts.Start is < 1 or > 65535 || server.ControlPorts.End < server.ControlPorts.Start ||
                 server.ControlPorts.End > 65535) throw Invalid();
+            if (server.HiddenFromRoutes && server.Enabled) throw Invalid();
             if (server.SharedId is { } sharedId && (!Guid.TryParseExact(sharedId, "D", out var uuid) ||
                 uuid.ToString("D") != sharedId || !sharedIds.Add(sharedId))) throw Invalid();
             if (server.PackageImportSources is { } sources && (sources.Count > MaxRuleCount ||

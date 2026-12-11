@@ -389,7 +389,7 @@
                         <TextBlock Text="Серверы" FontSize="22" FontWeight="Bold" Margin="0,0,0,16"/>
                         <WrapPanel Grid.Row="1">
                             <RadioButton x:Name="VpnServersTab" Style="{StaticResource MigaPageChoice}" Content="Мои серверы" IsChecked="True" GroupName="ServerViews" Click="ShowVpnServers_Click" Margin="0,0,18,0"/>
-                            <RadioButton x:Name="ManagedServersTab" Style="{StaticResource MigaPageChoice}" Content="Администрирование серверов" GroupName="ServerViews" Click="ShowManagedServers_Click"/>
+                            <RadioButton x:Name="ManagedServersTab" Style="{StaticResource MigaPageChoice}" Content="Администрирование" GroupName="ServerViews" Click="ShowManagedServers_Click"/>
                         </WrapPanel>
                         <Border Grid.Row="2" Style="{StaticResource TabPageFrame}">
                             <Grid>
@@ -418,7 +418,7 @@
                                                     <TextBlock Grid.Column="3" Text="Состояние"/>
                                                 </Grid>
                                             </Border>
-                                            <ItemsControl ItemsSource="{Binding SavedClientProfiles}">
+                                            <ItemsControl ItemsSource="{Binding RouteClientProfiles}">
                                                 <ItemsControl.ItemTemplate>
                                                     <DataTemplate>
                                                         <Border BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1" Padding="8,6" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
@@ -534,74 +534,7 @@
                             </Border>
                         </StackPanel>
                     </ScrollViewer>
-        <ScrollViewer Panel.ZIndex="10" MaxHeight="76" MaxWidth="430" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,12,10" VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly">
-            <ItemsControl x:Name="NotificationList">
-                <ItemsControl.ItemTemplate>
-                    <DataTemplate>
-                        <Border Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1"
-                                CornerRadius="10" Margin="2,0,2,8" ClipToBounds="True">
-                            <Border.Effect>
-                                <DropShadowEffect BlurRadius="16" ShadowDepth="3" Opacity="0.22"/>
-                            </Border.Effect>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="4"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <Border x:Name="Accent" Background="{DynamicResource AccentFillColorDefaultBrush}"/>
-                                <Grid Grid.Column="1" Margin="13,10,9,11">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="28"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="28"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="Icon" Text="i" Foreground="{DynamicResource AccentFillColorDefaultBrush}"
-                                               FontSize="17" FontWeight="Bold" VerticalAlignment="Top"
-                                               HorizontalAlignment="Center"/>
-                                    <StackPanel Grid.Column="1">
-                                        <TextBlock Text="{Binding Title}" Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                                                   FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap"/>
-                                        <TextBlock Text="{Binding Message}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                                   FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"/>
-                                        <ProgressBar x:Name="OperationProgress" IsIndeterminate="True"
-                                                     Height="3" Margin="0,10,0,0" Visibility="Collapsed"/>
-                                    </StackPanel>
-                                    <Button x:Name="DismissButton" Grid.Column="2" Content="×" Width="26" Height="26"
-                                            Padding="0" VerticalAlignment="Top"
-                                            ToolTip="Закрыть уведомление"
-                                            AutomationProperties.Name="Закрыть уведомление"
-                                            Click="DismissNotification_Click"/>
-                                </Grid>
-                            </Grid>
-                        </Border>
-                        <DataTemplate.Triggers>
-                            <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Warning}">
-                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource SystemFillColorCautionBrush}"/>
-                                <Setter TargetName="Icon" Property="Text" Value="!"/>
-                                <Setter TargetName="Icon" Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Error}">
-                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource SystemFillColorCriticalBrush}"/>
-                                <Setter TargetName="Icon" Property="Text" Value="×"/>
-                                <Setter TargetName="Icon" Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Success}">
-                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource SystemFillColorSuccessBrush}"/>
-                                <Setter TargetName="Icon" Property="Text" Value="✓"/>
-                                <Setter TargetName="Icon" Property="Foreground" Value="{DynamicResource SystemFillColorSuccessBrush}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding Kind}" Value="{x:Static services:NotificationKind.Progress}">
-                                <Setter TargetName="Accent" Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
-                                <Setter TargetName="Icon" Property="Text" Value="…"/>
-                                <Setter TargetName="OperationProgress" Property="Visibility" Value="Visible"/>
-                                <Setter TargetName="DismissButton" Property="Visibility" Value="Collapsed"/>
-                            </DataTrigger>
-                        </DataTemplate.Triggers>
-                    </DataTemplate>
-                </ItemsControl.ItemTemplate>
-            </ItemsControl>
-        </ScrollViewer>
+        <views:NotificationHost x:Name="Notifications"/>
             </Grid>
         </Grid>
     </Border>

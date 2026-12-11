@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using CommunityToolkit.Mvvm.Input;
 using MIGA_Agent.Models;
@@ -11,6 +13,7 @@ public partial class ManagedServerViewModel
     private static readonly HashSet<string> DeviceIssuesInProgress = new(StringComparer.OrdinalIgnoreCase);
     private string? quickDeviceDirectory;
     private Func<string, string, Task<bool>>? importNamedQuickProfile;
+    internal Func<string, string, bool, Task<bool>>? SaveHiddenAdminInvitation { get; set; }
     private Func<Task<IReadOnlyList<VpsQuickProfile>?>>? findQuickProfiles;
     private long quickProfileRevision;
     private IReadOnlyList<VpsQuickProfile>? quickProfiles;
@@ -52,34 +55,108 @@ public partial class ManagedServerViewModel
     }
 
     [RelayCommand]
-    private async Task ConnectThisDevice()
+    private Task ConnectThisDevice() => IssueDeviceAsync();
+
+    private string? InstallIssuePath()
     {
-        if (quickDeviceDirectory is null || !IsNotBusy || !CanIssueDevice || !CheckConnectedIdentity() ||
+        if (quickDeviceDirectory == null || !_sshManager.IsConnected || connectedHost == null || connectedUser == null ||
+            connectedHost != ServerIp || connectedUser != ServerSshUser ||
+            _sshManager.ConnectedHostFingerprint is not { Length: 64 } key || !key.All(char.IsAsciiHexDigit) ||
+            !VerifyCardPin(connectedHost, DefaultSshPort, key))
+            return null;
+        string binding = JsonSerializer.Serialize(new { connectedHost, connectedUser, DefaultSshPort, Key = key.ToUpperInvariant() });
+        string id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(binding)));
+        return Path.Combine(quickDeviceDirectory, id + ".install.json");
+    }
+
+    internal string BeginInstallAdminIssue(string host)
+    {
+        string path = InstallIssuePath() ?? throw new InvalidOperationException("Не подтверждена привязка SSH.");
+        if (ReadDeviceIssue(path) != null)
+            throw new InvalidOperationException("Сначала проверьте исход предыдущей установки.");
+        string request = Guid.NewGuid().ToString("N");
+        WriteDeviceIssue(path, new(request, "admin", ProfileName: DisplayName, VpnHost: host));
+        return request;
+    }
+
+    internal async Task<bool> ResumeInstallAdminAsync(ServerLifecycle.InstallResult? result = null)
+    {
+        if (SaveHiddenAdminInvitation == null || quickDeviceDirectory == null) return false;
+        string? path = InstallIssuePath();
+        if (path == null || !File.Exists(path))
+        {
+            if (!CanIssueDevice || installation?.ServerFingerprint is not { Length: 64 } prior ||
+                !HasLiveCardBinding(prior)) return false;
+            var legacyPath = DeviceIssuePath(prior, admin: true);
+            return File.Exists(legacyPath) && await IssueDeviceAsync(legacyPath);
+        }
+        try
+        {
+            var issue = ReadDeviceIssue(path);
+            if (issue == null) return false;
+            result ??= await ServerLifecycle.ExecuteInstallAsync(_sshManager, issue.RequestId);
+            if (InstallIssuePath() != path) return false;
+            if (result.Receipt is "not_started" or "failed")
+            {
+                File.Delete(path);
+                return false;
+            }
+            if (result is not { Receipt: "succeeded", Identity: { } identity } ||
+                identity.Host != issue.VpnHost || identity.Key is not { Length: 64 } key || !key.All(char.IsAsciiHexDigit) ||
+                issue.VpnFingerprint is { } priorKey && !string.Equals(priorKey, key, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var installed = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
+            if (InstallIssuePath() != path || installed.Status != "installed" || installed.Host != identity.Host ||
+                !string.Equals(installed.ServerFingerprint, key, StringComparison.OrdinalIgnoreCase)) return false;
+            if (issue.VpnFingerprint == null) WriteDeviceIssue(path, issue with { VpnFingerprint = key });
+            AdoptInstallation(installed);
+            return await IssueDeviceAsync(path);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
+            JsonException or InvalidOperationException or TimeoutException or Renci.SshNet.Common.SshException)
+        {
+            _dialogService.ShowWarning("Не удалось подтвердить исход установки и выдачи приглашения администратора.");
+            return false;
+        }
+    }
+
+    private async Task<bool> IssueDeviceAsync(string? adminPath = null)
+    {
+        bool admin = adminPath != null;
+        if (quickDeviceDirectory is null || (!admin && !IsNotBusy) || !CanIssueDevice || !CheckConnectedIdentity() ||
             installation?.ServerFingerprint is not { Length: 64 } identity || !identity.All(char.IsAsciiHexDigit))
-            return;
-        string path = DeviceIssuePath(identity);
+            return false;
+        if (!admin && SaveHiddenAdminInvitation != null &&
+            (File.Exists(InstallIssuePath()) || File.Exists(DeviceIssuePath(identity, admin: true))))
+        {
+            return await ResumeInstallAdminAsync();
+        }
+        string path = adminPath ?? DeviceIssuePath(identity);
         lock (DeviceIssuesInProgress)
         {
-            if (!DeviceIssuesInProgress.Add(path)) return;
+            if (!DeviceIssuesInProgress.Add(path)) return false;
         }
 
         bool received = false;
+        bool alreadyBusy = IsBusy;
         try
         {
             IsBusy = true;
             await RefreshQuickProfilesAsync();
-            if (!ShowConnectThisDevice || !CheckConnectedIdentity()) return;
+            if ((!admin && !ShowConnectThisDevice) || !CheckConnectedIdentity()) return false;
+            string? host = AcceptedManagement?.VpnHost;
+            if (admin && (!HasLiveCardBinding(identity) || string.IsNullOrEmpty(host))) return false;
             var issue = ReadDeviceIssue(path);
-            if (issue is { ClientId: null })
-            {
-                File.Delete(path);
-                issue = null;
-            }
-
-            received = issue is not null;
-            if (issue is null && !_dialogService.ShowYesNo(
+            if (admin && (issue?.Name != "admin" || issue.VpnHost != host ||
+                issue.VpnFingerprint is { } bound && !string.Equals(bound, identity, StringComparison.OrdinalIgnoreCase))) return false;
+            received = issue?.ClientId is not null;
+            if (!admin && issue is { ClientId: null } && !_dialogService.ShowYesNo(
+                "Исход операции не подтверждён. Запросить результат выдачи по SSH с прежним идентификатором?",
+                "Проверить исход")) return false;
+            if (!admin && issue is null && !_dialogService.ShowYesNo(
                 $"Выдать на «{DisplayName}» отдельное приглашение для этого устройства и добавить сервер на вкладку «Мои серверы»?",
-                "Подключить это устройство")) return;
+                "Подключить это устройство")) return false;
 
             string capabilities;
             try
@@ -90,32 +167,44 @@ public partial class ManagedServerViewModel
             catch
             {
                 _dialogService.ShowWarning("Не удалось подтвердить поддержку восстановления выдачи. Проверьте доступность сервера и обновите службу на сервере при необходимости. Перед повтором проверьте список приглашений.");
-                return;
+                return false;
             }
             using (var document = JsonDocument.Parse(capabilities.Length <= 8192 ? capabilities : "{}"))
             {
                 if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                    !document.RootElement.TryGetProperty("add_request_id", out var supported) || supported.ValueKind != JsonValueKind.True)
+                    !document.RootElement.TryGetProperty("add_request_id", out var supported) || supported.ValueKind != JsonValueKind.True ||
+                    admin && (!document.RootElement.TryGetProperty("client_roles", out var roles) || roles.ValueKind != JsonValueKind.True))
                 {
                     _dialogService.ShowWarning("Обновите службу на сервере для безопасного подключения этого устройства. Перед повтором проверьте список приглашений.");
-                    return;
+                    return false;
                 }
             }
             if (!CheckConnectedIdentity() || !CanIssueDevice ||
-                !string.Equals(installation?.ServerFingerprint, identity, StringComparison.OrdinalIgnoreCase)) return;
-            issue ??= new PendingDeviceIssue(Guid.NewGuid().ToString("N"), "Windows " + Environment.MachineName, ProfileName: DisplayName);
+                !string.Equals(installation?.ServerFingerprint, identity, StringComparison.OrdinalIgnoreCase)) return false;
+            if (admin && (!HasLiveCardBinding(identity) || host != AcceptedManagement?.VpnHost)) return false;
+            if (issue is null)
+            {
+                issue = new PendingDeviceIssue(Guid.NewGuid().ToString("N"), "Windows " + Environment.MachineName, ProfileName: DisplayName);
+                WriteDeviceIssue(path, issue);
+            }
             string escaped = "'" + issue.Name.Replace("'", "'\"'\"'") + "'";
             string result;
             try
             {
-                result = await _sshManager.ExecuteCheckedAsync(
-                    "set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
-                    "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
-                    "/usr/local/miga_server client add --name " + escaped + " --limit 1 --request-id " +
-                    issue.RequestId + " --json", TimeSpan.FromSeconds(45));
+                result = admin ? await ServerLifecycle.IssueBoundAdminAsync(_sshManager, host!, identity, issue.RequestId)
+                    : await _sshManager.ExecuteCheckedAsync(
+                        "set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
+                        "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
+                        "/usr/local/miga_server client add --name " + escaped + " --limit 1 --request-id " +
+                        issue.RequestId + " --json", TimeSpan.FromSeconds(45));
             }
             catch (SshCommandFailure error) when (error.ServerErrorCode == "client_revoked")
             {
+                if (admin)
+                {
+                    _dialogService.ShowWarning("Приглашение администратора отозвано. Сохранить профиль по этому запросу невозможно.");
+                    return false;
+                }
                 try
                 {
                     if (ReadDeviceIssue(path)?.RequestId == issue.RequestId) File.Delete(path);
@@ -123,17 +212,18 @@ public partial class ManagedServerViewModel
                 catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
                 {
                     _dialogService.ShowWarning("Предыдущее приглашение отозвано. Не удалось очистить запись о его выдаче.");
-                    return;
+                    return false;
                 }
                 _dialogService.ShowInfo("Предыдущее приглашение отозвано. Нажмите «Подключить это устройство», чтобы выдать новое.");
-                return;
+                return false;
             }
             if (result.Length > 8192) throw new InvalidDataException();
             using var reply = JsonDocument.Parse(result);
             string value = ProtocolV2Invitation.ReadIssuedInvitation(reply.RootElement);
             string id = ProtocolV2Invitation.ParseClientId(reply.RootElement.GetProperty("id").GetString() ?? "");
             var parsed = ProtocolV2Invitation.Parse(value);
-            if (!string.Equals(parsed.ServerKeyFingerprint, identity, StringComparison.OrdinalIgnoreCase) ||
+            if (admin && (parsed.Host != host || AcceptedManagement?.VpnHost != host) ||
+                !string.Equals(parsed.ServerKeyFingerprint, identity, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(parsed.ClientId, id, StringComparison.OrdinalIgnoreCase) ||
                 (issue.ClientId is { } prior && !string.Equals(prior, id, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException();
@@ -142,13 +232,24 @@ public partial class ManagedServerViewModel
                 received = true;
                 WriteDeviceIssue(path, issue with { ClientId = id });
             }
+            if (admin)
+            {
+                var request = ServerAdministration.ViaSsh(_sshManager, () => HasLiveCardBinding(identity));
+                if (!await ServerAdministration.IsAdminClientAsync(request, id) ||
+                    !HasLiveCardBinding(identity) || !await SaveHiddenAdminInvitation!(value, issue.ProfileName ?? DisplayName,
+                        string.Equals(path, InstallIssuePath(), StringComparison.Ordinal)))
+                    throw new InvalidDataException();
+                File.Delete(path);
+                await RefreshQuickProfilesAsync();
+                return true;
+            }
             var import = importNamedQuickProfile is { } named
                 ? named(value, issue.ProfileName ?? DisplayName)
                 : _importInvitation(value);
             if (!await import)
             {
                 _dialogService.ShowInfo("Приглашение выдано. Нажмите «Подключить это устройство» снова, чтобы завершить добавление сервера.");
-                return;
+                return false;
             }
             await RefreshQuickProfilesAsync();
             if (findQuickProfiles is null)
@@ -156,31 +257,33 @@ public partial class ManagedServerViewModel
             else if (!QuickProfiles.Any(profile => string.Equals(profile.ClientId, id, StringComparison.OrdinalIgnoreCase)))
             {
                 _dialogService.ShowWarning("Приглашение выдано, но добавление сервера пока не подтверждено. Проверьте вкладку «Мои серверы».");
-                return;
+                return false;
             }
             _dialogService.ShowInfo("Сервер добавлен в «Мои серверы». Чтобы сохранить подключение, нажмите «Применить изменения» в главном окне MIGA.");
+            return true;
         }
         catch
         {
             _dialogService.ShowWarning(received
                 ? "Приглашение выдано, но добавление сервера не подтверждено. Проверьте «Мои серверы» и список приглашений на сервере."
-                : "Результат выдачи не подтверждён. Проверьте список приглашений на сервере.");
+                : "Исход операции не подтверждён. Проверьте список приглашений или запросите исход по SSH повторным нажатием «Подключить это устройство».");
+            return false;
         }
         finally
         {
             lock (DeviceIssuesInProgress)
                 DeviceIssuesInProgress.Remove(path);
-            IsBusy = false;
+            IsBusy = alreadyBusy;
         }
     }
 
-    private sealed record PendingDeviceIssue(string RequestId, string Name, string? ClientId = null, string? ProfileName = null);
+    private sealed record PendingDeviceIssue(string RequestId, string Name, string? ClientId = null, string? ProfileName = null, string? VpnHost = null, string? VpnFingerprint = null);
 
-    private string DeviceIssuePath(string identity)
+    private string DeviceIssuePath(string identity, bool admin = false)
     {
         if (quickDeviceDirectory == null || identity.Length != 64 || !identity.All(char.IsAsciiHexDigit))
             throw new InvalidDataException();
-        return Path.Combine(quickDeviceDirectory, identity.ToLowerInvariant() + ".json");
+        return Path.Combine(quickDeviceDirectory, identity.ToLowerInvariant() + (admin ? ".admin.json" : ".json"));
     }
 
     private static PendingDeviceIssue? ReadDeviceIssue(string path)

@@ -9,6 +9,10 @@ internal static class MigaIncomingData
     internal static UserPackage Decode(string payload) =>
         UserPackageCodec.Decode(UserPackageCodec.Utf8.GetBytes(Normalize(payload)));
 
+    internal static SharedServer DecodeInvitation(string payload) =>
+        Decode(payload).Servers is [{ Invitation: not null } source] ? source :
+            throw new InvalidDataException("Выберите файл с одним приглашением MIGA.");
+
     internal static string ValidateQr(string payload)
     {
         string text = Normalize(payload);

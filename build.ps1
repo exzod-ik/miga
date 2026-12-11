@@ -24,8 +24,20 @@ if ($Target -eq 'Android') {
 }
 . (Join-Path $PSScriptRoot 'build-support.ps1')
 $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
-$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio C++ build tools not found.' }
+if ($Target -eq 'Server') {
+    $instances = & $vswhere -all -sort -prerelease -products '*' -property installationPath
+    if ($LASTEXITCODE -ne 0) { throw 'Visual Studio discovery failed.' }
+    $vs = $instances | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_ 'MSBuild\Current\Bin\amd64\MSBuild.exe') -PathType Leaf) -and
+        (Get-ChildItem -LiteralPath (Join-Path $_ 'MSBuild\Microsoft\VC') -Directory -ErrorAction SilentlyContinue | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName 'Application Type\Linux\1.0\Linux.targets') -PathType Leaf
+        } | Select-Object -First 1)
+    } | Select-Object -First 1
+    if (!$vs) { throw 'Visual Studio C++ Linux build tools not found.' }
+} else {
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio C++ build tools not found.' }
+}
 $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 $work = New-MigaBuildWorkspace $PSScriptRoot
 $previousWork = $env:MigaWorkRoot

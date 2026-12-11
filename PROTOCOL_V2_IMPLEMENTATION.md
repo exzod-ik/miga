@@ -11,6 +11,36 @@ Protocol v2 is the only transport. Old configurations and protocol 1 are rejecte
 - `miga_server/V2Server`: separate control/session transport, virtual-address routes, ordinary UDP data workers and TUN forwarding. `ClientStore` persists invitation records and accepted-handshake history in SQLite. Server resource bounds, administrative commands and isolated-test details are documented in `miga_server/PROTOCOL_V2.md`.
 - Agent: invitation import, local connection names and SSH administrative client/limit controls. Installation requires the explicit v2 action.
 
+## Session administration
+
+An authenticated 2.1 READY advertises session administration in bit 62 of the generation word. Bit 63 continues to signal data probe support and bits 0–61 remain the generation. BIND and STATUS provide the same flags for the current bound socket. RESUME publishes the capability with the replacement generation and cancels outstanding requests from the retired path.
+
+Administrative records use the existing UDP data envelope on the bound tuple. The authenticated header is marker `0x73` for a request or `0x74` for a response, wire generation `u64`, directional sequence `u64`, operation ID `[16]`, acknowledged request sequence `u64`, and receive budget `u16`. The sequence is zero on requests and identifies the attempt on responses. The budget is the maximum UDP datagram the client can receive for this exchange, including all envelopes, and is zero on responses. The JSON payload and the 16-byte ChaCha20-Poly1305 tag follow the header. The AEAD uses the header as associated data, a nonce of four zero bytes followed by the sequence in network byte order, and the directional HKDF label `miga-v2/admin/c2s` or `miga-v2/admin/s2c` in the session context. The protocol supports UDP budgets from 192 to 1200 bytes, including the 8-byte outer nonce. At the upper bound, 1133 bytes are available for JSON. The receiver checks the actual datagram length. The server also caps replies by the route MTU and link MTU when the kernel reports them. A client can send four attempts within 5.2 seconds, each with a fresh sequence and the same operation ID and parameters.
+
+On Windows, `ProtocolV2ProfileService.RunSessionAdminAsync` uses the existing administrative `MigaProfiles-v2` pipe and checks the returned profile ID. The runtime uses the current route budget and cancels outstanding exchanges when it replaces or removes the profile transport or stops. Reloads retain exchanges on the same transport. On Android, `MigaVpnService.requestSessionAdmin` resolves the active transport by profile ID, uses the bound network's reported MTU, and waits on the IO dispatcher while the existing datagram reader receives responses. Both consume administrative records inside the transport before forwarding user packets.
+
+### Online control-port change
+
+`client capabilities` advertises `control_ports: 1`. SSH and protocol 2.1 clients use the same operations. `get` returns the effective range and its revision. `check` validates availability and reserve. `begin` takes the checked endpoints and expected revision, and returns the operation ID, state and temporary entry ticket. `status` and `package` take the operation ID. Existing peers retain their normal 2.0 or 2.1 exchange.
+
+The 30-second entry ticket carries a random 16-byte identifier, a 32-byte HMAC key, the candidate bootstrap port and the distinct ports used by the current 2.0 UTC and 2.1 service schedules. A scheduled port shared with the bootstrap is verified by the bootstrap exchange. The client uses a separate UDP socket. Every packet is 384 bytes with a 352-byte body and a 32-byte HMAC-SHA256 tag. Client bodies begin with the ticket ID and contain random bytes in the remaining positions. Server bodies are random.
+
+| Message | Port | HMAC prefix before the body |
+| --- | --- | --- |
+| Hello | Bootstrap | Byte 2 |
+| Ready | Bootstrap | Byte 3, Hello tag |
+| Check | Each scheduled port | Byte 4, Ready tag |
+| Path | The scheduled port that received Check | Byte 5, Check tag |
+| ACK | The scheduled port that sent Path | Byte 6, Path tag |
+
+The server requires a valid ACK for every scheduled port. It checks the bootstrap source IPv4 address, the scheduled port's source tuple, expiry and transcript. VPN tickets additionally require the original authorized session generation. When the required scheduled ports change before the server records its decision, the transfer rolls back and can be started with a fresh ticket. A successful entry does not create a VPN session.
+
+When the Windows VPN service is active, its local diagnostics pipe registers the exclusive UDP socket owned by the installed Agent and the exact local endpoint, remote IPv4 address and ticket ports. The service applies this route in both directions for up to eight seconds. The Agent releases the registration at the end of the exchange and cancels the probe if the pipe closes. Android uses a protected socket bound to the physical network.
+
+For a Windows probe started through SSH, the running service resolves the connected hostname with its existing tunnel bootstrap resolver. For a probe started through VPN, it checks the profile ID and server name and supplies that profile's active real IPv4 peer. SSH can still use a numeric IPv4 or system-resolved IPv4 when the Windows service is stopped or absent. Synthetic DNS addresses are excluded from all these probe targets.
+
+The server keeps the previous entry available throughout verification. Status after ACK determines whether the transition committed. The initiator checks the `.miga-ports` signature and updates the protected saved profile and the active transport's control schedule. Other devices can use the same signed package through the existing import. The package format remains unchanged.
+
 ## Canonical wire details
 
 All integers below are big-endian. Byte arrays are concatenated without native structure padding. HKDF uses RFC 5869 SHA-256: Extract with a 32-byte zero salt, Expand info is UTF-8 purpose label followed by one zero byte and context. Server-wide labels use an empty context. Session context is `handshake_hash[32] || client_id[16] || session_id[16]`.
@@ -21,7 +51,7 @@ HELLO body is `client_id[16] || unix_time:u64 || noise_length:u16 || noise_messa
 
 HELLO_REPLY contains the Noise responder message. Its authenticated Noise payload is OPEN_REPLY: `session_id[16] || session_secret[32] || bind_challenge[32] || session_port:u16 || address_count:u8 || (local_ipv4:u32 || virtual_ipv4:u32)...`.
 
-Subsequent outer plaintext is `session_id[16] || sealed_length:u16 || sealed_control || padding`. The inner personal XChaCha20-Poly1305 plaintext is `control_counter:u64 || encoded_message`. The explicit encrypted length avoids guessing AEAD boundaries inside random outer padding. Only control has a 64-message replay window.
+Subsequent outer plaintext is `session_id[16] || sealed_length:u16 || sealed_control || padding`. The inner personal XChaCha20-Poly1305 plaintext is `control_counter:u64 || encoded_message`. The explicit encrypted length avoids guessing AEAD boundaries inside random outer padding. Control has a 64-message replay window. Session administration has an independent 64-message replay window per direction and work socket generation.
 
 BIND carries its 32-byte challenge. READY is returned through the control endpoint. STATUS READY includes accepted-data counter and session generation as two u64 fields; these permit a client health hypothesis without treating unauthenticated data as proof of receipt. ADD_ADDRESS carries local IPv4:u32 and ADDRESS_REPLY carries local IPv4:u32 plus virtual IPv4:u32. RESUME carries resume_secret[32], address_count:u8 and local IPv4:u32 values. CLOSE is empty.
 

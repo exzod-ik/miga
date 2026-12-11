@@ -16,6 +16,10 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("enabled")]
         public bool Enabled { get; set; } = true;
 
+        [JsonPropertyName("hidden_from_routes")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool HiddenFromRoutes { get; set; }
+
         [JsonPropertyName("profile_id")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? ProfileId { get; set; }

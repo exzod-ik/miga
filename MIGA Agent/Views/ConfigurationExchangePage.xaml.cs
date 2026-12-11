@@ -29,6 +29,7 @@ public partial class ConfigurationExchangePage : UserControl
     private ClientConfig? _exportConfig;
     private Task? _exportRefresh;
     private bool _updatingExport;
+    internal NotificationCenter Notifications { get; set; } = new();
 
     public ConfigurationExchangePage() => InitializeComponent();
 
@@ -59,7 +60,6 @@ public partial class ConfigurationExchangePage : UserControl
         ImportContent.Visibility = Visibility.Collapsed;
         ImportSelection.IsEnabled = true;
         ImportFileName.Text = Path.GetFileName(path);
-        ImportStatus.Text = "";
         ImportMatching.Children.Clear();
         ImportChanges.ItemsSource = null;
         _targetSelectors.Clear();
@@ -78,7 +78,7 @@ public partial class ConfigurationExchangePage : UserControl
             ImportContent.Visibility = Visibility.Visible;
             await RefreshImportSelectionAsync();
         }
-        catch (Exception error) { ImportStatus.Text = error.Message; }
+        catch (Exception error) { Notifications.Show("Импорт .miga", error.Message, NotificationKind.Error); }
         finally { ChooseImportFile.IsEnabled = true; }
     }
 
@@ -142,10 +142,10 @@ public partial class ConfigurationExchangePage : UserControl
         _selectedPackage = null;
         if (selected.Servers.Count == 0 && selected.Settings == null)
         {
-            ImportStatus.Text = "Выберите данные для импорта.";
+            Notifications.Show("Импорт .miga", "Выберите данные для импорта.", NotificationKind.Information);
             return;
         }
-        ImportStatus.Text = "Подготовка предпросмотра…";
+        var progress = Notifications.ShowProgress("Предпросмотр импорта");
         try
         {
             var matching = _matching;
@@ -159,8 +159,9 @@ public partial class ConfigurationExchangePage : UserControl
         }
         catch (Exception error)
         {
-            if (revision == _importRevision) ImportStatus.Text = error.Message;
+            if (revision == _importRevision) Notifications.Show("Импорт .miga", error.Message, NotificationKind.Error);
         }
+        finally { Notifications.Dismiss(progress); }
     }
 
     private static bool SameMatchScope(UserPackage previous, UserPackage current) =>
@@ -208,7 +209,7 @@ public partial class ConfigurationExchangePage : UserControl
         if (targets.Any(target => target == null))
         {
             ImportChanges.ItemsSource = null;
-            ImportStatus.Text = "Выберите цели для неоднозначных записей, чтобы увидеть все изменения.";
+            Notifications.Show("Импорт .miga", "Выберите цели для неоднозначных записей, чтобы увидеть все изменения.", NotificationKind.Warning);
             return;
         }
         try
@@ -232,13 +233,13 @@ public partial class ConfigurationExchangePage : UserControl
             PreviewGroup[] groups = [new("Будет импортировано", changes), new("Без изменений", unchanged), new("Будет пропущено", skipped)];
             ImportChanges.ItemsSource = groups.Where(group => group.Entries.Count > 0).ToArray();
             SaveImport.IsEnabled = changes.Count > 0;
-            ImportStatus.Text = changes.Count == 0 ? "Изменений для импорта нет." : "";
+            if (changes.Count == 0) Notifications.Show("Импорт .miga", "Изменений для импорта нет.", NotificationKind.Information);
         }
         catch (Exception error)
         {
             if (revision != _importRevision) return;
             ImportChanges.ItemsSource = null;
-            ImportStatus.Text = error.Message;
+            Notifications.Show("Импорт .miga", error.Message, NotificationKind.Error);
         }
     }
 
@@ -250,10 +251,10 @@ public partial class ConfigurationExchangePage : UserControl
         ImportMatching.IsEnabled = ImportSelection.IsEnabled = false;
         try
         {
-            ImportStatus.Text = await owner.StagePackageAsync(model, _importContext, _preview);
+            Notifications.Show("Импорт .miga", await owner.StagePackageAsync(model, _importContext, _preview), NotificationKind.Information);
             ImportMatching.Children.Clear();
         }
-        catch (Exception error) { ImportStatus.Text = error.Message; }
+        catch (Exception error) { Notifications.Show("Импорт .miga", error.Message, NotificationKind.Error); }
         finally
         {
             _preview = null;
@@ -269,9 +270,9 @@ public partial class ConfigurationExchangePage : UserControl
         if (_updatingExport || DataContext is not MainViewModel model) return;
         _updatingExport = true;
         SaveExport.IsEnabled = ExportSelectionActions.IsEnabled = false;
-        ExportStatus.Text = "";
         try
         {
+            await Task.Yield();
             await model.Initialization;
             _exportConfig = (await model.ReadExchangeAsync()).Current;
             _serverChecks.Clear();
@@ -293,7 +294,7 @@ public partial class ConfigurationExchangePage : UserControl
         catch (Exception error)
         {
             _exportConfig = null;
-            ExportStatus.Text = error.Message;
+            Notifications.Show("Экспорт .miga", error.Message, NotificationKind.Error);
         }
         finally
         {
@@ -372,9 +373,9 @@ public partial class ConfigurationExchangePage : UserControl
             var data = UserPackageExchange.ExportSelection(_exportConfig, servers, routes,
                 ExportRoutingMode.IsChecked == true, ExportSettings.IsChecked == true, ThemePreference.Selected);
             await UserPackageExchange.SaveFileAsync(picker.FileName, data);
-            ExportStatus.Text = $"Сохранён файл «{Path.GetFileName(picker.FileName)}».";
+            Notifications.Show("Экспорт .miga", $"Сохранён файл «{Path.GetFileName(picker.FileName)}».", NotificationKind.Success);
         }
-        catch (Exception error) { ExportStatus.Text = error.Message; }
+        catch (Exception error) { Notifications.Show("Экспорт .miga", error.Message, NotificationKind.Error); }
         finally
         {
             _updatingExport = false;

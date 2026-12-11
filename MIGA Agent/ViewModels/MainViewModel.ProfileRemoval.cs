@@ -33,7 +33,8 @@ public partial class MainViewModel
                 return (Profile: profile, Invitation: (ProtocolV2Invitation?)null);
             }
         }));
-        var matched = results.Where(row => string.Equals(row.Invitation?.ServerKeyFingerprint, evidence.VpnFingerprint, StringComparison.OrdinalIgnoreCase))
+        var matched = results.Where(row => row.Invitation?.Host == evidence.VpnHost &&
+            string.Equals(row.Invitation.ServerKeyFingerprint, evidence.VpnFingerprint, StringComparison.OrdinalIgnoreCase))
             .Select(row => (row.Profile, row.Invitation!.ClientId)).ToArray();
         return matched.Length == 0 && results.Any(row => row.Invitation == null) ? null : matched;
     }
@@ -58,6 +59,7 @@ public partial class MainViewModel
             server.ProfileId = null;
             server.CredentialId = null;
             server.RequiresInvitation = true;
+            server.HiddenFromRoutes = false;
             server.Enabled = false;
         }
         if (restoreFullRouting)
@@ -80,6 +82,8 @@ public partial class MainViewModel
         bool inUse = _effectiveConfig is { } active && _localState == ServiceControllerStatus.Running &&
             FindRuleProfile(tab.ToServerEntry(includeRules: false)) is { } saved && UsesProfile(active, saved);
         if (!ConfirmRemoval(tab, hasManagement, inUse)) return Task.FromResult(false);
+        if (hasManagement)
+            return Task.FromResult(tab.ProfileId is { } id && StageRouteVisibility(tab, id, hidden: true));
         if (_pendingPackageRouting?.Primary == tab.SharedId) _pendingPackageRouting = null;
         DiscardProfileTab(tab);
         DropUnusedPendingInvitations();
@@ -99,7 +103,7 @@ public partial class MainViewModel
     {
         if (!hasManagement) return true;
         string warning = $"Удалить подключение «{tab.DisplayName}» с этого устройства?\n\n" +
-            "Подключение и его правила будут удалены при применении изменений. Служба на сервере и данные SSH сохранятся.";
+            "Подключение будет скрыто из списка маршрутов при применении изменений. Приглашение, правила и данные SSH сохранятся.";
         if (disconnect) warning += "\n\nТекущий туннель изменится при применении конфигурации.";
         return _dialogService.ShowYesNo(warning, "Удалить подключение с этого устройства");
     }

@@ -45,6 +45,26 @@ DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     return NO_ERROR;
 }
 
+uint32_t TunnelRouteCache::LocalInterface(uint32_t address, uint32_t preferred) {
+    const auto revision = Revision();
+    if (localInterfacesRevision_ != revision) {
+        PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+        if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR) return preferred;
+        localInterfaces_.clear();
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            localInterfaces_.emplace(row.Address.Ipv4.sin_addr.s_addr, row.InterfaceIndex);
+        }
+        FreeMibTable(table);
+        localInterfacesRevision_ = revision;
+    }
+    const auto [first, end] = localInterfaces_.equal_range(address);
+    for (auto match = first; match != end; ++match) {
+        if (match->second == preferred) return preferred;
+    }
+    return first == end ? preferred : first->second;
+}
+
 VOID CALLBACK TunnelRouteCache::RouteChanged(PVOID context, PMIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE) {
     ++static_cast<TunnelRouteCache*>(context)->revision_;
 }

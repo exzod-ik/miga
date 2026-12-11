@@ -7,6 +7,7 @@
 #include <iphlpapi.h>
 #include <atomic>
 #include <chrono>
+#include <unordered_map>
 
 class TunnelRouteCache {
 public:
@@ -27,7 +28,10 @@ public:
     DWORD Start();
     void Stop();
     DWORD Resolve(uint32_t destination, Route& route) const;
+    uint32_t LocalInterface(uint32_t address, uint32_t preferred);
 private:
+    std::unordered_multimap<uint32_t, uint32_t> localInterfaces_;
+    uint64_t localInterfacesRevision_ = 0;
     std::atomic<uint64_t> revision_{1};
     HANDLE routeNotification_ = nullptr;
     HANDLE addressNotification_ = nullptr;
