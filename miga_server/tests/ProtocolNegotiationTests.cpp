@@ -1,4 +1,4 @@
-#include "../src/V2Server.cpp"
+#include "../src/V2ServerInternal.h"
 #include "../../miga_client/include/ProtocolV2Session.h"
 
 #include <cassert>

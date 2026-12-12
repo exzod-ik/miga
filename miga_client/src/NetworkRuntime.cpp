@@ -912,7 +912,7 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
         if (route.translatedIp) TranslateDirect(bytes, packet.view, address, route.translatedIp, false, dirty);
         else if (dirty) WinDivertHelperCalcChecksums(bytes, static_cast<UINT>(packet.view.length), &address, 0);
         const AsyncTunnelSender::Timing timing{packet.captured, packet.waitedForRoute};
-        reinject.Send(network, bytes, packet.view.length, &address, 1, packet.fromTunnel ? &timing : nullptr, true);
+        reinject.SendDirect(network, bytes, packet.view.length, address, packet.fromTunnel ? &timing : nullptr);
         return;
     }
     const auto* server = config->ById(route.serverId);
@@ -1074,7 +1074,7 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         if (auto original = flows.Inbound(view, address.Timestamp, 0, Clock::now(), config->dnsResolverEnabled)) {
             TranslateDirect(bytes, view, address, *original, true);
         }
-        reinject.Send(network, bytes, size, &address, 1, nullptr, true); return;
+        reinject.SendDirect(network, bytes, size, address); return;
     }
     const auto serverId = remote->transport->id;
     const bool secondaryInFullRouting = config->fullRoutingServerId && serverId != config->fullRoutingServerId;
@@ -1196,14 +1196,16 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT
         const auto tuple = address.Outbound && view.tuple.remotePort == BootstrapDnsPort ? view.tuple : view.IncomingTuple();
         const auto active = bootstrapDnsTuple.load(std::memory_order_acquire);
         if (active && tuple.remotePort == BootstrapDnsPort && BootstrapDnsKey(tuple) == active) {
-            reinject.Send(network, bytes, view.length, &address, 1, nullptr, address.Outbound);
+            if (address.Outbound) reinject.SendDirect(network, bytes, view.length, address);
+            else reinject.Send(network, bytes, view.length, &address, 1);
             return;
         }
     }
     if (view.tuple.protocol == 17 && !(address.Outbound && SyntheticAddress(view.tuple.remoteIp))) {
         const auto tuple = address.Outbound ? view.tuple : view.IncomingTuple();
         if (diagnostics.DirectProbeMatches(tuple)) {
-            reinject.Send(network, bytes, size, &address, 1, nullptr, address.Outbound);
+            if (address.Outbound) reinject.SendDirect(network, bytes, size, address);
+            else reinject.Send(network, bytes, size, &address, 1);
             return;
         }
         const auto matches = [&](const auto& session) {
@@ -1291,12 +1293,12 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
             PrivateIpv4(view.tuple.remoteIp) &&
             (config->fullRoutingServerId || config->hasDomainRules || !config->processes.empty());
         if (!privateDns) {
-            reinject.Send(network, bytes, view.length, &address, 1, nullptr, true); return;
+            reinject.SendDirect(network, bytes, view.length, address); return;
         }
         if (config->fullRoutingServerId) {
             DnsMessage message;
             if (!message.Read(bytes, view) || message.response) {
-                reinject.Send(network, bytes, view.length, &address, 1, nullptr, true); return;
+                reinject.SendDirect(network, bytes, view.length, address); return;
             }
         }
     }
@@ -1340,7 +1342,7 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
             if (result.route.translatedIp) {
                 TranslateDirect(bytes, view, address, result.route.translatedIp, false);
             }
-            reinject.Send(network, bytes, view.length, &address, 1, nullptr, true);
+            reinject.SendDirect(network, bytes, view.length, address);
         } else SendCaptured(bytes, view, address, result.route, {capturedAt, waitedForRoute});
         return;
     }
@@ -1685,7 +1687,7 @@ bool NetworkRuntime::Impl::Start() {
             const auto& session = server.transport->session;
             if (server.rules.profileId != profile || !session) continue;
             if (action.empty()) return session->CompatibilityAction();
-            if (session->RequestCompatibility(action == "try_legacy")) return std::string("accepted");
+            if (action == "try_legacy" && session->RequestCompatibility()) return std::string("accepted");
         }
         return std::string();
     }, [this](const std::string& profile, const miga::v2::Id& operation, const miga::v2::Bytes& command) {

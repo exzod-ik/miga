@@ -18,6 +18,12 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -43,6 +49,8 @@ class MigaVpnService : VpnService() {
     private var auxiliaryDnsTcp: AuxiliaryDnsTcpClient? = null
     private var eventDispatcher: ServerEventDispatcher? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var probeScope: CoroutineScope? = null
+    private val physicalPaths = mutableMapOf<Network, Map<String, PhysicalPath?>>()
     private val controllers = linkedMapOf<String, ConnectionController<Network>>()
     private val transports = mutableMapOf<String, ProtocolV2Transport>()
     private var directController: ConnectionController<Network>? = null
@@ -307,19 +315,56 @@ class MigaVpnService : VpnService() {
                 } })
         }
         val seen = mutableSetOf<Network>()
+        val ranks = mutableMapOf<Network, Int>()
+        val pending = mutableMapOf<Network, Job>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        probeScope = scope
+        fun measure(network: Network) {
+            if (network in pending) return
+            val profiles = (installed ?: settings).profiles
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                val paths = measurePhysicalPaths(profiles) { profile ->
+                    PhysicalPathProbe(this@MigaVpnService, profile).measure(network)
+                }
+                pending.remove(network)
+                val currentRank = ranks[network] ?: return@launch
+                if (generation != session || network !in seen) return@launch
+                physicalPaths[network] = paths
+                safeConnectionEvent {
+                    controllers.forEach { (id, controller) ->
+                        controller.available(network, currentRank)
+                        if (controller.activeNetwork == network && transports[id]?.physicalPathChanged(paths[id]) == true)
+                            controller.failed(controller.token)
+                    }
+                }
+            }
+            pending[network] = job
+            job.start()
+        }
+        fun forget(network: Network) {
+            pending.remove(network)?.cancel()
+            ranks.remove(network)
+            physicalPaths.remove(network)
+            controllers.values.forEach { it.lost(network) }
+        }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { if (generation == session) seen.add(network) }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (generation == session && network in seen) safeConnectionEvent {
-                    controllers.values.forEach { it.available(network, rank(caps)) }
-                    directController?.available(network, rank(caps))
+                    val priority = rank(caps)
+                    directController?.available(network, priority)
+                    if (priority == null) forget(network) else {
+                        ranks[network] = priority
+                        pending.remove(network)?.cancel()
+                        measure(network)
+                    }
                 }
             }
             override fun onLost(network: Network) {
                 if (generation == session) {
                     seen.remove(network)
                     safeConnectionEvent {
-                        controllers.values.forEach { it.lost(network) }
+                        forget(network)
                         directController?.lost(network)
                     }
                 }
@@ -335,10 +380,10 @@ class MigaVpnService : VpnService() {
                 if (generation != session) return
                 val now = SystemClock.elapsedRealtime()
                 safeConnectionEvent {
+                    ranks.keys.forEach(::measure)
                     controllers.forEach { (id, controller) ->
                         val transport = transports[id] ?: return@forEach
-                        val network = controller.activeNetwork
-                        if ((network != null && transport.physicalPathChanged(network)) || transport.checkDataPath(now)) {
+                        if (transport.checkDataPath(now)) {
                             controller.failed(controller.token)
                         }
                         VpnState.updateServerResponse(id, transports[id]?.dataPathNoResponse(now) == true)
@@ -348,6 +393,7 @@ class MigaVpnService : VpnService() {
                 }
                 if (generation != session) return
                 engine?.let {
+                    VpnState.updateInputDrops(it.inputDrops)
                     VpnState.addUnknownOwnerDrops(it.unknownOwnerDrops)
                     VpnState.updateDirectCounters(it.directCounters)
                     VpnState.updateDnsCounters(it.dnsCounters)
@@ -396,10 +442,11 @@ class MigaVpnService : VpnService() {
         val transport = transports[id] ?: return false
         if (controllers[id]?.token != token) return false
         if (engine?.readerAlive(id, token) != true) return false
-        if (!force && !transport.physicalPathChanged(network)) return true
+        val path = physicalPaths[network]?.get(id)
+        if (!force && !transport.physicalPathChanged(path)) return true
         if (!transport.sessionReady() && transport.refusal() == null) return false
         return try {
-            transport.rebind(network)
+            transport.rebind(network, path)
             true
         } catch (ex: Exception) {
             false
@@ -408,7 +455,7 @@ class MigaVpnService : VpnService() {
 
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
-        val transport = ProtocolV2Transport(this, network, profile)
+        val transport = ProtocolV2Transport(this, network, profile, physicalPaths[network]?.get(id))
         try {
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
             check(generation == session)
@@ -532,6 +579,9 @@ class MigaVpnService : VpnService() {
     }
 
     private fun release(keepForeground: Boolean = false): String? {
+        probeScope?.cancel()
+        probeScope = null
+        physicalPaths.clear()
         installed = null
         VpnState.applied(null)
         generation++

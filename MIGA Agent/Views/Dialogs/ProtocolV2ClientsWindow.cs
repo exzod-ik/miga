@@ -50,9 +50,9 @@ public sealed class ProtocolV2ClientsWindow : Window
     private readonly List<Button> selectedActions = [];
     private Button create = null!;
     private readonly TextBlock editorTitle = new() {Text = "Новое приглашение", FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 6)};
-    private sealed record ClientRow(string Id, string Name, uint Limit, int Sessions, string Role, ulong? Revision)
+    private sealed record ClientRow(string Id, string Name, uint Limit, int Sessions, string Role, ulong? Revision, bool HasDetails = true)
     {
-        public string Display => $"{Name} — подключений: {Sessions}, лимит: {(Limit == 0 ? "общий лимит сервера" : Limit.ToString(CultureInfo.InvariantCulture))}" +
+        public string Display => !HasDetails ? $"ID {Id} — сведения недоступны" : $"{Name} — подключений: {Sessions}, лимит: {(Limit == 0 ? "общий лимит сервера" : Limit.ToString(CultureInfo.InvariantCulture))}" +
             (Role == "admin" ? " · Администратор сервера" : " · Пользователь");
     }
 
@@ -141,9 +141,9 @@ public sealed class ProtocolV2ClientsWindow : Window
         {
             if (clients.SelectedItem is ClientRow row)
             {
-                editorTitle.Text = "Изменить приглашение";
+                editorTitle.Text = row.HasDetails ? "Изменить приглашение" : "Сведения недоступны";
                 name.Text = row.Name;
-                limit.Text = row.Limit.ToString(CultureInfo.InvariantCulture);
+                limit.Text = row.HasDetails ? row.Limit.ToString(CultureInfo.InvariantCulture) : "";
                 role.IsChecked = row.Role == "admin";
                 clientIdentity.Text = row.Revision is { } revision ? $"ID {row.Id} · ревизия {revision}" : $"ID {row.Id}";
             }
@@ -156,7 +156,9 @@ public sealed class ProtocolV2ClientsWindow : Window
                 role.IsChecked = false;
             }
             UpdateRoleEditor();
-            foreach (var button in selectedActions) button.IsEnabled = clients.SelectedItem is ClientRow;
+            bool editable = clients.SelectedItem is not ClientRow { HasDetails: false };
+            name.IsEnabled = limit.IsEnabled = editable;
+            foreach (var button in selectedActions) button.IsEnabled = clients.SelectedItem is ClientRow { HasDetails: true };
             create.Content = clients.SelectedItem == null ? "Выдать доступ" : "Новое приглашение";
         };
         var fields = new StackPanel();
@@ -241,7 +243,7 @@ public sealed class ProtocolV2ClientsWindow : Window
     {
         bool canClearDraft = (role.IsChecked == true) != (clients.SelectedItem is ClientRow { Role: "admin" });
         roleField.Visibility = supportsClientRoles || canClearDraft ? Visibility.Visible : Visibility.Collapsed;
-        role.IsEnabled = roleRestriction == null || canClearDraft;
+        role.IsEnabled = clients.SelectedItem is not ClientRow { HasDetails: false } && (roleRestriction == null || canClearDraft);
         roleHint.Text = roleRestriction ?? "";
         roleHint.Visibility = roleRestriction != null ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -297,7 +299,11 @@ public sealed class ProtocolV2ClientsWindow : Window
             {
                 string id = item.GetProperty("id").GetString() ?? "";
                 activeIds?.Add(ProtocolV2Invitation.ParseClientId(id));
-                if (item.TryGetProperty("name_unavailable", out _)) continue;
+                if (item.TryGetProperty("name_unavailable", out _))
+                {
+                    rows.Add(new(id, "", 0, 0, "", null, HasDetails: false));
+                    continue;
+                }
                 string label = item.TryGetProperty("name", out var clientName) ? clientName.GetString() ?? "" :
                     System.Text.Encoding.UTF8.GetString(ServerAdministration.DecodeBase64Url(item.GetProperty("name_b64").GetString() ?? ""));
                 rows.Add(new(id, label, item.GetProperty("limit").GetUInt32(),
@@ -366,7 +372,7 @@ public sealed class ProtocolV2ClientsWindow : Window
 
     private async Task UpdateAsync()
     {
-        if (clients.SelectedItem is not ClientRow row) return;
+        if (clients.SelectedItem is not ClientRow { HasDetails: true } row) return;
         var patch = Options(row);
         if (patch.Count == 0) return;
         patch["id"] = row.Id;
@@ -376,7 +382,7 @@ public sealed class ProtocolV2ClientsWindow : Window
 
     private async Task SelectedAsync(string operation)
     {
-        if (clients.SelectedItem is not ClientRow row) return;
+        if (clients.SelectedItem is not ClientRow { HasDetails: true } row) return;
         if (!MessageDialog.Confirm(this, operation == "revoke"
             ? "Отозвать доступ и закрыть все его подключения? Повторный вход по этому приглашению станет невозможен."
             : "Отключить текущие сеансы? Устройство сможет подключиться снова.", Title)) return;
@@ -405,7 +411,7 @@ public sealed class ProtocolV2ClientsWindow : Window
         catch (SshCommandFailure error) when (error.ServerErrorCode == "revision_conflict")
         {
             await RefreshClientsAsync(syncInvitations: false);
-            if (clients.SelectedItem is not ClientRow latest)
+            if (clients.SelectedItem is not ClientRow { HasDetails: true } latest)
             {
                 notifications.Show("Приглашения", "Приглашение больше недоступно. Проверьте обновлённый список.", NotificationKind.Warning);
                 return;

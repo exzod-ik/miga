@@ -237,12 +237,11 @@ ProtocolProfiles::LoginConfirmation ProtocolProfiles::LoadLoginConfirmation(cons
 bool ProtocolProfiles::SaveLoginConfirmation(const std::string& id, const miga::v2::Invitation& invitation, LoginConfirmation mode) {
     std::lock_guard guard(loginStorageMutex);
     miga::v2::Invitation stored;
-    if (mode == Confirmation::Blocked || !Load(id, stored) || LoginIdentity(stored) != LoginIdentity(invitation)) return false;
+    if ((mode != Confirmation::Challenge && mode != Confirmation::LegacyUtc) || !Load(id, stored) || LoginIdentity(stored) != LoginIdentity(invitation)) return false;
     const auto current = ReadConfirmation(id, invitation);
     if (current == mode) return true;
     if (mode == Confirmation::LegacyUtc && current != Confirmation::None) return false;
-    if (mode == Confirmation::None && current != Confirmation::LegacyUtc) return false;
-    const auto value = mode == Confirmation::Challenge ? "challenge" : mode == Confirmation::LegacyUtc ? "legacy" : "none";
+    const auto value = mode == Confirmation::Challenge ? "challenge" : "legacy";
     return WriteProfile(Root(), LoginIdentity(stored) + value, id, true, ".login");
 }
 bool ProtocolProfiles::HasNegotiatedV21(const std::string& id, const miga::v2::Invitation& invitation) {
@@ -385,7 +384,7 @@ void ProtocolProfiles::Serve() {
                     }
                     else
                         response = {{"ok", false}, {"error", "profile_not_configured"}};
-                } else if (operation == "try_legacy" || operation == "reset_challenge") {
+                } else if (operation == "try_legacy") {
                     const auto profile = request.value("profile_id", "");
                     response = {{"ok", ValidId(profile) && compatibility_ && compatibility_(profile, operation) == "accepted"}};
                 }

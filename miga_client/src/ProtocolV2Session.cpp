@@ -150,7 +150,7 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
 #endif
     bootstrapAvailability_.store(BootstrapAvailability::Unchecked);
 #ifdef _WIN32
-    compatibilityRequest_.store(0);
+    compatibilityRequest_.store(false);
 #endif
     state_.store(State::Connecting);
     ClearRefusal();
@@ -798,19 +798,13 @@ void ProtocolV2Session::ConfigureLoginConfirmation(LoginConfirmation confirmatio
 std::string ProtocolV2Session::CompatibilityAction() const {
     if (!rememberLogin_ || stopping_.load() || compatibilityRequest_.load()) return {};
     const auto confirmed = loginConfirmation_.load();
-    if (confirmed == LoginConfirmation::LegacyUtc && loginMode_.load() == LoginMode::LegacyUtc) return "reset_challenge";
     if (confirmed == LoginConfirmation::None && MayTryLegacy()) return "try_legacy";
     return {};
 }
-bool ProtocolV2Session::RequestCompatibility(bool legacy) {
+bool ProtocolV2Session::RequestCompatibility() {
     std::lock_guard guard(loginPolicyMutex_);
-    if (CompatibilityAction() != (legacy ? "try_legacy" : "reset_challenge")) return false;
-    int expected = 0;
-    if (!compatibilityRequest_.compare_exchange_strong(expected, legacy ? 1 : 2)) return false;
-    if (!legacy && !rememberLogin_(LoginConfirmation::None)) {
-        compatibilityRequest_.store(0);
-        return false;
-    }
+    if (CompatibilityAction().empty()) return false;
+    compatibilityRequest_.store(true);
     state_.store(State::Connecting);
     ClearRefusal();
     wake_.notify_one();
@@ -818,20 +812,10 @@ bool ProtocolV2Session::RequestCompatibility(bool legacy) {
 }
 void ProtocolV2Session::ApplyCompatibilityRequest() {
     std::lock_guard guard(loginPolicyMutex_);
-    const int request = compatibilityRequest_.exchange(0);
-    const auto confirmed = loginConfirmation_.load();
-    if (request == 1 && confirmed == LoginConfirmation::None && !pending_ && MayTryLegacy()) {
-        loginMode_.store(LoginMode::LegacyUtc);
-        oneTimeLegacy_ = true;
-    } else if (request == 2 && confirmed == LoginConfirmation::LegacyUtc) {
-        loginConfirmation_.store(LoginConfirmation::None);
-        if (pending_) CloseSession(*pending_);
-        else if (const auto active = Snapshot()) CloseSession(*active);
-        pending_.reset();
-        Publish({});
-        loginMode_.store(LoginMode::Challenge);
-        oneTimeLegacy_ = false;
-    } else return;
+    if (!compatibilityRequest_.exchange(false) || loginConfirmation_.load() != LoginConfirmation::None ||
+        pending_ || !MayTryLegacy()) return;
+    loginMode_.store(LoginMode::LegacyUtc);
+    oneTimeLegacy_ = true;
     bootstrapAvailability_.store(BootstrapAvailability::Unchecked);
     pendingPort_.store(0);
     resumeRequested_.store(false);
@@ -840,7 +824,6 @@ void ProtocolV2Session::ApplyCompatibilityRequest() {
 bool ProtocolV2Session::ConfirmLogin() {
     if (!rememberLogin_) return true;
     std::lock_guard guard(loginPolicyMutex_);
-    if (compatibilityRequest_.load() == 2) return false;
     const auto mode = loginMode_.load() == LoginMode::LegacyUtc ? LoginConfirmation::LegacyUtc : LoginConfirmation::Challenge;
     if (loginConfirmation_.load() != mode && !rememberLogin_(mode)) {
         loginConfirmation_.store(LoginConfirmation::Blocked);

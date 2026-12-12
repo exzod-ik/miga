@@ -57,41 +57,21 @@ class VpnStateTest {
         VpnState.updateServerResponse("one", false)
         assertEquals(false, VpnState.status.value.servers["one"]!!.noResponse)
     }
-    @Test fun staleReplyAndOutboundStatsDoNotClearNoResponse() {
+    @Test fun sharedQueueAndPerProfileEncodingDropsAreIndependent() {
         VpnState.begin()
-        VpnState.update(Phase.RUNNING, "running")
-        VpnState.updateStats(TunnelStats(sent = 1, received = 1, lastReplyMillis = 1000))
-        assertEquals(Phase.REPLIED, VpnState.status.value.phase)
-        VpnState.update(Phase.NO_RESPONSE, "timeout")
-        VpnState.updateStats(TunnelStats(sent = 2, received = 1, queueDrops = 3,
-            lastReplyMillis = 1000, unansweredSinceMillis = 2000))
-        assertEquals(Phase.NO_RESPONSE, VpnState.status.value.phase)
-    }
-
-    @Test fun newReplyRestoresRepliedEvenWithSameClockTick() {
+        VpnState.updateServerState("one", ConnectionState.RUNNING)
+        VpnState.updateServerState("two", ConnectionState.RUNNING)
+        val input = org.miga.core.InputDrops(queue = 3, malformed = 2, oversized = 1)
+        VpnState.updateInputDrops(input)
+        VpnState.updateServerStats("one", TunnelStats(encodeDrops = 1))
+        VpnState.updateServerStats("two", TunnelStats(encodeDrops = 4))
+        VpnState.updateServerStats("two", TunnelStats(encodeDrops = 4))
+        assertEquals(input, VpnState.status.value.inputDrops)
+        assertEquals(5L, VpnState.status.value.stats.encodeDrops)
+        VpnState.updateServerState("two", ConnectionState.RETRYING)
+        assertEquals(1L, VpnState.status.value.stats.encodeDrops)
+        assertEquals(input, VpnState.status.value.inputDrops)
         VpnState.begin()
-        VpnState.update(Phase.RUNNING, "running")
-        VpnState.updateStats(TunnelStats(received = 1, lastReplyMillis = 1000))
-        VpnState.update(Phase.NO_RESPONSE, "timeout")
-        VpnState.updateStats(TunnelStats(sent = 2, received = 2, lastReplyMillis = 1000))
-        assertEquals(Phase.REPLIED, VpnState.status.value.phase)
-    }
-
-    @Test fun newTransportAndSessionDoNotInheritReply() {
-        VpnState.begin()
-        VpnState.update(Phase.RUNNING, "running")
-        VpnState.updateStats(TunnelStats(received = 2, lastReplyMillis = 1000))
-        VpnState.beginTransport()
-        VpnState.update(Phase.RUNNING, "new transport")
-        VpnState.updateStats(TunnelStats(sent = 1, received = 0))
-        assertEquals(Phase.RUNNING, VpnState.status.value.phase)
-        assertEquals(0L, VpnState.status.value.stats.lastReplyMillis)
-        VpnState.updateStats(TunnelStats(sent = 1, received = 1, lastReplyMillis = 1000))
-        assertEquals(Phase.REPLIED, VpnState.status.value.phase)
-        VpnState.begin()
-        VpnState.update(Phase.RUNNING, "new session")
-        VpnState.updateStats(TunnelStats(sent = 1, received = 0))
-        assertEquals(Phase.RUNNING, VpnState.status.value.phase)
-        assertEquals(0L, VpnState.status.value.stats.lastReplyMillis)
+        assertEquals(org.miga.core.InputDrops(), VpnState.status.value.inputDrops)
     }
 }

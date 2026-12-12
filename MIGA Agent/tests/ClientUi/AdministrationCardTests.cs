@@ -707,7 +707,7 @@ internal static class AdministrationCardTests
             var result = (scope, operation) switch
             {
                 ("client", "capabilities") => """{"management":1,"client_roles":true}""",
-                ("client", "list") when writes == 0 => """{"clients":[{"id":"client","name":"Старое имя","limit":1,"sessions":0,"role":"user","revision":1}],"next":null}""",
+                ("client", "list") when writes == 0 => """{"clients":[{"id":"reduced","name_unavailable":true},{"id":"client","name":"Старое имя","limit":1,"sessions":0,"role":"user","revision":1}],"next":null}""",
                 ("client", "list") => """{"clients":[{"id":"client","name":"Имя на сервере","limit":4,"sessions":0,"role":"admin","revision":2}],"next":null}""",
                 ("settings", "get") => """{"max_sessions":64,"revision":0}""",
                 _ => throw new InvalidOperationException("Unexpected invitation request")
@@ -720,11 +720,16 @@ internal static class AdministrationCardTests
         {
             await RenderAsync(window);
             var controls = Walk(window).OfType<FrameworkElement>().ToArray();
-            controls.OfType<ListBox>().Single().SelectedIndex = 0;
+            var clients = controls.OfType<ListBox>().Single();
+            Require(clients.Items.Count == 2, "reduced invitation is missing");
+            clients.SelectedIndex = 0;
             var name = (TextBox)controls.OfType<Label>().Single(label => Equals(label.Content, "Имя устройства или получателя")).Target;
             var limit = (TextBox)controls.OfType<Label>().Single(label => Equals(label.Content, "Лимит подключений (0 — общий)")).Target;
             var role = controls.OfType<CheckBox>().Single();
             var save = controls.OfType<Button>().Single(button => Equals(button.Content, "Сохранить изменения"));
+            Require(!name.IsEnabled && !limit.IsEnabled && !role.IsEnabled && !save.IsEnabled &&
+                controls.OfType<TextBlock>().Any(text => text.Text == "ID reduced"), "reduced invitation exposed editable fields or lost its ID");
+            clients.SelectedIndex = 1;
             name.Text = "Моя правка";
             Click(save);
             await RenderAsync(window);

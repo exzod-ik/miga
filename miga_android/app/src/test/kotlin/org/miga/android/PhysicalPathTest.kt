@@ -1,5 +1,11 @@
 package org.miga.android
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.net.InetAddress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,6 +15,31 @@ import org.junit.Test
 class PhysicalPathTest {
     private val wifi = PhysicalPath(100L, PhysicalEgress.WIFI, InetAddress.getByAddress(byteArrayOf(10, 0, 2, 16)))
     private val cellular = PhysicalPath(101L, PhysicalEgress.CELLULAR, InetAddress.getByAddress(byteArrayOf(10, 0, 2, 15)))
+
+    @Test fun blockedMeasurementsAllowReplacementAndNeverPublishAfterCancellation() = runBlocking {
+        val profile = ServerSession("192.0.2.8", 0xc0000208.toInt(), 7000, 7001, "test-access", "test-identity")
+        val profiles = mapOf("one" to profile, "two" to profile)
+        val caller = Thread.currentThread()
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        var published = false
+        val previous = launch {
+            measurePhysicalPaths(profiles) {
+                check(Thread.currentThread() !== caller)
+                entered.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+                wifi
+            }
+            published = true
+        }
+        try {
+            withTimeout(3000) { entered.await() }
+            previous.cancel()
+            assertEquals(mapOf("one" to cellular, "two" to cellular),
+                withTimeout(3000) { measurePhysicalPaths(profiles) { cellular } })
+        } finally { release.countDown(); previous.join() }
+        assertFalse(published)
+    }
 
     @Test fun observedPathChangesWhileWifiRemainsThePreferredCandidate() {
         val candidates = listOf(wifi, cellular).map {

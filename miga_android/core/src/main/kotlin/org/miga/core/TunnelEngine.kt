@@ -26,11 +26,13 @@ data class PacketDelayStats(val samples: Long = 0, val maxNanos: Long = 0, val o
         maxOf(maxNanos, other.maxNanos), over50Millis + other.over50Millis)
 }
 
+data class InputDrops(val queue: Long = 0, val malformed: Long = 0, val oversized: Long = 0)
+
 data class TunnelStats(
     val sent: Long = 0, val received: Long = 0, val malformed: Long = 0,
     val fragments: Long = 0, val unknownEndpoint: Long = 0,
     val unknownFlow: Long = 0, val oversized: Long = 0,
-    val queueDrops: Long = 0, val unansweredSinceMillis: Long = 0, val lastReplyMillis: Long = 0,
+    val encodeDrops: Long = 0, val unansweredSinceMillis: Long = 0, val lastReplyMillis: Long = 0,
     val error: String? = null,
     val outboundDelay: PacketDelayStats = PacketDelayStats(),
     val inboundDelay: PacketDelayStats = PacketDelayStats(),

@@ -43,7 +43,9 @@ def suites():
              [*python, "-m", "unittest", "discover", "-s", "MIGA Agent/Administration/tests", "-p", "test_*.py"]),
             ("Windows local diagnostics", dotnet("miga_diagnostics/tests/LocalDiagnosticsTests.csproj")),
             ("Windows server network report", dotnet("miga_diagnostics/tests/ServerNetworkReportTests.csproj")),
-            ("Windows load measurement", dotnet("miga_diagnostics/tests/LoadMeasurementTests.csproj")),
+            ("Windows load measurement", dotnet("miga_diagnostics/tests/LoadMeasurementTests.csproj"))
+        ],
+        "loadlab": [
             ("LoadLab TCP and UDP", dotnet("MigaLoadLab/Tests/LoadTests.csproj"))
         ]
     }
@@ -57,6 +59,8 @@ def main():
     if ("windows" in args.platforms and os.name != "nt") or (
             "linux" in args.platforms and not sys.platform.startswith("linux")):
         parser.error("Windows and Linux suites require their native hosts")
+    if "loadlab" in args.platforms and not (ROOT / "MigaLoadLab/Tests/LoadTests.csproj").is_file():
+        parser.error("The optional LoadLab checkout is required at MigaLoadLab/Tests/LoadTests.csproj")
     failed = []
     for platform in dict.fromkeys(args.platforms):
         for name, command in cases[platform]:

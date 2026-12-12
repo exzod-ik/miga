@@ -10,7 +10,10 @@ data class Ipv4Packet(
     val transportHeaderLength: Int,
 ) {
     companion object {
-        fun parse(input: ByteArray, verifyChecksums: Boolean = true): Ipv4Packet? {
+        fun parse(input: ByteArray, verifyChecksums: Boolean = true): Ipv4Packet? =
+            parseOwned(input, verifyChecksums)?.let { it.copy(bytes = input.copyOf()) }
+
+        internal fun parseOwned(input: ByteArray, verifyChecksums: Boolean = true): Ipv4Packet? {
             if (input.size !in 20..65535 || (input[0].toInt() ushr 4 and 15) != 4) return null
             val ihl = (input[0].toInt() and 15) * 4
             if (ihl !in 20..60 || input.size < ihl || u16(input, 2) != input.size) return null
@@ -43,7 +46,7 @@ data class Ipv4Packet(
                 }
             }
             if (verifyChecksums && !Checksum.validTransport(input, ihl, protocol)) return null
-            return Ipv4Packet(input.copyOf(), ihl, protocol, u16(input, ihl), u16(input, ihl + 2), headerLength)
+            return Ipv4Packet(input, ihl, protocol, u16(input, ihl), u16(input, ihl + 2), headerLength)
         }
 
         internal fun u8(data: ByteArray, offset: Int) = data[offset].toInt() and 255
@@ -54,30 +57,34 @@ data class Ipv4Packet(
     }
 
     /** Clamps a well-formed MSS option in SYN or SYN-ACK and recalculates TCP checksum. */
-    fun clampMss(maxMss: Int): ByteArray? {
+    fun clampMss(maxMss: Int): ByteArray? =
+        clampMssForSend(maxMss)?.let { if (it === bytes) bytes.copyOf() else it }
+
+    internal fun clampMssForSend(maxMss: Int): ByteArray? {
         require(maxMss in 1..65535)
-        if (protocol != 6 || (bytes[headerLength + 13].toInt() and 2) == 0) return bytes.copyOf()
-        val copy = bytes.copyOf()
+        if (protocol != 6 || (bytes[headerLength + 13].toInt() and 2) == 0) return bytes
         var offset = headerLength + 20
         val end = headerLength + transportHeaderLength
         while (offset < end) {
-            val kind = u8(copy, offset)
+            val kind = u8(bytes, offset)
             if (kind == 0) break
             if (kind == 1) { offset++; continue }
             if (offset + 1 >= end) return null
-            val optionLength = u8(copy, offset + 1)
+            val optionLength = u8(bytes, offset + 1)
             if (optionLength < 2 || offset + optionLength > end) return null
             if (kind == 2) {
                 if (optionLength != 4) return null
-                if (u16(copy, offset + 2) > maxMss) {
+                if (u16(bytes, offset + 2) > maxMss) {
+                    val copy = bytes.copyOf()
                     put16(copy, offset + 2, maxMss)
                     put16(copy, headerLength + 16, 0)
                     Checksum.writeTransport(copy, headerLength, 6)
+                    return copy
                 }
                 break
             }
             offset += optionLength
         }
-        return copy
+        return bytes
     }
 }

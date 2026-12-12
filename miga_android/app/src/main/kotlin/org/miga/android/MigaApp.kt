@@ -859,9 +859,9 @@ private fun pageIcon(page: Page) = when (page) {
     Text(stringResource(R.string.dns_counts, status.dns.pending, status.dns.completed, status.dns.timeouts))
     Text(stringResource(R.string.dns_details, status.dns.auxiliary, status.dns.malformed, status.dns.stale,
         status.dns.active, status.dns.expired, status.dns.ambiguous, status.dns.limits))
-    Text(stringResource(R.string.drop_counts, status.stats.malformed, status.stats.fragments,
-        status.stats.unknownEndpoint, status.stats.unknownFlow, status.stats.oversized, status.stats.queueDrops,
-        status.unknownOwnerDrops))
+    Text(stringResource(R.string.drop_counts, status.stats.malformed + status.inputDrops.malformed, status.stats.fragments,
+        status.stats.unknownEndpoint, status.stats.unknownFlow, status.stats.oversized + status.inputDrops.oversized, status.inputDrops.queue,
+        status.unknownOwnerDrops, status.stats.encodeDrops))
 }
 
 @Composable private fun connectionLabel(state: ConnectionState) = when (state) {

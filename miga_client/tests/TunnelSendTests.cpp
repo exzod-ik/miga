@@ -170,6 +170,17 @@ static void BatchTests() {
     for (auto& item : pending) SetEvent(item.first->hEvent);
     sender.Drain();
     Check(pending.empty(), "batch buffers and address arrays survive completion");
+    data.resize(100);
+    sender.BeginBatch();
+    address.Timestamp = 1;
+    Check(sender.Send(handle, data.data(), data.size(), &address, 1), "mixed batch accepts first packet");
+    address.Timestamp = 2;
+    Check(sender.SendDirect(handle, data.data(), data.size(), address), "direct submits immediately");
+    Check(pending.size() == 1 && pending.begin()->second.expectedAddresses.size() == 2 &&
+        pending.begin()->second.expectedAddresses[0].Timestamp == 1 &&
+        pending.begin()->second.expectedAddresses[1].Timestamp == 2, "direct preserves order before batch end");
+    SetEvent(pending.begin()->first->hEvent);
+    sender.Drain();
     sender.BeginBatch();
     sender.Send(handle, data.data(), data.size(), &address, 1);
     sender.RequestStop();

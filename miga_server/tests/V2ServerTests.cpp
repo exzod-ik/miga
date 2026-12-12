@@ -1,4 +1,4 @@
-#include "../src/V2Server.cpp"
+#include "../src/V2ServerInternal.h"
 #include "../../miga_client/src/ProtocolPortUpdate.h"
 #include <cassert>
 #include <cstdlib>
@@ -1321,6 +1321,7 @@ exit 0
             impl.firewall = true;
             impl.subnet = 0x0a400000;
             impl.tun = restartedTun[0];
+            impl.settings = Json::object();
             impl.host = invitation.host;
             impl.maxSessions = 5;
             assert(impl.diagnostics.Configure({{"port", 0}}) && impl.diagnostics.Start());

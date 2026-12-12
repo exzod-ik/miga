@@ -22,12 +22,10 @@ public partial class MainViewModel
     private bool _applyingConfiguration;
     private long _homeSequence;
     private string? _homeSessionState;
-    private string? _homeCompatibilityAction;
+    private bool _homeCanTryLegacy;
     private string? _homeBusyText;
 
-    public string HomeCompatibilityText => _homeCompatibilityAction == "reset_challenge"
-        ? "Попробовать защищённый вход" : "Попробовать совместимый вход";
-    public bool HomeShowCompatibility => _homeCompatibilityAction != null && _localState == ServiceControllerStatus.Running &&
+    public bool HomeShowCompatibility => _homeCanTryLegacy && _localState == ServiceControllerStatus.Running &&
         !_exchangeNeedsReload && !HomeSelectionPending && !ReconnectRequired;
     private int _unpublishedSessionPolls;
 
@@ -140,7 +138,7 @@ public partial class MainViewModel
         ++_homeSequence;
         _homeSessionState = null;
         _homeBusyText = null;
-        _homeCompatibilityAction = null;
+        _homeCanTryLegacy = false;
         _unpublishedSessionPolls = 0;
     }
 
@@ -158,7 +156,6 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(HomeDisplaySessionText));
         OnPropertyChanged(nameof(HomeSessionConfirmed));
         OnPropertyChanged(nameof(HomeShowCompatibility));
-        OnPropertyChanged(nameof(HomeCompatibilityText));
         HomeCompatibilityCommand.NotifyCanExecuteChanged();
         HomeToggleCommand.NotifyCanExecuteChanged();
         ApplyConfigurationCommand.NotifyCanExecuteChanged();
@@ -196,7 +193,7 @@ public partial class MainViewModel
         _homeBusyText = statuses.Where(status => status.State == "unavailable" && status.Reason is not null)
             .Select(BusyStatusText).FirstOrDefault();
         var primaryIndex = Array.IndexOf(ids, id);
-        _homeCompatibilityAction = primaryIndex >= 0 ? statuses[primaryIndex].CompatibilityAction : null;
+        _homeCanTryLegacy = primaryIndex >= 0 && statuses[primaryIndex].CompatibilityAction == "try_legacy";
         var states = statuses.Select(status => status.State).ToArray();
         if (states.Contains("unpublished"))
         {
@@ -228,14 +225,14 @@ public partial class MainViewModel
     [RelayCommand(CanExecute = nameof(CanRequestHomeCompatibility))]
     private async Task HomeCompatibility()
     {
-        if (!CanRequestHomeCompatibility() || HomePrimary?.ProfileId is not { } id || _homeCompatibilityAction is not { } action) return;
+        if (!CanRequestHomeCompatibility() || HomePrimary?.ProfileId is not { } id) return;
         ++_homeSequence;
         _homeBusy = true;
-        _homeCompatibilityAction = null;
+        _homeCanTryLegacy = false;
         NotifyHomeStatus();
         try
         {
-            if (!await _profileAccess.RequestCompatibilityAsync(id, action))
+            if (!await _profileAccess.RequestCompatibilityAsync(id, "try_legacy"))
                 _dialogService.ShowWarning("Состояние входа изменилось. Проверьте подключение и повторите действие.");
             else _homeSessionState = "connecting";
         }

@@ -89,6 +89,9 @@ class MultiTunnelEngine(
     private val stats = mutableMapOf<String, TunnelStats>()
     private var unknownOwner = 0L
     private var directCounts = DirectCounters()
+    private val malformedOutgoing = AtomicLong()
+    private val oversizedOutgoing = AtomicLong()
+    val inputDrops get() = InputDrops(queueDrops.get(), malformedOutgoing.get(), oversizedOutgoing.get())
     val unknownOwnerDrops: Long get() = synchronized(lock) { unknownOwner }
     val directCounters: DirectCounters get() = synchronized(lock) { directCounts }
     val dnsCounters: DnsCounters get() = dnsRouting?.counters ?: DnsCounters()
@@ -254,8 +257,8 @@ class MultiTunnelEngine(
 
     private fun outgoing(event: Event.Out) {
         val bytes = event.bytes
-        val packet = if (bytes.size <= TunnelPacketLimits.MAX_INNER_PACKET) Ipv4Packet.parse(bytes) else null
-        if (packet == null) { queueDrops.incrementAndGet(); return }
+        if (bytes.size > TunnelPacketLimits.MAX_INNER_PACKET) { oversizedOutgoing.incrementAndGet(); return }
+        val packet = Ipv4Packet.parseOwned(bytes) ?: run { malformedOutgoing.incrementAndGet(); return }
         val key = FlowKey.from(packet)
         val now = clock.elapsedMillis()
         if (fullProfileId != null && !PublicRoutes.isPublic(key.destinationIp)) return
@@ -284,7 +287,7 @@ class MultiTunnelEngine(
                 try {
                     val port = server.codec.port
                     val encoded = server.codec.encode(send.packet, port)
-                    if (encoded == null) { update(server.profileId, server.generation) { it.copy(queueDrops = it.queueDrops + 1) }; continue }
+                    if (encoded == null) { update(server.profileId, server.generation) { it.copy(encodeDrops = it.encodeDrops + 1) }; continue }
                     val delay = submitToTunnel(server, encoded, port, event.receivedAtNanos)
                     update(server.profileId, server.generation) { it.copy(sent = it.sent + 1,
                         outboundDelay = it.outboundDelay.record(delay),
@@ -307,10 +310,10 @@ class MultiTunnelEngine(
         val maxMss = (TunnelPacketLimits.MAX_INNER_PACKET - packet.headerLength - packet.transportHeaderLength)
             .coerceAtMost(TunnelPacketLimits.TUNNEL_MAX_MSS)
         if (maxMss < 1) return
-        val clamped = packet.clampMss(maxMss) ?: return
+        val clamped = packet.clampMssForSend(maxMss) ?: return
         val actualIp = synchronized(lock) { pins[key]?.actualIp }
         val payload = if (actualIp != null && actualIp != key.destinationIp)
-            PacketRewrite.address(Ipv4Packet.parse(clamped) ?: return, actualIp, true) else clamped
+            PacketRewrite.address(packet.copy(bytes = clamped), actualIp, true) else clamped
         if (fullProfileId == null && packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
             val generations = synchronized(lock) { active.mapValues { it.value.server.generation } }
             val observation = dnsRouting.observeTcpChecked(packet, true, server.generation,
@@ -323,7 +326,7 @@ class MultiTunnelEngine(
         try {
             val port = server.codec.port
             val encoded = server.codec.encode(payload, port)
-            if (encoded == null) { update(server.profileId, server.generation) { it.copy(queueDrops = it.queueDrops + 1) }; return }
+            if (encoded == null) { update(server.profileId, server.generation) { it.copy(encodeDrops = it.encodeDrops + 1) }; return }
             val delay = submitToTunnel(server, encoded, port, event.receivedAtNanos)
             if (packet.protocol == 6 && packet.bytes[packet.headerLength + 13].toInt() and 2 != 0 &&
                 key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS &&
@@ -507,9 +510,9 @@ class MultiTunnelEngine(
         if (key == null) { update(event.id, event.generation) { it.copy(unknownFlow = it.unknownFlow + 1) }; return }
         val maxMss = (TunnelPacketLimits.MAX_INNER_PACKET - packet.headerLength - packet.transportHeaderLength)
             .coerceAtMost(TunnelPacketLimits.TUNNEL_MAX_MSS)
-        val clamped = if (maxMss > 0) packet.clampMss(maxMss) else null
+        val clamped = if (maxMss > 0) packet.clampMssForSend(maxMss) else null
         val payload = if (clamped != null && key != wireKey)
-            PacketRewrite.address(Ipv4Packet.parse(clamped) ?: return, key.destinationIp, false) else clamped
+            PacketRewrite.address(packet.copy(bytes = clamped), key.destinationIp, false) else clamped
         if (payload == null) { update(event.id, event.generation) { it.copy(malformed = it.malformed + 1) }; return }
         val stillOwned = synchronized(lock) {
             val pin = livePin(key, now)
@@ -531,7 +534,7 @@ class MultiTunnelEngine(
     private fun update(id: String, generation: Long, change: (TunnelStats) -> TunnelStats) {
         val next = synchronized(lock) {
             if (active[id]?.server?.generation != generation) return@synchronized null
-            val updated = change(stats[id] ?: TunnelStats()).copy(queueDrops = queueDrops.get())
+            val updated = change(stats[id] ?: TunnelStats())
             stats[id] = updated
             updated
         } ?: return

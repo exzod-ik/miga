@@ -52,7 +52,15 @@ int main() {
     for (int i = 0; i < 200 && load.Stats()["stages"]["app_received"]["unique"] != 100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     assert(load.Stats()["stages"]["app_received"]["unique"] == 100);
     assert(load.Stats()["stages"]["app_received"]["reordered"] == 99);
-    load.Stop(); load.Stop(); assert(rules == 0);
+    const auto oldPort = ntohs(endpoint.sin_port);
+    load.firewall = [&](uint16_t port, bool add) {
+        assert(!add && port == oldPort);
+        return false;
+    };
+    assert(!load.Stop());
+    assert(load.Prepare(settings, local.sin_addr.s_addr).at("error") == "load_firewall_cleanup_pending");
+    load.firewall = [&](uint16_t port, bool add) { assert(port > 15000); rules += add ? 1 : -1; return true; };
+    assert(load.Stop() && load.Stop() && rules == 0);
     settings["direction"] = 1; settings["step"] = 2; p.step = 2; p.sequence = 0;
     ready = load.Prepare(settings, local.sin_addr.s_addr); endpoint = handshake(ready); assert(load.StartSending()["ok"] == true);
     uint8_t data[128]; int received = 0;

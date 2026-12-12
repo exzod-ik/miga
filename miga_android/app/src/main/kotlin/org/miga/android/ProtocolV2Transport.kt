@@ -3,12 +3,9 @@ package org.miga.android
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.system.Os
-import android.system.OsConstants
 import android.util.Log
 import java.net.DatagramSocket
 import java.net.DatagramPacket
@@ -29,7 +26,8 @@ import org.miga.core.SessionCodec
 
 internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
 
-internal class ProtocolV2Transport(private val context: Context, initialNetwork: Network, initialProfile: ServerSession) : DatagramTransport, SessionCodec {
+internal class ProtocolV2Transport(private val context: Context, initialNetwork: Network, initialProfile: ServerSession,
+                                   initialPath: PhysicalPath?) : DatagramTransport, SessionCodec {
     private val service = context as? VpnService
     @Volatile private var profile = initialProfile
     @Volatile private var data = DatagramSocket(null)
@@ -136,12 +134,11 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         health.noResponse(now)
     }
 
-    fun physicalPathChanged(target: Network): Boolean {
-        val observed = physicalEgress(target)
+    fun physicalPathChanged(observed: PhysicalPath?): Boolean {
         return synchronized(lock) { pathGate.requiresRebind(observed, SystemClock.elapsedRealtime()) }
     }
 
-    fun rebind(target: Network) {
+    fun rebind(target: Network, path: PhysicalPath?) {
         check(!closed) { "Retired VPN capture" }
         val freshData = DatagramSocket(null)
         val freshControl = try {
@@ -167,7 +164,6 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
                     }
                 }
             }
-            val path = measuredPhysicalEgress(target)
             val egress = path?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
             val warmup = udpWarmupConfig(context)
@@ -202,57 +198,6 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         previousControl?.close()
     }
 
-    private fun physicalEgress(target: Network): PhysicalPath? {
-        val manager = connectivity ?: return null
-        return try {
-            val source = protectedRouteSource(target)
-            val candidates = manager.availableNetworks().mapNotNull { candidate ->
-                val caps = manager.getNetworkCapabilities(candidate) ?: return@mapNotNull null
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
-                val egress = when {
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> PhysicalEgress.WIFI
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> PhysicalEgress.ETHERNET
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> PhysicalEgress.CELLULAR
-                    else -> PhysicalEgress.UNKNOWN
-                }
-                val link = manager.getLinkProperties(candidate)
-                val addresses = link?.linkAddresses?.map { it.address }.orEmpty()
-                PhysicalCandidate(candidate.networkHandle, egress, addresses, link?.interfaceName)
-            }
-            val sourceInterface = source?.let { runCatching { NetworkInterface.getByInetAddress(it)?.name }.getOrNull() }
-            observePhysicalPath(candidates, source, sourceInterface)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun measuredPhysicalEgress(target: Network): PhysicalPath? =
-        retryPhysicalMeasurement(PATH_PROBE_ATTEMPTS, PATH_PROBE_RETRY_MILLIS,
-            { SystemClock.sleep(it) }) { physicalEgress(target) }
-
-    private fun protectedRouteSource(target: Network): InetAddress? {
-        return try {
-            val socket = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM, 0)
-            try {
-                ParcelFileDescriptor.dup(socket).use { fd ->
-                    if ((service ?: MigaVpnService.current)?.protect(fd.fd) == false) return null
-                    if (service == null) target.bindSocket(fd.fileDescriptor)
-                    else if (BIND_TO_NETWORK) runCatching { target.bindSocket(fd.fileDescriptor) }
-                    Os.connect(fd.fileDescriptor, server, routeProbePort)
-                    (Os.getsockname(fd.fileDescriptor) as? InetSocketAddress)?.address
-                        ?.takeUnless { it.isAnyLocalAddress }
-                }
-            } finally {
-                Os.close(socket)
-            }
-        } catch (error: Exception) {
-            Log.i(TAG, "UDP route source lookup unavailable (${error.javaClass.simpleName})")
-            null
-        }
-    }
-
     init {
         try {
             try { data.receiveBufferSize = DATA_RECEIVE_BUFFER_BYTES }
@@ -270,7 +215,6 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
                     }
                 }
             }
-            val initialPath = measuredPhysicalEgress(initialNetwork)
             pathGate.confirm(initialPath)
             val egress = initialPath?.egress ?: PhysicalEgress.UNKNOWN
             val mobile = egress == PhysicalEgress.CELLULAR
@@ -423,8 +367,6 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
 
 private const val TAG = "MigaUdpBuffer"
 private const val DATA_RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
-private const val PATH_PROBE_ATTEMPTS = 3
-private const val PATH_PROBE_RETRY_MILLIS = 100L
 internal const val UDP_PATH_WARMUP = true
 private const val UDP_WARMUP_COUNT_KEY = "udp_path_warmup_count"
 private const val UDP_WARMUP_SIZE_KEY = "udp_path_warmup_size"
@@ -473,6 +415,6 @@ internal fun warmupLabel(config: UdpWarmupConfig, enabled: Boolean = true): Stri
     else "${config.count}×${config.size} Б" +
         (if (config.count > 1) ", ${config.pauseMs} мс" else "") + ", " +
         (if (config.content == 1) "handshake" else "0x${config.fill.toString(16).padStart(2, '0')}")
-private const val BIND_TO_NETWORK = false
+internal const val BIND_TO_NETWORK = false
 
 internal fun challengePin(loginKey: String) = "challenge/" + loginKey

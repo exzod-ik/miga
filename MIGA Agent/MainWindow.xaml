@@ -360,7 +360,7 @@
                                     <TextBlock Text="{Binding HomeDisplaySessionText}" FontSize="13" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" TextWrapping="Wrap" MaxWidth="380" AutomationProperties.LiveSetting="Polite"/>
                                 </StackPanel>
-                                <Button x:Name="HomeCompatibilityButton" Content="{Binding HomeCompatibilityText}"
+                                <Button x:Name="HomeCompatibilityButton" Content="Попробовать совместимый вход"
                                         Command="{Binding HomeCompatibilityCommand}" Style="{StaticResource ShellActionStyle}"
                                         HorizontalAlignment="Center" Margin="0,0,0,12"
                                         Visibility="{Binding HomeShowCompatibility, Converter={StaticResource BooleanVisibility}}"/>

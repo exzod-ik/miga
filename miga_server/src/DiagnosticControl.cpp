@@ -80,14 +80,16 @@ miga::v2::Bytes DiagnosticControl::Authorize(uint32_t identity) {
     return result;
 }
 void DiagnosticControl::Revoke(uint32_t identity) {
-    std::lock_guard lock(mutex_);
-    grants_.erase(identity);
-    if (loadClient_.load() == identity) { loadClient_.store(0); load.Stop(); }
-    if (client_ == identity) {
+    {
+        std::lock_guard lock(mutex_);
+        grants_.erase(identity);
+        if (client_ != identity) return;
         active.store(false);
         if (connection_ >= 0) shutdown(connection_, SHUT_RDWR);
         client_ = 0;
     }
+    std::lock_guard lifecycle(loadLifecycle_);
+    if (loadClient_.load() == identity) { loadClient_.store(0); load.Stop(); }
 }
 void DiagnosticControl::Stop() {
     stopping_.store(true); active.store(false);
@@ -97,21 +99,32 @@ void DiagnosticControl::Stop() {
         if (listener_ >= 0) shutdown(listener_, SHUT_RDWR);
     }
     if (thread_.joinable()) thread_.join();
-    std::lock_guard lock(mutex_); loadClient_.store(0); load.Stop();
+    std::lock_guard lifecycle(loadLifecycle_); loadClient_.store(0); load.Stop();
 }
 
 DiagnosticControl::Json DiagnosticControl::Command(const Json& request) {
     auto command = request.value("command", "");
     if (command == "load_prepare") {
-        std::lock_guard lock(mutex_);
-        if (!active.load() || !client_) return {{"ok", false}, {"error", "session_required"}};
+        std::lock_guard lifecycle(loadLifecycle_);
+        uint32_t owner;
+        {
+            std::lock_guard lock(mutex_);
+            if (!active.load() || !client_) return {{"ok", false}, {"error", "session_required"}};
+            owner = client_;
+        }
         loadClient_.store(0);
         auto result = load.Prepare(request, networkAddress_ ? networkAddress_() : 0);
-        loadClient_.store(client_); return result;
+        if (result.at("ok") == true) loadClient_.store(owner);
+        return result;
     }
-    if (command == "load_start") { std::lock_guard lock(mutex_); return load.StartSending(); }
-    if (command == "load_stats") { std::lock_guard lock(mutex_); return load.Stats(); }
-    if (command == "load_stop") { std::lock_guard lock(mutex_); loadClient_.store(0); load.Stop(); return {{"ok", true}}; }
+    if (command == "load_start") { std::lock_guard lifecycle(loadLifecycle_); return load.StartSending(); }
+    if (command == "load_stats") { std::lock_guard lifecycle(loadLifecycle_); return load.Stats(); }
+    if (command == "load_stop") {
+        std::lock_guard lifecycle(loadLifecycle_);
+        loadClient_.store(0);
+        if (!load.Stop()) return {{"ok", false}, {"error", "load_firewall_cleanup_pending"}};
+        return {{"ok", true}};
+    }
     if (command == "ping") return {{"ok", true}, {"protocol", 1}};
     if (command == "begin") {
         if (active.load()) return {{"ok", false}, {"error", "session_already_started"}};
@@ -278,7 +291,7 @@ void DiagnosticControl::Serve() {
                 }
             }
             active.store(false);
-            { std::lock_guard lock(mutex_); loadClient_.store(0); load.Stop(); }
+            { std::lock_guard lifecycle(loadLifecycle_); loadClient_.store(0); load.Stop(); }
             SSL_free(tls);
             {std::lock_guard lock(mutex_); connection_ = -1; client_ = 0; close(socket); watches_.clear();}
         }
@@ -355,9 +368,9 @@ void DiagnosticControl::TunMapped(uint64_t id, uint16_t translated) {
     if (protocol) IndexPort(inboundPorts_, protocol, translated);
 }
 void DiagnosticControl::TunWritten(uint64_t id, bool success, const uint8_t* packet, size_t length) {
-    if (!active.load(std::memory_order_relaxed)) return;
+    if (!id || !success || !active.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(mutex_);
-    for (auto& w : watches_) if (w.id == id && success)
+    for (auto& w : watches_) if (w.id == id)
         {
             w.stats["tun_written"] = w.stats["tun_written"].get<uint64_t>() + 1;
             if (w.sequence16) {const auto seq = ProbeSequence(packet, length); if (seq) w.writtenSequences.insert(uint16_t(seq - 1));}

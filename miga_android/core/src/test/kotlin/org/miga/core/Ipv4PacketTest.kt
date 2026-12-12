@@ -32,6 +32,16 @@ class Ipv4PacketTest {
         assertNotNull(Ipv4Packet.parse(packet(17, payload = 0))) // Empty inner UDP payload is valid.
     }
 
+    @Test fun ownedPacketsReuseUnmodifiedPayloadAndPublicParserIsolatesInput() {
+        for (protocol in listOf(6, 17)) {
+            val input = packet(protocol)
+            val owned = assertNotNull(Ipv4Packet.parseOwned(input))
+            check(owned.bytes === input && owned.clampMssForSend(1360) === input)
+            val isolated = assertNotNull(Ipv4Packet.parse(input))
+            check(isolated.bytes !== input && isolated.clampMss(1360) !== isolated.bytes)
+        }
+    }
+
     @Test fun truncationFragmentsAndCorruptionAreRejected() {
         val tcp = packet(6)
         for (length in 0 until tcp.size) assertNull(Ipv4Packet.parse(tcp.copyOf(length)))
@@ -59,6 +69,7 @@ class Ipv4PacketTest {
         Checksum.writeIpv4(data, 24)
         val parsed = assertNotNull(Ipv4Packet.parse(data))
         val clamped = assertNotNull(parsed.clampMss(1360))
+        assertEquals(1460, Ipv4Packet.u16(data, 46))
         assertEquals(1360, Ipv4Packet.u16(clamped, 46))
         assertNotNull(Ipv4Packet.parse(clamped))
         assertContentEquals(data, parsed.bytes)

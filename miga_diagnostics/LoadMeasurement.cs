@@ -193,8 +193,18 @@ public sealed partial class DiagnosticRunner
         {
             stopReceiver.Cancel();
             try { await receiveTask; } catch (SocketException) { }
-            try { await Control(new JsonObject { ["command"] = "load_stop" }); } catch { }
-            try { await Local(new JsonObject { ["command"] = "load_stop" }); } catch { }
+            try
+            {
+                var cleanup = await Control(new JsonObject { ["command"] = "load_stop" });
+                if (cleanup["ok"]?.GetValue<bool>() != true)
+                    Result("load_stop", "warning", $"Сервер не подтвердил очистку нагрузки. {Text(cleanup, "error")}");
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception error) { Result("load_stop", "warning", error.Message); }
+            finally
+            {
+                try { await Local(new JsonObject { ["command"] = "load_stop" }); } catch { }
+            }
         }
     }
 
@@ -215,8 +225,9 @@ public sealed partial class DiagnosticRunner
     public static string FormatLoad(IReadOnlyList<(string Name, JsonNode Data)> stages, int rate, LoadSettings settings, double elapsed)
     {
         var sent = stages[0].Data["unique"]!.GetValue<long>(); var last = stages[^1].Data["unique"]!.GetValue<long>();
-        var text = new StringBuilder($"Задано {rate} пак/с × {settings.Seconds} с, payload {settings.Bytes} байт. Фактическая отправка: {sent / Math.Max(elapsed, .001):F1} пак/с.\n");
-        text.AppendLine($"Скорость payload отправки/приёма: {sent * settings.Bytes * 8 / Math.Max(elapsed, .001) / 1000000:F3} / {last * settings.Bytes * 8 / Math.Max(elapsed, .001) / 1000000:F3} Мбит/с.");
+        var windowSeconds = Math.Max(settings.Seconds, elapsed);
+        var text = new StringBuilder($"Задано {rate} пак/с × {settings.Seconds} с, payload {settings.Bytes} байт. Фактическая отправка: {sent / windowSeconds:F1} пак/с.\n");
+        text.AppendLine($"Скорость payload отправки/приёма: {sent * settings.Bytes * 8 / windowSeconds / 1000000:F3} / {last * settings.Bytes * 8 / windowSeconds / 1000000:F3} Мбит/с.");
         text.AppendLine("Этап | Уникальные | Разница с предыдущим | % от отправленных | Ошибки | Дубликаты | Перестановки");
         long previous = sent;
         foreach (var (name, data) in stages)

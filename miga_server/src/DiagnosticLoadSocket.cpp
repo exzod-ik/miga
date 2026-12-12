@@ -10,17 +10,23 @@
 #include <iostream>
 
 using namespace miga::diagnostics;
-DiagnosticLoadSocket::~DiagnosticLoadSocket() { Stop(); }
-void DiagnosticLoadSocket::Stop() {
+DiagnosticLoadSocket::~DiagnosticLoadSocket() {
+    if (!Stop() && socket_ >= 0) close(socket_);
+}
+bool DiagnosticLoadSocket::Stop() {
     enabled.store(false); stopping_.store(true);
     if (thread_.joinable()) thread_.join();
-    if (socket_ >= 0) { close(socket_); socket_ = -1; }
-    if (firewallAdded_ && firewall && !firewall(port_, false))
+    counters.Clear();
+    if (firewallAdded_ && (!firewall || !firewall(port_, false))) {
         std::cerr << "diagnostic_load_firewall_cleanup_failed port=" << port_ << "\n";
-    firewallAdded_ = false; counters.Clear();
+        return false;
+    }
+    firewallAdded_ = false;
+    if (socket_ >= 0) { close(socket_); socket_ = -1; }
+    return true;
 }
 DiagnosticLoadSocket::Json DiagnosticLoadSocket::Prepare(const Json& r, uint32_t address) {
-    Stop();
+    if (!Stop()) return {{"ok", false}, {"error", "load_firewall_cleanup_pending"}};
     const int bytes = r.at("bytes"), port = r.at("local_port");
     if (!address || bytes < 32 || bytes > 1200 || port < 1 || port > 65535) throw std::invalid_argument("load_parameters");
     counters.Configure(r);
@@ -31,7 +37,10 @@ DiagnosticLoadSocket::Json DiagnosticLoadSocket::Prepare(const Json& r, uint32_t
         if (bind(socket_, reinterpret_cast<sockaddr*>(&local), sizeof(local))) throw std::runtime_error("load_bind");
         socklen_t size = sizeof(local);
         if (getsockname(socket_, reinterpret_cast<sockaddr*>(&local), &size)) throw std::runtime_error("load_port");
-        port_ = ntohs(local.sin_port);
+        {
+            std::lock_guard lock(mutex_);
+            port_ = ntohs(local.sin_port);
+        }
         if (port_ <= 15000) throw std::runtime_error("load_port_range");
         int buffer = 4 * 1024 * 1024;
         setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer)); size = sizeof(receiveBuffer_);

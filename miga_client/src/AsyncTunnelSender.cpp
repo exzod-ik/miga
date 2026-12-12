@@ -50,6 +50,11 @@ bool AsyncTunnelSender::Send(HANDLE handle, const uint8_t* data, size_t size, co
     return Submit(handle, data, size, addresses, count, directCount, nullptr, {timing, timing ? size_t{1} : size_t{0}});
 }
 
+bool AsyncTunnelSender::SendDirect(HANDLE handle, const uint8_t* data, size_t size,
+    const WINDIVERT_ADDRESS& address, const Timing* timing) {
+    return Send(handle, data, size, &address, 1, timing, true) && Flush();
+}
+
 bool AsyncTunnelSender::SendObserved(HANDLE handle, const uint8_t* data, size_t size,
     const WINDIVERT_ADDRESS* addresses, size_t count, Completion completion, const Timing* timing, bool direct) {
     const auto directCount = direct ? count : 0;

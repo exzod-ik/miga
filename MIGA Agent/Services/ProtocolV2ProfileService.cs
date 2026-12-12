@@ -110,7 +110,7 @@ public sealed partial class ProtocolV2ProfileService
             parsedRetry <= 300_000)
             retryAfterMs = parsedRetry;
         string? protocol = reply.RootElement.TryGetProperty("protocol", out var version) ? version.GetString() : null;
-        return new(state, action is "try_legacy" or "reset_challenge" ? action : null, reason, retryAfterMs)
+        return new(state, action == "try_legacy" ? action : null, reason, retryAfterMs)
         {
             Protocol = protocol is "2.0" or "2.1" ? protocol : null,
             AdminReady = state == "ready" && protocol == "2.1" &&
@@ -120,7 +120,7 @@ public sealed partial class ProtocolV2ProfileService
 
     public async Task<bool> RequestCompatibilityAsync(string profileId, string action, CancellationToken cancellationToken = default)
     {
-        if (action is not ("try_legacy" or "reset_challenge") || profileId.Length != 32 ||
+        if (action != "try_legacy" || profileId.Length != 32 ||
             !profileId.All(char.IsAsciiHexDigitLower)) return false;
         using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = action, profile_id = profileId }),
             TimeSpan.FromSeconds(5), cancellationToken);

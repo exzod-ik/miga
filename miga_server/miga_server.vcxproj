@@ -124,7 +124,10 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\ClientStore.cpp" />
+    <ClInclude Include="src\V2ServerInternal.h" />
     <ClCompile Include="src\V2Server.cpp" />
+    <ClCompile Include="src\V2ServerAdmin.cpp" />
+    <ClCompile Include="src\V2ServerData.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2.cpp" />
     <ClCompile Include="..\Shared\DiagnosticLoad.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2Packets.cpp" />

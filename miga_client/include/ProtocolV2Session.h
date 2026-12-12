@@ -98,7 +98,7 @@ public:
     using RememberLogin = std::function<bool(LoginConfirmation)>;
     void ConfigureLoginConfirmation(LoginConfirmation confirmation, RememberLogin remember);
     std::string CompatibilityAction() const;
-    bool RequestCompatibility(bool legacy);
+    bool RequestCompatibility();
 #endif
     void SetMaximumPayload(size_t payload);
     void SetControlPortRange(uint16_t first, uint16_t last);
@@ -156,7 +156,7 @@ private:
     std::atomic<LoginConfirmation> loginConfirmation_{LoginConfirmation::None};
     RememberLogin rememberLogin_;
     std::mutex loginPolicyMutex_;
-    std::atomic<int> compatibilityRequest_{0};
+    std::atomic<bool> compatibilityRequest_{false};
     bool oneTimeLegacy_ = false;
 #endif
     Key envelope_{};

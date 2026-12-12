@@ -729,10 +729,8 @@ internal static class Program
             throw new Exception("explicit compatibility changed configuration or targeted the wrong profile");
         access.Status = new("ready", "reset_challenge");
         await model.RefreshHomeAsync();
-        if (!model.HomeShowCompatibility || !model.HomeCompatibilityText.Contains("защищённый"))
-            throw new Exception("remembered legacy could not be reset from the tunnel");
-        await model.HomeCompatibilityCommand.ExecuteAsync(null);
-        if (access.Requested != ("first", "reset_challenge")) throw new Exception("wrong reset action");
+        if (model.HomeShowCompatibility || model.HomeCompatibilityCommand.CanExecute(null))
+            throw new Exception("a stale protected login action was offered for a connected profile");
         access.Status = new("unavailable");
         await model.RefreshHomeAsync();
         if (model.HomeShowCompatibility) throw new Exception("unanswered confirmed profile bypassed the service decision");

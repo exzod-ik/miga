@@ -622,7 +622,7 @@ void LegacyCompatibilityWithoutBootstrap(uint16_t portSpan) {
         Require(session.Start(0xc0a80102), "compatibility start");
         Await([&] { return session.Status() == "unavailable"; }, server, "unavailable Challenge", std::chrono::seconds(15));
         Require(!session.Snapshot() && server.helloCount.load() == 0 && stored.load() == Confirmation::None, "implicit protocol change");
-        Require(session.RequestCompatibility(true), "missing explicit legacy action");
+        Require(session.RequestCompatibility(), "missing explicit legacy action");
         Await([&] { return session.Status() == "ready" && bool(session.Snapshot()); }, server, "explicit legacy READY");
         Require(stored.load() == Confirmation::LegacyUtc, "legacy confirmation was not recorded");
         session.Stop();
@@ -632,7 +632,7 @@ void LegacyCompatibilityWithoutBootstrap(uint16_t portSpan) {
         session.ConfigureLoginConfirmation(Confirmation::Challenge, [](Confirmation) { return false; });
         Require(session.Start(0xc0a80102), "confirmed Challenge start");
         Await([&] { return session.Status() == "unavailable"; }, server, "confirmed Challenge failure", std::chrono::seconds(15));
-        Require(!session.RequestCompatibility(true) && session.CompatibilityAction().empty() && !session.Snapshot(),
+        Require(!session.RequestCompatibility() && session.CompatibilityAction().empty() && !session.Snapshot(),
                 "previously confirmed Challenge offered a policy change");
         session.Stop();
     }
@@ -667,34 +667,29 @@ void ConfirmedCompatibility() {
         ProtocolV2Session session(server.invitation, htonl(INADDR_LOOPBACK), socket);
         session.ConfigureLoginConfirmation(Confirmation::None, [&](Confirmation mode) { stored.store(mode); return true; });
         Require(session.Start(0xc0a80102), "compatibility start");
-        Require(!session.RequestCompatibility(true), "legacy action before an unanswered challenge");
+        Require(!session.RequestCompatibility(), "legacy action before an unanswered challenge");
         Await([&] { return session.Status() == "unavailable"; }, server, "SNTP timeout", std::chrono::seconds(8));
         Require(session.CompatibilityAction() == "try_legacy", "legacy offer missing when SNTP is unavailable");
         Require(stored.load() == Confirmation::None && server.helloCount.load() == 0 && !session.Snapshot(), "implicit downgrade on silence");
-        Require(session.RequestCompatibility(true), "explicit legacy action");
-        Await([&] { return bool(session.Snapshot()); }, server, "legacy ready");
-        Require(stored.load() == Confirmation::LegacyUtc && session.CompatibilityAction() == "reset_challenge", "legacy not confirmed before publication");
-
-        server.answerChallenge.store(true);
-        timeServer.answering = true;
-        Require(session.RequestCompatibility(false), "explicit protected reset");
-        Require(stored.load() != Confirmation::LegacyUtc, "reset not persisted before acknowledgement");
-        Await([&] { return stored.load() == Confirmation::Challenge && session.Status() == "ready"; }, server, "protected ready", std::chrono::seconds(10));
-        Require(session.CompatibilityAction().empty() && !session.RequestCompatibility(true), "protected profile offered downgrade");
+        Require(session.RequestCompatibility(), "explicit legacy action");
+        Await([&] { return session.Snapshot() && session.Status() == "ready"; }, server, "legacy ready");
+        Require(stored.load() == Confirmation::LegacyUtc && session.CompatibilityAction().empty() &&
+            !session.RequestCompatibility() && session.Status() == "ready", "confirmed legacy session offered a login action");
         session.Stop();
     }
     {
         server.answerChallenge.store(false);
         ProtocolV2Session restarted(server.invitation, htonl(INADDR_LOOPBACK), socket, Mode::Challenge);
+        stored.store(Confirmation::Challenge);
         restarted.ConfigureLoginConfirmation(stored.load(), [&](Confirmation mode) { stored.store(mode); return true; });
         Require(restarted.Start(0xc0a80102), "protected restart");
         Await([&] { return restarted.Status() == "unavailable"; }, server, "protected timeout", std::chrono::seconds(35));
-        Require(!restarted.RequestCompatibility(true) && restarted.CompatibilityAction().empty() &&
+        Require(!restarted.RequestCompatibility() && restarted.CompatibilityAction().empty() &&
             stored.load() == Confirmation::Challenge, "protected restart accepted a legacy downgrade");
         restarted.Stop();
     }
     closesocket(socket);
-    std::puts("Windows admission: pinned Noise/READY, explicit legacy, durable reset and protected restart passed");
+    std::puts("Windows admission: pinned Noise/READY, explicit legacy and protected restart passed");
 }
 #endif
 namespace {

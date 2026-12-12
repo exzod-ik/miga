@@ -6,6 +6,7 @@
 #include <openssl/ssl.h>
 #include <unistd.h>
 #include <chrono>
+#include <future>
 #include <csignal>
 
 struct DiagnosticControlTests {
@@ -35,7 +36,29 @@ struct DiagnosticControlTests {
         assert(control.Outbound(request.data(), request.size(), inet_addr("203.0.113.2")) == 0);
         request[36] = 2; assert(control.Outbound(request.data(), request.size(), client) == 0); request[36] = 1;
         const auto id = control.Outbound(request.data(), request.size(), client); assert(id != 0);
-        control.TunMapped(id, 12345);
+        std::promise<void> preparing, resume;
+        control.networkAddress_ = [&] {
+            preparing.set_value();
+            resume.get_future().wait();
+            return uint32_t{0};
+        };
+        auto prepare = std::async(std::launch::async, [&] {
+            try { control.Command({{"command", "load_prepare"}, {"bytes", 64}, {"local_port", 42000}}); }
+            catch (const std::invalid_argument&) { return; }
+            assert(false);
+        });
+        preparing.get_future().wait();
+        auto dataPath = std::async(std::launch::async, [&] {
+            control.TunWritten(0, true);
+            control.TunMapped(id, 12345);
+        });
+        const auto status = dataPath.wait_for(std::chrono::seconds(2));
+        resume.set_value();
+        prepare.get();
+        dataPath.get();
+        assert(status == std::future_status::ready);
+        control.networkAddress_ = {};
+
         auto response = Packet(3478, 12345, remote, inet_addr("192.0.2.1"), true, 1);
         response[36] = 2; control.Inbound(response.data(), response.size());
         assert(control.Command({{"command", "stats"}})["watches"][0]["tun_response"] == 0);

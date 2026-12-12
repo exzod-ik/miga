@@ -19,6 +19,10 @@ var s = received.Snapshot();
 if (s["unique"]!.GetValue<long>() != 15 || s["duplicates"]!.GetValue<long>() != 1 || s["reordered"]!.GetValue<long>() != 14 || s["seconds"]![0]!.GetValue<long>() != 5) throw new Exception("counting");
 var text = DiagnosticRunner.FormatLoad(new (string, JsonNode)[] {("sender", sent.Snapshot()), ("receiver", s)}, 10, new(2, 64, 1, [10]), 2);
 if (!text.Contains("15/20") || !text.Contains("25")) throw new Exception("loss report");
+var single = new ProbeCounter(1, 1);
+single.Record(0);
+var oneSecond = DiagnosticRunner.FormatLoad(new (string, JsonNode)[] {("sender", single.Snapshot()), ("receiver", single.Snapshot())}, 1, new(1, 64, 1, [1]), .001);
+if (!oneSecond.Contains($"Фактическая отправка: {1d:F1} пак/с")) throw new Exception("single-packet measurement window");
 Console.WriteLine("Load measurement: bounds, run/step identity, unique/reordered/duplicate counts, second bins and loss report passed");
 
 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));

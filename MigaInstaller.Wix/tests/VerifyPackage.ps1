@@ -10,7 +10,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-if (!$MsiPath) { $MsiPath = Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU\MIGA-1.3.1-x64.msi' }
+if (!$MsiPath) {
+    $packages = @(Get-ChildItem (Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU') -Filter 'MIGA-*-x64.msi' -File)
+    if ($packages.Count -ne 1) { throw 'Specify -MsiPath to select the package to verify.' }
+    $MsiPath = $packages[0].FullName
+}
 if (!$ReportDirectory) { $ReportDirectory = Join-Path $repo 'Artifacts\msi-verification' }
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
@@ -44,6 +48,17 @@ foreach ($feature in $xml.SelectNodes('//*[local-name()="Feature"]')) {
     }
 }
 if ($features.Count -ne 2 -or $features.Client -ne 1 -or $features.Common -ne 1) { throw 'Unexpected installation features.' }
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$database = $installer.GetType().InvokeMember('OpenDatabase','InvokeMethod',$null,$installer,@([IO.Path]::GetFullPath($MsiPath),0))
+function Query([string]$Sql, [int]$Count) {
+    $view = $database.OpenView($Sql)
+    [void]$view.Execute()
+    while ($record = $view.Fetch()) {
+        $values = @(for ($index=1; $index -le $Count; $index++) { $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,$index) })
+        ,$values
+    }
+}
+$productVersion = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0][0]
 $files = @()
 $targetPaths = @{}
 function RelativeDirectory([string]$Id) {
@@ -83,7 +98,7 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     $version = $null
     if ($name -in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe')) {
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($output).FileVersion
-        if ($version -ne '1.3.1.0') { throw "Unexpected version: $name $version" }
+        if ($version -ne "$productVersion.0") { throw "Unexpected version: $name $version" }
     }
     $files += [pscustomobject]@{ name=$name; path=$relative; feature=$expectedFeature; sha256=$hash; version=$version }
 }
@@ -126,16 +141,6 @@ foreach ($application in @(@('MIGA', 'MIGA Agent', 'Client'), @('miga_diagnostic
     }
     $searchOffset = [MigaBundleSearch]::Find($bytes, $searchBytes)
     if ($searchOffset -lt 0 -or $searchOffset -gt 1048576 -or [MigaBundleSearch]::Find($bytes, $configBytes) -lt 0) { throw "Embedded FDD/private-only config mismatch: $name" }
-}
-$installer = New-Object -ComObject WindowsInstaller.Installer
-$database = $installer.GetType().InvokeMember('OpenDatabase','InvokeMethod',$null,$installer,@([IO.Path]::GetFullPath($MsiPath),0))
-function Query([string]$Sql, [int]$Count) {
-    $view = $database.OpenView($Sql)
-    [void]$view.Execute()
-    while ($record = $view.Fetch()) {
-        $values = @(for ($index=1; $index -le $Count; $index++) { $record.GetType().InvokeMember('StringData','GetProperty',$null,$record,$index) })
-        ,$values
-    }
 }
 $dialogs = @(Query 'SELECT `Dialog` FROM `Dialog`' 1 | ForEach-Object { $_[0] })
 if ('CustomizeDlg' -in $dialogs -or 'InstallDirDlg' -notin $dialogs) { throw 'Expected directory selection without component selection.' }
@@ -203,7 +208,6 @@ $openCommand = @($registry | Where-Object {
 if ($association.Count -ne 1 -or $openCommand.Count -ne 1) { throw 'Missing or malformed .miga file association.' }
 
 $upgrades = @(Query 'SELECT `VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' 4)
-$productVersion = @(Query 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0][0]
 if ([IO.Path]::GetFileName($MsiPath) -ne "MIGA-$productVersion-x64.msi") {
     throw "MSI name does not match ProductVersion $productVersion."
 }

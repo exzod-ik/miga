@@ -119,6 +119,25 @@ class MultiTunnelEngineTest {
         } finally { engine.close() }
     }
 
+    @Test fun invalidInputAndEncodingFailureKeepDistinctCounts() {
+        val device = Device()
+        val stats = LinkedBlockingQueue<TunnelStats>()
+        val engine = MultiTunnelEngine(device, { error("Unexpected UID lookup") }, emptyMap(), "", { 1000L },
+            { _, _, value -> stats.add(value) }, { _, _ -> }, fullProfileId = "server")
+        val rejecting = object : SessionCodec by codec {
+            override fun encode(packet: ByteArray, port: Int): ByteArray? = null
+        }
+        engine.start()
+        try {
+            engine.attach(ServerTransport("server", 1, Transport(), rejecting, 7))
+            device.input.add(byteArrayOf(0))
+            device.input.add(ByteArray(TunnelPacketLimits.MAX_INNER_PACKET + 1))
+            device.input.add(packet(0x0afe5302, 0x08080808, 35000, 443))
+            awaitStat(stats) { it.encodeDrops == 1L }
+            assertTrue(engine.inputDrops == InputDrops(malformed = 1, oversized = 1))
+        } finally { engine.close() }
+    }
+
     @Test fun isolatedPacketIsMeasuredInBothDirectionsAtTheStrictThreshold() {
         val device = Device()
         val transport = Transport()
@@ -174,7 +193,7 @@ class MultiTunnelEngineTest {
             awaitStat(stats) {
                 it.outboundDelay == PacketDelayStats(samples = 17, maxNanos = 65_000_000, over50Millis = 16) &&
                     it.inboundDelay == PacketDelayStats(samples = 16, maxNanos = 65_000_000, over50Millis = 16) &&
-                    it.queueDrops == 0L
+                    it.encodeDrops == 0L
             }
             assertTrue(transport.output.size == burst + 1 && device.output.size == burst)
         } finally {

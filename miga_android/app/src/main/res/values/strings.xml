@@ -37,7 +37,7 @@
     <string name="tunnel_packet_delay">Задержка туннеля. На отправке максимум %1$.2f мс, свыше 50 мс — %2$d. На приёме максимум %3$.2f мс, свыше 50 мс — %4$d.</string>
     <string name="direct_details">DIRECT: недоступно %1$d · очередь %2$d · отклонено ответов %3$d · неоднозначный владелец %4$d · сервер недоступен %5$d</string>
     <string name="dns_details">DNS: вспомогательные %1$d · повреждено %2$d · устарело %3$d · активные %4$d · истекло %5$d · неоднозначно %6$d · лимиты %7$d</string>
-    <string name="drop_counts">Отклонено: повреждённые %1$d, фрагменты %2$d, endpoint %3$d, flow %4$d, размер %5$d, очередь %6$d, владелец %7$d</string>
+    <string name="drop_counts">Отклонено: повреждённые %1$d, фрагменты %2$d, endpoint %3$d, flow %4$d, размер %5$d, очередь %6$d, владелец %7$d, кодирование %8$d</string>
     <string name="server_editor">Сервер</string><string name="ip_editor">IP-правило</string><string name="domain_editor">Доменное правило</string>
     <string name="server_name">Имя</string><string name="public_ipv4">IPv4-адрес сервера</string>
 

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 root = Path(__file__).resolve().parents[2]
@@ -13,7 +14,7 @@ session = "miga_client/src/ProtocolV2Session.cpp"
 store = server + "ClientStore.cpp"
 diagnostic_load = server + "DiagnosticLoadSocket.cpp"
 diagnostics = [diagnostic_load, server + "DiagnosticControl.cpp", server + "DiagnosticNetworkStats.cpp"]
-runtime = [store, *diagnostics, server + "InterfaceIpCache.cpp", *shared,
+runtime = [server + "V2Server.cpp", server + "V2ServerAdmin.cpp", server + "V2ServerData.cpp", store, *diagnostics, server + "InterfaceIpCache.cpp", *shared,
            "Shared/Logger.cpp", "Shared/LogFormat.cpp", "Shared/LogTime.cpp"]
 tests = {
     "store": ([server_tests + "ClientStoreTests.cpp", store], ("sqlite",), []),
@@ -53,12 +54,20 @@ if (openssl / "lib" / "libssl.a").exists():
     common += ["-I" + str(openssl / "include")]
     libraries["tls"] = [str(openssl / "lib" / "libssl.a"), str(openssl / "lib" / "libcrypto.a")]
 
-for name, (sources, dependencies, flags) in tests.items():
-    if requested and name not in requested:
-        continue
-    binary = output / name
-    link = [library for dependency in dependencies for library in libraries[dependency]]
-    command = common + [str(root / source) for source in sources] + link + flags + ["-ldl", "-lm", "-o", str(binary)]
-    subprocess.run(command, cwd=root, check=True)
-    subprocess.run([str(binary)], cwd=root, timeout=90, check=True)
+with tempfile.TemporaryDirectory(prefix="v2-objects-", dir=output) as scratch:
+    for name, (sources, dependencies, flags) in tests.items():
+        if requested and name not in requested:
+            continue
+        binary = output / name
+        link = [library for dependency in dependencies for library in libraries[dependency]]
+        objects = []
+        for source in sources:
+            obj = Path(scratch, source).with_suffix(".o")
+            if not obj.exists():
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(common + ["-c", str(root / source), "-o", str(obj)], cwd=root, check=True)
+            objects.append(str(obj))
+        command = common + objects + link + flags + ["-ldl", "-lm", "-o", str(binary)]
+        subprocess.run(command, cwd=root, check=True)
+        subprocess.run([str(binary)], cwd=root, timeout=90, check=True)
 print("protocol_v2_linux_tests_passed")

@@ -35,6 +35,8 @@ public:
     void RequestStop();
     bool Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count,
         const Timing* timing = nullptr, bool direct = false);
+    bool SendDirect(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS& address,
+        const Timing* timing = nullptr);
     using Completion = std::function<void(bool)>;
     bool SendObserved(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count,
         Completion completion, const Timing* timing = nullptr, bool direct = false);

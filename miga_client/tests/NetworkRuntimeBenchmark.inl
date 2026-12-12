@@ -1,7 +1,9 @@
     static inline size_t benchmarkSubmitted = 0;
+    static inline size_t benchmarkSendCalls = 0;
 
     static BOOL BenchmarkSend(HANDLE, const VOID*, UINT length, UINT* sent, UINT64,
         const WINDIVERT_ADDRESS*, UINT addressLength, OVERLAPPED*) {
+        ++benchmarkSendCalls;
         benchmarkSubmitted += addressLength / sizeof(WINDIVERT_ADDRESS);
         if (sent) *sent = length;
         return TRUE;
@@ -60,6 +62,7 @@
         std::vector<uint8_t> work(input.size());
         constexpr size_t groups = 768, batch = 64;
         benchmarkSubmitted = 0;
+        benchmarkSendCalls = 0;
         for (size_t i = 0; i < groups; ++i) {
             const auto start = Clock::now();
             runtime->tunnel.BeginBatch();
@@ -76,5 +79,6 @@
         std::sort(samples.begin(), samples.end());
         std::cout << (tcp ? "TCP " : "UDP ") << (tunnelled ? "tunnel" : "direct") << (inbound ? " inbound" : " outbound")
             << " bytes=" << packetSize << " resolver=" << resolverEnabled << " batch_p50_ns_per_packet=" << samples[samples.size()/2]
+            << " send_calls_per_batch=" << double(benchmarkSendCalls) / groups
             << " batch_p95_ns_per_packet=" << samples[samples.size()*95/100] << "\n";
     }

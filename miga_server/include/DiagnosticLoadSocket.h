@@ -14,7 +14,7 @@ public:
     Json Prepare(const Json& request, uint32_t address);
     Json StartSending();
     Json Stats();
-    void Stop();
+    bool Stop();
     void Observe(const uint8_t* packet, size_t length);
 private:
     std::mutex mutex_;

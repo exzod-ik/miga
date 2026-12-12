@@ -49,6 +49,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::thread thread_;
     std::mutex mutex_;
+    std::mutex loadLifecycle_;
     int listener_ = -1, connection_ = -1;
     uint32_t client_ = 0;
     std::atomic<uint32_t> loadClient_{0};
