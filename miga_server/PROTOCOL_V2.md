@@ -1,6 +1,12 @@
 # Linux protocol v2 runtime
 
-The server accepts only `protocol: 2`. Absent or unsupported versions fail startup. Old transport, key generation, raw socket and connection-table implementation have been removed.
+## Protocol selection
+
+[ConfiguredProtocol](src/ServerProtocol.cpp) reads the server configuration. [SelectProtocol](include/ServerProtocol.h) requires an integer `protocol` matching exactly one registered provider. MIGA 1.4.0 registers `2` for `V2Server`. One server instance runs one family. The client strings `"2.0"` and `"2.1"` are invalid server selectors. Negotiation takes place inside v2.
+
+The same selection applies to startup, administrative commands and control-port signatures. If a provider omits an optional handler, that operation fails. [TunDevice](include/TunDevice.h) owns the TUN descriptor. [RunDatagramLoop](include/DatagramLoop.h) polls TUN and UDP sockets from a snapshot and calls the selected implementation's packet handlers. V2 retains session admission, keys, virtual address ownership and packet validation.
+
+## V2 configuration
 
 The v2 configuration contains `host`, `interface`, `virtual_subnet` (a persisted private /16), `control_ports` (default `[10000,15000]`), `max_sessions` (default 64), `dns_server`, `log_level`, and optional `diagnostics.port`. It contains no invitation secrets. The DNS NAT rules redirect tunneled UDP/53 to `dns_server` when configured. If it is empty, only packets addressed to RFC 1918 resolvers are redirected to `8.8.8.8`. Conntrack restores the original resolver address in replies. The identity file and SQLite database live in `state_directory` (default `/var/lib/miga`), with a 0700 directory and 0600 files. SQLite uses a rollback journal and full synchronous commits. Session keys exist only in memory.
 
@@ -69,7 +75,7 @@ The personal limit zero removes the invitation's connection limit. Online revoke
 
 For standalone updates, stage `ServerVersion.inc` beside `update-v2.py` and the candidate ELF. The updater verifies that the candidate reports the version in this file.
 
-The source installer requires an explicit `install.sh --protocol-v2 HOST OUTGOING_INTERFACE`, staged together with `install-v2.sh`, `prepare-dependencies.sh` and the verified `miga_server` ELF. Dependency preparation runs before service changes, bootstraps Python for fresh installations and updates, and installs only missing required tools with apt-get/dnf/yum and bounded commands. Bash/coreutils and running systemd are prerequisites. Apt uses noninteractive, no-remove/no-upgrade and needrestart list-only mode; no full system upgrade is requested. Installed dependencies remain after MIGA rollback. It validates subnet and control-port conflicts, preserves diagnostics settings, verifies existing MIGA socket ownership, and replaces the binary only after preflight. It reuses the persistent VMXNET3 RX-ring helper. An existing unsupported configuration is rejected. The isolated installer integration fixture executes transformed copies of both shell installers and their Python blocks against temporary paths and command adapters; it performs no real installation or systemd/firewall changes. See [upgrade validation](tests/UPGRADE_VALIDATION.md) for coverage and limits.
+Windows and Android use `install.sh --install HOST OUTGOING_INTERFACE` for installation and `install.sh --update HOST` for updates. The dispatcher calls `install-v2.sh` and `update-v2.py` respectively. It still accepts `--protocol-v2` as an installation alias. Stage installation scripts with `prepare-dependencies.sh` and the verified `miga_server` ELF. Updates also require `update-v2.py` and `ServerVersion.inc`. Dependency preparation runs before service changes, bootstraps Python for fresh installations and updates, and installs only missing required tools with apt-get/dnf/yum and bounded commands. Bash/coreutils and running systemd are prerequisites. Apt uses noninteractive, no-remove/no-upgrade and needrestart list-only mode; no full system upgrade is requested. Installed dependencies remain after MIGA rollback. It validates subnet and control-port conflicts, preserves diagnostics settings, verifies existing MIGA socket ownership, and replaces the binary only after preflight. It reuses the persistent VMXNET3 RX-ring helper. An existing unsupported configuration is rejected. The isolated installer integration fixture executes transformed copies of both shell installers and their Python blocks against temporary paths and command adapters; it performs no real installation or systemd/firewall changes. See [upgrade validation](tests/UPGRADE_VALIDATION.md) for coverage and limits.
 
 ### Online control ports
 
@@ -78,6 +84,8 @@ Run `miga-server control_ports get` to view the effective range. `check --first-
 The Linux control owner holds the configuration update lock during the operation. It reserves the candidate range against allocations and prepares its listeners and MIGA-owned firewall rules while keeping the current range available. The entry ticket verifies both directions on the candidate bootstrap port and each distinct scheduled port for 2.0 and 2.1. The pending state contains no persistent entry keys. The journal in the secure state directory retains the latest operation outcomes and confirmed packages. Expiration or restart before a durable confirmation retains the old configuration. Restart after durable confirmation completes the new configuration and recovers the same signed package. Authorized SSH `get` returns the package ID for the effective range, including a transition started over VPN. SSH `package` can retrieve it without an entry ticket. The service PID remains the same for an online change. Lifecycle commands are independent.
 
 ## Build and verification
+
+Run `python3 miga_server/tests/run-v2-tests.py server-protocol` from the repository root on Linux to test provider selection and the datagram loop with socket pairs. Test v2 negotiation and delivery through a real TUN separately.
 
 From the repository root on Linux:
 
