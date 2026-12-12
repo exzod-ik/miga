@@ -3,7 +3,7 @@
 #include "RuntimeTypes.h"
 #include "../ConfigManager.h"
 #include "../TunnelRouteCache.h"
-#include "../ProtocolV2Session.h"
+#include "../ClientProtocol.h"
 #include <cctype>
 
 namespace miga::runtime {
@@ -12,7 +12,7 @@ struct Transport {
     uint32_t destination = 0;
     uint16_t localPort = 0;
     SOCKET reservation = INVALID_SOCKET;
-    std::shared_ptr<miga::v2::ProtocolV2Session> session;
+    std::shared_ptr<ClientSession> session;
     ~Transport();
 };
 struct Server {

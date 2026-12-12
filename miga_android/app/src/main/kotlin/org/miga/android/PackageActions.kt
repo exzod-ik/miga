@@ -111,7 +111,7 @@ internal fun PackageActions(saved: SavedSettings, locked: Boolean, model: MigaVi
         }
     }
     suspend fun recognize(text: String, qr: Boolean = false) {
-        require(!qr || text.startsWith("miga2:"))
+        require(!qr || protocols.recognizes(text))
         val incoming = withContext(Dispatchers.IO) { UserPackageCodec.parse(text) }
         if (importingAdmin && incoming.servers.singleOrNull()?.invitation == null) {
             message = "Выберите файл с одним приглашением MIGA."

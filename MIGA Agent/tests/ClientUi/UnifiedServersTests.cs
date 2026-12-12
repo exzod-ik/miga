@@ -284,7 +284,7 @@ internal static class UnifiedServersTests
                 created.Add(path);
             }
             await server.ToggleSshCommand.ExecuteAsync(null);
-            var install = typeof(ManagedServerViewModel).GetMethod("InstallProtocolV2Async", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var install = typeof(ManagedServerViewModel).GetMethod("InstallServerAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var operation = (Task)install.Invoke(server, ["eth0"])!;
             try
             {
@@ -453,7 +453,7 @@ internal static class UnifiedServersTests
         var ssh = DispatchProxy.Create<ISshManager, SimulatedSsh>();
         var transport = (SimulatedSsh)(object)ssh;
         transport.InvitationPage = """{"clients":[],"next":null}""";
-        var dialog = new ProtocolV2ClientsWindow(ssh, _ => Task.CompletedTask, server: "Test") { Owner = owner };
+        var dialog = new ServerClientsWindow(ssh, _ => Task.CompletedTask, server: "Test") { Owner = owner };
         dialog.Show();
         try
         {
@@ -500,7 +500,7 @@ internal static class UnifiedServersTests
         ssh.InvitationPage = page;
         using (transport)
         {
-            await VerifyAsync(new ProtocolV2ClientsWindow(transport, _ => Task.CompletedTask),
+            await VerifyAsync(new ServerClientsWindow(transport, _ => Task.CompletedTask),
                 () => ssh.InvitationMutations.Count);
             Check(ssh.InvitationMutations.Single().Contains("--limit '4294967294'", StringComparison.Ordinal),
                 "SSH did not send a UInt32 invitation limit");
@@ -520,7 +520,7 @@ internal static class UnifiedServersTests
             using var document = System.Text.Json.JsonDocument.Parse(reply);
             return Task.FromResult(document.RootElement.Clone());
         };
-        await VerifyAsync(new ProtocolV2ClientsWindow(request, _ => Task.CompletedTask), () => vpn.Count);
+        await VerifyAsync(new ServerClientsWindow(request, _ => Task.CompletedTask), () => vpn.Count);
         Check(vpn.Single() == uint.MaxValue - 1, "VPN administration did not send a UInt32 invitation limit");
         Console.WriteLine("SSH and VPN invitation editors accept UInt32 limits and reject out-of-range input");
 
@@ -530,7 +530,7 @@ internal static class UnifiedServersTests
             return """{"ok":true}""";
         }
 
-        async Task VerifyAsync(ProtocolV2ClientsWindow dialog, Func<int> sent)
+        async Task VerifyAsync(ServerClientsWindow dialog, Func<int> sent)
         {
             dialog.Owner = owner;
             dialog.Show();

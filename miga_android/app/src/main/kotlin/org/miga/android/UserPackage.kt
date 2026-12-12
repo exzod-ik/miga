@@ -40,9 +40,9 @@ internal object UserPackageCodec {
     }
 
     fun parse(raw: String): UserPackage {
-        if (raw.startsWith("miga2:")) {
+        if (protocols.recognizes(raw)) {
             val qr = checkedInvitation(raw)
-            val id = UUID.nameUUIDFromBytes("miga2/${qr.address}/${qr.firstPort}/${qr.lastPort}".toByteArray()).toString()
+            val id = UUID.nameUUIDFromBytes("${protocols.provider(raw).prefix.dropLast(1)}/${qr.address}/${qr.firstPort}/${qr.lastPort}".toByteArray()).toString()
             return UserPackage(listOf(SharedServer(id, qr.address, qr.address, qr.firstPort, qr.lastPort,
                 emptyList(), emptyList(), emptyList(), raw)), "android", null, legacy = true)
         }
@@ -135,7 +135,7 @@ internal object UserPackageCodec {
         return root.toString().toByteArray().also { require(it.size <= MAX_BYTES) { "Пакет превышает 1 МиБ" } }
     }
 
-    private fun strictObject(text: String): JsonObject = JsonReader(text.reader()).use { reader ->
+    internal fun strictObject(text: String): JsonObject = JsonReader(text.reader()).use { reader ->
         reader.strictness = Strictness.STRICT
         val obj = readValue(reader, 0).asJsonObject
         require(reader.peek() == JsonToken.END_DOCUMENT)
@@ -144,9 +144,7 @@ internal object UserPackageCodec {
 
     private fun checkedInvitation(text: String): ServerQr {
         val qr = parseServerQr(text)
-        val bytes = java.util.Base64.getUrlDecoder().decode(text.substring(6))
-        val obj = strictObject(bytes.decodeToString(throwOnInvalidSequence = true))
-        for (field in listOf("host", "server_key", "server_secret", "client_id", "client_secret")) obj.string(field)
+        protocols.provider(text).validatePackage(text)
         return qr
     }
 

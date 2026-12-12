@@ -1,4 +1,10 @@
 #include "../src/NetworkRuntimeImpl.h"
+#include "V2Transport.h"
+
+static miga::v2::ProtocolV2Session& Native(const std::shared_ptr<miga::runtime::ClientSession>& session) {
+    return dynamic_cast<miga::v2::V2Transport&>(*session).native;
+}
+
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -150,8 +156,8 @@ Configuration ConfigurationFixture() {
         server.transport->localPort = static_cast<uint16_t>(60000 + i);
         server.rules.portStart = server.rules.portEnd = static_cast<uint16_t>(20000 + i);
         server.rules.processRules = {i == 1 ? "chrome.exe" : "other.exe"};
-        server.transport->session = std::make_shared<miga::v2::ProtocolV2Session>(miga::v2::Invitation{}, server.transport->destination, INVALID_SOCKET);
-        miga::v2::ProtocolV2SessionTestAccess::Ready(*server.transport->session, static_cast<uint16_t>(20000 + i));
+        server.transport->session = std::make_shared<miga::v2::V2Transport>(miga::v2::Invitation{}, server.transport->destination, INVALID_SOCKET);
+        miga::v2::ProtocolV2SessionTestAccess::Ready(Native(server.transport->session), static_cast<uint16_t>(20000 + i));
         config.servers.push_back(std::move(server));
     }
     config.Index(); return config;
@@ -258,8 +264,8 @@ struct NetworkRuntimeTests {
         const auto newTransport = [&] {
             auto path = std::make_shared<Transport>();
             path->reservation = open();
-            path->session = std::make_shared<ProtocolV2Session>(Invitation{}, htonl(INADDR_LOOPBACK), path->reservation);
-            ProtocolV2SessionTestAccess::ReadyAdmin(*path->session, port);
+            path->session = std::make_shared<miga::v2::V2Transport>(Invitation{}, htonl(INADDR_LOOPBACK), path->reservation);
+            ProtocolV2SessionTestAccess::ReadyAdmin(Native(path->session), port);
             return path;
         };
         const std::string profile(32, 'a');
@@ -309,7 +315,7 @@ struct NetworkRuntimeTests {
         assert(receive(1200));
         uint8_t datagram[MaxAdminDatagram]{};
         const auto count = recv(peer, reinterpret_cast<char*>(datagram), sizeof(datagram), 0);
-        const auto state = path->session->Snapshot();
+        const auto state = Native(path->session).Snapshot();
         Bytes plaintext;
         AdminRecord request;
         ReplayWindow replay;
@@ -322,7 +328,7 @@ struct NetworkRuntimeTests {
         assert(EncryptAdminRecord(state->keys, true, state->wireGeneration, 1,
                                   AdminRecord{request.operation, Bytes(reply.begin(), reply.end()), 0, request.sequence}, input));
         assert(DecryptData(state->keys.dataS2C, state->keys.prefixS2C, input.data(), input.size(), plaintext));
-        assert(path->session->ReceiveSessionAdmin(*state, plaintext));
+        assert(Native(path->session).ReceiveSessionAdmin(*state, plaintext));
         assert(pending.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready && pending.get() == reply);
 
         for (unsigned index = 2; index <= 4; ++index) {
@@ -344,8 +350,8 @@ struct NetworkRuntimeTests {
     static void RouteRefresh(Logger& logger, ConfigManager& source) {
         using Access = miga::v2::ProtocolV2SessionTestAccess;
         const auto runtime = Fixture(logger, source);
-        auto& session = *runtime->config->ById(1)->transport->session;
-        auto& other = *runtime->config->ById(2)->transport->session;
+        auto& session = Native(runtime->config->ById(1)->transport->session);
+        auto& other = Native(runtime->config->ById(2)->transport->session);
         const auto refresh = [&](const TunnelRouteCache::Route& route, bool resume) {
             auto updates = runtime->routes;
             updates[1] = route;
@@ -437,8 +443,80 @@ struct NetworkRuntimeTests {
         packet.bytes = std::make_shared<std::vector<uint8_t>>(*packet.bytes);
         runtime.PacketReceived(packet.bytes->data(), packet.bytes->size(), packet.address);
     }
+    static void AlternativeProtocol(Logger& logger, ConfigManager& source) {
+        struct TestSession final : ClientSession {
+            bool Start(uint32_t) override { return true; }
+            void Stop() override {}
+            void RequestResume() override {}
+            void SetMaximumPayload(size_t) override {}
+            uint32_t Overhead() const override { return 28; }
+            bool HasAddress(uint32_t) const override { return true; }
+            bool AcceptsPort(uint16_t port) const override { return port == 30200; }
+            std::string Status() const override { return "ready"; }
+            SessionStatus Details() const override { return {"ready", {}, 0, "test", false}; }
+            const char* Send(uint8_t* packet, size_t size, uint32_t, DatagramOutput& output, Buffer&, bool&) override {
+                output.prepare(output.context);
+                return output.builder.Build(packet, size, output.source, output.destination, output.localPort,
+                    30200, ++output.packetId, output.mtu, [&](const uint8_t* bytes, size_t length, size_t count, bool last) {
+                        return output.submit(output.context, bytes, length, count, last);
+                    }) ? nullptr : "test_failed";
+            }
+            DecodedPacket Decode(const uint8_t* packet, size_t size, uint16_t port, bool adminOnly,
+                                 Buffer& decoded, std::string&) override {
+                if (!AcceptsPort(port) || adminOnly) return {};
+                decoded.assign(packet, packet + size);
+                return {decoded.data(), decoded.size()};
+            }
+        };
+        auto runtime = Fixture(logger, source);
+        auto& transport = *runtime->config->servers[0].transport;
+        const ProtocolProvider alternate{
+            "test:", [](const json& version) { return version == "test"; },
+            [](const std::string& text, ProfileInfo& profile, std::string*) {
+                profile.identity = text.substr(5);
+                return !profile.identity.empty();
+            },
+            [](const ServerConfig&, uint32_t, uintptr_t) -> std::shared_ptr<ClientSession> {
+                return std::make_shared<TestSession>();
+            }
+        };
+        const ProtocolProvider* providers[]{&miga::v2::provider, &alternate};
+        const ProtocolRegistry registry(providers);
+        ProfileInfo profile;
+        const auto* provider = registry.Parse("test:fixture", profile);
+        assert(provider == &alternate && provider == registry.Find("test"));
+        assert(!registry.Find("unknown") && registry.Find("2.1") == &miga::v2::provider);
+        assert(!protocols.Find("test") && !registry.Parse("test:", profile));
+        const ProtocolProvider* duplicates[]{&alternate, &alternate};
+        const ProtocolRegistry ambiguous(duplicates);
+        assert(!ambiguous.Find("test") && !ambiguous.Parse("test:fixture", profile));
+        transport.session = provider->create(runtime->config->servers[0].rules, transport.destination, INVALID_SOCKET);
+        assert(!transport.session->Details().adminReady);
+        const auto before = submissions.size();
+        auto packet = MakePacket(false);
+        runtime->Send(packet, {FlowRoute::Kind::Tunnel, transport.id, 0}, false);
+        assert(submissions.size() == before + 1 && submissions.back().size() == 28 + packet.view.length);
+        assert(Read16(submissions.back().data() + 22) == 30200);
+        auto reply = MakePacket(false, 443, 5000);
+        Write32(reply.bytes->data() + 12, 0xcb007101);
+        Write32(reply.bytes->data() + 16, 0xc0000201);
+        TunnelDatagram wrapper;
+        Buffer outer;
+        assert(wrapper.Build(reply.bytes->data(), reply.bytes->size(), transport.destination, htonl(0xc0000201),
+            30200, transport.localPort, 1, 1500, [&](const uint8_t* bytes, size_t length, size_t, bool) {
+                outer.assign(bytes, bytes + length);
+                return true;
+            }));
+        WINDIVERT_ADDRESS inbound{};
+        runtime->PacketReceived(outer.data(), outer.size(), inbound);
+        assert(submissions.size() == before + 2 && submissions.back().size() == reply.bytes->size());
+        assert(Read16(submissions.back().data() + 22) == 5000);
+        submissions.clear();
+        std::cout << "Alternative protocol round trip passed" << std::endl;
+    }
     static void Run() {
         Logger logger; logger.enable(LOGGER_LEVEL_NONE, false); ConfigManager source(&logger);
+        AlternativeProtocol(logger, source);
         RouteRefresh(logger, source);
         V2PendingTests(logger, source);
         SummaryPreservesPendingTests(logger, source);
@@ -465,7 +543,7 @@ struct NetworkRuntimeTests {
             assert(submissions.size() == before + 1);
             const auto& outer = submissions.back();
             assert(Read16(outer.data() + 22) == 20002);
-            const auto session = diagnostic->config->ById(2)->transport->session->Snapshot();
+            const auto session = Native(diagnostic->config->ById(2)->transport->session).Snapshot();
             miga::v2::Bytes inner;
             assert(miga::v2::DecryptData(session->keys.dataC2S, session->keys.prefixC2S,
                 outer.data() + 28, outer.size() - 28, inner));
@@ -582,7 +660,7 @@ struct NetworkRuntimeTests {
         Receive(*runtime, packet); assert(runtime->pendingPackets == 1); Pump(*runtime);
         assert(runtime->pendingPackets == 0 && submissions.size() == 1);
         auto encrypted = submissions.back();
-        const auto sentState = runtime->config->servers[0].transport->session->Snapshot();
+        const auto sentState = Native(runtime->config->servers[0].transport->session).Snapshot();
         miga::v2::Bytes plain;
         assert(miga::v2::DecryptData(sentState->keys.dataC2S, sentState->keys.prefixC2S, encrypted.data() + 28, encrypted.size() - 28, plain));
         assert(plain[9] == 6 && Read32(plain.data() + 24) == 123);
@@ -618,7 +696,7 @@ struct NetworkRuntimeTests {
         auto reply = MakePacket(true, 443, 5002);
         Write32(reply.bytes->data() + 12, 0xcb007150); Write32(reply.bytes->data() + 16, 0xc0000201);
         (*reply.bytes)[33] = 16;
-        const auto replyState = runtime->config->servers[1].transport->session->Snapshot();
+        const auto replyState = Native(runtime->config->servers[1].transport->session).Snapshot();
         Write32(reply.bytes->data() + 16, 0x0a420001);
         WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
         miga::v2::Bytes replyPayload;
@@ -703,7 +781,7 @@ struct NetworkRuntimeTests {
         auto runtime = Fixture(logger, source);
         auto& server = runtime->config->servers[0];
         miga::v2::Invitation invitation;
-        server.transport->session = std::make_shared<miga::v2::ProtocolV2Session>(invitation, server.transport->destination, INVALID_SOCKET);
+        server.transport->session = std::make_shared<miga::v2::V2Transport>(invitation, server.transport->destination, INVALID_SOCKET);
         auto packet = MakePacket(false); const auto before = submissions.size();
         for (size_t i = 0; i < 1025; ++i) runtime->Send(packet, {FlowRoute::Kind::Tunnel, server.transport->id, 0}, false);
         assert(runtime->sessionWaiting.size() == 1024 && runtime->sessionWaitingBytes == 1024 * packet.view.length);
@@ -716,7 +794,7 @@ struct NetworkRuntimeTests {
         auto runtime = Fixture(logger, source);
         const auto* server = runtime->config->ById(2);
         assert(server && server->transport->session);
-        auto& session = *server->transport->session;
+        auto& session = Native(server->transport->session);
         miga::v2::ProtocolV2SessionTestAccess::Ready(session, 20002);
         const auto state = session.Snapshot();
         const auto deliver = [&](uint32_t address) {
@@ -778,7 +856,7 @@ struct NetworkRuntimeTests {
     static void SummaryPreservesPendingTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         auto& server = runtime->config->servers[0];
-        server.transport->session = std::make_shared<miga::v2::ProtocolV2Session>(
+        server.transport->session = std::make_shared<miga::v2::V2Transport>(
             miga::v2::Invitation{}, server.transport->destination, INVALID_SOCKET);
         auto packet = MakePacket(false);
         const auto before = submissions.size();
@@ -805,7 +883,7 @@ struct NetworkRuntimeTests {
             assert(complete.size() == 36 && complete[20] == 0x56 && complete[28] == 0x78);
         }
 
-        miga::v2::ProtocolV2SessionTestAccess::Ready(*server.transport->session, 20000);
+        miga::v2::ProtocolV2SessionTestAccess::Ready(Native(server.transport->session), 20000);
         runtime->DrainSessions();
         assert(runtime->sessionWaiting.empty() && runtime->sessionWaitingBytes == 0);
         assert(submissions.size() == before + 1);
@@ -881,7 +959,7 @@ struct NetworkRuntimeTests {
 
         const auto reply = [&](size_t serverId, const std::vector<uint8_t>& outer, uint32_t answer) {
             const auto* server = rules->ById(serverId);
-            const auto state = server->transport->session->Snapshot();
+            const auto state = Native(server->transport->session).Snapshot();
             assert(Read32(outer.data() + 16) == ntohl(server->transport->destination));
             miga::v2::Bytes inner;
             assert(miga::v2::DecryptData(state->keys.dataC2S, state->keys.prefixC2S,
@@ -958,8 +1036,8 @@ struct NetworkRuntimeTests {
         second.rules.serverIP = "second.example";
         first.transport->destination = htonl(0xc0000222);
         second.transport->destination = htonl(0xcb007110);
-        miga::v2::ProtocolV2SessionTestAccess::ReadyAdmin(*first.transport->session, 20001);
-        miga::v2::ProtocolV2SessionTestAccess::ReadyAdmin(*second.transport->session, 20002);
+        miga::v2::ProtocolV2SessionTestAccess::ReadyAdmin(Native(first.transport->session), 20001);
+        miga::v2::ProtocolV2SessionTestAccess::ReadyAdmin(Native(second.transport->session), 20002);
         runtime->running.store(true);
         assert(runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.credentialId, first.rules.serverIP));
         assert(!runtime->MatchesOnlinePortsTarget(first.rules.profileId, first.rules.profileId, first.rules.serverIP));
@@ -1010,7 +1088,7 @@ struct NetworkRuntimeTests {
             auto reply = MakePacket(false, 47901, destinationPort);
             Write32(reply.bytes->data() + 12, probe.view.tuple.remoteIp);
             Write32(reply.bytes->data() + 16, 0x0a420001);
-            const auto state = runtime->config->ById(2)->transport->session->Snapshot();
+            const auto state = Native(runtime->config->ById(2)->transport->session).Snapshot();
             miga::v2::Bytes encrypted;
             assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(), reply.bytes->size(), encrypted));
             TunnelDatagram wrapper;
@@ -1076,7 +1154,7 @@ struct NetworkRuntimeTests {
         Write32(reply.bytes->data() + 12, 0xcb007101);
         Write32(reply.bytes->data() + 16, 0x0a420001);
         WinDivertHelperCalcChecksums(reply.bytes->data(), static_cast<UINT>(reply.bytes->size()), nullptr, 0);
-        const auto state = runtime->config->servers[0].transport->session->Snapshot();
+        const auto state = Native(runtime->config->servers[0].transport->session).Snapshot();
         miga::v2::Bytes payload, outer;
         Check(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(),
             reply.bytes->size(), payload), "encode tunnel response");
@@ -1162,7 +1240,7 @@ struct NetworkRuntimeTests {
             assert(submissions.size() == before + 1 && runtime->pendingPackets == 0);
             assert(Read32(submissions.back().data() + 16) == 0xc6336402);
             assert(Read16(submissions.back().data() + 22) == port);
-            const auto state = runtime->config->ById(2)->transport->session->Snapshot();
+            const auto state = Native(runtime->config->ById(2)->transport->session).Snapshot();
             miga::v2::Bytes data;
             const auto& outer = submissions.back();
             assert(miga::v2::DecryptData(state->keys.dataC2S, state->keys.prefixC2S, outer.data() + 28, outer.size() - 28, data));
@@ -1281,9 +1359,9 @@ struct NetworkRuntimeTests {
         Write32(localTcp.bytes->data() + 16, 0xc0a80001);
         Receive(*runtime, localTcp);
         assert(submissions.back() == *localTcp.bytes);
-        auto candidate = std::make_shared<miga::v2::ProtocolV2Session>(miga::v2::Invitation{}, htonl(0xcb007101), INVALID_SOCKET);
-        miga::v2::ProtocolV2SessionTestAccess::SetControl(*candidate, 54000, 24000);
-        auto candidates = std::make_shared<std::vector<std::weak_ptr<miga::v2::ProtocolV2Session>>>();
+        auto candidate = std::make_shared<miga::v2::V2Transport>(miga::v2::Invitation{}, htonl(0xcb007101), INVALID_SOCKET);
+        miga::v2::ProtocolV2SessionTestAccess::SetControl(candidate->native, 54000, 24000);
+        auto candidates = std::make_shared<std::vector<std::weak_ptr<ClientSession>>>();
         candidates->push_back(candidate);
         runtime->preparingSessions.store(candidates);
         auto control = MakePacket(false, 54000, 24000);
@@ -1296,7 +1374,7 @@ struct NetworkRuntimeTests {
         Receive(*runtime, directReply);
         assert(submissions.size() == before);
 
-        const auto state = runtime->config->ById(2)->transport->session->Snapshot();
+        const auto state = Native(runtime->config->ById(2)->transport->session).Snapshot();
         Write32(directReply.bytes->data() + 12, localDns.view.tuple.remoteIp);
         Write32(directReply.bytes->data() + 16, 0x0a420001);
         miga::v2::Bytes encrypted;
@@ -1474,6 +1552,12 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories("Build/tests/runtime");
     assert(SetCurrentDirectoryW(L"Build/tests/runtime"));
     const std::string_view option = argc == 2 ? argv[1] : "";
+    if (option == "--alternate-protocol") {
+        Logger logger;
+        ConfigManager source(&logger);
+        NetworkRuntimeTests::AlternativeProtocol(logger, source);
+        return 0;
+    }
     if (option == "--session-admin") {
         WSADATA winsock{};
         assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);

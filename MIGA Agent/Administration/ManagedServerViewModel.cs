@@ -51,7 +51,7 @@ namespace MIGA_Agent.ViewModels
         [RelayCommand]
         private Task ManageClients() => RunCardActionAsync("clients", async () =>
         {
-            new ProtocolV2ClientsWindow(_sshManager, ImportClientInvitationAsync, server: DisplayName,
+            new ServerClientsWindow(_sshManager, ImportClientInvitationAsync, server: DisplayName,
                 connectThisDevice: ShowConnectThisDevice ? () => ConnectThisDeviceCommand.ExecuteAsync(null) : null,
                 syncLocalInvitations: SyncLocalInvitations)
                 { Owner = Application.Current.MainWindow }.ShowDialog();
@@ -556,7 +556,7 @@ namespace MIGA_Agent.ViewModels
                 case ServerState.InsufficientRights:
                     break;
                 case ServerState.NotInstalled:
-                    await UploadAndInstallProtocolV2InternalAsync();
+                    await UploadAndInstallServerAsync();
                     break;
                 case ServerState.Recoverable:
                     if (CanConfirmLegacyManagement) await ConfirmLegacyManagementAsync();
@@ -619,7 +619,7 @@ namespace MIGA_Agent.ViewModels
                 string host = ConnectedHost();
                 string appDirectory = AppContext.BaseDirectory;
                 string staging = "/usr/local/.miga-update-" + Guid.NewGuid().ToString("N");
-                string[] updateFiles = { "install.sh", "install-v2.sh", "update-v2.py", "prepare-dependencies.sh", "ServerVersion.inc" };
+                var updateFiles = ServerBundle.UpdateFiles;
                 foreach (string script in updateFiles)
                     if (!File.Exists(Path.Combine(appDirectory, script)))
                         throw new FileNotFoundException(script + " отсутствует в установке Agent.");
@@ -636,13 +636,13 @@ namespace MIGA_Agent.ViewModels
                         await _sshManager.UploadFileAsync(stream, staging + "/" + script);
                     }
                     _dialogService.UpdatePersistent(notification, title, "Резервное копирование и обновление службы на VPS…");
-                    result = await _sshManager.ExecuteCheckedAsync($"cd {staging} && bash prepare-dependencies.sh && python3 update-v2.py {QuoteShell(host)}", TimeSpan.FromMinutes(15));
+                    result = await _sshManager.ExecuteCheckedAsync($"cd {staging} && bash prepare-dependencies.sh && bash install.sh --update {QuoteShell(host)}", TimeSpan.FromMinutes(15));
                 }
                 finally
                 {
                     try
                     {
-                        await _sshManager.ExecuteCheckedAsync($"rm -f {staging}/miga_server {staging}/install.sh {staging}/install-v2.sh {staging}/update-v2.py {staging}/prepare-dependencies.sh {staging}/ServerVersion.inc && rmdir {staging}");
+                        await _sshManager.ExecuteCheckedAsync(ServerBundle.Cleanup(staging, updateFiles));
                     }
                     catch (Exception cleanupError)
                     {
@@ -681,7 +681,7 @@ namespace MIGA_Agent.ViewModels
             return "'" + value.Replace("'", "'\"'\"'") + "'";
         }
 
-        private async Task UploadAndInstallProtocolV2InternalAsync()
+        private async Task UploadAndInstallServerAsync()
         {
             IsBusy = true;
             try
@@ -691,7 +691,7 @@ namespace MIGA_Agent.ViewModels
 
                 var dialog = new ServerInterfaceWindow(interfaces);
                 if (dialog.ShowDialog() == true && IsCardCurrent?.Invoke() != false && CheckConnectedIdentity())
-                    await InstallProtocolV2Async(dialog.SelectedInterface);
+                    await InstallServerAsync(dialog.SelectedInterface);
             }
             finally { IsBusy = false; }
         }
@@ -713,7 +713,7 @@ namespace MIGA_Agent.ViewModels
             }
         }
 
-        private async Task InstallProtocolV2Async(string outgoingInterface)
+        private async Task InstallServerAsync(string outgoingInterface)
         {
             const string title = "Установка службы";
             var notification = _dialogService.ShowPersistent(title);
@@ -721,36 +721,32 @@ namespace MIGA_Agent.ViewModels
             try
             {
                 string appDirectory = AppContext.BaseDirectory;
-                string localInstallScript = Path.Combine(appDirectory, "install.sh");
-                string localV2Script = Path.Combine(appDirectory, "install-v2.sh");
-                string dependencyScript = Path.Combine(appDirectory, "prepare-dependencies.sh");
-                if (!File.Exists(dependencyScript)) throw new FileNotFoundException("prepare-dependencies.sh отсутствует в установке Agent.");
-                if (!File.Exists(localV2Script)) throw new FileNotFoundException("install-v2.sh отсутствует в установке Agent.");
-
+                var scripts = ServerBundle.InstallFiles;
+                foreach (var name in scripts)
+                    if (!File.Exists(Path.Combine(appDirectory, name)))
+                        throw new FileNotFoundException(name + " отсутствует в установке Agent.");
                 if (!File.Exists(BundledServerBinary))
                     throw new FileNotFoundException($"miga_server не найден в {appDirectory}");
-                if (!File.Exists(localInstallScript))
-                    throw new FileNotFoundException($"install.sh не найден в {appDirectory}");
 
                 _dialogService.UpdatePersistent(notification, title, "Подготовка временной папки на VPS…");
                 string host = ConnectedHost();
                 string staging = "/usr/local/.miga-install-" + Guid.NewGuid().ToString("N");
                 await _sshManager.ExecuteCheckedAsync($"mkdir -m 700 {staging}");
-                string cleanup = $"rm -f {staging}/miga_server {staging}/install.sh {staging}/install-v2.sh {staging}/prepare-dependencies.sh && rmdir {staging}";
+                string cleanup = ServerBundle.Cleanup(staging, scripts);
                 bool trackedInstall = false;
                 ServerLifecycle.InstallResult? result = null;
                 try
                 {
                     await UploadServerBinaryAsync(BundledServerBinary, staging + "/miga_server", notification, title);
-                    foreach (var path in new[] { localInstallScript, localV2Script, dependencyScript })
+                    foreach (var script in scripts)
                     {
-                        string script = Path.GetFileName(path);
+                        var path = Path.Combine(appDirectory, script);
                         _dialogService.UpdatePersistent(notification, title, $"Передача {script} по SFTP…");
                         using var stream = new MemoryStream(Encoding.UTF8.GetBytes((await File.ReadAllTextAsync(path)).Replace("\r\n", "\n")));
                         await _sshManager.UploadFileAsync(stream, staging + "/" + script);
                     }
                     _dialogService.UpdatePersistent(notification, title, "Установка и запуск службы на VPS…");
-                    string install = $"cd {staging} && bash install.sh --protocol-v2 {QuoteShell(host)} {QuoteShell(outgoingInterface)}";
+                    string install = $"cd {staging} && bash install.sh --install {QuoteShell(host)} {QuoteShell(outgoingInterface)}";
                     if (SaveHiddenAdminInvitation != null)
                     {
                         string request = BeginInstallAdminIssue(host);

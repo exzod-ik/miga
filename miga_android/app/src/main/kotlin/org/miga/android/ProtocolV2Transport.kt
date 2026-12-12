@@ -22,12 +22,9 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.miga.core.DatagramTransport
 import org.miga.core.ReceivedDatagram
-import org.miga.core.SessionCodec
-
-internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
 
 internal class ProtocolV2Transport(private val context: Context, initialNetwork: Network, initialProfile: ServerSession,
-                                   initialPath: PhysicalPath?) : DatagramTransport, SessionCodec {
+                                   initialPath: PhysicalPath?) : ProtocolTransport {
     private val service = context as? VpnService
     @Volatile private var profile = initialProfile
     @Volatile private var data = DatagramSocket(null)
@@ -70,11 +67,11 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         return activePort
     }
 
-    fun sessionReady(): Boolean = synchronized(lock) {
+    override fun sessionReady(): Boolean = synchronized(lock) {
         confirmedPort() != 0 && ProtocolV2Native.ready(handle)
     }
 
-    suspend fun requestSessionAdmin(operation: java.util.UUID, command: ByteArray,
+    override suspend fun requestSessionAdmin(operation: java.util.UUID, command: ByteArray,
                                     isCurrent: () -> Boolean): JSONObject = administrationLock.withLock {
         val dispatch = IntArray(1)
         val authorization = BooleanSupplier(isCurrent)
@@ -95,12 +92,12 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         sessionAdminReply(dispatch.single(), parsed)
     }
 
-    fun setControlPorts(updated: ServerSession) = synchronized(lock) {
+    override fun setControlPorts(updated: ServerSession) = synchronized(lock) {
         profile = updated
         if (handle != 0L) ProtocolV2Native.setControlPorts(handle, updated.firstPort, updated.lastPort)
     }
 
-    fun checkAdministrationUdp(ticket: JSONObject, confirmEntry: Boolean, isCurrent: () -> Boolean): Boolean {
+    override fun checkAdministrationUdp(ticket: JSONObject, confirmEntry: Boolean, isCurrent: () -> Boolean): Boolean {
         val network = synchronized(lock) { if (closed) return false else boundNetwork }
         return checkAdministrationUdp(server, ticket, confirmEntry, routeProbePort, isCurrent) { socket ->
             requireAdministrationRoute(isCurrent)
@@ -109,7 +106,7 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         }
     }
 
-    fun refusal(): SessionRefusal? = synchronized(lock) {
+    override fun refusal(): SessionRefusal? = synchronized(lock) {
         if (handle == 0L) return@synchronized null
         val reason = ProtocolV2Native.refusalReason(handle)
         if (reason == 0) return@synchronized null
@@ -119,26 +116,26 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
     private fun currentPath(): Long = if (handle == 0L || !ProtocolV2Native.ready(handle)) 0L
         else ProtocolV2Native.probePath(handle).takeUnless { it == retiredPath } ?: 0L
 
-    fun dataPathReady(): Boolean = synchronized(lock) {
+    override fun dataPathReady(): Boolean = synchronized(lock) {
         val path = currentPath()
         path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = false)
     }
 
-    fun legacyDataPathActive(): Boolean = synchronized(lock) {
+    override fun legacyDataPathActive(): Boolean = synchronized(lock) {
         val path = currentPath()
         path != 0L && path == legacyReplyPath
     }
 
-    fun dataPathNoResponse(now: Long): Boolean = synchronized(lock) {
+    override fun dataPathNoResponse(now: Long): Boolean = synchronized(lock) {
         health.usePath(currentPath())
         health.noResponse(now)
     }
 
-    fun physicalPathChanged(observed: PhysicalPath?): Boolean {
+    override fun physicalPathChanged(observed: PhysicalPath?): Boolean {
         return synchronized(lock) { pathGate.requiresRebind(observed, SystemClock.elapsedRealtime()) }
     }
 
-    fun rebind(target: Network, path: PhysicalPath?) {
+    override fun rebind(target: Network, path: PhysicalPath?) {
         check(!closed) { "Retired VPN capture" }
         val freshData = DatagramSocket(null)
         val freshControl = try {
@@ -296,7 +293,7 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             }
         }
     }
-    fun checkDataPath(now: Long): Boolean = synchronized(lock) {
+    override fun checkDataPath(now: Long): Boolean = synchronized(lock) {
         if (handle == 0L) return@synchronized false
         if (ProtocolV2Native.sendStale(handle)) return@synchronized true
         val path = currentPath()
@@ -341,7 +338,7 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         return null
     }
 
-    fun lease(): DatagramTransport = object : DatagramTransport {
+    override fun lease(): DatagramTransport = object : DatagramTransport {
         private val retired = AtomicBoolean()
         override fun receive() = receiveUntil(retired::get)
         override fun send(bytes: ByteArray, destinationPort: Int) = sendOnLease(bytes, destinationPort, null)

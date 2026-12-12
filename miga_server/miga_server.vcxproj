@@ -123,6 +123,10 @@
   
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\ServerProtocol.cpp" />
+    <ClInclude Include="include\ServerProtocol.h" />
+    <ClInclude Include="include\TunDevice.h" />
+    <ClInclude Include="include\DatagramLoop.h" />
     <ClCompile Include="src\ClientStore.cpp" />
     <ClInclude Include="src\V2ServerInternal.h" />
     <ClCompile Include="src\V2Server.cpp" />

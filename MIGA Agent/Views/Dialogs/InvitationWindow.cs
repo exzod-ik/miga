@@ -122,7 +122,7 @@ public sealed class InvitationWindow : Window
 
     internal static BitmapImage CreateQrBitmap(string value)
     {
-        ProtocolV2Invitation.Parse(value);
+        ProtocolInvitation.Parse(value);
         using var generator = new QRCodeGenerator();
         using var data = generator.CreateQrCode(value, QRCodeGenerator.ECCLevel.M);
         using var qr = new PngByteQRCode(data);
@@ -139,7 +139,7 @@ public sealed class InvitationWindow : Window
     private string Validated()
     {
         string value = invitation.Text.Trim();
-        ProtocolV2Invitation.Parse(value);
+        ProtocolInvitation.Parse(value);
         return value;
     }
 }

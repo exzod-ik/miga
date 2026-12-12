@@ -842,15 +842,7 @@ bool V2Server::Impl::Initialize(const std::string &path)
             return false;
         envelope = EnvelopeKey(shared);
         schedule = ScheduleKey(shared);
-        tun = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (tun < 0)
-            return false;
-        ifreq request{};
-        request.ifr_flags = IFF_TUN | IFF_NO_PI;
-        std::strcpy(request.ifr_name, "tun_miga");
-        if (ioctl(tun, TUNSETIFF, &request) != 0 ||
-            !RunCommand({"ip", "addr", "replace", TextIp(subnet + 1) + "/16", "dev", "tun_miga"}) ||
-            !RunCommand({"ip", "link", "set", "dev", "tun_miga", "mtu", "65535", "up"}) || !SetupFirewall())
+        if (!tun.Open(TextIp(subnet + 1) + "/16", RunCommand) || !SetupFirewall())
             return false;
         std::vector<uint32_t> oldAddresses;
         std::vector<uint16_t> oldPorts;
@@ -1622,8 +1614,8 @@ void V2Server::Impl::Maintain()
     }
     const auto sends = udpSendErrors.exchange(0, std::memory_order_relaxed);
     const auto receives = udpReceiveErrors.exchange(0, std::memory_order_relaxed);
-    const auto writes = tunWriteErrors.exchange(0, std::memory_order_relaxed);
-    const auto reads = tunReadErrors.exchange(0, std::memory_order_relaxed);
+    const auto writes = tun.writeErrors.exchange(0, std::memory_order_relaxed);
+    const auto reads = tun.readErrors.exchange(0, std::memory_order_relaxed);
     if (sends || receives || writes || reads)
         logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
             return "runtime_io_error udp_send_errors=" + std::to_string(sends) +
@@ -1631,8 +1623,8 @@ void V2Server::Impl::Maintain()
                    " tun_read_errors=" + std::to_string(reads) +
                    " udp_send_errno=" + std::to_string(lastUdpSendError.load(std::memory_order_relaxed)) +
                    " udp_receive_errno=" + std::to_string(lastUdpReceiveError.load(std::memory_order_relaxed)) +
-                   " tun_write_errno=" + std::to_string(lastTunWriteError.load(std::memory_order_relaxed)) +
-                   " tun_read_errno=" + std::to_string(lastTunReadError.load(std::memory_order_relaxed));
+                   " tun_write_errno=" + std::to_string(tun.lastWriteError.load(std::memory_order_relaxed)) +
+                   " tun_read_errno=" + std::to_string(tun.lastReadError.load(std::memory_order_relaxed));
         });
     if (controlReadyDelayMs >= 100 || maintenanceDurationMs >= 100)
         logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
@@ -2711,8 +2703,8 @@ Json V2Server::Impl::ServerCommand(const std::string &operation)
         if (!adminBound)
             return Json{{"error", "server_not_running"}};
         return Json{{"interface", interface}, {"tun", "tun_miga"}, {"udp_receive_errors", udpReceiveErrors.load()},
-                    {"udp_send_errors", udpSendErrors.load()}, {"tun_read_errors", tunReadErrors.load()},
-                    {"tun_write_errors", tunWriteErrors.load()}, {"diagnostics", diagnostics.active.load()}};
+                    {"udp_send_errors", udpSendErrors.load()}, {"tun_read_errors", tun.readErrors.load()},
+                    {"tun_write_errors", tun.writeErrors.load()}, {"diagnostics", diagnostics.active.load()}};
     }
     if (operation != "time" && operation != "sync_time")
         return Json{{"error", "unknown_operation"}};

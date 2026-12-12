@@ -261,7 +261,7 @@ internal sealed class PackageExchangeWindow : Window
             try
             {
                 string invitation = await (readAccess?.Invoke() ?? model.ReadExchangeAccessAsync(server.ProfileId!));
-                ProtocolV2Invitation.Parse(invitation);
+                ProtocolInvitation.Parse(invitation);
                 await send(invitation);
             }
             catch (DataTooLongException) { dialog.notifications.Show("Приглашение", "Приглашение слишком велико для QR-кода. Используйте текст или файл .miga.", NotificationKind.Warning); }

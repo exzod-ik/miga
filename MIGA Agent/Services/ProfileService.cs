@@ -10,7 +10,7 @@ using MIGA_Agent.Models;
 
 namespace MIGA_Agent.Services;
 
-public sealed partial class ProtocolV2ProfileService
+public sealed partial class ProfileService
 {
     public async Task<string> ExportAsync(string profileId, CancellationToken cancellationToken = default)
     {
@@ -20,7 +20,7 @@ public sealed partial class ProtocolV2ProfileService
         if (!reply.RootElement.GetProperty("ok").GetBoolean())
             throw new IOException("Сохранённое приглашение недоступно.");
         string value = reply.RootElement.GetProperty("invitation").GetString() ?? "";
-        ProtocolV2Invitation.Parse(value);
+        ProtocolInvitation.Parse(value);
         return value;
     }
 
@@ -112,8 +112,8 @@ public sealed partial class ProtocolV2ProfileService
         string? protocol = reply.RootElement.TryGetProperty("protocol", out var version) ? version.GetString() : null;
         return new(state, action == "try_legacy" ? action : null, reason, retryAfterMs)
         {
-            Protocol = protocol is "2.0" or "2.1" ? protocol : null,
-            AdminReady = state == "ready" && protocol == "2.1" &&
+            Protocol = protocol != null && ProtocolCatalog.Current.Supports(new(protocol)) ? protocol : null,
+            AdminReady = state == "ready" && ProtocolCatalog.Current.SupportsAdministration(protocol) &&
                 reply.RootElement.TryGetProperty("session_admin_ready", out var admin) && admin.ValueKind == JsonValueKind.True
         };
     }

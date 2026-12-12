@@ -90,7 +90,7 @@ object SessionValidator {
     }
 
     fun server(profile: ServerProfile, secret: InvitationSecret): ServerSession {
-        require(!profile.requiresInvitation) { "Введите новое приглашение miga2 для сервера ${profile.name}" }
+        require(!profile.requiresInvitation) { "Введите новое приглашение MIGA для сервера ${profile.name}" }
         val (address, first, last) = endpoint(profile.address, profile.firstPort.toString(), profile.lastPort.toString())
         val invitation = parseServerQr(secret.invitation)
         require(invitation.address == address && invitation.firstPort == first && invitation.lastPort == last) { "Invitation endpoint mismatch" }

@@ -4,7 +4,7 @@
 #include <sodium/crypto_hash_sha256.h>
 #include <sodium/utils.h>
 #include "ConfigManager.h"
-#include "ProtocolProfiles.h"
+#include "ProtocolCatalog.h"
 
 using namespace std;
 
@@ -38,9 +38,9 @@ bool ServerConfig::IsDomainRedirect(std::string domain) const {
     return false;
 }
 
-ConfigManager::ConfigManager(Logger* logger, std::function<bool(const std::string&, miga::v2::Invitation&)> loadProfile)
+ConfigManager::ConfigManager(Logger* logger, std::function<bool(const std::string&, miga::runtime::ProfileEndpoint&)> loadProfile)
     : m_Logger(logger)
-    , loadProfile_(loadProfile ? std::move(loadProfile) : ProtocolProfiles::Load)
+    , loadProfile_(std::move(loadProfile))
     , m_LogLevel(LOGGER_LEVEL_NONE) {
 }
 
@@ -128,14 +128,12 @@ bool ConfigManager::ParseServer(const json& serverJson, ServerConfig& server) {
     const auto protocol = serverJson.find("protocol");
     if (serverJson.contains("encryption") || serverJson.contains("server_ports") || protocol == serverJson.end())
         return false;
-    if (*protocol == "2.0")
-        server.controlVersion = miga::v2::ControlVersion::V20;
-    else if (*protocol == "2.1")
-        server.controlVersion = miga::v2::ControlVersion::V21;
-    else if (!protocol->is_number_integer() || *protocol != 2) {
+    server.provider = miga::runtime::protocols.Find(*protocol);
+    if (!server.provider) {
         m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid reason=unsupported_protocol");
         return false;
     }
+    if (protocol->is_string()) server.controlVersion = protocol->get<std::string>();
     if (serverJson.contains("requires_invitation") && !serverJson["requires_invitation"].is_boolean()) return false;
     if (serverJson.value("requires_invitation", false)) {
         if ((serverJson.contains("profile_id") && serverJson["profile_id"] != "") ||
@@ -146,8 +144,10 @@ bool ConfigManager::ParseServer(const json& serverJson, ServerConfig& server) {
     server.credentialId = serverJson.value("credential_id", server.profileId);
     if (serverJson.contains("credential_id") && (server.profileId.empty() || server.credentialId.size() != 32 ||
         server.credentialId.find_first_not_of("0123456789abcdef") != std::string::npos)) return false;
-    miga::v2::Invitation invitation;
-    if (!miga::v2::Initialize() || !loadProfile_(server.credentialId, invitation)) return false;
+    miga::runtime::ProfileInfo invitation;
+    if (loadProfile_) {
+        if (!loadProfile_(server.credentialId, invitation)) return false;
+    } else if (miga::runtime::LoadProfile(server.credentialId, invitation) != server.provider) return false;
     server.serverIP = invitation.host;
     server.portStart = invitation.portStart;
     server.portEnd = invitation.portEnd;
@@ -305,7 +305,7 @@ void IPRule::Normalize() {
 }
 
 bool ServerConfig::SameTransport(const ServerConfig& other, bool negotiatedVersionMatches) const {
-    return profileId == other.profileId && credentialId == other.credentialId &&
+    return provider == other.provider && profileId == other.profileId && credentialId == other.credentialId &&
         serverIP == other.serverIP && portStart == other.portStart &&
         portEnd == other.portEnd && (negotiatedVersionMatches || controlVersion == other.controlVersion);
 }

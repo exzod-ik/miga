@@ -313,7 +313,7 @@ public partial class MainViewModel
     public async Task AddInvitationAsync(string value)
     {
         value = value.Trim();
-        var invitation = ProtocolV2Invitation.Parse(value);
+        var invitation = ProtocolInvitation.Parse(value);
         if (!_dialogService.ShowYesNo($"Добавить сервер «{invitation.Host}» ({invitation.FirstPort}–{invitation.LastPort})?",
             "Импорт приглашения MIGA")) return;
         var context = await ReadExchangeAsync();

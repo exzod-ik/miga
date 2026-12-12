@@ -2,7 +2,7 @@
 
 #include <memory>
 #include <string>
-#include <vector>
+#include <unordered_set>
 
 class ConfigManager;
 class Logger;
@@ -16,7 +16,7 @@ public:
     bool ReloadConfig(const std::string& path, std::string* revision = nullptr);
     bool IsRunning() const;
     bool IsFullRouting() const;
-    std::vector<std::string> NegotiatedProfiles() const;
+    void RememberNegotiatedProfiles(std::unordered_set<std::string>& remembered) const;
 private:
     friend struct NetworkRuntimeTests;
     struct Impl;

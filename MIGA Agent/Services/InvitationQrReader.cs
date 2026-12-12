@@ -12,7 +12,7 @@ public static class InvitationQrReader
     public static string Read(string file)
     {
         string invitation = ReadText(file);
-        ProtocolV2Invitation.Parse(invitation);
+        ProtocolInvitation.Parse(invitation);
         return invitation;
     }
 

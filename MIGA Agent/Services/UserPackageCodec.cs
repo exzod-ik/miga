@@ -28,9 +28,9 @@ internal static class UserPackageCodec
             string text = Utf8.GetString(bytes);
             if (text.StartsWith('\uFEFF')) text = text[1..];
             text = text.Trim();
-            if (text.StartsWith("miga2:", StringComparison.Ordinal))
+            if (ProtocolCatalog.Current.Recognizes(text))
             {
-                var invite = ProtocolV2Invitation.Parse(text);
+                var invite = ProtocolInvitation.Parse(text);
                 return new("windows",
                     [new(StableId($"legacy/{invite.Host.ToLowerInvariant()}/{invite.FirstPort}/{invite.LastPort}"),
                         invite.Host, invite.Host, invite.FirstPort, invite.LastPort, [], [], [], text)], null, true);
@@ -163,7 +163,7 @@ internal static class UserPackageCodec
         if (routesOnly && invitation != null) throw Invalid();
         if (invitation != null)
         {
-            var parsed = ProtocolV2Invitation.Parse(invitation);
+            var parsed = ProtocolInvitation.Parse(invitation);
             if (host != parsed.Host || first != parsed.FirstPort || last != parsed.LastPort) throw Invalid();
         }
 

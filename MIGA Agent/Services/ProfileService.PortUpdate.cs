@@ -5,7 +5,7 @@ namespace MIGA_Agent.Services;
 
 internal sealed class ControlPortsProfileException(string message, Exception? inner = null) : IOException(message, inner);
 
-public sealed partial class ProtocolV2ProfileService
+public sealed partial class ProfileService
 {
     internal async Task UpdateControlPortsAsync(string profileId, JsonElement update)
     {

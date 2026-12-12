@@ -62,7 +62,7 @@ internal sealed class ServerAdministrationCard : ObservableObject
     internal bool CanStartDirectSession => HasIdentity && HasHiddenRouteProfiles &&
         SshActionServer?.IsSshConnected != true && !HasConfirmedVpn && !IsDirectConnected;
     public bool ShowDirectSession => IsDirectConnected || CanStartDirectSession;
-    public string DirectSessionAction => IsDirectConnected ? "Отключить MIGA 2.1" : "Подключиться по MIGA 2.1";
+    public string DirectSessionAction => IsDirectConnected ? "Отключить MIGA" : "Подключиться по MIGA";
 
     internal void SetDirectSession(DirectServerAdminSession? session, AdminCardProfile? profile = null)
     {

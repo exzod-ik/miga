@@ -11,7 +11,7 @@ public partial class MainViewModel
     internal async Task<string?> ReadProfileServerFingerprintAsync(ServerTabViewModel tab)
     {
         if (tab.ProfileId is not { Length: 32 } access || tab.RequiresInvitation) return null;
-        try { return ProtocolV2Invitation.Parse(await ReadExchangeAccessAsync(access)).ServerKeyFingerprint; }
+        try { return ProtocolInvitation.Parse(await ReadExchangeAccessAsync(access)).ServerKeyFingerprint; }
         catch (Exception error) when (error is IOException or InvalidDataException or NotSupportedException) { return null; }
     }
 
@@ -26,11 +26,11 @@ public partial class MainViewModel
             try
             {
                 string access = await ReadExchangeAccessAsync(profile.ProfileId!);
-                return (Profile: profile, Invitation: ProtocolV2Invitation.Parse(access));
+                return (Profile: profile, Invitation: ProtocolInvitation.Parse(access));
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or NotSupportedException)
             {
-                return (Profile: profile, Invitation: (ProtocolV2Invitation?)null);
+                return (Profile: profile, Invitation: (ProtocolInvitation?)null);
             }
         }));
         var matched = results.Where(row => row.Invitation?.Host == evidence.VpnHost &&

@@ -1,6 +1,5 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
-#include "ProtocolProfiles.h"
 #include <chrono>
 #include <fstream>
 
@@ -134,10 +133,7 @@ void CMigaClient::RequestReloadConfig() {
 }
 
 void CMigaClient::RememberNegotiatedProtocols() {
-    for (const auto& profile : m_NetworkRuntime.NegotiatedProfiles()) {
-        if (m_RememberedNegotiations.count(profile) == 0 && ProtocolProfiles::RememberNegotiatedV21(profile))
-            m_RememberedNegotiations.insert(profile);
-    }
+    m_NetworkRuntime.RememberNegotiatedProfiles(m_RememberedNegotiations);
 }
 
 void CMigaClient::ReloadConfig() {

@@ -26,7 +26,7 @@ internal sealed class ControlEntryRoute : IAsyncDisposable
         try
         {
             await route.pipe.ConnectAsync(operation.Token);
-            ProtocolV2ProfileService.VerifyServerIdentity(route.pipe);
+            ProfileService.VerifyServerIdentity(route.pipe);
             var request = JsonSerializer.Serialize(new
             {
                 command = "control_entry_register",

@@ -266,9 +266,9 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             if (direct != null || canRestore && !sshHasConnection && !migaConnected) {
                 VariantPanel {
                     if (direct != null) {
-                        VariantRow("Отключить MIGA 2.1") { model.disconnectHiddenAdministration(card.id) }
+                        VariantRow("Отключить MIGA") { model.disconnectHiddenAdministration(card.id) }
                     } else {
-                        VariantRow("Подключиться по MIGA 2.1", enabled = !directConnecting &&
+                        VariantRow("Подключиться по MIGA", enabled = !directConnecting &&
                             opening == null && verifying == null && !ssh.checking) {
                             if (hiddenProfiles.size == 1) connectDirect(hiddenProfiles.single()) else chooseDirect = true
                         }

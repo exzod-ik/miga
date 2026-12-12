@@ -1,4 +1,5 @@
 #include "NetworkRuntimeImpl.h"
+#include <sodium/randombytes.h>
 #include "runtime/SyntheticDnsWire.h"
 #include <fstream>
 
@@ -94,13 +95,14 @@ bool NetworkRuntime::IsFullRouting() const {
     return configuration && configuration->fullRoutingServerId != 0;
 }
 
-std::vector<std::string> NetworkRuntime::NegotiatedProfiles() const {
-    std::vector<std::string> profiles;
+void NetworkRuntime::RememberNegotiatedProfiles(std::unordered_set<std::string>& remembered) const {
     if (const auto configuration = impl_->published.load())
-        for (const auto& server : configuration->servers)
-            if (server.transport->session && server.transport->session->HasNegotiatedUpgrade())
-                profiles.push_back(server.rules.credentialId);
-    return profiles;
+        for (const auto& server : configuration->servers) {
+            const auto& session = server.transport->session;
+            const auto& id = server.rules.credentialId;
+            if (session && session->HasNegotiatedUpgrade() && !remembered.count(id) && session->RememberUpgrade(id))
+                remembered.insert(id);
+        }
 }
 
 NetworkRuntime::~NetworkRuntime() = default;
@@ -322,7 +324,7 @@ std::vector<uint32_t> NetworkRuntime::Impl::ResolveBootstrapIpv4(std::string_vie
         const BootstrapScope direct(bootstrapDnsTuple, BootstrapDnsKey({17, ntohl(local.sin_addr.s_addr),
             ntohs(local.sin_port), server, BootstrapDnsPort}));
         uint16_t id = 0;
-        miga::v2::Random(reinterpret_cast<uint8_t*>(&id), sizeof(id));
+        randombytes_buf(&id, sizeof(id));
         const auto query = BuildSyntheticDnsQuery(*name, 1, id, BootstrapDnsPayload);
         if (query.empty() || send(channel.handle, reinterpret_cast<const char*>(query.data()), static_cast<int>(query.size()), 0)
             != static_cast<int>(query.size()))
@@ -390,13 +392,12 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
     result->dnsResolverReservedThrough = dnsResolverReservedThrough;
     std::unordered_set<size_t> reused;
     std::vector<std::shared_ptr<Transport>> newTransports;
-    auto newSessions = std::make_shared<std::vector<std::weak_ptr<miga::v2::ProtocolV2Session>>>();
+    auto newSessions = std::make_shared<std::vector<std::weak_ptr<ClientSession>>>();
     for (const auto& rules : servers) {
         std::shared_ptr<Transport> transport;
         if (previous) for (const auto& old : previous->servers) {
             if (reused.count(old.transport->id)) continue;
-            const bool negotiatedVersionMatches = rules.controlVersion == miga::v2::ControlVersion::V21 &&
-                old.transport->session && old.transport->session->HasNegotiatedUpgrade();
+            const bool negotiatedVersionMatches = old.transport->session && old.transport->session->MatchesUpgrade(rules);
             if (old.rules.SameTransport(rules, negotiatedVersionMatches)) { transport = old.transport; break; }
         }
         if (!transport) {
@@ -432,26 +433,9 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
         const auto error = windowsRoutes.Resolve(transport->destination, route);
         if (error != NO_ERROR) Error("tunnel_route_failed", error);
         if (!transport->session) {
-            miga::v2::Invitation invitation;
-            if (!ProtocolProfiles::Load(rules.credentialId, invitation)) return {};
-            using Session = miga::v2::ProtocolV2Session;
-            const bool knownV21 = rules.controlVersion == miga::v2::ControlVersion::V21 ||
-                ProtocolProfiles::HasNegotiatedV21(rules.credentialId, invitation);
-            const auto confirmation = rules.controlVersion || knownV21 ? Session::LoginConfirmation::None
-                : ProtocolProfiles::LoadLoginConfirmation(rules.credentialId, invitation);
-            const bool legacy = !knownV21 && (rules.controlVersion == miga::v2::ControlVersion::V20 ||
-                confirmation == Session::LoginConfirmation::None || confirmation == Session::LoginConfirmation::LegacyUtc);
-            const auto loginMode = legacy ? Session::LoginMode::LegacyUtc : Session::LoginMode::Challenge;
-            transport->session = std::make_shared<Session>(invitation, transport->destination, transport->reservation, loginMode);
-            if (!rules.controlVersion && !knownV21) {
-                transport->session->ConfigureLoginConfirmation(confirmation,
-                    [profile = rules.credentialId, serverKey = invitation.serverKey, clientId = invitation.clientId](auto mode) {
-                        miga::v2::Invitation identity;
-                        identity.serverKey = serverKey;
-                        identity.clientId = clientId;
-                        return ProtocolProfiles::SaveLoginConfirmation(profile, identity, mode);
-                    });
-            }
+            if (!rules.provider) return {};
+            transport->session = rules.provider->create(rules, transport->destination, transport->reservation);
+            if (!transport->session) return {};
             transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
             newTransports.push_back(transport);
             newSessions->push_back(transport->session);
@@ -947,9 +931,9 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         options = diagnostics.Options(view.tuple, server.transport->id, work, view.length);
     if (!options.preserveMss) dirty |= ClampMss(work, view, config->mss);
     const auto& transport = server.transport;
-    auto state = transport->session->Snapshot();
+    const auto overheadBytes = transport->session->Overhead();
     if (options.dontFragment) {
-        if (view.length + 36 > ready.mtu) {
+        if (view.length + overheadBytes > ready.mtu) {
             diagnostics.RejectBeforeSend(options.session);
             return;
         }
@@ -957,25 +941,19 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         dirty = true;
     }
     if (!options.preserveMss && view.tuple.protocol == 6 && view.syn) {
-        const auto overhead = uint32_t(36 + view.header + size_t(work[view.header + 12] >> 4) * 4);
+        const auto overhead = uint32_t(overheadBytes + view.header + size_t(work[view.header + 12] >> 4) * 4);
         if (ready.mtu > overhead) dirty |= ClampMss(work, view, static_cast<uint16_t>((std::min)(uint32_t(config->mss), ready.mtu - overhead)));
     }
-    if (!state || !state->addresses.count(view.tuple.localIp)) {
-        transport->session->RequestAddress(view.tuple.localIp);
-        if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
-        sessionWaiting.push_back({{buffers.Copy(work, view.length), address, view, Clock::now(),
-            timing.received, timing.waitedForRoute}, route, dirty});
-        sessionWaitingBytes += view.length;
-        return;
-    }
-    if (options.probe.run) diagnostics.load.Record(miga::diagnostics::LoadCounters::Selected, options.probe);
-    WinDivertHelperCalcChecksums(work, static_cast<UINT>(view.length), nullptr, 0);
+    auto prepare = [&] {
+        if (options.probe.run) diagnostics.load.Record(miga::diagnostics::LoadCounters::Selected, options.probe);
+        WinDivertHelperCalcChecksums(work, static_cast<UINT>(view.length), nullptr, 0);
+    };
     static const auto addresses = [] {
         std::array<WINDIVERT_ADDRESS, 64> values{};
         for (auto& value : values) {value.Outbound = 1; value.IPChecksum = 1; value.UDPChecksum = 1;}
         return values;
     }();
-    const auto sendBatch = [&](const uint8_t* data, size_t bytes, size_t count, bool last) {
+    auto sendBatch = [&](const uint8_t* data, size_t bytes, size_t count, bool last) {
         const auto* sample = last && timing.received != Clock::time_point{} ? &timing : nullptr;
         if (options.session) {
             diagnostics.Submitted(options.session);
@@ -987,33 +965,30 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         }
         return tunnel.Send(network, data, bytes, addresses.data(), count, sample);
     };
-    if (state) {
-        const auto transmit = [&](uint8_t* packet, size_t length, bool lastInner) {
-            if (!miga::v2::TranslateAddress(packet, length, view.tuple.localIp, state->addresses.at(view.tuple.localIp), true)) return false;
-            const size_t maximumPayload = ready.mtu > 28 ? ready.mtu - 28 : 0;
-            const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), maximumPayload));
-            return datagram.BuildGenerated(capacity, [&](uint8_t* output, size_t available) {
-                return miga::v2::EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
-                    packet, length, output, available, maximumPayload);
-            }, ready.path.source, transport->destination, transport->localPort, state->port, ++packetId,
-                ready.mtu, [&](const uint8_t* data, size_t bytes, size_t count, bool lastOuter) {
-                    return sendBatch(data, bytes, count, lastInner && lastOuter);
-                }, options.dontFragment);
-        };
-        if (view.length > miga::v2::MaxInner) {
-            std::vector<miga::v2::Bytes> fragments; miga::v2::Bytes icmp;
-            if (!miga::v2::FragmentInner(work, view.length, fragments, icmp)) {Drop("v2_fragment_invalid"); return;}
-            if (!icmp.empty()) {
-                auto reply = address; reply.Outbound = 0; reply.IPChecksum = 1;
-                reinject.Send(network, icmp.data(), icmp.size(), &reply, 1); return;
-            }
-            for (auto& fragment : fragments) {
-                if (!transmit(fragment.data(), fragment.size(), &fragment == &fragments.back())) {
-                    Drop("v2_send_failed"); return;
-                }
-            }
-        } else if (!transmit(work, view.length, true)) {Drop("v2_send_failed"); return;}
-        transport->session->MarkActivity();
+    struct Callbacks {
+        decltype(prepare)& before;
+        decltype(sendBatch)& send;
+    } callbacks{prepare, sendBatch};
+    DatagramOutput output{datagram, ready.path.source, transport->destination, transport->localPort, packetId,
+        ready.mtu, options.dontFragment, &callbacks,
+        [](void* context) { static_cast<Callbacks*>(context)->before(); },
+        [](void* context, const uint8_t* data, size_t bytes, size_t count, bool last) {
+            return static_cast<Callbacks*>(context)->send(data, bytes, count, last);
+        }};
+    Buffer icmp;
+    bool pending = false;
+    const auto error = transport->session->Send(work, view.length, view.tuple.localIp, output, icmp, pending);
+    if (pending) {
+        if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
+        sessionWaiting.push_back({{buffers.Copy(work, view.length), address, view, Clock::now(),
+            timing.received, timing.waitedForRoute}, route, dirty});
+        sessionWaitingBytes += view.length;
+        return;
+    }
+    if (error) { Drop(error); return; }
+    if (!icmp.empty()) {
+        auto reply = address; reply.Outbound = 0; reply.IPChecksum = 1;
+        reinject.Send(network, icmp.data(), icmp.size(), &reply, 1); return;
     }
     ++sentTunnel;
 }
@@ -1024,8 +999,7 @@ void NetworkRuntime::Impl::DrainSessions() {
         auto pending = std::move(sessionWaiting.front()); sessionWaiting.pop_front(); sessionWaitingBytes -= pending.packet.view.length;
         const auto* server = config->ById(pending.route.serverId);
         if (!server || now - pending.packet.received >= std::chrono::seconds(30)) {Drop("session_not_ready"); continue;}
-        const auto state = server->transport->session->Snapshot();
-        if (!state || !state->addresses.count(pending.packet.view.tuple.localIp)) {
+        if (!server->transport->session->HasAddress(pending.packet.view.tuple.localIp)) {
             sessionWaitingBytes += pending.packet.view.length; sessionWaiting.push_back(std::move(pending)); continue;
         }
         Send(pending.packet, pending.route, pending.dirty);
@@ -1050,9 +1024,8 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         const auto found = config->inboundPorts.find(view.tuple.remotePort);
         if (found != config->inboundPorts.end()) {
             const auto& server = config->servers[found->second];
-            auto state = server.transport->session->Snapshot();
             if (htonl(view.tuple.localIp) == server.transport->destination &&
-                (state && view.tuple.localPort == state->port)) remote = &server;
+                server.transport->session->AcceptsPort(view.tuple.localPort)) remote = &server;
         }
     }
     if (!remote) {
@@ -1078,40 +1051,24 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     }
     const auto serverId = remote->transport->id;
     const bool secondaryInFullRouting = config->fullRoutingServerId && serverId != config->fullRoutingServerId;
-    const auto length = Read16(bytes + view.header + 4) - 8;
-    auto* inner = bytes + view.header + 8;
-    const auto decodedState = remote->transport->session->Snapshot();
+    const size_t datagramLength = Read16(bytes + view.header + 4);
+    if (datagramLength < 8 || view.header + datagramLength > view.length) {Drop("invalid_tunnel_payload"); return;}
+    const auto length = datagramLength - 8;
     const bool adminOnly = secondaryInFullRouting && !diagnostics.enabled.load(std::memory_order_relaxed);
-    if (adminOnly && (!decodedState || !decodedState->admin || length > miga::v2::MaxAdminDatagram)) {
-        Drop("full_routing_wrong_server");
-        return;
-    }
-    if (length < 28) {Drop("invalid_tunnel_payload"); return;}
-    {
-        const auto& state = decodedState;
-        if (!state || view.tuple.localPort != state->port ||
-            !miga::v2::DecryptData(state->keys.dataS2C, state->keys.prefixS2C, inner, length, decryptedV2)) {
-            Drop("v2_invalid_payload");
-            return;
-        }
-        if (remote->transport->session->ReceiveSessionAdmin(*state, decryptedV2)) return;
-        if (adminOnly) {Drop("full_routing_wrong_server"); return;}
-        inner = decryptedV2.data();
-        if (decryptedV2.size() < 20 || (inner[0] >> 4) != 4) {Drop("v2_invalid_response"); return;}
-        const auto virtualIp = miga::v2::Get32(inner + 16);
-        const auto original = std::find_if(state->addresses.begin(), state->addresses.end(), [&](const auto& item) { return item.second == virtualIp; });
-        if (original == state->addresses.end() || !miga::v2::TranslateAddress(inner, decryptedV2.size(), virtualIp, original->first, false)) {Drop("v2_unknown_address"); return;}
-    }
-    size_t innerLength = decryptedV2.size();
+    std::string context;
+    auto payload = remote->transport->session->Decode(bytes + view.header + 8, length, view.tuple.localPort,
+        adminOnly, decodedPayload, context);
+    if (payload.error) {Drop(payload.error); return;}
+    if (!payload.bytes) return;
+    if (adminOnly) {Drop("full_routing_wrong_server"); return;}
+    auto* inner = payload.bytes;
+    size_t innerLength = payload.length;
+    if (innerLength < 20) {Drop("invalid_inner_packet"); return;}
     if (Read16(inner + 6) & 0x3fff) {
-        const auto& state = decodedState;
-        if (!state) {Drop("v2_session_unavailable"); return;}
-        miga::v2::Bytes identity; miga::v2::Put64(identity, uint64_t(remote->transport->id));
-        identity.insert(identity.end(), state->session.begin(), state->session.end()); miga::v2::Put64(identity, state->generation);
-        const std::string context(reinterpret_cast<const char*>(identity.data()), identity.size());
+        context.append(reinterpret_cast<const char*>(&serverId), sizeof(serverId));
         const auto result = innerReassembler.Add(inner, innerLength, innerReassembled, context, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
-        if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("v2_fragment_invalid"); return;}
+        if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("inner_fragment_invalid"); return;}
         inner = innerReassembled.data(); innerLength = innerReassembled.size();
     }
     PacketView decoded;
@@ -1140,9 +1097,9 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         diagnostics.TracksPort(decoded.IncomingTuple()) &&
         diagnostics.Options(decoded.IncomingTuple(), remote->transport->id).preserveMss)) {
         uint16_t maximum = config->mss;
-        if (decodedState && decoded.tuple.protocol == 6 && decoded.syn) {
+        if (decoded.tuple.protocol == 6 && decoded.syn) {
             const auto route = routes.find(remote->transport->id);
-            const auto overhead = uint32_t(36 + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4);
+            const auto overhead = uint32_t(remote->transport->session->Overhead() + decoded.header + size_t(inner[decoded.header + 12] >> 4) * 4);
             if (route != routes.end() && route->second.mtu > overhead)
                 maximum = static_cast<uint16_t>((std::min)(uint32_t(maximum), route->second.mtu - overhead));
         }
@@ -1177,10 +1134,10 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
 void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, Clock::time_point capturedAt) {
     ++captured;
     if (size >= 20 && (bytes[0] >> 4) == 4 && (Read16(bytes + 6) & 0x3fff) && (bytes[9] == 6 || bytes[9] == 17)) {
-        const auto result = reassembler.Add(bytes, size, reassembledV2, {}, &capturedAt);
+        const auto result = reassembler.Add(bytes, size, outerReassembled, {}, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("ipv4_fragment_invalid"); return;}
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
-        bytes = reassembledV2.data(); size = reassembledV2.size();
+        bytes = outerReassembled.data(); size = outerReassembled.size();
         if (config->dnsResolverEnabled) address.TCPChecksum = address.UDPChecksum = 0;
     }
     PacketView view;
@@ -1408,9 +1365,9 @@ bool NetworkRuntime::Impl::MatchesOnlinePortsTarget(const std::string& profile, 
     return matched && running.load() && published.load() == active;
 }
 
-std::string NetworkRuntime::Impl::RequestProfileAdmin(const std::string& profile, const miga::v2::Id& operation,
-                                                      const miga::v2::Bytes& command, const miga::v2::Key* fingerprint,
-                                                      const miga::v2::Id* initiator) {
+std::string NetworkRuntime::Impl::RequestProfileAdmin(const std::string& profile, const OperationId& operation,
+                                                      const Buffer& command, const Fingerprint* fingerprint,
+                                                      const OperationId* initiator) {
     if (!running.load()) return R"({"error":"session_changed"})";
     const auto transport = FindAdminTransport(profile);
     if (!transport) return R"({"error":"profile_not_configured"})";
@@ -1656,29 +1613,20 @@ bool NetworkRuntime::Impl::Start() {
             if (server.rules.profileId == profile && server.transport->session)
             {
                 const auto& session = server.transport->session;
-                const auto refusal = session->LastRefusal();
-                const auto snapshot = session->Snapshot();
-                return ProtocolProfiles::ProfileStatus{
-                    session->Status(),
-                    refusal.present ? std::string(miga::v2::BusyReasonName(refusal.reason)) : std::string(),
-                    refusal.present ? refusal.nextRetryMs : 0,
-                    snapshot ? (snapshot->version == miga::v2::ControlVersion::V21 ? "2.1" : "2.0") : "",
-                    snapshot && session->HasReadySessionAdmin(*snapshot)};
+                return session->Details();
             }
         return ProtocolProfiles::ProfileStatus{};
     }, [this](const std::string& profile) {
         const auto active = published.load();
         if (active) for (const auto& server : active->servers) {
             if (server.rules.profileId != profile || !server.transport->session) continue;
-            const auto bytes = server.transport->session->OpenDiagnostics();
-            if (bytes.size() != 66) return std::string();
+            const auto access = server.transport->session->OpenDiagnostics();
+            if (!access.port) return std::string();
             const auto address = ntohl(server.transport->destination);
             const auto host = std::to_string(address >> 24) + "." + std::to_string((address >> 16) & 255) + "." +
                 std::to_string((address >> 8) & 255) + "." + std::to_string(address & 255);
             return DiagnosticSession::Json{{"ok", true}, {"host", host},
-                {"port", miga::v2::Get16(bytes.data())},
-                {"fingerprint", miga::v2::Base64(bytes.data() + 2, 32)},
-                {"ticket", miga::v2::Base64(bytes.data() + 34, 32)}}.dump();
+                {"port", access.port}, {"fingerprint", access.fingerprint}, {"ticket", access.ticket}}.dump();
         }
         return std::string();
     }, [this](const std::string& profile, const std::string& action) {
@@ -1690,7 +1638,7 @@ bool NetworkRuntime::Impl::Start() {
             if (action == "try_legacy" && session->RequestCompatibility()) return std::string("accepted");
         }
         return std::string();
-    }, [this](const std::string& profile, const miga::v2::Id& operation, const miga::v2::Bytes& command) {
+    }, [this](const std::string& profile, const OperationId& operation, const Buffer& command) {
         return RequestProfileAdmin(profile, operation, command);
     }, [this](const std::string& profile, uint16_t first, uint16_t last) {
         const auto active = published.load();
@@ -1707,8 +1655,8 @@ bool NetworkRuntime::Impl::Start() {
         return result;
     }, [this](const std::string& profile, const std::string& credential, const std::string& host) {
         return MatchesOnlinePortsTarget(profile, credential, host);
-    }, [this](const std::string& profile, const miga::v2::Id& operation, const miga::v2::Bytes& command,
-              const miga::v2::Key& fingerprint, const miga::v2::Id& initiator) {
+    }, [this](const std::string& profile, const OperationId& operation, const Buffer& command,
+              const Fingerprint& fingerprint, const OperationId& initiator) {
         return RequestProfileAdmin(profile, operation, command, &fingerprint, &initiator);
     });
     diagnostics.Start([this](DWORD pid, const DiagnosticSession::Json& request) {

@@ -47,6 +47,26 @@ timeout() {
             path.write_text(harness + helper, encoding='utf8', newline='\n')
             return subprocess.run([BASH, path.as_posix(), missing, manager, str(failure), systemd, str(int(verify)), failure_stage], capture_output=True, text=True, timeout=15)
 
+    def test_server_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            script = stage / 'install.sh'
+            script.write_text((SOURCE / 'install.sh').read_text(encoding='utf8'), encoding='utf8', newline='\n')
+            (stage / 'install-v2.sh').write_text('printf "install <%s> <%s> <%s>" "$@"', encoding='utf8')
+            (stage / 'update-v2.py').write_text('import sys; print("update", sys.argv[1])', encoding='utf8')
+            for flag in ('--install', '--protocol-v2'):
+                result = subprocess.run([BASH, script.as_posix(), flag, 'example.org', '', '--install-receipt'],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, 'install <example.org> <> <--install-receipt>')
+            result = subprocess.run([BASH, script.as_posix(), '--unsupported'], capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            if os.name != 'nt':
+                result = subprocess.run([BASH, script.as_posix(), '--update', 'example.org'],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'update example.org')
+
     def test_existing_no_package_commands(self):
         result = self.execute(manager='none')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -103,7 +123,10 @@ timeout() {
         self.assertNotIn('--sntp', installer)
         self.assertNotIn('--sntp', updater)
         agent = (SOURCE.parent / 'MIGA Agent/Administration/ManagedServerViewModel.cs').read_text(encoding='utf8')
-        self.assertIn('bash prepare-dependencies.sh && python3 update-v2.py', agent)
+        self.assertIn('bash prepare-dependencies.sh && bash install.sh --update', agent)
+        dispatch = (SOURCE / 'install.sh').read_text(encoding='utf8')
+        self.assertIn('exec python3 "$directory/update-v2.py" "$@"', dispatch)
+        self.assertIn('exec bash "$directory/install-v2.sh" "$@"', dispatch)
 
 
 if __name__ == '__main__':

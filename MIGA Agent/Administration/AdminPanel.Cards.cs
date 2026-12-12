@@ -141,14 +141,9 @@ public partial class AdminPanel
                 if (isCurrent?.Invoke() == false) return null;
                 if (session.State != "ready" || !session.AdminReady)
                 {
-                    reasons.Add(session.Protocol switch
-                    {
-                        "2.0" => "2.0 · управление требует 2.1",
-                        "2.1" when session.State == "ready" => "2.1 · канал администрирования недоступен",
-                        "2.1" => "2.1 · сеанс ещё не готов",
-                        _ when session.State == "ready" => "согласованная версия недоступна",
-                        _ => "сеанс ещё не готов"
-                    });
+                    var reason = session.State == "ready" ? "канал администрирования недоступен" : "сеанс ещё не готов";
+                    reasons.Add(session.Protocol is { } version ? $"{version} · {reason}" :
+                        session.State == "ready" ? "согласованная версия недоступна" : reason);
                     continue;
                 }
                 string profileId = candidate.Id;
@@ -159,21 +154,21 @@ public partial class AdminPanel
                 if (capabilities.ValueKind != JsonValueKind.Object || !model.AdminLocalServiceRunning() ||
                     !card.Profiles.Contains(candidate) || !candidate.Profile.Enabled || candidate.Profile.ProfileId != profileId)
                     continue;
-                var channel = new ServerAdminChannel("M.I.G.A. 2.1", initiator, host, capabilities, request,
+                var channel = new ServerAdminChannel($"M.I.G.A. {session.Protocol}", initiator, host, capabilities, request,
                     ProfileId: profileId, CheckPortTarget: () => model.CheckOnlineControlPortsTargetAsync(profileId, host));
                 if (supported?.Invoke(channel) == false)
                 {
                     verified ??= candidate;
-                    reasons.Add("2.1 · команда не поддерживается");
+                    reasons.Add($"{session.Protocol} · команда не поддерживается");
                     continue;
                 }
                 card.ObserveVpnAccess(check, candidate,
-                    $"M.I.G.A. 2.1 · сеанс готов · Администратор сервера ({candidate.Profile.DisplayName})");
+                    $"M.I.G.A. {session.Protocol} · сеанс готов · Администратор сервера ({candidate.Profile.DisplayName})");
                 return channel;
             }
             catch (SshCommandFailure error) when (error.ServerErrorCode == "permission_denied")
             {
-                reasons.Add("2.1 · недостаточно прав администратора");
+                reasons.Add("недостаточно прав администратора");
             }
             catch (Exception error) when (IsChannelUnavailable(error))
             {
@@ -191,7 +186,7 @@ public partial class AdminPanel
     {
         var request = ServerAdministration.ViaVpn((id, command) => session.RequestAsync(id, command, current));
         var capabilities = await request(Guid.Empty, "client", "capabilities", null);
-        var channel = new ServerAdminChannel("MIGA 2.1", "vpn:" + target.ClientId, target.Host,
+        var channel = new ServerAdminChannel("MIGA", "vpn:" + target.ClientId, target.Host,
             capabilities, request, Direct: true);
         if (!current() || !card.Profiles.Contains(target) || !channel.Supports("management"))
             throw new ServerAdminAccessException("Сервер не подтвердил права администратора по этому приглашению.");
@@ -237,7 +232,7 @@ public partial class AdminPanel
             {
                 await ReadDirectChannelAsync(card, session, target, Current);
                 card.SetDirectSession(session, target);
-                card.VpnStatus = "MIGA 2.1 · Администратор сервера";
+                card.VpnStatus = "MIGA · Администратор сервера";
             }
             catch
             {
@@ -489,7 +484,7 @@ public partial class AdminPanel
                     });
             if (section == "clients")
             {
-                Show(new ProtocolV2ClientsWindow(request, ImportAsync, server: card.DisplayName,
+                Show(new ServerClientsWindow(request, ImportAsync, server: card.DisplayName,
                     syncLocalInvitations: channel.Ssh?.SyncLocalInvitations, ssh: channel.Ssh?.CardSshManager,
                     managedByCard: true, invitationDisplayed: card.Operations.AcknowledgeInvitation));
             }
@@ -504,7 +499,7 @@ public partial class AdminPanel
                 Func<JsonElement, Task>? apply = AdminModel is { } model ? update =>
                     activeChannel.ProfileId is { } profileId
                         ? model.ApplyOnlineControlPortsAsync(profileId, activeChannel.Host, update)
-                        : throw new ServerAdminAccessException("Обновление профиля требует готового канала M.I.G.A. 2.1.") : null;
+                        : throw new ServerAdminAccessException("Для обновления профиля требуется готовый канал администрирования.") : null;
                 Show(new OnlineControlPortsWindow(request, channel.Host, apply, channel.ProfileId,
                     () => card.Operations.GetPendingPortId(activeChannel.Initiator),
                     () => (activeChannel.Host, activeChannel.ProfileId)));
@@ -526,7 +521,7 @@ public partial class AdminPanel
             {
                 activeChannel = selected;
                 if (editor != null) editor.Title = $"{editorTitle} · {selected.Label}";
-                if (editor is ProtocolV2ClientsWindow clientsWindow) clientsWindow.ObserveChannel(selected);
+                if (editor is ServerClientsWindow clientsWindow) clientsWindow.ObserveChannel(selected);
             }
 
             void Show(Window window)
@@ -542,7 +537,7 @@ public partial class AdminPanel
             async Task ImportAsync(string invitation)
             {
                 if (card.Fingerprint is not { } fingerprint ||
-                    ProtocolV2Invitation.Parse(invitation).ServerKeyFingerprint != fingerprint)
+                    ProtocolInvitation.Parse(invitation).ServerKeyFingerprint != fingerprint)
                     throw new InvalidDataException("Ключ службы в приглашении изменился.");
                 if (importNamedQuickProfile is { } import)
                 {
@@ -605,7 +600,7 @@ public partial class AdminPanel
                     return;
                 }
             }
-            string value = ProtocolV2Invitation.ReadIssuedInvitation(issued.Result);
+            string value = ProtocolInvitation.ReadIssuedInvitation(issued.Result);
             var invitation = new InvitationWindow(async payload =>
             {
                 if (!await importInvitation(payload)) throw new OperationCanceledException();

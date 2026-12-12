@@ -32,18 +32,18 @@ public interface IClientProfileAccess
 
 internal sealed class ClientProfileAccess(IClientConfigService config) : IClientProfileAccess
 {
-    public Task<string> GetStatusAsync(string profileId) => new ProtocolV2ProfileService().GetStatusAsync(profileId);
-    public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new ProtocolV2ProfileService().GetSessionStatusAsync(profileId);
-    public Task<bool> RequestCompatibilityAsync(string profileId, string action) => new ProtocolV2ProfileService().RequestCompatibilityAsync(profileId, action);
+    public Task<string> GetStatusAsync(string profileId) => new ProfileService().GetStatusAsync(profileId);
+    public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new ProfileService().GetSessionStatusAsync(profileId);
+    public Task<bool> RequestCompatibilityAsync(string profileId, string action) => new ProfileService().RequestCompatibilityAsync(profileId, action);
     public Task<JsonElement> RunBoundServerAdminAsync(string profileId, Guid operationId, JsonElement command,
         string expectedFingerprint, string expectedClientId) =>
-        new ProtocolV2ProfileService().RunSessionAdminAsync(profileId, operationId, command, expectedFingerprint, expectedClientId);
+        new ProfileService().RunSessionAdminAsync(profileId, operationId, command, expectedFingerprint, expectedClientId);
     public Task UpdateControlPortsAsync(string profileId, JsonElement update) =>
-        new ProtocolV2ProfileService().UpdateControlPortsAsync(profileId, update);
+        new ProfileService().UpdateControlPortsAsync(profileId, update);
     public Task CheckOnlineControlPortsTargetAsync(string profileId, string credentialId, string host) =>
-        new ProtocolV2ProfileService().CheckOnlineControlPortsTargetAsync(profileId, credentialId, host);
+        new ProfileService().CheckOnlineControlPortsTargetAsync(profileId, credentialId, host);
     public Task UpdateOnlineControlPortsAsync(string profileId, string credentialId, string host, JsonElement update) =>
-        new ProtocolV2ProfileService().UpdateOnlineControlPortsAsync(profileId, credentialId, host, update);
+        new ProfileService().UpdateOnlineControlPortsAsync(profileId, credentialId, host, update);
 
     public async Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
     {
@@ -57,7 +57,7 @@ internal sealed class ClientProfileAccess(IClientConfigService config) : IClient
         if (!IsProfileId(profileId)) throw new InvalidDataException("Неверная ссылка на VPN-профиль.");
         var invitation = await RunAsync(["--export-profile", profileId]) ??
             throw new IOException("Сохранённое VPN-приглашение недоступно.");
-        ProtocolV2Invitation.Parse(invitation);
+        ProtocolInvitation.Parse(invitation);
         return invitation;
     }
 

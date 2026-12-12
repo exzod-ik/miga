@@ -161,14 +161,15 @@ public partial class MainViewModel
 
     private void ObserveNegotiatedProtocols(ClientConfig current)
     {
-        var upgraded = current.Servers.Where(server => server.Protocol == ServerProtocol.V21 && server.ProfileId != null)
-            .Select(server => server.ProfileId).ToHashSet(StringComparer.Ordinal);
+        var upgraded = current.Servers.Where(server => ProtocolCatalog.Current.IsUpgrade(server.Protocol) && server.ProfileId != null)
+            .GroupBy(server => server.ProfileId!, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().Protocol, StringComparer.Ordinal);
         if (upgraded.Count == 0) return;
         foreach (var tab in Servers)
-            if (tab.ProfileId is { } id && upgraded.Contains(id) && !_pendingInvitations.ContainsKey(id))
-                tab.ObserveNegotiatedProtocol();
+            if (tab.ProfileId is { } id && upgraded.TryGetValue(id, out var negotiated) && !_pendingInvitations.ContainsKey(id))
+                tab.ObserveNegotiatedProtocol(negotiated);
         foreach (var server in _effectiveConfig?.Servers ?? [])
-            if (upgraded.Contains(server.ProfileId)) server.Protocol = ServerProtocol.V21;
+            if (server.ProfileId is { } profile && upgraded.TryGetValue(profile, out var version)) server.Protocol = version;
     }
 
     private void RebaseExternalOptions(ClientConfig current)

@@ -52,7 +52,7 @@ class MigaVpnService : VpnService() {
     private var probeScope: CoroutineScope? = null
     private val physicalPaths = mutableMapOf<Network, Map<String, PhysicalPath?>>()
     private val controllers = linkedMapOf<String, ConnectionController<Network>>()
-    private val transports = mutableMapOf<String, ProtocolV2Transport>()
+    private val transports = mutableMapOf<String, ProtocolTransport>()
     private var directController: ConnectionController<Network>? = null
     private var captureMode = CaptureMode.ASSIGNED_APPS
     private var replyCheck: Runnable? = null
@@ -89,7 +89,7 @@ class MigaVpnService : VpnService() {
         return VpnAdminTarget(profileId, identity, client)
     }
 
-    private fun administrationTransport(target: VpnAdminTarget): ProtocolV2Transport? =
+    private fun administrationTransport(target: VpnAdminTarget): ProtocolTransport? =
         transports[target.profileId]?.takeIf {
             current === this && adminTarget(target.profileId, target.identity) == target
         }
@@ -239,7 +239,7 @@ class MigaVpnService : VpnService() {
     }
 
     private fun installCapture(settings: SessionSettings, prepared: PreparedCapture, id: String, token: Long,
-                               transport: ProtocolV2Transport, delivery: ServerEventDispatcher) {
+                               transport: ProtocolTransport, delivery: ServerEventDispatcher) {
         val previousTun = checkNotNull(tun)
         val replacement = prepared.builder.establish() ?: error("VPN TUN was not established")
         tun = replacement
@@ -455,7 +455,7 @@ class MigaVpnService : VpnService() {
 
     private fun openTransport(id: String, profile: ServerSession, network: Network,
                               session: Long, token: Long): Closeable {
-        val transport = ProtocolV2Transport(this, network, profile, physicalPaths[network]?.get(id))
+        val transport = protocols.open(this, network, profile, physicalPaths[network]?.get(id))
         try {
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
             check(generation == session)

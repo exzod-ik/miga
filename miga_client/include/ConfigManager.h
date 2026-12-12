@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <functional>
-#include "../../Shared/ProtocolV2.h"
+#include "ProtocolCatalog.h"
 
 using json = nlohmann::json;
 
@@ -33,7 +33,8 @@ struct ServerConfig {
     std::string serverIP;
     std::string profileId;
     std::string credentialId;
-    std::optional<miga::v2::ControlVersion> controlVersion;
+    const miga::runtime::ProtocolProvider* provider = nullptr;
+    std::optional<std::string> controlVersion;
     uint16_t portStart = 10000;
     uint16_t portEnd = 15000;
 
@@ -52,7 +53,7 @@ private:
     std::vector<ServerConfig> m_Servers;
 
     Logger* m_Logger;
-    std::function<bool(const std::string&, miga::v2::Invitation&)> loadProfile_;
+    std::function<bool(const std::string&, miga::runtime::ProfileEndpoint&)> loadProfile_;
     int m_LogLevel;
     uint16_t m_TunnelMaxMss = 1400;
     std::string m_FullRoutingProfileId;
@@ -66,7 +67,7 @@ private:
     bool ParseDomainRules(const json& config, ServerConfig& server);
 
 public:
-    ConfigManager(Logger* logger, std::function<bool(const std::string&, miga::v2::Invitation&)> loadProfile = {});
+    ConfigManager(Logger* logger, std::function<bool(const std::string&, miga::runtime::ProfileEndpoint&)> loadProfile = {});
 
     bool Load(const std::string& configPath);
 

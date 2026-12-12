@@ -1,4 +1,4 @@
-#include "V2Server.h"
+#include "ServerProtocol.h"
 #include <iostream>
 #include <csignal>
 #include <atomic>
@@ -24,20 +24,26 @@ int main(int argc, char* argv[]) {
         const std::string scope = argv[1];
         if (scope == "client" || scope == "settings" || scope == "server" || scope == "session" ||
             scope == "udp_probe" || scope == "control_ports")
-            return miga::v2::V2Server::Admin(argc, argv, configPath);
+        {
+            const auto* provider = miga::server::ConfiguredProtocol(configPath);
+            return provider && provider->admin ? provider->admin(argc, argv, configPath) : 1;
+        }
     }
     if (argc == 2 && std::string(argv[1]) == "--admin-capabilities") {
         std::cout << "control-ports-v2-lock" << std::endl;
         return 0;
     }
     if (argc == 5 && std::string(argv[1]) == "--sign-control-ports" && std::string(argv[2]) == "--config")
-        return miga::v2::V2Server::SignControlPortUpdate(argv[3], argv[4]);
+    {
+        const auto* provider = miga::server::ConfiguredProtocol(argv[3]);
+        return provider && provider->signPorts ? provider->signPorts(argv[3], argv[4]) : 1;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--config" && i + 1 < argc) { ++i; continue; }
         if (arg == "--version") { std::cout << ServerVersion << std::endl; return 0; }
         if (arg == "--help") {
-            std::cout << "M.I.G.A. Server (protocol 2)\n"
+            std::cout << "M.I.G.A. Server\n"
                 "Usage: miga_server [--config PATH] [--version|--help]\n"
                 "Administration: miga_server client ... | settings ... | server ... | session ... | udp_probe ...\n"
                 "Client list: miga_server client list [--page [--after ID]] [--json]\n"
@@ -57,11 +63,10 @@ int main(int argc, char* argv[]) {
         std::cerr << "argument_invalid" << std::endl;
         return 1;
     }
-    miga::v2::V2Server server;
-    if (!server.Initialize(configPath)) {
-        std::cerr << "server_init_failed protocol=2" << std::endl;
+    const auto* provider = miga::server::ConfiguredProtocol(configPath);
+    if (!provider || !provider->run(configPath, g_running)) {
+        std::cerr << "server_init_failed" << std::endl;
         return 1;
     }
-    server.Run(g_running);
     return 0;
 }

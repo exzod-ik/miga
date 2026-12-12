@@ -23,14 +23,18 @@ internal fun readInvitationFile(input: InputStream): ServerQr {
 
 private val invitationHostLabel = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
-internal fun invitationClientId(text: String): String {
+internal fun invitationClientId(text: String): String = protocols.provider(text).clientId(text)
+
+internal fun v2ClientId(text: String): String {
     val root = invitationFields(text)
     val host = root.opt("host") as? String ?: error("Неверный адрес сервера")
     require(host.length in 1..253 && host.split('.').all(invitationHostLabel::matches)) { "Неверный адрес сервера" }
     return root.getString("client_id")
 }
 
-internal fun parseServerQr(text: String): ServerQr {
+internal fun parseServerQr(text: String): ServerQr = protocols.provider(text).parse(text)
+
+internal fun parseV2Invitation(text: String): ServerQr {
     val root = invitationFields(text)
     val ports = root.getJSONArray("ports")
     val endpoint = SessionValidator.endpoint(root.getString("host"), ports.getInt(0).toString(), ports.getInt(1).toString())
@@ -58,4 +62,11 @@ private fun invitationFields(text: String): JSONObject {
     require(ports.length() == 2 && ports.get(0) is Int && ports.get(1) is Int &&
         ports.getInt(0) in 1024..65535 && ports.getInt(1) in ports.getInt(0)..65535) { "Неверный диапазон управления" }
     return root
+}
+
+internal fun validateV2Package(text: String) {
+    val bytes = Base64.getUrlDecoder().decode(text.substring(6))
+    val obj = UserPackageCodec.strictObject(bytes.decodeToString(throwOnInvalidSequence = true))
+    for (field in listOf("host", "server_key", "server_secret", "client_id", "client_secret"))
+        require(obj.getAsJsonPrimitive(field).isString)
 }

@@ -52,7 +52,7 @@ internal sealed class ServerManagementWindow : Window
         body.Children.Add(tools);
         var invitations = Add(tools, "Приглашения", () =>
         {
-            new ProtocolV2ClientsWindow(this.request, import ?? (_ => Task.CompletedTask), server: server) { Owner = this }.ShowDialog();
+            new ServerClientsWindow(this.request, import ?? (_ => Task.CompletedTask), server: server) { Owner = this }.ShowDialog();
             return Task.CompletedTask;
         });
         invitations.Visibility = section == ServerManagementSection.All ? Visibility.Visible : Visibility.Collapsed;
@@ -205,7 +205,7 @@ internal sealed class ServerManagementWindow : Window
             foreach (var row in result.GetProperty("sessions").EnumerateArray())
             {
                 string client = row.GetProperty("client_id").GetString() ?? "";
-                rows.Add(new(row.GetProperty("id").GetString() ?? "", client, ProtocolV2Invitation.ParseClientId(client),
+                rows.Add(new(row.GetProperty("id").GetString() ?? "", client, ProtocolInvitation.ParseClientId(client),
                     row.GetProperty("protocol").GetString() ?? "", row.GetProperty("state").GetString() == "active"));
             }
             cursor = result.GetProperty("next").GetString();

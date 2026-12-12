@@ -219,9 +219,9 @@ public partial class ManagedServerViewModel
             }
             if (result.Length > 8192) throw new InvalidDataException();
             using var reply = JsonDocument.Parse(result);
-            string value = ProtocolV2Invitation.ReadIssuedInvitation(reply.RootElement);
-            string id = ProtocolV2Invitation.ParseClientId(reply.RootElement.GetProperty("id").GetString() ?? "");
-            var parsed = ProtocolV2Invitation.Parse(value);
+            string value = ProtocolInvitation.ReadIssuedInvitation(reply.RootElement);
+            string id = ProtocolInvitation.ParseClientId(reply.RootElement.GetProperty("id").GetString() ?? "");
+            var parsed = ProtocolInvitation.Parse(value);
             if (admin && (parsed.Host != host || AcceptedManagement?.VpnHost != host) ||
                 !string.Equals(parsed.ServerKeyFingerprint, identity, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(parsed.ClientId, id, StringComparison.OrdinalIgnoreCase) ||

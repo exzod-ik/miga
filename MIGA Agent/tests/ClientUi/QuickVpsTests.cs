@@ -34,7 +34,7 @@ internal static class QuickVpsTests
             payload["protocol"] = value;
             string versioned = "miga2:" + Base64Url(JsonSerializer.SerializeToUtf8Bytes(payload));
             using var response = JsonDocument.Parse(JsonSerializer.Serialize(new { invitation = legacy, versioned_invitation = versioned }));
-            var selected = ProtocolV2Invitation.ReadIssuedInvitation(response.RootElement);
+            var selected = ProtocolInvitation.ReadIssuedInvitation(response.RootElement);
             var quick = await UserPackageExchange.PlanDeviceInvitationAsync(before, selected, "Server", ReadAccess);
             var manual = await UserPackageExchange.PlanAsync(before, MigaIncomingData.Decode(selected), false, false, ReadAccess);
             Check(quick?.Config.Servers.Single().Protocol == expected && manual.Config.Servers.Single().Protocol == expected,
@@ -327,7 +327,7 @@ internal static class QuickVpsTests
         vm = await OpenAsync(invitation =>
         {
             imported++;
-            profiles.Add(new("Imported", ProtocolV2Invitation.Parse(invitation).ClientId, () => { }));
+            profiles.Add(new("Imported", ProtocolInvitation.Parse(invitation).ClientId, () => { }));
             return Task.FromResult(true);
         });
         if (revokePrior)
@@ -420,7 +420,7 @@ internal static class QuickVpsTests
             var initialRow = model.Servers.Single(tab => tab.ProfileId == importedId);
             Check(model.AssignRoutingRules(RedirectKind.Domain, initialRow, ["preserve-after-revoke.example"], "", (_, _) => false, out _),
                 "could not prepare routing rule on the imported server");
-            string clientId = ProtocolV2Invitation.Parse(access.Values[importedId]).ClientId!;
+            string clientId = ProtocolInvitation.Parse(access.Values[importedId]).ClientId!;
             await model.SyncVpsInvitationsAsync(managedEntry, new HashSet<string> { clientId }, (_, _, _) => true);
             await reopened.RefreshQuickProfilesAsync();
             Check(!reopened.ShowConnectThisDevice && ReferenceEquals(initialRow, model.Servers.Single(tab => tab.ProfileId == importedId)),
@@ -607,13 +607,13 @@ internal static class QuickVpsTests
         public HashSet<string> Created { get; } = [];
         public string? WrongId { get; init; }
         public string? Response { get; init; }
-        public ProtocolV2Invitation? ActualInvitation
+        public ProtocolInvitation? ActualInvitation
         {
             get
             {
                 if (Response is null) return null;
                 using var json = JsonDocument.Parse(Response);
-                return ProtocolV2Invitation.Parse(json.RootElement.GetProperty("invitation").GetString()!);
+                return ProtocolInvitation.Parse(json.RootElement.GetProperty("invitation").GetString()!);
             }
         }
         public string Host => ActualInvitation?.Host ?? QuickVpsTests.Host;

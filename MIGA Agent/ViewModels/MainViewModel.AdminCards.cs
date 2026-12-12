@@ -25,7 +25,7 @@ public partial class MainViewModel
             await parallel.WaitAsync();
             try
             {
-                var invitation = ProtocolV2Invitation.Parse(profile.Pending ?? await _profileAccess.ExportAccessAsync(profile.Id));
+                var invitation = ProtocolInvitation.Parse(profile.Pending ?? await _profileAccess.ExportAccessAsync(profile.Id));
                 return invitation.ServerKeyFingerprint is { } fingerprint && invitation.ClientId is { } clientId
                     ? new(profile.Tab, profile.Id, fingerprint, clientId, invitation.Host)
                     : null;
@@ -50,7 +50,7 @@ public partial class MainViewModel
             profile.StoredCredentialId == credential && profile.HiddenFromRoutes && !profile.RequiresInvitation;
         if (!IsCurrent()) throw new IOException("Скрытый профиль изменился.");
         var value = await ReadExchangeAccessAsync(target.Id);
-        var invitation = ProtocolV2Invitation.Parse(value);
+        var invitation = ProtocolInvitation.Parse(value);
         if (!IsCurrent() || !string.Equals(invitation.ServerKeyFingerprint, target.Fingerprint, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(invitation.ClientId, target.ClientId, StringComparison.OrdinalIgnoreCase))
             throw new IOException("Скрытое приглашение изменилось.");
@@ -134,7 +134,7 @@ public partial class MainViewModel
     internal async Task<bool> SaveHiddenAdminInvitationAsync(string value, string name, bool replaceObsolete)
     {
         if (!CanInteractWithConfiguration || _serviceTransitionInProgress) return false;
-        var invitation = ProtocolV2Invitation.Parse(value);
+        var invitation = ProtocolInvitation.Parse(value);
         if (invitation.ClientId == null || invitation.ServerKeyFingerprint == null) throw new InvalidDataException();
         _exchangeBusy = true;
         NotifyHomeStatus();
@@ -144,15 +144,15 @@ public partial class MainViewModel
             RebaseExternalOptions(previous.Config);
             var draft = CaptureClientConfig(validateMss: false);
             if (draft.Servers.Any(row => row.ProfileId is { } id && _pendingInvitations.TryGetValue(id, out var pending) &&
-                ProtocolV2Invitation.Parse(pending) is var candidate && candidate.ServerKeyFingerprint == invitation.ServerKeyFingerprint &&
+                ProtocolInvitation.Parse(pending) is var candidate && candidate.ServerKeyFingerprint == invitation.ServerKeyFingerprint &&
                 candidate.ClientId == invitation.ClientId))
                 throw new InvalidDataException("Это приглашение уже добавлено в несохранённые изменения.");
             var obsolete = new HashSet<string>(StringComparer.Ordinal);
             bool alreadySaved = false;
             foreach (var entry in previous.Config.Servers.Where(row => !row.RequiresInvitation && row.StoredCredentialId != null && row.ServerIp == invitation.Host))
             {
-                ProtocolV2Invitation current;
-                try { current = ProtocolV2Invitation.Parse(await _profileAccess.ExportAccessAsync(entry.StoredCredentialId!)); }
+                ProtocolInvitation current;
+                try { current = ProtocolInvitation.Parse(await _profileAccess.ExportAccessAsync(entry.StoredCredentialId!)); }
                 catch (Exception error) when (error is IOException or InvalidDataException or NotSupportedException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
                 {
                     continue;

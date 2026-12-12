@@ -33,7 +33,7 @@ internal static class AdministrationCardTests
             [profileOnly] = QuickVpsTests.MakeInvitation(alias, 3, 4),
             [hiddenWithRules] = QuickVpsTests.MakeInvitation(alias, 1, 5)
         });
-        string key = ProtocolV2Invitation.Parse(access.Values[primary]).ServerKeyFingerprint!;
+        string key = ProtocolInvitation.Parse(access.Values[primary]).ServerKeyFingerprint!;
         string pin = new string('b', 64);
         var accepted = new VerifiedVpsManagement(host, key, host, 22, "root", pin);
         var legacy = new VerifiedVpsManagement(alias, key.ToLowerInvariant(), alias, 22, "root", pin);
@@ -415,7 +415,7 @@ internal static class AdministrationCardTests
         server.DisconnectSsh();
         Require(card.ShowSshSession && card.ShowDirectSession,
             "disconnecting SSH must make both connection options available again");
-        card.ObserveVpnAccess(card.BeginVpnCheck(), profiles[0], "MIGA 2.1");
+        card.ObserveVpnAccess(card.BeginVpnCheck(), profiles[0], "MIGA");
         Require(!card.ShowSshSession && !card.ShowDirectSession,
             "an already confirmed MIGA channel must suppress additional connections");
         card.ObserveVpnAccess(card.BeginVpnCheck(), null, "");
@@ -446,7 +446,7 @@ internal static class AdministrationCardTests
                 "invitation actions must be visible side by side in the card header");
             var disconnect = buttons.Single(button => Equals(button.Content, "Отключить SSH"));
             Require(device.TranslatePoint(new Point(), view).Y < disconnect.TranslatePoint(new Point(), view).Y &&
-                buttons.All(button => !Equals(button.Content, "Подключиться по MIGA 2.1") &&
+                buttons.All(button => !Equals(button.Content, "Подключиться по MIGA") &&
                     !Equals(button.Content, "Подключиться по SSH")) && ssh.ConnectCalls == 1,
                 "restoring the card must preserve the same SSH login and display only its disconnect action below device setup");
         }
@@ -485,7 +485,7 @@ internal static class AdministrationCardTests
                 next = (index + 1) * pageSize < rows.Length ? rows[(index + 1) * pageSize - 1].id : null
             });
         };
-        var window = new ProtocolV2ClientsWindow(channel.Request, _ => Task.CompletedTask, managedByCard: true);
+        var window = new ServerClientsWindow(channel.Request, _ => Task.CompletedTask, managedByCard: true);
         window.Show();
         try
         {
@@ -578,7 +578,7 @@ internal static class AdministrationCardTests
     private static async Task VerifyClientCommandRestrictionsAsync()
     {
         var token = QuickVpsTests.MakeInvitation("server.example", 1, 2);
-        var parsed = ProtocolV2Invitation.Parse(token);
+        var parsed = ProtocolInvitation.Parse(token);
         string encodedId = Convert.ToBase64String(Convert.FromHexString(parsed.ClientId!)).TrimEnd('=');
         var features = Json("""{"management":1,"client_roles":true,"add_request_id":true}""");
         int sent = 0;
@@ -605,7 +605,7 @@ internal static class AdministrationCardTests
         var stopped = ssh with { SshServiceActive = false };
         await ExpectBlocked(() => journal.ExecuteAsync(stopped, Guid.NewGuid(), "client", "update", roleEdit), "запущенной службе");
         var ordinary = new Dictionary<string, object?> { ["name"] = "Устройство", ["limit"] = 1 };
-        var window = new ProtocolV2ClientsWindow((_, scope, operation, _) => Task.FromResult((scope, operation) switch
+        var window = new ServerClientsWindow((_, scope, operation, _) => Task.FromResult((scope, operation) switch
         {
             ("client", "capabilities") => features,
             ("client", "list") => Json("""{"clients":[],"next":null}"""),
@@ -714,7 +714,7 @@ internal static class AdministrationCardTests
             };
             return Task.FromResult(Json(result));
         };
-        var window = new ProtocolV2ClientsWindow(request, _ => Task.CompletedTask);
+        var window = new ServerClientsWindow(request, _ => Task.CompletedTask);
         window.Show();
         try
         {
@@ -759,7 +759,7 @@ internal static class AdministrationCardTests
                 ("settings", "get") => Task.FromResult(Json("""{"max_sessions":64,"revision":0}""")),
                 _ => throw new InvalidOperationException("Unexpected issuance request")
             });
-        var window = new ProtocolV2ClientsWindow((id, scope, operation, fields) =>
+        var window = new ServerClientsWindow((id, scope, operation, fields) =>
             journal.ExecuteAsync(channel, id, scope, operation, fields), _ => Task.CompletedTask,
             managedByCard: true, invitationDisplayed: journal.AcknowledgeInvitation);
         var shown = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -816,7 +816,7 @@ internal static class AdministrationCardTests
             ("session", "list") => data,
             _ => throw new InvalidOperationException("Unexpected session request")
         }), "server.example", "Сервер", section: ServerManagementSection.Diagnostics,
-            canDisconnectClient: client => client != ProtocolV2Invitation.ParseClientId(own),
+            canDisconnectClient: client => client != ProtocolInvitation.ParseClientId(own),
             disconnectSession: (_, _, _) =>
             {
                 disconnects++;
@@ -896,7 +896,7 @@ internal static class AdministrationCardTests
         public Task<JsonElement> RunBoundServerAdminAsync(string profileId, Guid operationId, JsonElement command,
             string expectedFingerprint, string expectedClientId)
         {
-            var invitation = ProtocolV2Invitation.Parse(Values[profileId]);
+            var invitation = ProtocolInvitation.Parse(Values[profileId]);
             Require(operationId != Guid.Empty && command.GetProperty("operation").GetString() == "capabilities" &&
                 invitation.ServerKeyFingerprint == expectedFingerprint && invitation.ClientId == expectedClientId,
                 "the admin probe was not bound to the profile's server key and initiator");

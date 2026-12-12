@@ -13,7 +13,7 @@ internal sealed record ExchangePreview(ClientConfig Config, IReadOnlyList<string
 }
 internal sealed record ExchangeAccess(ServerEntry Target, string Invitation);
 internal sealed record ExchangeMatch(int? Target, string Reason);
-internal sealed record ExchangeMatching(IReadOnlyList<ExchangeMatch> Rows, IReadOnlyList<ProtocolV2Invitation?> LocalAccess);
+internal sealed record ExchangeMatching(IReadOnlyList<ExchangeMatch> Rows, IReadOnlyList<ProtocolInvitation?> LocalAccess);
 internal sealed record ExportRoute(ServerEntry Server, RedirectKind Kind, string Value);
 internal sealed record ImportRoute(string ServerId, RedirectKind Kind, string Value);
 
@@ -29,8 +29,8 @@ internal static class UserPackageExchange
 
     internal static async Task<ExchangeMatching> MatchAsync(ClientConfig config, UserPackage package, Func<string, Task<string>> readAccess)
     {
-        var sources = package.Servers.Select(row => row.Invitation == null ? null : ProtocolV2Invitation.Parse(row.Invitation)).ToArray();
-        var locals = new ProtocolV2Invitation?[config.Servers.Count];
+        var sources = package.Servers.Select(row => row.Invitation == null ? null : ProtocolInvitation.Parse(row.Invitation)).ToArray();
+        var locals = new ProtocolInvitation?[config.Servers.Count];
         if (sources.Any(invitation => invitation != null))
         {
             var profiles = config.Servers.Select((profile, index) => (profile, index))
@@ -38,8 +38,8 @@ internal static class UserPackageExchange
                 .GroupBy(entry => entry.profile.ProfileId!, StringComparer.Ordinal);
             await Parallel.ForEachAsync(profiles, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (group, _) =>
             {
-                ProtocolV2Invitation access;
-                try { access = ProtocolV2Invitation.Parse(await readAccess(group.Key)); }
+                ProtocolInvitation access;
+                try { access = ProtocolInvitation.Parse(await readAccess(group.Key)); }
                 catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or NotSupportedException or UnauthorizedAccessException)
                 {
                     return;
@@ -62,7 +62,8 @@ internal static class UserPackageExchange
             var sameIp = ClientConfigCodec.TryReadIpv4(row.Host, out _)
                 ? indices.Where(i => SameHost(config.Servers[i], row)).ToArray() : [];
             bool Compatible(int i) => incoming == null || string.IsNullOrEmpty(config.Servers[i].ProfileId) ||
-                locals[i]?.ServerKeyFingerprint == incoming.ServerKeyFingerprint;
+                locals[i] is { } local && ProtocolCatalog.Current.SameFamily(local.Protocol, incoming.Protocol) &&
+                local.ServerKeyFingerprint == incoming.ServerKeyFingerprint;
 
             int? remembered = indices.Where(i => config.Servers[i].PackageImportSources?.Contains(derivedId) == true)
                 .Select(i => (int?)i).SingleOrDefault();
@@ -108,7 +109,7 @@ internal static class UserPackageExchange
             package = package with { Servers = [source with { Name = serverName }] };
 
         var matching = await MatchAsync(before, package, readAccess);
-        var invitation = ProtocolV2Invitation.Parse(value);
+        var invitation = ProtocolInvitation.Parse(value);
         if (matching.LocalAccess.Any(local => SameAccess(invitation, local))) return null;
 
         int target = NewTarget(0);
@@ -142,7 +143,7 @@ internal static class UserPackageExchange
         var access = new List<ExchangeAccess>();
         var groups = Enumerable.Range(0, package.Servers.Count).Where(index => targets[index] != SkipRouteTarget).GroupBy(index => targets[index]!.Value);
         var usedIds = after.Servers.Select(ExchangeId).ToHashSet(StringComparer.Ordinal);
-        var stagedAccess = new HashSet<(string? ServerKey, string? ClientId)>();
+        var stagedAccess = new HashSet<(string Family, string? ServerKey, string? ClientId)>();
 
         if (package.Settings is { Mss: int mss, Log: string log, Dns: bool dns })
         {
@@ -165,10 +166,10 @@ internal static class UserPackageExchange
 
         void AddAccess(ServerEntry server, string value)
         {
-            var identity = ProtocolV2Invitation.Parse(value);
-            if (!stagedAccess.Add((identity.ServerKeyFingerprint, identity.ClientId)))
+            var identity = ProtocolInvitation.Parse(value);
+            if (!stagedAccess.Add((ProtocolCatalog.Current.Family(identity.Protocol), identity.ServerKeyFingerprint, identity.ClientId)))
                 throw new InvalidDataException("Один VPN-доступ назначен нескольким новым серверам. Выберите одну цель для этих строк.");
-            if (identity.Protocol != ServerProtocol.Auto)
+            if (identity.Protocol != ServerProtocol.Auto || !ProtocolCatalog.Current.SameFamily(server.Protocol, identity.Protocol))
                 server.Protocol = identity.Protocol;
             server.Enabled = true;
             server.RequiresInvitation = false;
@@ -189,16 +190,16 @@ internal static class UserPackageExchange
                 if (invitations.Length > 0)
                 {
                     if (server.RequiresInvitation && invitations.All(row => SameEndpoint(server, row)) &&
-                        invitations.All(row => SameAccess(ProtocolV2Invitation.Parse(row.Invitation!),
-                            ProtocolV2Invitation.Parse(invitations[0].Invitation!))))
+                        invitations.All(row => SameAccess(ProtocolInvitation.Parse(row.Invitation!),
+                            ProtocolInvitation.Parse(invitations[0].Invitation!))))
                     {
-                        var identity = ProtocolV2Invitation.Parse(invitations[0].Invitation!);
+                        var identity = ProtocolInvitation.Parse(invitations[0].Invitation!);
                         if (matching.LocalAccess.Any(local => SameAccess(identity, local)))
                             skipped.Add($"Приглашение для «{DisplayName(server)}»: этот доступ уже используется другим сервером.");
                         else
                             AddAccess(server, invitations[0].Invitation!);
                     }
-                    else if (!invitations.All(row => SameAccess(ProtocolV2Invitation.Parse(row.Invitation!), matching.LocalAccess[target])))
+                    else if (!invitations.All(row => SameAccess(ProtocolInvitation.Parse(row.Invitation!), matching.LocalAccess[target])))
                     {
                         skipped.Add($"Приглашение для «{DisplayName(server)}»: сохраняется текущий доступ.");
                     }
@@ -216,7 +217,7 @@ internal static class UserPackageExchange
             else
             {
                 var source = package.Servers[-target - 1];
-                var identity = source.Invitation == null ? null : ProtocolV2Invitation.Parse(source.Invitation);
+                var identity = source.Invitation == null ? null : ProtocolInvitation.Parse(source.Invitation);
                 if (matching.LocalAccess.Any(local => SameAccess(identity, local)))
                     throw new InvalidDataException($"VPN-доступ «{source.Name}» уже есть. Выберите сервер из списка.");
                 string id = usedIds.Add(source.Id) ? source.Id : ImportedId(source, identity);
@@ -233,7 +234,7 @@ internal static class UserPackageExchange
                     ? $"Добавить сервер «{source.Name}» ({endpoint}). Для подключения потребуется приглашение."
                     : $"Добавить сервер «{source.Name}» ({endpoint}).");
                 if (source.Invitation != null) AddAccess(server, source.Invitation);
-                if (rows.Any(row => row.Invitation != null && !SameAccess(ProtocolV2Invitation.Parse(row.Invitation), identity)))
+                if (rows.Any(row => row.Invitation != null && !SameAccess(ProtocolInvitation.Parse(row.Invitation), identity)))
                     skipped.Add($"Другие приглашения для «{source.Name}»: используется приглашение выбранной записи.");
             }
             foreach (int index in group)
@@ -241,7 +242,7 @@ internal static class UserPackageExchange
                 var row = package.Servers[index];
                 if (!package.Legacy && !row.RoutesOnly && matching.Rows[index].Target != target)
                 {
-                    string sourceId = ImportedId(row, row.Invitation == null ? null : ProtocolV2Invitation.Parse(row.Invitation));
+                    string sourceId = ImportedId(row, row.Invitation == null ? null : ProtocolInvitation.Parse(row.Invitation));
                     foreach (var previous in after.Servers.Where(candidate => candidate != server))
                     {
                         if (previous.PackageImportSources?.Remove(sourceId) == true && previous.PackageImportSources.Count == 0)
@@ -454,10 +455,11 @@ internal static class UserPackageExchange
         "debug" => "Отладка", "info" => "Информация", "warning" => "Предупреждения", "error" => "Ошибки", _ => "Выключено"
     };
 
-    private static bool SameAccess(ProtocolV2Invitation? first, ProtocolV2Invitation? second) =>
-        first != null && second != null && first.ServerKeyFingerprint == second.ServerKeyFingerprint && first.ClientId == second.ClientId;
+    private static bool SameAccess(ProtocolInvitation? first, ProtocolInvitation? second) =>
+        first != null && second != null && ProtocolCatalog.Current.SameFamily(first.Protocol, second.Protocol) &&
+        first.ServerKeyFingerprint == second.ServerKeyFingerprint && first.ClientId == second.ClientId;
 
-    private static string ImportedId(SharedServer source, ProtocolV2Invitation? access) =>
+    private static string ImportedId(SharedServer source, ProtocolInvitation? access) =>
         UserPackageCodec.StableId($"import/{source.Id}/{source.Host.ToLowerInvariant()}/{source.First}/{source.Last}/{access?.ServerKeyFingerprint}/{access?.ClientId}");
 
     private static bool SameHost(ServerEntry profile, SharedServer server) =>

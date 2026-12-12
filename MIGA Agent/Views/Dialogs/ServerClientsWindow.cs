@@ -10,7 +10,7 @@ using MIGA_Agent.Services;
 
 namespace MIGA_Agent.Views.Dialogs;
 
-public sealed class ProtocolV2ClientsWindow : Window
+public sealed class ServerClientsWindow : Window
 {
     private readonly ISshManager? ssh;
     private readonly bool managedByCard;
@@ -56,13 +56,13 @@ public sealed class ProtocolV2ClientsWindow : Window
             (Role == "admin" ? " · Администратор сервера" : " · Пользователь");
     }
 
-    public ProtocolV2ClientsWindow(ISshManager ssh, Func<string, Task> applyInvitation, bool sharing = false, string? server = null, Func<Task>? connectThisDevice = null,
+    public ServerClientsWindow(ISshManager ssh, Func<string, Task> applyInvitation, bool sharing = false, string? server = null, Func<Task>? connectThisDevice = null,
         Func<IReadOnlySet<string>, Task>? syncLocalInvitations = null)
         : this(ServerAdministration.ViaSsh(ssh), applyInvitation, sharing, server, connectThisDevice, syncLocalInvitations, ssh)
     {
     }
 
-    internal ProtocolV2ClientsWindow(ServerAdminRequest request, Func<string, Task> applyInvitation, bool sharing = false, string? server = null,
+    internal ServerClientsWindow(ServerAdminRequest request, Func<string, Task> applyInvitation, bool sharing = false, string? server = null,
         Func<Task>? connectThisDevice = null, Func<IReadOnlySet<string>, Task>? syncLocalInvitations = null,
         ISshManager? ssh = null, bool managedByCard = false, Action<Guid>? invitationDisplayed = null)
     {
@@ -298,7 +298,7 @@ public sealed class ProtocolV2ClientsWindow : Window
             foreach (var item in page.EnumerateArray())
             {
                 string id = item.GetProperty("id").GetString() ?? "";
-                activeIds?.Add(ProtocolV2Invitation.ParseClientId(id));
+                activeIds?.Add(ProtocolInvitation.ParseClientId(id));
                 if (item.TryGetProperty("name_unavailable", out _))
                 {
                     rows.Add(new(id, "", 0, 0, "", null, HasDetails: false));
@@ -359,8 +359,8 @@ public sealed class ProtocolV2ClientsWindow : Window
         issuanceInFlight = true;
         try { result = await request(id, "client", "add", options); }
         finally { issuanceInFlight = false; }
-        string value = ProtocolV2Invitation.ReadIssuedInvitation(result);
-        ProtocolV2Invitation.Parse(value);
+        string value = ProtocolInvitation.ReadIssuedInvitation(result);
+        ProtocolInvitation.Parse(value);
         if (closed) return;
 
         clients.SelectedItem = null;

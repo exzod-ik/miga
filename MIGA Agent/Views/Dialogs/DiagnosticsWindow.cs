@@ -372,7 +372,7 @@ public sealed class DiagnosticsWindow : Window
         if (tls == null)
         {
             if (string.IsNullOrEmpty(profileId)) throw new IOException("Добавьте приглашение для серверных проверок. Локальные проверки доступны.");
-            var parameters = await new ProtocolV2ProfileService().OpenDiagnosticsAsync(profileId, timeout.Token);
+            var parameters = await new ProfileService().OpenDiagnosticsAsync(profileId, timeout.Token);
             var host = parameters["host"]!.GetValue<string>();
             var fingerprint = parameters["fingerprint"]!.GetValue<string>();
             tcp = new TcpClient(AddressFamily.InterNetwork);

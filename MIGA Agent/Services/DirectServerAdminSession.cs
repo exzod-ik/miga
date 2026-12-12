@@ -27,18 +27,18 @@ internal sealed class DirectServerAdminSession : IDisposable
         };
         foreach (string argument in new[] { "--profile-admin-session", credentialId, fingerprint, clientId })
             start.ArgumentList.Add(argument);
-        var session = new DirectServerAdminSession(Process.Start(start) ?? throw new IOException("Не удалось открыть сеанс MIGA 2.1."));
+        var session = new DirectServerAdminSession(Process.Start(start) ?? throw new IOException("Не удалось открыть сеанс MIGA."));
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             if (await session.process.StandardOutput.ReadLineAsync(timeout.Token) != "ready")
-                throw new IOException("MIGA 2.1 не установила сеанс. Проверьте доступность VPS и версию клиента.");
+                throw new IOException("MIGA не установила сеанс. Проверьте доступность VPS и версию клиента.");
             return session;
         }
         catch (OperationCanceledException error)
         {
             session.Dispose();
-            throw new IOException("Истекло время подключения к VPS по MIGA 2.1.", error);
+            throw new IOException("Истекло время подключения к VPS по MIGA.", error);
         }
         catch
         {
@@ -53,14 +53,14 @@ internal sealed class DirectServerAdminSession : IDisposable
         bool submitted = false;
         try
         {
-            if (!IsAlive || !isCurrent()) throw new ServerAdminAccessException("Сеанс MIGA 2.1 отключён.");
+            if (!IsAlive || !isCurrent()) throw new ServerAdminAccessException("Сеанс MIGA отключён.");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
             var payload = (requestId.ToString("N") + " " + command.GetRawText()).AsMemory();
             submitted = true;
             await process.StandardInput.WriteLineAsync(payload, timeout.Token);
             await process.StandardInput.FlushAsync(timeout.Token);
             string? line = await process.StandardOutput.ReadLineAsync(timeout.Token);
-            if (line is null or { Length: > 8192 }) throw new IOException("Сеанс MIGA 2.1 не вернул ответ.");
+            if (line is null or { Length: > 8192 }) throw new IOException("Сеанс MIGA не вернул ответ.");
             using var response = JsonDocument.Parse(line);
             if (response.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException();
             return response.RootElement.Clone();

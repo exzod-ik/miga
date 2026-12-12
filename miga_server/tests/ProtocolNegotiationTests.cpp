@@ -238,7 +238,7 @@ struct V2ServerTests
         impl.portEnd = invitation.portEnd;
         int tun[2];
         assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, tun) == 0);
-        impl.tun = tun[0];
+        impl.tun.Adopt(tun[0]);
         impl.privateKey = privateKey;
         impl.publicKey = invitation.serverKey;
         impl.shared = invitation.serverSecret;

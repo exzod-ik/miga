@@ -863,7 +863,7 @@ internal static class Program
 
         public Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
         {
-            var host = MIGA_Agent.Models.ProtocolV2Invitation.Parse(invitation).Host;
+            var host = MIGA_Agent.Models.ProtocolInvitation.Parse(invitation).Host;
             string id = host == "one.example" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             invitations[id] = invitation;
             return Task.FromResult(id);

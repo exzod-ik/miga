@@ -40,7 +40,7 @@
             Write16(input.data() + 20, 443);
             Write16(input.data() + 22, 5011);
             if (tunnelled) {
-                const auto session = runtime->config->servers[0].transport->session->Snapshot();
+                const auto session = Native(runtime->config->servers[0].transport->session).Snapshot();
                 miga::v2::Bytes payload;
                 assert(miga::v2::EncryptData(session->keys.dataS2C, session->keys.prefixS2C, input.data(), input.size(), payload));
                 TunnelDatagram wrapper;

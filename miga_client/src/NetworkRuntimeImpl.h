@@ -59,9 +59,9 @@ struct NetworkRuntime::Impl {
     struct SessionWaiting { Packet packet; FlowRoute route; bool dirty; };
     std::deque<SessionWaiting> sessionWaiting;
     size_t sessionWaitingBytes = 0;
-    miga::v2::Bytes decryptedV2, reassembledV2;
+    Buffer decodedPayload, outerReassembled;
     miga::v2::Ipv4Reassembler reassembler, innerReassembler;
-    miga::v2::Bytes innerReassembled;
+    Buffer innerReassembled;
     void DrainSessions();
     ConfigManager* initial;
     Logger* logger;
@@ -92,7 +92,7 @@ struct NetworkRuntime::Impl {
     uint16_t restartMss = 1400;
     std::string restartFullRoutingProfileId;
     bool restartDnsResolverEnabled = false;
-    std::atomic<std::shared_ptr<const std::vector<std::weak_ptr<miga::v2::ProtocolV2Session>>>> preparingSessions;
+    std::atomic<std::shared_ptr<const std::vector<std::weak_ptr<ClientSession>>>> preparingSessions;
     std::atomic<uint64_t> bootstrapDnsTuple{0};
     std::mutex bootstrapDnsMutex;
     int restartLogLevel = LOGGER_LEVEL_WARNING;
@@ -197,9 +197,9 @@ struct NetworkRuntime::Impl {
     void PublishConfiguration(std::shared_ptr<const Configuration> next);
     std::shared_ptr<Transport> FindAdminTransport(const std::string& profile) const;
     bool MatchesOnlinePortsTarget(const std::string& profile, const std::string& credential, const std::string& host) const;
-    std::string RequestProfileAdmin(const std::string& profile, const miga::v2::Id& operation,
-                                    const miga::v2::Bytes& command, const miga::v2::Key* fingerprint = nullptr,
-                                    const miga::v2::Id* initiator = nullptr);
+    std::string RequestProfileAdmin(const std::string& profile, const OperationId& operation,
+                                    const Buffer& command, const Fingerprint* fingerprint = nullptr,
+                                    const OperationId* initiator = nullptr);
     void NetworkLoop();
     bool Start();
     void Stop();

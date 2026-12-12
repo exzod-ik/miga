@@ -97,7 +97,7 @@ internal static class ServerAdministration
             bool legacy = cursor == null && reply.ValueKind == JsonValueKind.Array;
             var clients = legacy ? reply : reply.GetProperty("clients");
             foreach (var client in clients.EnumerateArray())
-                if (ProtocolV2Invitation.ParseClientId(client.GetProperty("id").GetString() ?? "") == clientId)
+                if (ProtocolInvitation.ParseClientId(client.GetProperty("id").GetString() ?? "") == clientId)
                     return client.TryGetProperty("role", out var role) && role.GetString() == "admin";
             cursor = legacy ? null : reply.GetProperty("next").GetString();
             if (cursor != null && !cursors.Add(cursor)) throw new InvalidDataException();
@@ -212,7 +212,7 @@ internal static class ServerAdministration
             var addresses = localService == null
                 ? await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, cancel.Token)
                 : await ResolveControlEntryAddressesAsync(host, profileId, localService.GetStatus(),
-                    ProtocolV2ProfileService.ResolveControlEntryAddressesAsync,
+                    ProfileService.ResolveControlEntryAddressesAsync,
                     (name, token) => Dns.GetHostAddressesAsync(name, AddressFamily.InterNetwork, token), cancel.Token);
             foreach (var address in addresses.Take(4))
             {

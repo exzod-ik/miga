@@ -6,7 +6,7 @@
 #include <shlobj.h>
 #include <array>
 #include "ProtocolProfiles.h"
-#include "ProtocolPortUpdate.h"
+#include "ProtocolCatalog.h"
 #include "nlohmann/json.hpp"
 #include <filesystem>
 #include <fstream>
@@ -67,7 +67,7 @@ bool WriteProfile(const std::filesystem::path& root, const std::string& text, co
     if (!CryptProtectData(&input, L"MIGA protocol profile v2", nullptr, nullptr, nullptr,
                           CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &output))
         return false;
-    miga::v2::Id random{};
+    miga::runtime::OperationId random{};
     miga::v2::Random(random.data(), random.size());
     const auto temporary = root / (miga::v2::Base64(random.data(), random.size()) + ".tmp");
     const auto path = root / (id + suffix);
@@ -117,8 +117,8 @@ void ProtocolProfiles::Stop() {
     }
 }
 bool ProtocolProfiles::Save(const std::string &text, std::string &id) {
-    miga::v2::Invitation invitation;
-    if (!miga::v2::ParseInvitation(text, invitation))
+    miga::runtime::ProfileInfo invitation;
+    if (!miga::runtime::protocols.Parse(text, invitation))
         return false;
     auto root = Root();
     if (root.empty())
@@ -139,7 +139,7 @@ bool ProtocolProfiles::Save(const std::string &text, std::string &id) {
     };
     if (!RegularPath(parent.parent_path()) || !create(parent) || !create(root))
         return false;
-    miga::v2::Id random;
+    miga::runtime::OperationId random;
     miga::v2::Random(random.data(), random.size());
     const char *hex = "0123456789abcdef";
     for (auto byte : random) {
@@ -255,6 +255,14 @@ bool ProtocolProfiles::RememberNegotiatedV21(const std::string& id) {
         WriteProfile(Root(), LoginIdentity(invitation) + "2.1", id, true, ".version"));
 }
 
+const miga::runtime::ProtocolProvider* miga::runtime::LoadProfile(const std::string& id, ProfileInfo& result, std::string* canonical) {
+    std::string plaintext;
+    if (!ReadProfile(id, ".dpapi", plaintext)) return nullptr;
+    const auto* provider = protocols.Parse(plaintext, result, canonical);
+    SecureZeroMemory(plaintext.data(), plaintext.size());
+    return provider;
+}
+
 bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitation) {
     std::string plaintext;
     if (!ReadProfile(id, ".dpapi", plaintext)) return false;
@@ -300,31 +308,35 @@ void ProtocolProfiles::Serve() {
                     const auto session = request.value("session_profile_id", "");
                     const bool bound = online && !session.empty() && ValidId(credential) && onlinePortsTarget_ &&
                         onlinePortsTarget_(session, credential, request.value("host", ""));
-                    miga::v2::Invitation invitation;
                     if (operation == "control_ports_target") {
                         response = {{"ok", bound}};
-                    } else if ((!online || bound) && Load(credential, invitation) &&
-                        miga::v2::ApplyControlPortUpdate(request.at("update"), invitation, bound)) {
-                        auto text = miga::v2::FormatInvitation(invitation);
-                        if (WriteProfile(Root(), text, credential, true)) {
-                            if (portsUpdated_) portsUpdated_(credential, invitation.portStart, invitation.portEnd);
+                    } else if (!online || bound) {
+                        miga::runtime::ProfileInfo current;
+                        const auto* provider = miga::runtime::LoadProfile(credential, current);
+                        std::string text;
+                        miga::runtime::ProfileEndpoint endpoint;
+                        if (provider && provider->updatePorts &&
+                            provider->updatePorts(credential, request.at("update"), bound, endpoint, text) &&
+                            WriteProfile(Root(), text, credential, true)) {
+                            if (portsUpdated_) portsUpdated_(credential, endpoint.portStart, endpoint.portEnd);
                             response = {{"ok", true}};
                         }
                         SecureZeroMemory(text.data(), text.size());
                     }
                 } else if (operation == "export") {
                     const auto profile = request.value("profile_id", "");
-                    miga::v2::Invitation invitation;
-                    if (ValidId(profile) && Load(profile, invitation))
-                        response = {{"ok", true}, {"invitation", miga::v2::FormatInvitation(invitation)}};
+                    miga::runtime::ProfileInfo invitation;
+                    std::string text;
+                    if (ValidId(profile) && miga::runtime::LoadProfile(profile, invitation, &text))
+                        response = {{"ok", true}, {"invitation", std::move(text)}};
                 } else if (operation == "session_admin" || operation == "session_admin_bound") {
                     const bool bound = operation == "session_admin_bound";
                     const auto profile = request.value("profile_id", "");
                     const auto operationId = request.value("operation_id", "");
-                    miga::v2::Id id{};
+                    miga::runtime::OperationId id{};
                     const auto& command = request.at("command");
-                    miga::v2::Key fingerprint{};
-                    miga::v2::Id client{};
+                    miga::runtime::Fingerprint fingerprint{};
+                    miga::runtime::OperationId client{};
                     bool targetValid = true;
                     if (bound) {
                         const auto hashText = request.value("server_key_sha256", "");
@@ -338,9 +350,9 @@ void ProtocolProfiles::Serve() {
                     if (targetValid && ValidId(profile) && ValidId(operationId) && command.is_object() &&
                         (bound ? bool(boundAdmin_) : bool(admin_)) &&
                         sodium_hex2bin(id.data(), id.size(), operationId.data(), operationId.size(),
-                                       nullptr, nullptr, nullptr) == 0 && id != miga::v2::Id{}) {
+                                       nullptr, nullptr, nullptr) == 0 && id != miga::runtime::OperationId{}) {
                         const auto payload = command.dump();
-                        const miga::v2::Bytes bytes(payload.begin(), payload.end());
+                        const miga::runtime::Buffer bytes(payload.begin(), payload.end());
                         auto result = bound ? boundAdmin_(profile, id, bytes, fingerprint, client) : admin_(profile, id, bytes);
                         response = {{"profile_id", profile}, {"result", nlohmann::json::parse(result)}};
                         SecureZeroMemory(result.data(), result.size());

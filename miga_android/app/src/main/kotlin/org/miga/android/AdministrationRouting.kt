@@ -156,16 +156,16 @@ internal sealed interface AdministrationRoute {
 
     data class Vpn(val service: MigaVpnService, val target: VpnAdminTarget) : AdministrationRoute {
         override val initiator = "vpn:${target.clientId}"
-        override val label = "MIGA 2.1"
+        override val label = "MIGA"
         override suspend fun request(id: UUID, command: JSONObject, isCurrent: () -> Boolean) =
             service.requestSessionAdmin(target, id, command, isCurrent)
         override suspend fun checkUdp(context: Context, ticket: JSONObject, confirmEntry: Boolean, isCurrent: () -> Boolean) =
             service.checkAdministrationUdp(target, ticket, confirmEntry, isCurrent)
     }
 
-    class Direct(val target: VpnAdminTarget, internal val transport: ProtocolV2Transport) : AdministrationRoute {
+    class Direct(val target: VpnAdminTarget, internal val transport: ProtocolTransport) : AdministrationRoute {
         override val initiator = "vpn:${target.clientId}"
-        override val label = "MIGA 2.1"
+        override val label = "MIGA"
 
         override suspend fun request(id: UUID, command: JSONObject, isCurrent: () -> Boolean): JSONObject =
             withContext(Dispatchers.IO) {
@@ -247,7 +247,7 @@ private suspend fun resolveAdministrationAccess(card: AdministrationCard,
             "admin_path_mtu_too_small", "admin_payload_too_large" -> "Текущий MTU слишком мал для запроса управления"
             "admin_route_changed" -> "Проверяем права управления после смены канала"
             "server_not_running" -> "Служба MIGA остановлена"
-            else -> "Сервер не поддерживает каталог управления MIGA 2.1"
+            else -> "Сервер не поддерживает каталог управления MIGA"
         }
         val failure = AdministrationAccess(channel = route.label,
             role = if (code == "permission_denied" && route !is AdministrationRoute.Ssh) "Пользователь" else "Не подтверждена",

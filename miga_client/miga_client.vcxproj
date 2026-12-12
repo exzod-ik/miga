@@ -212,6 +212,12 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClCompile Include="src\NetworkRuntime.cpp" />
     <ClCompile Include="src\DiagnosticSession.cpp" />
     <ClCompile Include="src\ProtocolProfiles.cpp" />
+    <ClCompile Include="src\ProtocolCatalog.cpp" />
+    <ClCompile Include="src\V2Transport.cpp" />
+    <ClCompile Include="src\V2DirectAdmin.cpp" />
+    <ClInclude Include="include\ClientProtocol.h" />
+    <ClInclude Include="include\ProtocolCatalog.h" />
+    <ClInclude Include="include\V2Transport.h" />
     <ClCompile Include="src\ProtocolV2Session.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2.cpp" />
     <ClCompile Include="..\Shared\DiagnosticLoad.cpp" />

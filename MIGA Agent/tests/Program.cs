@@ -11,10 +11,17 @@ if (args.Length == 2 && args[0] == "--admin-editor-lock")
     catch (IOException error) when ((error.HResult & 0xffff) == 32) { Environment.ExitCode = 32; }
     return;
 }
-var parsed = ProtocolV2Invitation.Parse(Wrap(json));
+var testVersion = new ServerProtocol("test");
+var alternate = new ProtocolCatalog(new ProtocolDescriptor("test:", [testVersion],
+    value => new(value[5..], 1234, 1234) { Protocol = testVersion }, _ => true, _ => false));
+if (alternate.Parse("test:example.org").Host != "example.org" || !alternate.SupportsAdministration("test") ||
+    alternate.Recognizes("miga2:") || ProtocolCatalog.Current.Supports(testVersion) ||
+    ProtocolCatalog.Current.SupportsAdministration("2.0") || !ProtocolCatalog.Current.SupportsAdministration("2.1"))
+    throw new Exception("protocol selection");
+var parsed = ProtocolInvitation.Parse(Wrap(json));
 if (parsed.Host != "vpn.example.com" || parsed.FirstPort != 10000 || parsed.LastPort != 15000) throw new Exception("valid");
 int cases = 0;
-void Reject(string invitation) { try { ProtocolV2Invitation.Parse(invitation); } catch (InvalidDataException) { cases++; return; } throw new Exception("accepted invalid"); }
+void Reject(string invitation) { try { ProtocolInvitation.Parse(invitation); } catch (InvalidDataException) { cases++; return; } throw new Exception("accepted invalid"); }
 Reject(Wrap(json.Replace("\"v\":2", "\"v\":2,\"v\":2")));
 Reject(Wrap(json.Replace("\"v\":2", "\"v\":1")));
 Reject(Wrap(json.Replace("[10000,15000]", "[15000,10000]")));

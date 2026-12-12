@@ -24,7 +24,7 @@ internal sealed record ServerAdminChannel(string Label, string Initiator, string
         if (!Initiator.StartsWith("vpn:", StringComparison.Ordinal) ||
             fields?.GetValueOrDefault("id") is not string encodedId ||
             (operation is not ("disconnect" or "revoke") && !(operation == "update" && editsRole))) return;
-        if (IsOwnVpnClient(Models.ProtocolV2Invitation.ParseClientId(encodedId)))
+        if (IsOwnVpnClient(Models.ProtocolInvitation.ParseClientId(encodedId)))
             throw new ServerAdminAccessException(
                 "Сеансы, отзыв и роль собственного приглашения доступны по SSH или из другого административного VPN-профиля.");
     }
@@ -238,7 +238,7 @@ internal sealed class ServerAdminOperations(string? fingerprint = null)
 
     private ServerAdminIssuedInvitation StoreInvitation(Pending item, JsonElement response)
     {
-        var invitation = Models.ProtocolV2Invitation.Parse(Models.ProtocolV2Invitation.ReadIssuedInvitation(response));
+        var invitation = Models.ProtocolInvitation.Parse(Models.ProtocolInvitation.ReadIssuedInvitation(response));
         if (fingerprint != null && invitation.ServerKeyFingerprint != fingerprint)
             throw new InvalidDataException("Ключ службы в приглашении изменился.");
         var receipt = new ServerAdminIssuedInvitation(item.Id, response, item.Fields?.GetValueOrDefault("role") as string == "admin");

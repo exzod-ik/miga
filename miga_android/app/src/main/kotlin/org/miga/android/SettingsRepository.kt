@@ -729,7 +729,7 @@ class SettingsRepository(
         val saved = source ?: settingsStore.read().decode()
         if (saved.full.enabled) {
             val profile = requireNotNull(saved.primaryVpnProfile) { "Выберите сервер" }
-            require(!profile.requiresInvitation) { "Введите новое приглашение miga2 для сервера ${profile.name}" }
+            require(!profile.requiresInvitation) { "Введите новое приглашение MIGA для сервера ${profile.name}" }
             val session = SessionValidator.server(profile, secretStore.get(profile.secretRef))
             return@withLock SessionSettings(mapOf(profile.id to session), emptyMap(), captureMode = CaptureMode.FULL_PUBLIC_IPV4,
                 strictFullMode = saved.full.strict, source = saved)
@@ -757,7 +757,7 @@ class SettingsRepository(
         val required = saved.profiles.filter { it.id in needed }
         val pending = required.filter { it.requiresInvitation }
         require(pending.isEmpty()) {
-            "Введите новое приглашение miga2 для серверов: ${pending.joinToString { it.name }}. Правила сохранены."
+            "Введите новое приглашение MIGA для серверов: ${pending.joinToString { it.name }}. Правила сохранены."
         }
         val profiles = required.associate { profile ->
             profile.id to SessionValidator.server(profile, secretStore.get(profile.secretRef))

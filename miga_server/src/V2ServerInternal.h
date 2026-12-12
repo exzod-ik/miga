@@ -1,6 +1,7 @@
 #pragma once
 
 #include "V2Server.h"
+#include "TunDevice.h"
 #include "V2DataRecords.h"
 #include "ClientStore.h"
 #include "ControlPortSignature.h"
@@ -198,7 +199,8 @@ class V2Server::Impl
     uint32_t listenAddress = INADDR_ANY;
     int (*bindSessionPort)(uint16_t, int, uint32_t) = BindPort;
     std::string directory, host, interface, cidr, adminPath;
-    int tun = -1, admin = -1, stateLock = -1;
+    server::TunDevice tun;
+    int admin = -1, stateLock = -1;
     bool adminBound = false;
     struct LocalAdminRequest
     {
@@ -315,8 +317,8 @@ class V2Server::Impl
     Clock::time_point nextMaintenance{};
     bool firewall = false;
     Logger logger;
-    std::atomic<uint64_t> udpSendErrors{0}, udpReceiveErrors{0}, tunWriteErrors{0}, tunReadErrors{0};
-    std::atomic<int> lastUdpSendError{0}, lastUdpReceiveError{0}, lastTunWriteError{0}, lastTunReadError{0};
+    std::atomic<uint64_t> udpSendErrors{0}, udpReceiveErrors{0};
+    std::atomic<int> lastUdpSendError{0}, lastUdpReceiveError{0};
     struct DataRoute
     {
         std::shared_ptr<Socket> socket;
@@ -369,8 +371,7 @@ class V2Server::Impl
             if (adminBound)
                 unlink(adminPath.c_str());
         }
-        if (tun >= 0)
-            close(tun);
+        tun.Close();
         if (stateLock >= 0)
             close(stateLock);
     }
@@ -695,15 +696,6 @@ class V2Server::Impl
             return true;
         lastUdpSendError.store(errno, std::memory_order_relaxed);
         udpSendErrors.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    bool WriteTun(const uint8_t *packet, size_t length)
-    {
-        const auto written = write(tun, packet, length);
-        if (written == static_cast<ssize_t>(length))
-            return true;
-        lastTunWriteError.store(written < 0 ? errno : EIO, std::memory_order_relaxed);
-        tunWriteErrors.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 };

@@ -940,7 +940,7 @@ exit 0
             impl.directory = path;
             impl.firewall = true;
             impl.subnet = 0x0a400000;
-            impl.tun = tun[0];
+            impl.tun.Adopt(tun[0]);
             impl.maxSessions = 2;
             assert(impl.diagnostics.Configure({{"port", 0}}) && impl.diagnostics.Start());
             for (int i = 0; i < 100 && impl.diagnostics.Authorize(1).empty(); ++i)
@@ -1320,7 +1320,7 @@ exit 0
             impl.directory = path;
             impl.firewall = true;
             impl.subnet = 0x0a400000;
-            impl.tun = restartedTun[0];
+            impl.tun.Adopt(restartedTun[0]);
             impl.settings = Json::object();
             impl.host = invitation.host;
             impl.maxSessions = 5;

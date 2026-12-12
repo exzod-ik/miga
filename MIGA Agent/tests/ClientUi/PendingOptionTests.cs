@@ -155,7 +155,7 @@ internal static class PendingOptionTests
         runtime.AfterReload = access.ActivateAsync;
         Check(await reopened.SaveAndApplyConfigurationAsync(), "subsequent .miga-ports import did not apply after recovery");
         var next = (await store.LoadAsync()).Servers.Single();
-        var stored = ProtocolV2Invitation.Parse(await reopened.ReadExchangeAccessAsync(id));
+        var stored = ProtocolInvitation.Parse(await reopened.ReadExchangeAccessAsync(id));
         Check(next.ProfileId == id && next.CredentialId != credential && next.ControlPorts.Start == 44000 &&
             next.ControlPorts.End == 44009 && stored.FirstPort == 44000 && stored.LastPort == 44009 &&
             access.ActivePorts == (44000, 44009) && next.RedirectDomains.Contains("reopened-draft.example") && !reopened.HasUnsavedChanges,
@@ -168,7 +168,7 @@ internal static class PendingOptionTests
                 FileShare.None, 1, FileOptions.DeleteOnClose);
             await Rejected(() => model.ApplyOnlineControlPortsAsync(id, host, update));
         }
-        async Task<ProtocolV2Invitation> ReadStored() => ProtocolV2Invitation.Parse(await access.ExportAccessAsync(credential));
+        async Task<ProtocolInvitation> ReadStored() => ProtocolInvitation.Parse(await access.ExportAccessAsync(credential));
         JsonElement PortPackage(int first, int last, int nextFirst, int nextLast) => JsonSerializer.SerializeToElement(new
         {
             version = 2, host, server_key = "key", old_ports = new[] { first, last },
@@ -507,13 +507,13 @@ internal static class PendingOptionTests
         public async Task ActivateAsync(ServerEntry row)
         {
             ActiveCredential = row.StoredCredentialId;
-            var invitation = ProtocolV2Invitation.Parse(await ExportAccessAsync(ActiveCredential!));
+            var invitation = ProtocolInvitation.Parse(await ExportAccessAsync(ActiveCredential!));
             ActivePorts = (invitation.FirstPort, invitation.LastPort);
         }
         public Task CheckOnlineControlPortsTargetAsync(string id, string credential, string host)
         {
             if (id != new string('a', 32) || credential != ActiveCredential ||
-                ProtocolV2Invitation.Parse(_invitations[credential]).Host != host)
+                ProtocolInvitation.Parse(_invitations[credential]).Host != host)
                 throw new ControlPortsProfileException("simulated session binding mismatch");
             return Task.CompletedTask;
         }

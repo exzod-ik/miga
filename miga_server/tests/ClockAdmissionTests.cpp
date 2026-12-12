@@ -331,7 +331,7 @@ struct V2ServerTests {
             impl.portStart = invite.portStart;
             impl.portEnd = invite.portEnd;
             impl.subnet = 0x0a400000;
-            impl.tun = tun[0];
+            impl.tun.Adopt(tun[0]);
             impl.publicKey = invite.serverKey;
             impl.privateKey = privateKey;
             impl.shared = invite.serverSecret;

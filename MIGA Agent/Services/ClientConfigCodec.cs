@@ -96,7 +96,7 @@ public static class ClientConfigCodec
         var importSources = new HashSet<string>(StringComparer.Ordinal);
         foreach (var server in config.Servers)
         {
-            if (server == null || server.Protocol is not (ServerProtocol.Auto or ServerProtocol.V20 or ServerProtocol.V21) ||
+            if (server == null || !ProtocolCatalog.Current.Supports(server.Protocol) ||
                 string.IsNullOrWhiteSpace(server.ServerIp) ||
                 server.ServerIp.Length > 253 || server.ConnectionName == null || server.ControlPorts == null ||
                 server.ControlPorts.Start is < 1 or > 65535 || server.ControlPorts.End < server.ControlPorts.Start ||

@@ -14,9 +14,8 @@ internal data class PortUpdate(
 
     fun apply(invitation: ServerQr): InvitationSecret {
         require(matches(invitation)) { "Пакет относится к другому профилю или диапазону" }
-        val old = JSONObject(Base64.getUrlDecoder().decode(invitation.invitation.substring(6)).decodeToString())
-        old.put("ports", JSONArray(listOf(first, last)))
-        val replacement = "miga2:" + Base64.getUrlEncoder().withoutPadding().encodeToString(old.toString().encodeToByteArray())
+        val replace = requireNotNull(protocols.provider(invitation.invitation).replacePorts)
+        val replacement = replace(invitation, first, last)
         val validated = parseServerQr(replacement)
         require(validated.clientId == invitation.clientId && validated.publicKey == invitation.publicKey)
         return InvitationSecret(replacement)
@@ -53,4 +52,10 @@ internal data class PortUpdate(
                 require(bytes.size == size && Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) == value)
             }
     }
+}
+
+internal fun replaceV2Ports(invitation: ServerQr, first: Int, last: Int): String {
+    val old = JSONObject(Base64.getUrlDecoder().decode(invitation.invitation.substring(6)).decodeToString())
+    old.put("ports", JSONArray(listOf(first, last)))
+    return "miga2:" + Base64.getUrlEncoder().withoutPadding().encodeToString(old.toString().encodeToByteArray())
 }

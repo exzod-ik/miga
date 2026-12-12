@@ -78,7 +78,7 @@ namespace MIGA_Agent.ViewModels
 
         public Task ApplyInvitationAsync(string value) => _stageInvitation(this, value);
 
-        internal void SetInvitationForEditing(string id, ProtocolV2Invitation invitation)
+        internal void SetInvitationForEditing(string id, ProtocolInvitation invitation)
         {
             ProfileId = id;
             _protocol = invitation.Protocol;
@@ -149,7 +149,7 @@ namespace MIGA_Agent.ViewModels
             }
             try
             {
-                var state = await new ProtocolV2ProfileService().GetSessionStatusAsync(ProfileId ?? throw new InvalidOperationException());
+                var state = await new ProfileService().GetSessionStatusAsync(ProfileId ?? throw new InvalidOperationException());
                 ConnectionStatus = state.State switch
                 {
                     "ready" => "Подключено",
@@ -240,7 +240,7 @@ namespace MIGA_Agent.ViewModels
 
         private ServerProtocol _protocol;
 
-        internal void ObserveNegotiatedProtocol() => _protocol = ServerProtocol.V21;
+        internal void ObserveNegotiatedProtocol(ServerProtocol negotiated) => _protocol = negotiated;
         public string? SharedId { get; private set; }
         internal string? CredentialId { get; set; }
         internal string? StoredCredentialId => CredentialId ?? ProfileId;

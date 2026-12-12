@@ -149,8 +149,8 @@ public partial class MainViewModel
             if (credential != tab.StoredCredentialId)
                 throw new ControlPortsProfileException("Сохранённое приглашение изменилось. Откройте настройки заново.");
 
-            ProtocolV2Invitation invitation;
-            try { invitation = ProtocolV2Invitation.Parse(await _profileAccess.ExportAccessAsync(credential)); }
+            ProtocolInvitation invitation;
+            try { invitation = ProtocolInvitation.Parse(await _profileAccess.ExportAccessAsync(credential)); }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
                 throw new ControlPortsProfileException("Не удалось прочитать управляющие порты из сохранённого приглашения.", error);

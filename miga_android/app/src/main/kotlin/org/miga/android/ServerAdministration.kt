@@ -152,7 +152,7 @@ private fun adminMessage(error: Throwable): String = when ((error as? Administra
     "client_not_found", "client_revoked" -> "Приглашение больше недоступно. Обновите список приглашений."
     "revision_conflict" -> "Данные на сервере изменились. Обновите их перед повторным редактированием."
     "session_not_ready", "session_changed", "profile_not_configured" -> "Дождитесь активного VPN-сеанса для выбранного сервера."
-    "session_admin_unsupported", "invalid_request" -> "Для этой команды нужна совместимая версия сервера с протоколом 2.1."
+    "session_admin_unsupported", "invalid_request" -> "Для этой команды нужна поддержка администрирования в текущем сеансе."
     "admin_retry_mismatch" -> "Исход предыдущей команды неизвестен. Для повтора восстановите её исходный канал, учётную запись и параметры."
     "admin_route_unavailable", "admin_route_changed" -> "Дождитесь подтверждения доступа через текущий канал."
     "identity_changed" -> "Ключ сервера изменился. Проверьте VPS."

@@ -90,9 +90,18 @@ if [ "${1:-}" = "--configure-rx-ring" ]; then
     configure_rx_ring
     exit $?
 fi
-if [ "${1:-}" != "--protocol-v2" ]; then
-    printf '%s\n' 'Usage: install.sh --protocol-v2 HOST OUTGOING_INTERFACE' >&2
-    exit 1
-fi
-shift
-exec bash "$(cd -- "$(dirname -- "$0")" && pwd)/install-v2.sh" "$@"
+directory=$(cd -- "$(dirname -- "$0")" && pwd)
+case "${1:-}" in
+    --install|--protocol-v2)
+        shift
+        exec bash "$directory/install-v2.sh" "$@"
+        ;;
+    --update)
+        shift
+        exec python3 "$directory/update-v2.py" "$@"
+        ;;
+    *)
+        printf '%s\n' 'Usage: install.sh --install HOST OUTGOING_INTERFACE | --update HOST' >&2
+        exit 1
+        ;;
+esac

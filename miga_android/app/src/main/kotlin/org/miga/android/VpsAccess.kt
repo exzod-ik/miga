@@ -220,11 +220,11 @@ internal object VpsAccess {
                 upload.connect(8000)
                 archive.inputStream().use { upload.put(it, "$stage/package.tar.gz") }
                 val installer = if (update != null) """
-                    subprocess.run(["python3", private + "/update-v2.py", clean], check=True,
+                    subprocess.run(["bash", private + "/install.sh", "--update", clean], check=True,
                                    stdout=subprocess.DEVNULL)
                     result = dict(state="installed")
                 """.trimIndent() else """
-                    installed = subprocess.check_output(["bash", private + "/install.sh", "--protocol-v2", clean, "",
+                    installed = subprocess.check_output(["bash", private + "/install.sh", "--install", clean, "",
                                                          "--install-receipt"])
                     marker = b"miga_install_receipt="
                     proof, = [line[len(marker):] for line in installed.splitlines() if line.startswith(marker)]

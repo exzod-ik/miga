@@ -336,7 +336,7 @@ namespace MIGA_Agent.ViewModels
 
         private Task StageInvitationForTabAsync(ServerTabViewModel tab, string value)
         {
-            var invitation = ProtocolV2Invitation.Parse(value);
+            var invitation = ProtocolInvitation.Parse(value);
             string id = tab.ProfileId is { } currentId && Servers.Count(server => server.ProfileId == currentId) == 1
                 ? currentId : Guid.NewGuid().ToString("N");
             _editingRoutingBatch = true;

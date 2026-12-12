@@ -16,8 +16,8 @@ internal static class MigaIncomingData
     internal static string ValidateQr(string payload)
     {
         string text = Normalize(payload);
-        if (text.StartsWith("miga2:", StringComparison.Ordinal))
-            Models.ProtocolV2Invitation.Parse(text);
+        if (Models.ProtocolCatalog.Current.Recognizes(text))
+            Models.ProtocolInvitation.Parse(text);
         else
             throw new InvalidDataException("QR-код не содержит VPN-приглашение MIGA.");
         return text;

@@ -1,4 +1,5 @@
 #include "runtime/SyntheticDnsResolver.h"
+#include <sodium/randombytes.h>
 #include "LogFormat.h"
 #include <iphlpapi.h>
 
@@ -160,7 +161,7 @@ bool SyntheticDnsResolver::StartQuery(const Key& key, const Packet& origin, Pack
     if (queries_.size() >= maxQueries) return false;
     uint16_t id = 0;
     for (size_t attempt = 0; attempt < 16; ++attempt) {
-        miga::v2::Random(reinterpret_cast<uint8_t*>(&id), sizeof(id));
+        randombytes_buf(&id, sizeof(id));
         if (!queries_.contains(id)) break;
     }
     if (queries_.contains(id)) return false;

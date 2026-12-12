@@ -102,7 +102,7 @@ internal fun EditScreen(kind: Editor, id: String?, saved: SavedSettings, locked:
                     isError = attempted && (name.isBlank() || name.length > 80),
                     supportingText = { if (attempted && (name.isBlank() || name.length > 80)) Text(errorName) })
                 OutlinedTextField(invitation, { invitation = it; error = "" }, Modifier.fillMaxWidth(),
-                    label = { Text("Приглашение miga2:") }, visualTransformation = PasswordVisualTransformation())
+                    label = { Text("Приглашение MIGA") }, visualTransformation = PasswordVisualTransformation())
                 OutlinedButton(onClick = { openInvitationFile.launch(arrayOf("*/*")) }, enabled = !locked && !saving) {
                     Text(stringResource(R.string.open_invitation_file))
                 }

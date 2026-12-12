@@ -142,7 +142,7 @@ public sealed class SshCommandFailure : IOException
             "revision_conflict" => "Данные на сервере изменились. Обновите их перед повторным редактированием.",
             "admin_timeout" or "admin_response_unavailable" or "operation_outcome_unknown" => "Сервер не подтвердил результат команды. Повтор того же запроса сохранит его идентификатор.",
             "session_not_ready" or "session_changed" or "profile_not_configured" => "Подключение к выбранному серверу недоступно. Дождитесь активного VPN-сеанса.",
-            "session_admin_unsupported" => "Управление через VPN доступно на сервере с поддержкой протокола 2.1.",
+            "session_admin_unsupported" => "Сервер не поддерживает управление через этот VPN-сеанс.",
             "dns_apply_failed" or "dns_reconcile_pending" => "Сервер не подтвердил применение DNS. Обновите состояние службы перед повторной попыткой.",
             "request_conflict" => "Идентификатор уже использован для другой команды.",
             "admin_busy" => "Сервер занят другой административной операцией. Проверьте её состояние.",

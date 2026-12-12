@@ -1,0 +1,135 @@
+#include "V2Transport.h"
+#include "ProtocolProfiles.h"
+#include "ProtocolV2Packets.h"
+#include "ProtocolPortUpdate.h"
+
+namespace miga::v2 {
+namespace {
+bool UpdatePorts(const std::string& profile, const nlohmann::json& update, bool bound,
+                 runtime::ProfileEndpoint& endpoint, std::string& text) {
+    Invitation invitation;
+    if (!ProtocolProfiles::Load(profile, invitation) || !ApplyControlPortUpdate(update, invitation, bound)) return false;
+    endpoint = {invitation.host, invitation.portStart, invitation.portEnd};
+    text = FormatInvitation(invitation);
+    return true;
+}
+
+bool Accepts(const nlohmann::json& value) {
+    return (value.is_number_integer() && value == 2) || value == "2.0" || value == "2.1";
+}
+
+bool Parse(const std::string& text, runtime::ProfileInfo& result, std::string* canonical) {
+    Invitation invitation;
+    if (!Initialize() || !ParseInvitation(text, invitation)) return false;
+    result.host = invitation.host;
+    result.portStart = invitation.portStart;
+    result.portEnd = invitation.portEnd;
+    result.identity = Base64(invitation.serverKey.data(), invitation.serverKey.size()) + ":" +
+        Base64(invitation.clientId.data(), invitation.clientId.size());
+    if (canonical) *canonical = FormatInvitation(invitation);
+    return true;
+}
+
+std::shared_ptr<runtime::ClientSession> Create(const ServerConfig& rules, uint32_t destination, uintptr_t reservation) {
+    miga::v2::Invitation invitation;
+    if (!ProtocolProfiles::Load(rules.credentialId, invitation)) return {};
+    using Session = miga::v2::ProtocolV2Session;
+    const bool knownV21 = rules.controlVersion == "2.1" ||
+        ProtocolProfiles::HasNegotiatedV21(rules.credentialId, invitation);
+    const auto confirmation = rules.controlVersion || knownV21 ? Session::LoginConfirmation::None
+        : ProtocolProfiles::LoadLoginConfirmation(rules.credentialId, invitation);
+    const bool legacy = !knownV21 && (rules.controlVersion == "2.0" ||
+        confirmation == Session::LoginConfirmation::None || confirmation == Session::LoginConfirmation::LegacyUtc);
+    const auto loginMode = legacy ? Session::LoginMode::LegacyUtc : Session::LoginMode::Challenge;
+    auto session = std::make_shared<V2Transport>(invitation, destination, reservation, loginMode);
+    if (!rules.controlVersion && !knownV21) {
+        session->native.ConfigureLoginConfirmation(confirmation,
+            [profile = rules.credentialId, serverKey = invitation.serverKey, clientId = invitation.clientId](auto mode) {
+                miga::v2::Invitation identity;
+                identity.serverKey = serverKey;
+                identity.clientId = clientId;
+                return ProtocolProfiles::SaveLoginConfirmation(profile, identity, mode);
+            });
+    }
+    return session;
+}
+}
+
+const runtime::ProtocolProvider provider{"miga2:", Accepts, Parse, Create, RunProfileAdminSession, UpdatePorts};
+
+bool V2Transport::RememberUpgrade(const std::string& id) const {
+    return ProtocolProfiles::RememberNegotiatedV21(id);
+}
+
+runtime::SessionStatus V2Transport::Details() const {
+    const auto refusal = native.LastRefusal();
+    const auto snapshot = native.Snapshot();
+    return {native.Status(), refusal.present ? std::string(BusyReasonName(refusal.reason)) : std::string(),
+        refusal.present ? refusal.nextRetryMs : 0,
+        snapshot ? (snapshot->version == ControlVersion::V21 ? "2.1" : "2.0") : "",
+        snapshot && native.HasReadySessionAdmin(*snapshot)};
+}
+
+runtime::DiagnosticAccess V2Transport::OpenDiagnostics() {
+    const auto bytes = native.OpenDiagnostics();
+    if (bytes.size() != 66) return {};
+    return {Get16(bytes.data()), Base64(bytes.data() + 2, 32), Base64(bytes.data() + 34, 32)};
+}
+
+const char* V2Transport::Send(uint8_t* work, size_t size, uint32_t local, runtime::DatagramOutput& output,
+                              Bytes& icmp, bool& pending) {
+    const auto state = native.Snapshot();
+    if (!state || !state->addresses.count(local)) {
+        native.RequestAddress(local);
+        pending = true;
+        return nullptr;
+    }
+    output.prepare(output.context);
+    const auto transmit = [&](uint8_t* packet, size_t length, bool lastInner) {
+        if (!TranslateAddress(packet, length, local, state->addresses.at(local), true)) return false;
+        const auto maximumPayload = output.mtu > 28 ? output.mtu - 28 : 0;
+        const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), size_t(maximumPayload)));
+        return output.builder.BuildGenerated(capacity, [&](uint8_t* data, size_t available) {
+            return EncryptDataInto(state->keys.dataC2S, state->keys.prefixC2S,
+                packet, length, data, available, maximumPayload);
+        }, output.source, output.destination, output.localPort, state->port, ++output.packetId,
+            output.mtu, [&](const uint8_t* data, size_t bytes, size_t count, bool lastOuter) {
+                return output.submit(output.context, data, bytes, count, lastInner && lastOuter);
+            }, output.dontFragment);
+    };
+    if (size > MaxInner) {
+        std::vector<Bytes> fragments;
+        if (!FragmentInner(work, size, fragments, icmp)) return "v2_fragment_invalid";
+        if (!icmp.empty()) return nullptr;
+        for (auto& fragment : fragments)
+            if (!transmit(fragment.data(), fragment.size(), &fragment == &fragments.back())) return "v2_send_failed";
+    } else if (!transmit(work, size, true)) return "v2_send_failed";
+    native.MarkActivity();
+    return nullptr;
+}
+
+runtime::DecodedPacket V2Transport::Decode(const uint8_t* packet, size_t size, uint16_t port, bool adminOnly,
+                                           Bytes& decoded, std::string& context) {
+    const auto state = native.Snapshot();
+    if (adminOnly && (!state || !state->admin || size > MaxAdminDatagram))
+        return {nullptr, 0, "full_routing_wrong_server"};
+    if (size < 28) return {nullptr, 0, "invalid_tunnel_payload"};
+    if (!state || port != state->port ||
+        !DecryptData(state->keys.dataS2C, state->keys.prefixS2C, packet, size, decoded))
+        return {nullptr, 0, "v2_invalid_payload"};
+    if (native.ReceiveSessionAdmin(*state, decoded)) return {};
+    if (adminOnly) return {nullptr, 0, "full_routing_wrong_server"};
+    auto* inner = decoded.data();
+    if (decoded.size() < 20 || (inner[0] >> 4) != 4) return {nullptr, 0, "v2_invalid_response"};
+    const auto virtualIp = Get32(inner + 16);
+    const auto original = std::find_if(state->addresses.begin(), state->addresses.end(),
+        [&](const auto& item) { return item.second == virtualIp; });
+    if (original == state->addresses.end() || !TranslateAddress(inner, decoded.size(), virtualIp, original->first, false))
+        return {nullptr, 0, "v2_unknown_address"};
+    if (Get16(inner + 6) & 0x3fff) {
+        context.assign(reinterpret_cast<const char*>(state->session.data()), state->session.size());
+        context.append(reinterpret_cast<const char*>(&state->generation), sizeof(state->generation));
+    }
+    return {inner, decoded.size()};
+}
+}

@@ -1,4 +1,5 @@
 #pragma once
+#include "ClientProtocol.h"
 #include "ProtocolV2.h"
 #include <atomic>
 #include <cstdint>
@@ -12,20 +13,14 @@ namespace miga::v2 { enum class LoginConfirmation; }
 class ProtocolProfiles {
 public:
     ~ProtocolProfiles();
-    struct ProfileStatus {
-        std::string state;
-        std::string reason;
-        uint32_t retryAfterMs = 0;
-        std::string protocol;
-        bool adminReady = false;
-    };
+    using ProfileStatus = miga::runtime::SessionStatus;
     using Status = std::function<ProfileStatus(const std::string&)>;
     using Diagnostic = std::function<std::string(const std::string&)>;
     using Compatibility = std::function<std::string(const std::string&, const std::string&)>;
     using LoginConfirmation = miga::v2::LoginConfirmation;
-    using Admin = std::function<std::string(const std::string&, const miga::v2::Id&, const miga::v2::Bytes&)>;
-    using BoundAdmin = std::function<std::string(const std::string&, const miga::v2::Id&, const miga::v2::Bytes&,
-                                                 const miga::v2::Key&, const miga::v2::Id&)>;
+    using Admin = std::function<std::string(const std::string&, const miga::runtime::OperationId&, const miga::runtime::Buffer&)>;
+    using BoundAdmin = std::function<std::string(const std::string&, const miga::runtime::OperationId&, const miga::runtime::Buffer&,
+                                                 const miga::runtime::Fingerprint&, const miga::runtime::OperationId&)>;
     using PortsUpdated = std::function<void(const std::string&, uint16_t, uint16_t)>;
     using ControlEntryTarget = std::function<std::vector<std::string>(uint32_t, const std::string&, const std::string&)>;
     using OnlinePortsTarget = std::function<bool(const std::string&, const std::string&, const std::string&)>;

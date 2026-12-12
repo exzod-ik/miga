@@ -42,7 +42,7 @@
         const auto unwrap = [&](const std::vector<uint8_t>& outer, size_t serverId) {
             const auto& transport = runtime->config->ById(serverId)->transport;
             assert(Read32(outer.data() + 16) == ntohl(transport->destination));
-            const auto state = transport->session->Snapshot();
+            const auto state = Native(transport->session).Snapshot();
             miga::v2::Bytes result;
             assert(miga::v2::DecryptData(state->keys.dataC2S, state->keys.prefixC2S,
                 outer.data() + 28, outer.size() - 28, result));
@@ -50,7 +50,7 @@
         };
         const auto fromServer = [&](Packet response, size_t serverId) {
             const auto& transport = runtime->config->ById(serverId)->transport;
-            const auto state = transport->session->Snapshot();
+            const auto state = Native(transport->session).Snapshot();
             miga::v2::Bytes encrypted;
             const auto localIp = state->addresses.begin()->first;
             assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C,

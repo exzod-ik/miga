@@ -97,9 +97,9 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         val network = manager.activeNetwork?.takeIf(::physical)
             ?: manager.availableNetworks().firstOrNull(::physical)
             ?: error("Нет доступной сети для подключения к серверу")
-        var opening: ProtocolV2Transport? = null
+        var opening: ProtocolTransport? = null
         try {
-            withContext(Dispatchers.IO) { opening = ProtocolV2Transport(context, network, profile, PhysicalPathProbe(context, profile).measure(network)) }
+            withContext(Dispatchers.IO) { opening = protocols.open(context, network, profile, PhysicalPathProbe(context, profile).measure(network)) }
         } catch (error: Throwable) {
             opening?.close()
             throw error
@@ -130,7 +130,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
                     delay(100)
                 }
                 true
-            } == true) { "Сервер не ответил на подключение MIGA 2.1" }
+            } == true) { "Сервер не ответил на подключение MIGA" }
             val reply = route.request(java.util.UUID.randomUUID(), JSONObject().put("operation", "capabilities")) { reader.isActive }
             check(reply.optInt("management") == 1) { "Сервер не подтвердил права администратора по этому приглашению" }
             check(persistent.administrationTarget(id) == target && mutableSettings.value?.profiles?.any {
