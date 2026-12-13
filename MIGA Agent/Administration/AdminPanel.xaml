@@ -67,7 +67,12 @@
             </GridViewColumn>
             <GridViewColumn x:Name="VpsManagementColumn" Header="Управление службой" Width="156">
               <GridViewColumn.CellTemplate><DataTemplate>
-                <TextBlock Text="{Binding ListStatus}" TextWrapping="Wrap"/>
+                <StackPanel>
+                  <TextBlock Text="{Binding ListStatus}" TextWrapping="Wrap"/>
+                  <TextBlock TextWrapping="Wrap" Visibility="{Binding HasSeparateVpn, Converter={StaticResource ShowWhenAuthorized}}">
+                    <Hyperlink Click="OpenSeparateVpn_Click" ToolTip="Открыть управление по приглашению MIGA">Управление по MIGA</Hyperlink>
+                  </TextBlock>
+                </StackPanel>
               </DataTemplate></GridViewColumn.CellTemplate>
             </GridViewColumn>
             <GridViewColumn x:Name="VpsActionsColumn" Header="Действия" Width="200">
@@ -140,12 +145,14 @@
                              Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}"/>
                 </StackPanel>
               </DockPanel>
+              <TextBlock Text="{Binding VpnStatus}" TextWrapping="Wrap" Margin="0,0,0,12"
+                         Visibility="{Binding HasIdentity, Converter={StaticResource ShowWhenAuthorized}}"/>
               <ComboBox Margin="0,0,0,10" HorizontalAlignment="Left" MinWidth="190" ItemsSource="{Binding SshRecords}"
                         SelectedItem="{Binding Ssh}" DisplayMemberPath="SshEndpointLabel"
                         AutomationProperties.Name="Запись SSH"
                         Visibility="{Binding HasSeveralSshRecords, Converter={StaticResource ShowWhenAuthorized}}"/>
-              <StackPanel Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}"
-                          DataContext="{Binding Ssh}" IsEnabled="{Binding IsNotBusy}">
+              <StackPanel Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}">
+              <StackPanel DataContext="{Binding Ssh}" IsEnabled="{Binding IsNotBusy}">
               <Grid Margin="0,0,0,6">
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="1*"/><ColumnDefinition Width="1.12*"/><ColumnDefinition Width="0.9*"/><ColumnDefinition Width="1.3*"/></Grid.ColumnDefinitions>
@@ -181,7 +188,6 @@
                 <Button Content="Отменить замену" Command="{Binding CancelSshPasswordEditCommand}" HorizontalAlignment="Left" Margin="0,4,0,0"/>
               </StackPanel>
               </StackPanel>
-              <StackPanel Visibility="{Binding HasSsh, Converter={StaticResource ShowWhenAuthorized}}">
                 <Border BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Margin="0,10,0,12"/>
                 <WrapPanel DataContext="{Binding SshActionServer}" IsEnabled="{Binding IsNotBusy}" Margin="0,0,0,9">
                 <StackPanel Orientation="Horizontal" Margin="0,0,12,0" VerticalAlignment="Center">
@@ -211,13 +217,13 @@
               <WrapPanel IsEnabled="{Binding IsAvailable}" Margin="0,0,0,4"
                          ItemHeight="36">
                 <Button DataContext="{Binding Ssh}" Content="Сохранить сервер" Click="SaveServer_Click"
-                        Visibility="{Binding ShowSaveServer, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                        Visibility="{Binding ShowSaveServer, Converter={StaticResource ShowWhenAuthorized}, FallbackValue=Collapsed}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button Content="{Binding SshActionServer.CardSshButtonText}" Click="CardSsh_Click"
                         Visibility="{Binding ShowSshSession, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button DataContext="{Binding SshActionServer}" Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}"
-                        Visibility="{Binding ShowServerLifecycleAction, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                        Visibility="{Binding ShowServerLifecycleAction, Converter={StaticResource ShowWhenAuthorized}, FallbackValue=Collapsed}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button DataContext="{Binding SshActionServer}" Content="Переустановить службу…" Command="{Binding ReinstallFoundCommand}"
-                        Visibility="{Binding CanReinstallFound, Converter={StaticResource ShowWhenAuthorized}}" Padding="12,6" Margin="0,0,8,0"/>
+                        Visibility="{Binding CanReinstallFound, Converter={StaticResource ShowWhenAuthorized}, FallbackValue=Collapsed}" Padding="12,6" Margin="0,0,8,0"/>
                 <Button Content="{Binding DirectSessionAction}" Click="ToggleDirectAdmin_Click"
                         Visibility="{Binding ShowDirectSession, Converter={StaticResource ShowWhenAuthorized}}"
                         Padding="12,6"/>

@@ -20,7 +20,8 @@ public partial class AdminPanel : UserControl, IDisposable
     private readonly IDialogService dialogs;
     private readonly AdminConfigService config;
     private readonly ObservableCollection<ManagedServerViewModel> servers = new();
-    private readonly ObservableCollection<ServerAdministrationCard> cards = new();
+    private IReadOnlyList<ServerAdministrationCard> cards = [];
+    private readonly ObservableCollection<ServerAdministrationCard> serverRows = new();
     private readonly Dictionary<string, ServerAdministrationCard> identityCards = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<ManagedServerViewModel, ServerAdministrationCard> sshCards = new();
     private IReadOnlyList<AdminCardProfile> cardProfiles = [];
@@ -73,7 +74,7 @@ public partial class AdminPanel : UserControl, IDisposable
         this.syncLocalInvitations = syncLocalInvitations;
         this.config = config ?? new AdminConfigService();
         sshPasswords = new SshPasswordStore(Path.GetFullPath(this.config.FilePath) + ".ssh-passwords", SshManager.MatchesPinnedIdentity);
-        VpsTable.ItemsSource = cards;
+        VpsTable.ItemsSource = serverRows;
     }
 
     internal async Task ActivateAsync(bool waitForProfiles = true)
@@ -221,7 +222,8 @@ public partial class AdminPanel : UserControl, IDisposable
 
     private void ShowDetails(ServerAdministrationCard card)
     {
-        if (VpsTable.Items.Contains(card)) VpsTable.SelectedItem = card;
+        var row = RowFor(card);
+        if (VpsTable.Items.Contains(row)) VpsTable.SelectedItem = row;
         SetDetailsCard(card);
         VpsDetails.Visibility = BackToVpsHost.Visibility = Visibility.Visible;
         AddVps.Visibility = VpsTable.Visibility = Visibility.Collapsed;
@@ -260,7 +262,7 @@ public partial class AdminPanel : UserControl, IDisposable
         for (var hit = e.OriginalSource as DependencyObject; hit != null && !ReferenceEquals(hit, VpsTable);
             hit = hit is Visual ? VisualTreeHelper.GetParent(hit) : (hit as FrameworkContentElement)?.Parent)
         {
-            if (hit is ButtonBase) return;
+            if (hit is ButtonBase or System.Windows.Documents.Hyperlink) return;
             if (hit is ListViewItem { Content: ServerAdministrationCard card })
             {
                 e.Handled = true;
@@ -268,6 +270,12 @@ public partial class AdminPanel : UserControl, IDisposable
                 return;
             }
         }
+    }
+
+    private void OpenSeparateVpn_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkContentElement { DataContext: ServerAdministrationCard { VpnAtSameHost: { } vpn } } &&
+            cards.Contains(vpn)) ShowDetails(vpn);
     }
 
     private async void VpsRowSsh_Click(object sender, RoutedEventArgs e)
@@ -311,18 +319,34 @@ public partial class AdminPanel : UserControl, IDisposable
         if (server != null) await server.RefreshQuickProfilesAsync();
         if (!cards.Contains(card) || !row.IsVisible) return;
         var menu = new ContextMenu { PlacementTarget = row, Placement = PlacementMode.Bottom };
-        var edit = new MenuItem { Header = "Открыть управление" };
+        var vpn = card.VpnAtSameHost;
+        var edit = new MenuItem { Header = vpn == null ? "Открыть управление" : "Открыть управление по SSH" };
         edit.Click += (_, _) => ShowDetails(card);
         menu.Items.Add(edit);
+        if (vpn != null)
+        {
+            var openVpn = new MenuItem { Header = "Открыть управление по MIGA" };
+            openVpn.Click += (_, _) => { if (card.VpnAtSameHost == vpn) ShowDetails(vpn); };
+            menu.Items.Add(openVpn);
+        }
         if (server?.ShowConnectThisDevice == true && !card.HasIdentity)
             menu.Items.Add(new MenuItem { Header = "Подключить это устройство", Command = server.ConnectThisDeviceCommand,
                 IsEnabled = server.IsNotBusy });
         AddOpenInTunnel();
-        var remove = new MenuItem { Header = "Удалить сервер", IsEnabled = CanRemoveCard(card) };
-        remove.Click += async (_, _) => await RemoveCardAsync(card);
-        menu.Items.Add(remove);
+        AddRemove(card, vpn == null ? "Удалить сервер" : "Удалить запись SSH");
+        if (vpn != null) AddRemove(vpn, "Убрать из администрирования MIGA");
         row.ContextMenu = menu;
         menu.IsOpen = true;
+
+        void AddRemove(ServerAdministrationCard target, string label)
+        {
+            var remove = new MenuItem { Header = label, IsEnabled = CanRemoveCard(target) };
+            remove.Click += async (_, _) =>
+            {
+                if (card.VpnAtSameHost == vpn) await RemoveCardAsync(target);
+            };
+            menu.Items.Add(remove);
+        }
 
         void AddOpenInTunnel()
         {
@@ -467,9 +491,13 @@ public partial class AdminPanel : UserControl, IDisposable
 
     internal async Task RemoveCardAsync(ServerAdministrationCard card)
     {
-        if (!CanRemoveCard(card) || !dialogs.ShowYesNo($"Удалить сервер «{card.DisplayName}»?\n\n" +
-            "Записи SSH и приглашения только для администрирования будут удалены с устройства. Приглашения для маршрутизации и правила сохранятся.",
-            "Удалить сервер")) return;
+        if (!CanRemoveCard(card)) return;
+        var message = card.HasSeparateVpn
+            ? $"Удалить запись SSH «{card.DisplayName}»? VPN-профили сохранятся."
+            : RowFor(card) != card
+                ? $"Убрать «{card.DisplayName}» из администрирования MIGA? Приглашения только для администрирования будут удалены. Запись SSH и профили маршрутизации сохранятся."
+                : $"Удалить сервер «{card.DisplayName}»?\n\nЗаписи SSH и приглашения только для администрирования будут удалены с устройства. Приглашения для маршрутизации и правила сохранятся.";
+        if (!dialogs.ShowYesNo(message, "Удалить сервер")) return;
         pendingWrites++;
         IsEnabled = false;
         await saveLock.WaitAsync();
