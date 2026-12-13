@@ -94,6 +94,7 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.2.1")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.bouncycastle:bcpkix-jdk18on:1.80.2")
     androidTestImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20260814")
 }
@@ -198,6 +199,10 @@ tasks.matching {
     (it.name == "preReleaseBuild" && (!qaRelease || serverAssets.isPresent)) ||
         (it.name == "preDebugBuild" && serverAssets.isPresent)
 }.configureEach { dependsOn(verifyServerReleaseAssets) }
+
+tasks.matching { it.name == "packageDebug" || it.name == "packageRelease" }.configureEach {
+    dependsOn(":devicechecks:directTest")
+}
 
 val prepareDirectDeviceTests = tasks.register<Sync>("prepareDirectDeviceTests") {
     from("../core/src/test/kotlin") { include("**/LocalDirectSocks*Test.kt") }

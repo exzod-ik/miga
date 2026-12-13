@@ -7,6 +7,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -114,12 +117,37 @@ class LocalDirectSocksTest {
     }
 
     @Test fun stopClosesOpenUdpAssociationAndRejectsNewConnections() {
-        val proxy = LocalDirectSocks(factory, username, password, idleMillis = 1_000,
-            allowLoopbackForTests = true)
+        val sending = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val failedSend = CountDownLatch(1)
+        val blocking = object : DirectSocketFactory by factory {
+            override fun udp() = object : DatagramSocket(0, loopback) {
+                override fun send(packet: DatagramPacket) {
+                    sending.countDown()
+                    if (closed.await(3, TimeUnit.SECONDS) && isClosed) {
+                        failedSend.countDown()
+                        throw SocketException("Socket closed")
+                    }
+                }
+
+                override fun close() {
+                    super.close()
+                    closed.countDown()
+                }
+            }
+        }
+        val proxy = LocalDirectSocks(blocking, username, password, allowLoopbackForTests = true)
         val control = handshake(proxy)
         try {
-            request(control, 3, 0)
-            proxy.close()
+            val relayPort = request(control, 3, 0)
+            DatagramSocket(0, loopback).use { udp ->
+                val request = byteArrayOf(0, 0, 0, 1, 127, 0, 0, 1, 0, 80, 42)
+                udp.send(DatagramPacket(request, request.size, loopback, relayPort))
+                assertTrue(sending.await(2, TimeUnit.SECONDS))
+                proxy.close()
+                assertTrue(failedSend.await(1, TimeUnit.SECONDS))
+                assertEquals(0, proxy.udpPackets.get())
+            }
             assertEquals(-1, control.getInputStream().read())
             assertTrue(proxy.runCatchingClosed())
         } finally { control.close(); proxy.close() }

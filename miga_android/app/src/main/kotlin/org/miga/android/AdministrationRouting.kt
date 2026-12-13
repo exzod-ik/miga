@@ -107,9 +107,6 @@ internal fun administrationCards(rows: List<Vps>, profiles: List<ServerProfile>,
     }
 }
 
-internal open class AdministrationError(val code: String) : Exception()
-internal class AdministrationPreflightError(code: String) : AdministrationError(code)
-
 internal fun requireAdministrationRoute(isCurrent: () -> Boolean) {
     if (!isCurrent()) throw AdministrationPreflightError("admin_route_changed")
 }

@@ -62,6 +62,16 @@ class LocalDirectSocks(
             if (done) resource.close() else owned.add(resource)
         }
 
+        fun sendUdp(socket: DatagramSocket, packet: DatagramPacket): Boolean {
+            return try {
+                socket.send(packet)
+                true
+            } catch (_: IOException) {
+                close()
+                false
+            }
+        }
+
         fun startTcpIdleWatch() = synchronized(this) {
             if (!done) tcpLastProgressNanos = System.nanoTime()
         }
@@ -227,7 +237,8 @@ class LocalDirectSocks(
                     else { destinations.add(InetSocketAddress(destination, port)); true }
                 }
                 if (!permitted) continue
-                remote.send(DatagramPacket(bytes, 10, packet.length - 10, destination, port))
+                val outgoing = DatagramPacket(bytes, 10, packet.length - 10, destination, port)
+                if (!session.sendUdp(remote, outgoing)) return@launch
                 lastActivity.set(System.nanoTime())
                 udpPackets.incrementAndGet()
             }
@@ -248,7 +259,7 @@ class LocalDirectSocks(
                 response[8] = (packet.port ushr 8).toByte()
                 response[9] = packet.port.toByte()
                 bytes.copyInto(response, 10, 0, packet.length)
-                relay.send(DatagramPacket(response, response.size, target))
+                if (!session.sendUdp(relay, DatagramPacket(response, response.size, target))) return@launch
                 lastActivity.set(System.nanoTime())
             }
         }

@@ -2,7 +2,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="MIGA Device Checks" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
-        <activity android:name=".CheckActivity" android:exported="false" />
+        <activity android:name=".CheckActivity" android:exported="false"
+            android:showWhenLocked="true" android:turnScreenOn="true"
+            android:excludeFromRecents="true" />
     </application>
     <instrumentation android:name="org.miga.android.NativeLoadInstrumentation"
         android:targetPackage="org.miga.android.devicechecks" android:label="MIGA isolated checks" />
