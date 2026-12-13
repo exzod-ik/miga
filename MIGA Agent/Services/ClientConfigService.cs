@@ -20,6 +20,7 @@ namespace MIGA_Agent.Services
         };
 
         private string _configFilePath;
+        private readonly string? installedPath;
 
         public string ConfigFilePath
         {
@@ -29,7 +30,7 @@ namespace MIGA_Agent.Services
 
         public ClientConfigService()
         {
-            _configFilePath = GetConfigFilePath();
+            _configFilePath = installedPath = GetConfigFilePath();
         }
 
         public ClientConfigService(string configFilePath)
@@ -125,7 +126,7 @@ namespace MIGA_Agent.Services
         public Task<string?> TrySaveWithRevisionAsync(ClientConfig config, ClientConfigSnapshot expected) =>
             SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected);
 
-        private static async Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
+        private async Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
         {
             ClientConfigCodec.Validate(config);
             byte[] data = RulePlan.Encode(config, SerializerOptions);
@@ -133,6 +134,8 @@ namespace MIGA_Agent.Services
             await WriteGate.WaitAsync();
             try
             {
+                if (string.Equals(path, installedPath, StringComparison.OrdinalIgnoreCase))
+                    return await ProfileService.SaveConfigAsync(data, expected) ? Revision(data) : null;
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try

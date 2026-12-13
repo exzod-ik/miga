@@ -82,7 +82,7 @@ public sealed class InvitationWindow : Window
                 catch (Exception error)
                 {
                     Notify(error is InvalidDataException or FileNotFoundException or OperationCanceledException || openInClient && error is IOException
-                        ? error.Message : "Не удалось выполнить действие. Проверьте файл, локальную службу и права администратора.", NotificationKind.Error);
+                        ? error.Message : "Не удалось выполнить действие. Проверьте файл, локальную службу и права доступа.", NotificationKind.Error);
                 }
                 finally { panel.IsEnabled = true; }
             };

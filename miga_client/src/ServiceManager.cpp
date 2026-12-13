@@ -1,7 +1,9 @@
 #include "MigaClient.h"
 #include "ServiceManager.h"
 #include "ServiceRecovery.h"
+#include "TunnelControl.h"
 #include <mutex>
+#include <system_error>
 
 #pragma comment(lib , "Advapi32.lib")
 
@@ -60,6 +62,19 @@ bool ServiceManager::Install() {
         nullptr);
 
     if (service) {
+        alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+        DWORD size = 0;
+        LPWSTR sid = nullptr;
+        if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, buffer, sizeof(buffer), &size) ||
+            !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid, &sid) ||
+            miga::service::WriteSetting(L"OperatorSid", sid) != ERROR_SUCCESS) {
+            LocalFree(sid);
+            DeleteService(service);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return false;
+        }
+        LocalFree(sid);
         SERVICE_DESCRIPTIONW desc;
         desc.lpDescription = (LPWSTR)DESCRIPTION;
         ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
@@ -161,13 +176,21 @@ void ServiceManager::ReportStopping() {
 
 bool ServiceManager::ConfigureRecovery() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE service = OpenServiceW(scm, SERVICE_NAME, SERVICE_CHANGE_CONFIG | SERVICE_START);
+    if (!scm) throw std::runtime_error("service_manager_open_failed");
+    SC_HANDLE service = OpenServiceW(scm, SERVICE_NAME, SERVICE_CHANGE_CONFIG | SERVICE_START | WRITE_DAC);
     if (!service) {
         const auto error = GetLastError();
         CloseServiceHandle(scm);
-        SetLastError(error);
-        return false;
+        throw std::system_error(error, std::system_category());
+    }
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const bool secured = miga::service::ControlDescriptor(true, &descriptor) &&
+        SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, descriptor);
+    LocalFree(descriptor);
+    if (!secured) {
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+        throw std::runtime_error("service_access_configuration_failed");
     }
     const bool configured = miga::service::ConfigureRecovery(service);
     const auto error = configured ? ERROR_SUCCESS : GetLastError();
@@ -191,10 +214,6 @@ void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
         std::lock_guard lock(serviceStatusMutex);
         if (!PublishStatus(SERVICE_START_PENDING)) return;
     }
-    if (!ConfigureRecovery()) {
-        if (g_Client) g_Client->GetLogger().log(LOGGER_LEVEL_WARNING,
-            "service_recovery_config_failed win32_error=" + std::to_string(GetLastError()));
-    }
     DWORD result = ERROR_SUCCESS;
     WCHAR path[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
@@ -205,14 +224,19 @@ void WINAPI ServiceManager::ServiceMain(DWORD, LPWSTR*) {
         if (!SetCurrentDirectoryW(path)) result = GetLastError();
     } else result = ERROR_INVALID_NAME;
     if (result == ERROR_SUCCESS) {
-        try { result = g_Client->RunService(ReportRunning, ReportStopping); }
+        try {
+            if (!ConfigureRecovery())
+                g_Client->GetLogger().log(LOGGER_LEVEL_WARNING,
+                    "service_recovery_config_failed win32_error=" + std::to_string(GetLastError()));
+            result = g_Client->RunService(ReportRunning, ReportStopping);
+        }
         catch (...) {
             ReportStopping();
             try { g_Client->Stop(); } catch (...) {}
             result = ERROR_UNHANDLED_EXCEPTION;
         }
     }
-    FlushDnsCache();
+    if (result == ERROR_UNHANDLED_EXCEPTION) FlushDnsCache();
     g_Client->GetLogger().stopAsync();
     std::lock_guard lock(serviceStatusMutex);
     PublishStatus(SERVICE_STOPPED, result);
@@ -231,12 +255,11 @@ DWORD WINAPI ServiceManager::ServiceCtrlHandler(DWORD control, DWORD, LPVOID, LP
         PublishStatus(SERVICE_STOP_PENDING);
         return NO_ERROR;
 
-    case 128:
-        if (m_Status.dwCurrentState != SERVICE_RUNNING) return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-        if (g_Client) {
-            g_Client->RequestReloadConfig();
-        }
-        return NO_ERROR;
+    case miga::service::Reload:
+    case miga::service::Connect:
+    case miga::service::Disconnect:
+        if (m_Status.dwCurrentState != SERVICE_RUNNING || !g_Client) return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+        return g_Client->RequestTunnelCommand(control);
 
     case SERVICE_CONTROL_INTERROGATE:
         return NO_ERROR;

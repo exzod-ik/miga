@@ -1,5 +1,8 @@
+#include <winsock2.h>
 #include "MigaClient.h"
 #include "ServiceManager.h"
+#include "TunnelControl.h"
+#include "ProtocolProfiles.h"
 #include <chrono>
 #include <fstream>
 
@@ -60,52 +63,87 @@ void CMigaClient::RunConsole() {
     Stop();
 }
 
-std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStopping)()) {
-    DeleteFileW(appliedConfig);
-    struct ReceiptLifetime { ~ReceiptLifetime() { DeleteFileW(appliedConfig); } } receiptLifetime;
+std::uint32_t CMigaClient::StartTunnel() {
     if (!Initialize(CONFIG_FILE_NAME, false)) return ERROR_INVALID_DATA;
-    m_Logger.log(LOGGER_LEVEL_INFO, "client_starting mode=service");
-
-    if (!m_NetworkRuntime.Start()) {
-        m_Logger.log(LOGGER_LEVEL_ERROR, "network_runtime_start_failed");
-        return ERROR_NOT_READY;
-    }
-
+    if (!m_NetworkRuntime.StartFromConfig()) return ERROR_NOT_READY;
     if (!ServiceManager::FlushDnsCache()) {
-        const auto error = GetLastError();
-        m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
+        m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(GetLastError()));
+        return ERROR_GEN_FAILURE;
     }
-    DWORD result = ERROR_SUCCESS;
-    if (!RecordAppliedConfig(m_Config.GetRevision(), m_NetworkRuntime.IsFullRouting())) {
-        m_Logger.log(LOGGER_LEVEL_ERROR, "config_receipt_write_failed");
-        result = ERROR_WRITE_FAULT;
-    } else if (!m_NetworkRuntime.IsRunning()) {
-        result = ERROR_NOT_READY;
-    } else if (reportReady()) {
-        m_Logger.log(LOGGER_LEVEL_INFO, "client_running mode=service stop_action=signal");
-        std::unique_lock lock(m_ServiceMutex);
-        while (!m_StopRequested && m_NetworkRuntime.IsRunning()) {
-            if (m_ServiceWake.wait_for(lock, std::chrono::seconds(1), [this] {
-                return m_StopRequested || m_ReloadConfigRequested;
-            }) && !m_StopRequested) {
-                m_ReloadConfigRequested = false;
-                lock.unlock();
-                ReloadConfig();
-                lock.lock();
-            } else if (!m_StopRequested) {
-                lock.unlock();
-                RememberNegotiatedProtocols();
-                lock.lock();
-            }
-        }
-        if (!m_StopRequested) result = ERROR_GEN_FAILURE;
-    } else {
-        std::lock_guard lock(m_ServiceMutex);
-        if (!m_StopRequested) result = ERROR_NOT_READY;
-    }
+    if (!RecordAppliedConfig(m_Config.GetRevision(), m_NetworkRuntime.IsFullRouting())) return ERROR_WRITE_FAULT;
+    if (!m_NetworkRuntime.IsRunning()) return ERROR_NOT_READY;
+    return miga::service::WriteSetting(L"Mode", L"running");
+}
 
+std::uint32_t CMigaClient::StopTunnel() {
+    m_NetworkRuntime.Stop();
+    m_RememberedNegotiations.clear();
+    DeleteFileW(appliedConfig);
+    if (ServiceManager::FlushDnsCache()) return ERROR_SUCCESS;
+    const auto error = GetLastError();
+    m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
+    return error ? error : ERROR_GEN_FAILURE;
+}
+
+std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStopping)()) {
+    using namespace miga::service;
+    DeleteFileW(appliedConfig);
+    ProtocolProfiles storage;
+    storage.StartStorage();
+    unsigned long long sequence = 0;
+    auto publish = [&](DWORD state, DWORD error = ERROR_SUCCESS) {
+        return WriteSetting(L"Status", std::to_wstring(GetCurrentProcessId()) + L":" + std::to_wstring(++sequence)
+            + L":" + std::to_wstring(state) + L":" + std::to_wstring(error));
+    };
+    bool active = false;
+    if (ReadSetting(L"Mode") == L"running") m_TunnelCommand = Connect;
+    DWORD result = publish(m_TunnelCommand ? SERVICE_START_PENDING : SERVICE_STOPPED);
+    if (result != ERROR_SUCCESS) return result;
+    if (!reportReady()) return ERROR_NOT_READY;
+    std::unique_lock lock(m_ServiceMutex);
+    while (!m_StopRequested) {
+        m_ServiceWake.wait_for(lock, std::chrono::seconds(1), [this] { return m_StopRequested || m_TunnelCommand; });
+        if (m_StopRequested) break;
+        const auto command = m_TunnelCommand;
+        m_TunnelCommand = 0;
+        m_CommandBusy = command != 0;
+        lock.unlock();
+        if (active && !m_NetworkRuntime.IsRunning()) {
+            result = ERROR_GEN_FAILURE;
+            break;
+        }
+        DWORD error = ERROR_SUCCESS;
+        if (command == Connect && !active) {
+            result = publish(SERVICE_START_PENDING);
+            if (result != ERROR_SUCCESS) break;
+            error = StartTunnel();
+            active = error == ERROR_SUCCESS;
+            if (!active) {
+                StopTunnel();
+                WriteSetting(L"Mode", L"stopped");
+            }
+        } else if (command == Disconnect && active) {
+            result = publish(SERVICE_STOP_PENDING);
+            if (result != ERROR_SUCCESS) break;
+            error = WriteSetting(L"Mode", L"stopped");
+            if (error == ERROR_SUCCESS) {
+                error = StopTunnel();
+                active = false;
+            }
+        } else if (command == Reload && active) {
+            ReloadConfig();
+        } else if (!command && active) {
+            RememberNegotiatedProtocols();
+        }
+        lock.lock();
+        if (command) result = publish(active ? SERVICE_RUNNING : SERVICE_STOPPED, error);
+        m_CommandBusy = false;
+        if (result != ERROR_SUCCESS) break;
+    }
+    if (lock.owns_lock()) lock.unlock();
     reportStopping();
-    Stop();
+    storage.Stop();
+    if (active) StopTunnel();
     return result;
 }
 
@@ -124,12 +162,14 @@ void CMigaClient::RequestStop() {
     m_ServiceWake.notify_one();
 }
 
-void CMigaClient::RequestReloadConfig() {
+std::uint32_t CMigaClient::RequestTunnelCommand(std::uint32_t command) {
     {
         std::lock_guard lock(m_ServiceMutex);
-        m_ReloadConfigRequested = true;
+        if (m_StopRequested || m_CommandBusy || m_TunnelCommand) return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+        m_TunnelCommand = command;
     }
     m_ServiceWake.notify_one();
+    return NO_ERROR;
 }
 
 void CMigaClient::RememberNegotiatedProtocols() {

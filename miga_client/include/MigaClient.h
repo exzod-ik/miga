@@ -15,7 +15,10 @@ private:
     ConfigManager m_Config;
     NetworkRuntime m_NetworkRuntime;
     bool m_StopRequested = false;
-    bool m_ReloadConfigRequested = false;
+    std::uint32_t m_TunnelCommand = 0;
+    bool m_CommandBusy = false;
+    std::uint32_t StartTunnel();
+    std::uint32_t StopTunnel();
     std::mutex m_ServiceMutex;
     std::condition_variable m_ServiceWake;
     std::unordered_set<std::string> m_RememberedNegotiations;
@@ -31,7 +34,7 @@ public:
     void Stop();
 
     void RequestStop();
-    void RequestReloadConfig();
+    std::uint32_t RequestTunnelCommand(std::uint32_t command);
     void ReloadConfig();
 
     Logger& GetLogger();

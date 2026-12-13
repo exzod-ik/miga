@@ -1,6 +1,4 @@
-using System.Diagnostics;
 using System.IO;
-using System.Text;
 using System.Text.Json;
 using MIGA_Agent.Models;
 
@@ -30,7 +28,7 @@ public interface IClientProfileAccess
     Task UpdateOnlineControlPortsAsync(string profileId, string credentialId, string host, JsonElement update) => throw new NotSupportedException();
 }
 
-internal sealed class ClientProfileAccess(IClientConfigService config) : IClientProfileAccess
+internal sealed class ClientProfileAccess : IClientProfileAccess
 {
     public Task<string> GetStatusAsync(string profileId) => new ProfileService().GetStatusAsync(profileId);
     public Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) => new ProfileService().GetSessionStatusAsync(profileId);
@@ -47,64 +45,26 @@ internal sealed class ClientProfileAccess(IClientConfigService config) : IClient
 
     public async Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles)
     {
-        var profile = await RunAsync(["--import-profile"], new[] { invitation }.Concat(existingProfiles.Where(IsProfileId)));
-        if (profile != null && IsProfileId(profile)) return profile;
-        throw new IOException("Хранилище вернуло неверный идентификатор VPN-профиля.");
+        using var reply = await ProfileService.RequestAsync(JsonSerializer.Serialize(new
+        {
+            operation = "import", invitation, existing = existingProfiles.Where(IsProfileId).Take(1000)
+        }), TimeSpan.FromSeconds(15), CancellationToken.None, storage: true);
+        if (reply.RootElement.GetProperty("ok").GetBoolean() &&
+            reply.RootElement.GetProperty("profile_id").GetString() is string id && IsProfileId(id)) return id;
+        throw new IOException("Не удалось сохранить VPN-профиль в локальной службе.");
     }
 
-    public async Task<string> ExportAccessAsync(string profileId)
-    {
-        if (!IsProfileId(profileId)) throw new InvalidDataException("Неверная ссылка на VPN-профиль.");
-        var invitation = await RunAsync(["--export-profile", profileId]) ??
-            throw new IOException("Сохранённое VPN-приглашение недоступно.");
-        ProtocolInvitation.Parse(invitation);
-        return invitation;
-    }
+    public Task<string> ExportAccessAsync(string profileId) => new ProfileService().ExportAsync(profileId);
 
     public async Task RemoveUnreferencedAccessAsync(string profileId)
     {
         if (!IsProfileId(profileId)) throw new InvalidDataException("Неверная ссылка на временный VPN-профиль.");
-        await RunAsync(["--remove-unreferenced-profile", profileId]);
-    }
-
-    private async Task<string?> RunAsync(string[] arguments, IEnumerable<string>? input = null)
-    {
-        string exe = Path.Combine(Path.GetDirectoryName(config.ConfigFilePath)!, "miga_client.exe");
-        if (!File.Exists(exe)) throw new IOException("Исполняемый файл локальной службы не найден.");
-        var start = new ProcessStartInfo(exe)
+        using var reply = await ProfileService.RequestAsync(JsonSerializer.Serialize(new
         {
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = input != null, RedirectStandardOutput = true, RedirectStandardError = true,
-            WorkingDirectory = Path.GetDirectoryName(exe)!
-        };
-        if (input != null) start.StandardInputEncoding = new UTF8Encoding(false);
-        foreach (var arg in arguments) start.ArgumentList.Add(arg);
-        using var process = Process.Start(start) ?? throw new IOException("Не удалось открыть хранилище профилей MIGA.");
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var reply = process.StandardOutput.ReadLineAsync(timeout.Token);
-        var errors = process.StandardError.ReadToEndAsync(timeout.Token);
-        try
-        {
-            if (input != null)
-            {
-                foreach (var line in input) await process.StandardInput.WriteLineAsync(line.AsMemory(), timeout.Token);
-                process.StandardInput.Close();
-            }
-            await process.WaitForExitAsync(timeout.Token);
-            await errors;
-            string? response = await reply;
-            if (process.ExitCode == 0 && response is not { Length: > 4096 }) return response;
-        }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited) process.Kill();
-            throw new IOException("Хранилище профилей MIGA не ответило вовремя.");
-        }
-        catch (IOException error)
-        {
-            throw new IOException("Не удалось выполнить операцию с VPN-профилем. Проверьте версию и права доступа к локальной службе.", error);
-        }
-        throw new IOException("Не удалось выполнить операцию с VPN-профилем. Проверьте версию и права доступа к локальной службе.");
+            operation = "remove_unreferenced", profile_id = profileId
+        }), TimeSpan.FromSeconds(15), CancellationToken.None, storage: true);
+        if (!reply.RootElement.GetProperty("ok").GetBoolean())
+            throw new IOException("Не удалось удалить временный VPN-профиль.");
     }
 
     private static bool IsProfileId(string value) => value.Length == 32 && value.All(char.IsAsciiHexDigitLower);

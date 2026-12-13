@@ -39,6 +39,12 @@ cl /nologo /MD /EHsc /std:c++20 /W4 /WX /DWINDIVERTEXPORT=extern /I miga_client\
 if not "%errorlevel%"=="0" exit /b 1
 Build\tests\tunnel-send-tests.exe
 if not "%errorlevel%"=="0" exit /b 1
+for %%T in (ServiceLifecycle TunnelControl) do (
+    cl /nologo /MD /EHsc /std:c++20 /W3 /I miga_client\include /I Shared miga_client\tests\%%TTests.cpp /FoBuild\tests\ /FeBuild\tests\%%TTests.exe /link advapi32.lib || exit /b 1
+    pushd Build\tests
+    %%TTests.exe || (popd & exit /b 1)
+    popd
+)
 cl /nologo /MD /EHsc /std:c++20 /W4 /WX /I miga_client\include miga_client\tests\ServiceRecoveryTests.cpp miga_client\src\ServiceRecovery.cpp /FoBuild\tests\ /FeBuild\tests\service-recovery-tests.exe /link advapi32.lib
 if not "%errorlevel%"=="0" exit /b 1
 Build\tests\service-recovery-tests.exe

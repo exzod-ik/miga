@@ -1,4 +1,5 @@
 using System;
+using Microsoft.Win32;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -60,56 +61,79 @@ namespace MIGA_Agent.Services
             finally { CloseServiceHandle(manager); }
         }
 
-        public ServiceControllerStatus? GetStatus() => QueryStatus()?.State;
+        internal readonly record struct TunnelStatus(ulong Sequence, ServiceControllerStatus State, uint Error);
+
+        internal static TunnelStatus ParseTunnelStatus(string? value, uint processId)
+        {
+            var fields = value?.Split(':');
+            if (processId == 0 || fields is not { Length: 4 } ||
+                !uint.TryParse(fields[0], out var pid) || pid != processId ||
+                !ulong.TryParse(fields[1], out var sequence) || sequence == 0 ||
+                !int.TryParse(fields[2], out var state) || state is < 1 or > 4 ||
+                !uint.TryParse(fields[3], out var error))
+                throw new InvalidOperationException("Нет подтверждения состояния туннеля от текущей службы MIGA. Проверьте версию службы.");
+            return new(sequence, (ServiceControllerStatus)state, error);
+        }
+
+        private static TunnelStatus ReadTunnel(ServiceStatus service)
+        {
+            if (service.State != ServiceControllerStatus.Running)
+                throw new InvalidOperationException("Локальная служба MIGA недоступна. Проверьте её запуск в Windows.");
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var key = machine.OpenSubKey(@"SOFTWARE\MIGA\Tunnel");
+            return ParseTunnelStatus(key?.GetValue("Status") as string, service.ProcessId);
+        }
+
+        public ServiceControllerStatus? GetStatus()
+        {
+            if (QueryStatus() is not { } service) return null;
+            return service.State is ServiceControllerStatus.StartPending or ServiceControllerStatus.StopPending
+                ? service.State : ReadTunnel(service).State;
+        }
 
         private static ServiceStatus RequireStatus() => QueryStatus() ??
             throw new InvalidOperationException("Локальная служба не установлена.");
 
-        private static void WaitForState(ServiceControllerStatus expected)
+        private static void ChangeTunnel(int command, ServiceControllerStatus expected)
         {
+            var service = RequireStatus();
+            var before = ReadTunnel(service);
+            if (before.State == expected) return;
+            var pending = expected == ServiceControllerStatus.Running
+                ? ServiceControllerStatus.StartPending : ServiceControllerStatus.StopPending;
+            if (before.State != pending)
+            {
+                using var controller = new ServiceController(ServiceName);
+                controller.ExecuteCommand(command);
+            }
+
             var elapsed = Stopwatch.StartNew();
             do
             {
-                var status = RequireStatus();
-                if (status.State == ServiceControllerStatus.Stopped && status.Win32ExitCode != 0)
+                var current = RequireStatus();
+                if (service.ProcessId != current.ProcessId)
+                    throw new InvalidOperationException("Локальная служба перезапустилась во время переключения туннеля.");
+                var tunnel = ReadTunnel(current);
+                if (tunnel.Sequence > before.Sequence && tunnel.State != pending)
                 {
-                    var failure = new Win32Exception((int)status.Win32ExitCode);
-                    throw new InvalidOperationException($"{failure.Message} (код {status.Win32ExitCode}).", failure);
+                    if (tunnel.Error != 0) throw new Win32Exception((int)tunnel.Error);
+                    if (tunnel.State == expected) return;
+                    throw new InvalidOperationException("Состояние туннеля изменилось во время выполнения команды.");
                 }
-                if (status.State == expected) return;
-                if (status.State == ServiceControllerStatus.Stopped)
-                    throw new InvalidOperationException("Локальная служба завершилась до запуска сетевой обработки.");
                 Thread.Sleep(125);
             } while (elapsed.Elapsed < TimeSpan.FromSeconds(30));
-            throw new System.TimeoutException("Локальная служба не подтвердила переход в ожидаемое состояние за 30 секунд.");
+            throw new System.TimeoutException("Локальная служба не подтвердила переключение туннеля за 30 секунд.");
         }
 
-        public void Start()
-        {
-            using var sc = new ServiceController(ServiceName);
-            var status = sc.Status;
-            if (status == ServiceControllerStatus.Running) return;
-            if (status != ServiceControllerStatus.StartPending) sc.Start();
-            WaitForState(ServiceControllerStatus.Running);
-        }
+        public void Start() => ChangeTunnel(129, ServiceControllerStatus.Running);
+        public void Stop() => ChangeTunnel(130, ServiceControllerStatus.Stopped);
 
-        public void Stop()
-        {
-            using var sc = new ServiceController(ServiceName);
-            var status = sc.Status;
-            if (status == ServiceControllerStatus.Stopped) return;
-            if (status != ServiceControllerStatus.StopPending) sc.Stop();
-            WaitForState(ServiceControllerStatus.Stopped);
-        }
         public void ReloadConfig()
         {
-            using var sc = new ServiceController(ServiceName);
-            if (sc.Status != ServiceControllerStatus.Running)
-            {
-                throw new InvalidOperationException("Локальная служба не запущена.");
-            }
-            const int reloadCommand = 128;
-            sc.ExecuteCommand(reloadCommand);
+            if (GetStatus() != ServiceControllerStatus.Running)
+                throw new InvalidOperationException("Туннель не запущен.");
+            using var controller = new ServiceController(ServiceName);
+            controller.ExecuteCommand(128);
         }
 
         private static async Task<string?> ReadReceiptAsync(string configPath, CancellationToken token)
@@ -131,7 +155,7 @@ namespace MIGA_Agent.Services
             {
                 var value = await ReadReceiptAsync(configPath, timeout.Token).ConfigureAwait(false);
                 return QueryStatus() is { State: ServiceControllerStatus.Running } active &&
-                    MatchesReceipt(value, revision, active.ProcessId);
+                    ReadTunnel(active).State == ServiceControllerStatus.Running && MatchesReceipt(value, revision, active.ProcessId);
             }
             catch (OperationCanceledException) { return false; }
         }
@@ -144,7 +168,7 @@ namespace MIGA_Agent.Services
                 var value = await ReadReceiptAsync(configPath, timeout.Token).ConfigureAwait(false);
                 var parts = value?.Split('\n');
                 if (parts is not { Length: >= 3 } || QueryStatus() is not { State: ServiceControllerStatus.Running } active ||
-                    !MatchesReceipt(value, parts[0], active.ProcessId)) return null;
+                    ReadTunnel(active).State != ServiceControllerStatus.Running || !MatchesReceipt(value, parts[0], active.ProcessId)) return null;
                 return parts[2] switch { "routing_mode=full" => "full", "routing_mode=split" => "split", _ => null };
             }
             catch (OperationCanceledException) { return null; }
@@ -159,8 +183,8 @@ namespace MIGA_Agent.Services
                 token.ThrowIfCancellationRequested();
                 var value = await ReadReceiptAsync(configPath, token).ConfigureAwait(false);
                 var active = RequireStatus();
-                if (active.State != ServiceControllerStatus.Running)
-                    throw new InvalidOperationException("Локальная служба остановилась до подтверждения настроек.");
+                if (ReadTunnel(active).State != ServiceControllerStatus.Running)
+                    throw new InvalidOperationException("Туннель остановился до подтверждения настроек.");
                 if (value != previous && MatchesReceipt(value, revision, active.ProcessId)) return;
                 await Task.Delay(150, token).ConfigureAwait(false);
             }

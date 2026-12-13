@@ -256,6 +256,7 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClInclude Include="include\WindowsProcessIdentity.h" />
     <ClInclude Include="include\MigaClient.h" />
     <ClInclude Include="include\ServiceManager.h" />
+    <ClInclude Include="include\TunnelControl.h" />
     <ClInclude Include="include\ServiceRecovery.h" />
     <ClInclude Include="include\windivert.h" />
     <ClInclude Include="resource.h" />

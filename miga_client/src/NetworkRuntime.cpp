@@ -106,6 +106,10 @@ void NetworkRuntime::RememberNegotiatedProfiles(std::unordered_set<std::string>&
 }
 
 NetworkRuntime::~NetworkRuntime() = default;
+bool NetworkRuntime::StartFromConfig() {
+    impl_->restartRules.reset();
+    return Start();
+}
 bool NetworkRuntime::Start() {
     try { if (impl_->Start()) return true; } catch (...) { impl_->Error("runtime_start_failed", ERROR_NOT_ENOUGH_MEMORY); }
     impl_->Stop(); return false;

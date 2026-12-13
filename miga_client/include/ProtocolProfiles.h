@@ -27,6 +27,7 @@ public:
     void Start(Status status = {}, Diagnostic diagnostic = {}, Compatibility compatibility = {}, Admin admin = {},
                PortsUpdated portsUpdated = {}, ControlEntryTarget controlEntryTarget = {}, OnlinePortsTarget onlinePortsTarget = {},
                BoundAdmin boundAdmin = {});
+    void StartStorage();
     void Stop();
     static bool Load(const std::string& id, miga::v2::Invitation& invitation);
     static LoginConfirmation LoadLoginConfirmation(const std::string& id, const miga::v2::Invitation& invitation);
@@ -46,6 +47,6 @@ private:
     PortsUpdated portsUpdated_;
     ControlEntryTarget controlEntryTarget_;
     OnlinePortsTarget onlinePortsTarget_;
-    void Serve();
+    void Serve(bool storage = false);
 
 };

@@ -29,6 +29,14 @@ int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--qr-camera")
         return ReadQrCamera();
 
+    if (argc == 4 && std::string_view(argv[1]) == "--invitation-admin-session") {
+        char input[4098]{};
+        if (!std::cin.getline(input, sizeof(input))) return 1;
+        miga::runtime::ProfileInfo info;
+        const auto* provider = miga::runtime::protocols.Parse(input, info);
+        return provider && provider->admin ? provider->admin(input, argv[2], argv[3]) : 1;
+    }
+
     if (argc == 5 && std::string_view(argv[1]) == "--profile-admin-session") {
         miga::runtime::ProfileInfo info;
         const auto* provider = miga::runtime::LoadProfile(argv[2], info);

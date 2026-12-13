@@ -18,7 +18,8 @@ int RunProfileAdminSession(const char* profile, std::string_view fingerprintText
             text.data(), text.size(), nullptr, nullptr, nullptr) == 0;
     };
     if (!Initialize() || !readHex(fingerprintText, fingerprint) || !readHex(clientText, initiator) ||
-        !ProtocolProfiles::Load(profile, invitation)) return 1;
+        !(std::string_view(profile).starts_with("miga2:") ? ParseInvitation(profile, invitation) :
+          ProtocolProfiles::Load(profile, invitation))) return 1;
     IN_ADDR ip{};
     if (InetPtonA(AF_INET, invitation.host.c_str(), &ip) != 1) {
         addrinfo hints{};

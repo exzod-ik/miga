@@ -117,6 +117,12 @@ foreach ($required in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe','mig
     if (!$targetPaths.ContainsKey($required)) { throw "Missing unified payload: $required" }
 }
 $service = $xml.SelectSingleNode('//*[local-name()="ServiceInstall" and @Name="MigaClient"]')
+$guiAcl = @(Query 'SELECT `SDDLText` FROM `MsiLockPermissionsEx` WHERE `LockObject` = ''ClientGuiExe''' 1)
+if ($guiAcl.Count -ne 1 -or $guiAcl[0][0] -ne 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)') { throw 'GUI must be executable by standard users.' }
+$controls = @(Query 'SELECT `Event` FROM `ServiceControl` WHERE `Name` = ''MigaClient''' 1)
+if ($controls.Count -ne 1 -or !([int]$controls[0][0] -band 1)) { throw 'MSI must start the tunnel controller.' }
+$operator = @(Query 'SELECT `Value` FROM `Registry` WHERE `Name` = ''OperatorSid''' 1)
+if ($operator.Count -ne 1 -or $operator[0][0] -ne '[UserSID]') { throw 'Missing per-user tunnel authorization.' }
 if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client') { throw 'Service is outside the mandatory application feature.' }
 $clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA.deps.json') -Raw
 if ($clientDeps -notmatch 'SSH.NET' -or $clientDeps -notmatch 'System.ServiceProcess.ServiceController') { throw 'MIGA does not reference both SSH and the local service.' }
