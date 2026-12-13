@@ -38,6 +38,8 @@ namespace MIGA_Agent.Views
             AppVersionText.Text = $"Версия {version}";
             _notificationCenter = notificationCenter;
             _dialogService = dialogService;
+            try { RulesUrl.Text = RuleCatalog.Source; }
+            catch (Exception error) { SourceStatus.Text = error.Message; }
             ThemeSelection.SelectedValue = ThemePreference.Selected;
             ThemeSelection.SelectionChanged += ThemeSelection_Changed;
             _adminConfig = adminConfig;
@@ -105,6 +107,17 @@ namespace MIGA_Agent.Views
                 _ => null
             };
             if (section is not null) SetSection(section);
+        }
+
+        private void SaveSource_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var value = RulesUrl.Text.Trim();
+                RulesUrl.Text = RuleCatalog.Save(value);
+                SourceStatus.Text = value.Length == 0 ? "Выбран источник по умолчанию." : "Источник сохранён.";
+            }
+            catch (Exception error) { SourceStatus.Text = error.Message; }
         }
 
         private void ThemeSelection_Changed(object sender, SelectionChangedEventArgs e)

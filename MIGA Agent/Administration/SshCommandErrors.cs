@@ -166,13 +166,16 @@ public sealed class SshCommandFailure : IOException
 
 public static class SshCommandErrors
 {
-    public static string UserMessage(Exception error) => error switch
+    public static string UserMessage(Exception error) => UserMessage(error, useSshFallback: true);
+
+    internal static string UserMessage(Exception error, bool useSshFallback) => error switch
     {
         ServerAdminAccessException or ServerAdminOutcomeUnknownException => error.Message,
         SshCommandFailure failure => failure.Message,
         SshOperationTimeoutException or TimeoutException or OperationCanceledException => "Истекло время ожидания сервера. Отключитесь и подключитесь к серверу повторно перед следующей командой.",
         InvalidDataException => "Проверьте имя клиента и лимиты. Если значения корректны, обновите приложение и службу до совместимых версий.",
         JsonException or FormatException or OverflowException or KeyNotFoundException => "Получен неподдерживаемый ответ сервера. Обновите приложение и службу до совместимых версий.",
+        _ when !useSshFallback => "Не удалось выполнить действие в MIGA. Проверьте состояние сеанса управления.",
         SshException or SocketException or IOException or ObjectDisposedException or InvalidOperationException => "SSH-соединение недоступно. Отключитесь и подключитесь к серверу повторно перед следующей командой.",
         _ => "Команда не выполнена. Проверьте SSH, версию сервера и права администратора."
     };

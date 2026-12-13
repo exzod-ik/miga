@@ -112,7 +112,7 @@ class SettingsMigrationTest {
     @Test fun schemaSixOpensInSplitModeWithWorkingProfilesAndAllRules() = runBlocking {
         val store = Store(document(6))
         val saved = SettingsRepository(store, Secrets()) { false }.load()
-        assertEquals(8, saved.schemaVersion)
+        assertEquals(9, saved.schemaVersion)
         assertTrue(saved.profiles.all { it.enabled })
         assertEquals(CaptureMode.PUBLIC_IPV4_RULES, saved.captureMode)
         assertFalse(saved.full.strict)
@@ -130,7 +130,7 @@ class SettingsMigrationTest {
             val secrets = Secrets()
             val repository = SettingsRepository(store, secrets) { false }
             val saved = repository.load()
-            assertEquals(8, saved.schemaVersion)
+            assertEquals(9, saved.schemaVersion)
             assertEquals(listOf(first, second), saved.profiles.map { it.id })
             assertEquals(listOf("First", "Second"), saved.profiles.map { it.name })
             assertEquals(first, saved.activeProfileId)

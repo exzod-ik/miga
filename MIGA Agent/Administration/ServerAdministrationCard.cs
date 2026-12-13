@@ -11,7 +11,9 @@ internal sealed class ServerAdministrationCard : ObservableObject
     private ManagedServerViewModel? ssh;
     private IReadOnlyList<ManagedServerViewModel> sshRecords = [];
     private IReadOnlyList<AdminCardProfile> profiles = [];
-    private string vpnStatus = "Сохранённых VPN-профилей нет.";
+    private const string NoProfiles = "Сохранённых VPN-профилей нет.";
+    private string vpnStatus = NoProfiles;
+    private ServerAdministrationCard? vpnAtSameHost;
     private AdminCardProfile? confirmedVpn;
     private ServerAdminChannel? confirmedSsh;
     private long vpnCheck;
@@ -36,6 +38,15 @@ internal sealed class ServerAdministrationCard : ObservableObject
     internal string? Fingerprint { get; }
     internal ServerAdminOperations Operations { get; }
     internal IReadOnlyList<AdminCardProfile> Profiles => profiles;
+    internal ServerAdministrationCard? VpnAtSameHost
+    {
+        get => vpnAtSameHost;
+        set
+        {
+            if (SetProperty(ref vpnAtSameHost, value)) OnPropertyChanged(nameof(HasSeparateVpn));
+        }
+    }
+    public bool HasSeparateVpn => VpnAtSameHost is not null;
     public IReadOnlyList<ManagedServerViewModel> SshRecords => sshRecords;
     public ManagedServerViewModel? Ssh
     {
@@ -138,11 +149,16 @@ internal sealed class ServerAdministrationCard : ObservableObject
         {
             BeginVpnCheck();
             confirmedVpn = null;
+            VpnStatus = matchingProfiles.Count switch
+            {
+                0 => NoProfiles,
+                1 => "VPN-профиль сохранён. Права не проверены.",
+                _ => "VPN-профили сохранены. Права не проверены."
+            };
         }
         profiles = matchingProfiles;
         if (DirectSession is not null && !IsDirectConnected) SetDirectSession(null);
         if (ssh is null || !records.Contains(ssh)) ssh = records.FirstOrDefault();
-        if (profiles.Count == 0) VpnStatus = "Сохранённых VPN-профилей нет.";
         OnPropertyChanged(nameof(Ssh));
         OnPropertyChanged(nameof(SshRecords));
         Notify();

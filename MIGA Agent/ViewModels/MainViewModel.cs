@@ -98,6 +98,7 @@ namespace MIGA_Agent.ViewModels
             Servers.CollectionChanged += OnServersCollectionChanged;
 
             Initialization = Application.Current.Dispatcher.InvokeAsync(LoadInitialDataAsync).Task.Unwrap();
+            _ = Services.CatalogImports.DeliverAsync();
         }
 
         // ========== Публичные свойства ==========
@@ -196,6 +197,8 @@ namespace MIGA_Agent.ViewModels
             _effectiveConfig = null;
             foreach (var tab in Servers) UnhookTabHandlers(tab);
             Servers.Clear();
+            CatalogImports.Discard();
+            RuleLists = [.. config.RuleLists];
             _pendingPackageRouting = config.PendingPackageRouting;
             LogLevel = config.LogLevel;
             TunnelMaxMss = config.TunnelMaxMss.ToString();
@@ -373,6 +376,7 @@ namespace MIGA_Agent.ViewModels
                 RoutingMode = RoutingMode,
                 FullRoutingProfileId = FullRoutingProfileId,
                 PrimaryProfileId = PrimaryProfileId,
+                RuleLists = includeRules ? [.. RuleLists] : [],
                 Servers = SavedClientProfiles.Select(tab => tab.ToServerEntry(includeRules)).ToList()
             };
             if (_pendingPackageRouting is { } pending && config.Servers.Any(tab => tab.SharedId == pending.Primary))
@@ -504,7 +508,7 @@ namespace MIGA_Agent.ViewModels
                 }
             }
 
-            var enabledTabs = tabs.Where(tab => tab.Enabled).ToList();
+            var enabledTabs = tabs.Where(tab => tab.Enabled && tab.RuleBinding.Manual).ToList();
             RecalculateCategory(RedirectKind.Process, enabledTabs);
             RecalculateCategory(RedirectKind.Ip, enabledTabs);
             RecalculateCategory(RedirectKind.Domain, enabledTabs);

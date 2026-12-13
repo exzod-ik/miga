@@ -27,23 +27,43 @@ internal sealed class DirectServerAdminSession : IDisposable
         };
         foreach (string argument in new[] { "--profile-admin-session", credentialId, fingerprint, clientId })
             start.ArgumentList.Add(argument);
-        var session = new DirectServerAdminSession(Process.Start(start) ?? throw new IOException("Не удалось открыть сеанс MIGA."));
+        const string launchFailure = "Не удалось запустить miga_client.exe. Проверьте установку MIGA.";
+        DirectServerAdminSession session;
+        try
+        {
+            session = new(Process.Start(start) ?? throw new ServerAdminAccessException(launchFailure));
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            throw new ServerAdminAccessException(launchFailure);
+        }
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            if (await session.process.StandardOutput.ReadLineAsync(timeout.Token) != "ready")
-                throw new IOException("MIGA не установила сеанс. Проверьте доступность VPS и версию клиента.");
+            await WaitForReadyAsync(session.process.StandardOutput, timeout.Token);
             return session;
-        }
-        catch (OperationCanceledException error)
-        {
-            session.Dispose();
-            throw new IOException("Истекло время подключения к VPS по MIGA.", error);
         }
         catch
         {
             session.Dispose();
             throw;
+        }
+    }
+
+    internal static async Task WaitForReadyAsync(TextReader output, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await output.ReadLineAsync(cancellationToken) != "ready")
+                throw new ServerAdminAccessException("Не удалось открыть сеанс управления MIGA. Проверьте доступность сервера и поддержку MIGA 2.1.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw new ServerAdminAccessException("Истекло время подключения к серверу по MIGA. Повторите попытку.");
+        }
+        catch (IOException)
+        {
+            throw new ServerAdminAccessException("Не удалось получить подтверждение от локального клиента MIGA.");
         }
     }
 

@@ -55,6 +55,128 @@ internal static class RoutingEditTests
             Click((RadioButton)window.FindName("NavRoutes"));
             await Layout(window);
             var editor = (RoutingEditor)window.FindName("RoutesPanel");
+            var rows = (StackPanel)editor.FindName("ListRows");
+            Check(rows.Children.Count == 0, "Server-specific lists must not appear in the shared library");
+            Click((RadioButton)editor.FindName("RoutesTab"));
+            Check(rows.Children.OfType<DockPanel>().Count() == 1, "The server's manual list is missing from routes");
+            var assign = (Button)editor.FindName("AssignList");
+            var status = (TextBlock)editor.FindName("ListStatus");
+            Check(!assign.IsEnabled && status.Text.Contains("Списки правил"), "No guidance for an empty library");
+            var sample = new RuleList(Guid.NewGuid().ToString(), "Видеосвязь", ["video.exe"], [], []);
+            model.RuleLists.Add(sample);
+            var imported = new RuleList(Guid.NewGuid().ToString(), "Музыка", [], ["music.example.org"], [], "https://example.org", 1, 1);
+            model.RuleLists.Add(imported);
+            Click((RadioButton)editor.FindName("LibraryTab"));
+            await Layout(window);
+            Check(rows.Children.OfType<DockPanel>().Count() == 2, "Expected only the local and imported lists");
+            Capture(window, "windows-shared-lists.png");
+            var filter = (TextBox)editor.FindName("ListFilter");
+            filter.Text = "Ручной список";
+            Check(rows.Children.Count == 0, "Search returned a server's manual list");
+            foreach (var expected in new[] { sample, imported })
+            {
+                filter.Text = expected.Name;
+                Check(rows.Children.OfType<DockPanel>().Count() == 1 &&
+                    Program.VisualDescendants(rows).OfType<TextBlock>().Any(t => t.Text == expected.Name), "Library search lost a list");
+            }
+            async Task DeleteFromLibrary(RuleList item)
+            {
+                await Layout(window);
+                var delete = Program.VisualDescendants(rows).OfType<Button>().Single(b =>
+                    Equals(b.ToolTip, "Удалить список с устройства") &&
+                    System.Windows.Automation.AutomationProperties.GetName(b).Contains(item.Name));
+                var assigned = model.Servers.Where(s => s.RuleBinding.Lists.ContainsKey(item.Id)).ToArray();
+                foreach (var confirmed in new[] { false, true })
+                {
+                    var answer = window.Dispatcher.InvokeAsync(() =>
+                    {
+                        var prompt = window.OwnedWindows.OfType<MessageDialog>().Single();
+                        prompt.DialogResult = confirmed;
+                    }, DispatcherPriority.ApplicationIdle);
+                    Click(delete);
+                    await answer;
+                    Check(model.RuleLists.Contains(item) == !confirmed &&
+                        assigned.All(s => s.RuleBinding.Lists.ContainsKey(item.Id) == !confirmed),
+                        "Library deletion must respect confirmation and clear all assignments");
+                }
+            }
+            await DeleteFromLibrary(imported);
+            Check(model.RuleLists.Single() == sample && rows.Children.Count == 0, "Filtered deletion changed another list");
+            filter.Clear();
+            Click((RadioButton)editor.FindName("RoutesTab"));
+            await Layout(window);
+            Check(assign.IsVisible && assign.IsEnabled && status.Text.Contains("Добавить список"), "Adding a list is not discoverable");
+            Capture(window, "windows-add-list.png");
+            async Task ChooseList(Action<Window, Button>? submit = null)
+            {
+                var choose = window.Dispatcher.InvokeAsync(() =>
+                {
+                    var picker = window.OwnedWindows.OfType<Window>().Single(w => w.Title == "Добавить списки правил");
+                    try
+                    {
+                        var confirm = Program.VisualDescendants(picker).OfType<Button>().Single(b => Equals(b.Content, "Добавить"));
+                        Check(!confirm.IsEnabled, "Empty selection can be submitted");
+                        var option = Program.VisualDescendants(picker).OfType<CheckBox>().Single();
+                        option.IsChecked = true;
+                        Check(confirm.IsEnabled && Equals(confirm.Content, "Добавить (1)"), "No selection count");
+                        if (submit == null) Click(confirm);
+                        else submit(picker, confirm);
+                    }
+                    finally { if (picker.IsVisible) picker.Close(); }
+                }, DispatcherPriority.ApplicationIdle);
+                Click(assign);
+                await choose;
+            }
+            await ChooseList();
+            var selectedServer = (ServerTabViewModel)((ComboBox)editor.FindName("RouteServer")).SelectedItem;
+            Check(selectedServer.RuleBinding.Lists[sample.Id] && !assign.IsEnabled && selectedServer.Enabled &&
+                model.PlanLists().Routes.Any(r => r.RedirectProcesses.Contains("video.exe")),
+                "New lists must be active by default");
+            await Layout(window);
+            Capture(window, "windows-remove-list.png");
+            var remove = Program.VisualDescendants(rows).OfType<Button>().Single(b => Equals(b.ToolTip, "Убрать список с сервера"));
+            Check(remove.Cursor == Cursors.Hand && System.Windows.Automation.AutomationProperties.GetName(remove).Contains(sample.Name),
+                "The removal icon needs a descriptive accessible name and a hand cursor");
+            foreach (var confirmed in new[] { false, true })
+            {
+                var answer = window.Dispatcher.InvokeAsync(() =>
+                {
+                    var prompt = window.OwnedWindows.OfType<MessageDialog>().Single();
+                    prompt.DialogResult = confirmed;
+                }, DispatcherPriority.ApplicationIdle);
+                Click(remove);
+                await answer;
+                Check(selectedServer.RuleBinding.Lists.ContainsKey(sample.Id) == !confirmed && model.RuleLists.Contains(sample),
+                    "Removing an assignment must respect confirmation and keep the list in the library");
+            }
+            var otherServer = model.Servers.Single(s => s != selectedServer);
+            var serverPicker = (ComboBox)editor.FindName("RouteServer");
+            otherServer.Enabled = false;
+            serverPicker.SelectedItem = otherServer;
+            await Layout(window);
+            await ChooseList();
+            Check(!otherServer.Enabled && otherServer.RuleBinding.Lists[sample.Id], "Adding a list must not enable a disabled server");
+            otherServer.Enabled = true;
+            serverPicker.SelectedItem = selectedServer;
+            await Layout(window);
+            await ChooseList((picker, confirm) =>
+            {
+                foreach (var allow in new[] { false, true })
+                {
+                    picker.Dispatcher.InvokeAsync(() => picker.OwnedWindows.OfType<MessageDialog>().Single().DialogResult = allow,
+                        DispatcherPriority.ApplicationIdle);
+                    Click(confirm);
+                    Check(selectedServer.RuleBinding.Lists.GetValueOrDefault(sample.Id) == allow &&
+                        otherServer.RuleBinding.Lists[sample.Id] != allow, "Transfer must require confirmation");
+                }
+            });
+            Click((RadioButton)editor.FindName("LibraryTab"));
+            await DeleteFromLibrary(sample);
+            Check(rows.Children.Count == 0 && !apply.IsEnabled, "Deleting the last new list did not restore the original state");
+            Click((RadioButton)editor.FindName("RoutesTab"));
+            await Layout(window);
+            Click(Program.VisualDescendants(rows).OfType<Button>().First(b => Equals(b.Content, "Открыть")));
+            await Layout(window);
             var source = (ComboBox)editor.FindName("ServerBox");
             Check(editor.IsVisible && source.Items.Count == 2 && source.SelectedIndex == 0, "routing did not immediately show the primary server editor");
             var add = (Button)editor.FindName("AddButton");
@@ -223,6 +345,15 @@ internal static class RoutingEditTests
         await restored.HomeToggleCommand.ExecuteAsync(null);
         Check(service.StartedConfig?.Servers[0].RedirectProcesses.Contains("after-start.exe") == true && !restored.ApplyConfigurationCommand.CanExecute(null),
             "VPN did not start with the applied rule");
+        var library = new RuleList(Guid.NewGuid().ToString(), "Calls", ["calls.exe"], [], []);
+        restored.RuleLists.Add(library);
+        activeServer.RuleBinding.Lists.Add(library.Id, true);
+        restored.ListsChanged();
+        Check(restored.ApplyConfigurationCommand.CanExecute(null), "list changes did not enable Apply");
+        Check(await restored.SaveAndApplyConfigurationAsync(), "failed to apply a new list");
+        var reopened = await OpenAsync(service, settings, dialogs);
+        Check(!reopened.ApplyConfigurationCommand.CanExecute(null) && reopened.RuleLists.Single().Id == library.Id &&
+            reopened.PlanLists().Routes.Any(r => r.RedirectProcesses.Contains("calls.exe")), "list lost after reopen");
         Console.WriteLine("Routing edits: embedded editor, mode isolation, rollback, discard on close, concurrent edits and start passed");
     }
 

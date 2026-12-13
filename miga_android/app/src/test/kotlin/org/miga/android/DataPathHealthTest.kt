@@ -6,6 +6,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DataPathHealthTest {
+    @Test fun successfulProbeAfterOneWayTrafficNeverShowsNoResponse() {
+        val health = DataPathHealth()
+        health.usePath(1)
+        repeat(7) {
+            val start = it * 25_000L
+            health.sent(start)
+            assertFalse(health.noResponse(start + 16_000))
+            assertFalse(health.check(start + 18_000) { true })
+            assertFalse(health.noResponse(start + 18_000))
+            assertFalse(health.noResponse(start + 22_999))
+            health.replied()
+            assertFalse(health.check(start + 23_000) { error("already replied") })
+            assertFalse(health.noResponse(start + 23_000))
+        }
+    }
+
     @Test fun reconnectsAfterThreeUnansweredChecks() {
         val health = DataPathHealth()
         var probes = 0
@@ -16,9 +32,13 @@ class DataPathHealthTest {
         assertFalse(check(14_999))
         assertFalse(check(15_000))
         assertFalse(check(19_999))
+        assertTrue(health.noResponse(20_000))
         assertFalse(check(20_000))
+        assertTrue(health.noResponse(20_000))
         assertFalse(check(25_000))
+        assertTrue(health.noResponse(29_999))
         assertTrue(check(30_000))
+        assertFalse(health.noResponse(30_000))
         assertEquals(3, probes)
     }
 
@@ -44,18 +64,31 @@ class DataPathHealthTest {
         assertFalse(health.check(60_000) { error("no recent traffic") })
     }
 
+    @Test fun serverWithoutProbeSupportKeepsPassiveTimeout() {
+        val health = DataPathHealth()
+        health.usePath(1)
+        health.sent(1_000)
+        assertFalse(health.noResponse(16_000, passiveOnly = true))
+        assertTrue(health.noResponse(16_001, passiveOnly = true))
+        health.replied()
+        assertFalse(health.noResponse(17_000, passiveOnly = true))
+    }
+
     @Test fun newPathDoesNotInheritPreviousUnansweredTraffic() {
         val health = DataPathHealth()
         health.usePath(1)
         health.sent(1_000)
-        assertTrue(health.noResponse(17_000))
+        assertFalse(health.check(16_000) { true })
+        assertTrue(health.noResponse(21_000))
         health.usePath(2)
-        assertFalse(health.noResponse(17_000))
-        assertFalse(health.check(17_000) { error("previous path's traffic") })
-        health.sent(17_000)
-        assertTrue(health.noResponse(33_000))
+        assertFalse(health.noResponse(21_000))
+        assertFalse(health.check(21_000) { error("previous path's traffic") })
+        health.sent(21_000)
+        assertFalse(health.check(36_000) { true })
+        assertFalse(health.check(41_000) { true })
+        assertTrue(health.noResponse(41_000))
         health.replied()
-        assertFalse(health.noResponse(33_000))
+        assertFalse(health.noResponse(41_000))
     }
 
     @Test fun failedLocalSendsDoNotCountAsMissingServerReplies() {
@@ -63,6 +96,7 @@ class DataPathHealthTest {
         health.usePath(1)
         health.sent(0)
         for (now in 15_000L..40_000L step 5_000) assertFalse(health.check(now) { false })
+        assertFalse(health.noResponse(40_000))
         for (now in 45_000L..55_000L step 5_000) assertFalse(health.check(now) { true })
         assertFalse(health.check(59_999) { error("not yet due") })
         health.sent(55_000)

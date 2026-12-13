@@ -25,11 +25,16 @@ internal class DataPathHealth {
         replied()
     }
 
-    fun noResponse(now: Long): Boolean = unansweredSince?.let { now - it > 15_000 } == true
+    private fun idle(now: Long): Boolean = now - lastSend >= 60_000
+
+    fun noResponse(now: Long, passiveOnly: Boolean = false): Boolean {
+        if (passiveOnly) return unansweredSince?.let { now - it > 15_000 } == true
+        return !idle(now) && (failures > 0 || deadline?.let { now >= it } == true)
+    }
 
     fun check(now: Long, probe: () -> Boolean): Boolean {
         val since = unansweredSince ?: return false
-        if (now - lastSend >= 60_000) {
+        if (idle(now)) {
             replied()
             return false
         }

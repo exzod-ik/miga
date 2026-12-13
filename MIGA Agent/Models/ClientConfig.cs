@@ -35,6 +35,9 @@ namespace MIGA_Agent.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public PackageRoutingPreference? PendingPackageRouting { get; set; }
 
+        [JsonPropertyName("rule_lists")]
+        public List<RuleList> RuleLists { get; set; } = [];
+
         [JsonPropertyName("servers")]
         public List<ServerEntry> Servers { get; set; } = new List<ServerEntry>();
     }

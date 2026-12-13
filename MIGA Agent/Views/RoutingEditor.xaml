@@ -14,15 +14,65 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
+        <Style x:Key="CatalogCellText" TargetType="TextBlock">
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="4,5"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        </Style>
+        <DataTemplate x:Key="CatalogTable">
+            <DataGrid AutomationProperties.Name="Списки из каталога" Margin="0,6,0,0"
+                      AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionUnit="FullRow"
+                      HeadersVisibility="Column" CanUserReorderColumns="False" CanUserSortColumns="False"
+                      CanUserResizeRows="False" MinRowHeight="32" ColumnHeaderHeight="34"
+                      GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="{DynamicResource DividerStrokeColorDefaultBrush}">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Название" Binding="{Binding Name}" Width="3*" MinWidth="94" ElementStyle="{StaticResource CatalogCellText}"/>
+                    <DataGridTextColumn Header="Автор" Binding="{Binding Author}" Width="2*" MinWidth="70" ElementStyle="{StaticResource CatalogCellText}"/>
+                    <DataGridTextColumn Header="Платформа" Binding="{Binding PlatformLabel}" Width="128" ElementStyle="{StaticResource CatalogCellText}"/>
+                    <DataGridTextColumn Header="Версия" Binding="{Binding Version}" Width="76" ElementStyle="{StaticResource CatalogCellText}"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </DataTemplate>
     </UserControl.Resources>
     <Grid Margin="24,20,24,12">
+        <DockPanel x:Name="ListsPanel">
+            <TextBlock DockPanel.Dock="Top" Text="Маршрутизация" FontSize="22" FontWeight="Bold" Margin="0,0,0,12"/>
+            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal">
+                <RadioButton x:Name="LibraryTab" IsChecked="True" Style="{StaticResource MigaPageChoice}" Content="Списки правил" Click="Page_Click" Margin="0,0,16,0"/>
+                <RadioButton x:Name="RoutesTab" Style="{StaticResource MigaPageChoice}" Content="Маршруты" Click="Page_Click"/>
+            </StackPanel>
+            <Border Style="{StaticResource TabPageFrame}" Padding="12">
+                <DockPanel>
+                    <DockPanel x:Name="LibraryTools" DockPanel.Dock="Top" Margin="0,0,0,10">
+                        <Button DockPanel.Dock="Right" Content="Из каталога…" Click="Browse_Click" Margin="8,0,0,0"/>
+                        <Button DockPanel.Dock="Right" Content="＋ Создать" Click="Create_Click" Margin="8,0,0,0"/>
+                        <Label Content="Поиск" Target="{Binding ElementName=ListFilter}" Padding="0,0,10,0" VerticalAlignment="Center"/>
+                        <TextBox x:Name="ListFilter" TextChanged="Search_Changed"/>
+                    </DockPanel>
+                    <StackPanel x:Name="RouteTools" DockPanel.Dock="Top" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,10">
+                        <Label Content="Сервер" Target="{Binding ElementName=RouteServer}" Padding="0,0,10,0" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="RouteServer" SelectionChanged="RouteServer_Changed" DisplayMemberPath="SelectionLabel" HorizontalAlignment="Left" Width="260"/>
+                        <Button x:Name="AssignList" Content="＋ Добавить список…" Click="Assign_Click" Style="{StaticResource PrimaryRuleAction}"
+                                Margin="10,0,0,0" Padding="12,5" VerticalAlignment="Center" ToolTip="Добавить списки правил к выбранному серверу"/>
+                    </StackPanel>
+                    <TextBlock DockPanel.Dock="Top" x:Name="ListStatus" TextWrapping="Wrap" Margin="0,0,0,6" AutomationProperties.LiveSetting="Polite"/>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="ListRows"/>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+        </DockPanel>
+        <DockPanel x:Name="ManualPanel" Visibility="Collapsed">
+        <Button DockPanel.Dock="Top" Content="← Назад к маршрутам" Click="Back_Click" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+        <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
         <DockPanel Margin="0,0,0,12" LastChildFill="False">
-            <TextBlock Text="Маршрутизация" FontSize="22" FontWeight="Bold" VerticalAlignment="Center"/>
+            <TextBlock Text="Ручной список" FontSize="22" FontWeight="Bold" VerticalAlignment="Center"/>
             <DockPanel DockPanel.Dock="Right">
                 <Label Content="Сервер" Target="{Binding ElementName=ServerBox}" Padding="0,0,10,0" VerticalAlignment="Center"/>
                 <ComboBox x:Name="ServerBox" DisplayMemberPath="SelectionLabel" Width="220"
@@ -155,5 +205,7 @@
                 </Border>
             </Grid>
         </Border>
+        </Grid>
+        </DockPanel>
     </Grid>
 </UserControl>

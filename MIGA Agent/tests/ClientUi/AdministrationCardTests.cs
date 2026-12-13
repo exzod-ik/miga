@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Threading;
 using MIGA_Agent;
@@ -18,6 +19,7 @@ internal static class AdministrationCardTests
 {
     internal static async Task RunAsync(string directory)
     {
+        await VerifyAddressRowsAsync(directory);
         const string host = "server.example";
         const string alias = "alias.example";
         var primary = new string('a', 32);
@@ -117,6 +119,136 @@ internal static class AdministrationCardTests
         await VerifyOwnSessionAsync();
         await VerifyCardRemovalAsync(directory, saved, model, tunnel, access, dialogs, key, pin, primary, profileOnly, alternate);
         Console.WriteLine("Administration cards: live access refresh, SSH pagination, compatible settings and ports, client restrictions, time sync, invitation rebase and late issuance passed");
+    }
+
+    private static async Task VerifyAddressRowsAsync(string directory)
+    {
+        await VerifyDirectConnectionMessagesAsync();
+        var hosts = new[] { "192.0.2.10", "vpn.example", "192.0.2.30" };
+        var ids = hosts.Select((_, i) => new string((char)('a' + i), 32)).ToArray();
+        var access = new LocalInvitations(ids.Select((id, i) => (id, i)).ToDictionary(item => item.id,
+            item => QuickVpsTests.MakeInvitation(hosts[item.i], (byte)(item.i + 1), 1)));
+        var proof = new VerifiedVpsManagement(hosts[0], ProtocolInvitation.Parse(access.Values[ids[0]]).ServerKeyFingerprint!,
+            hosts[0], 22, "root", new string('b', 64));
+        var config = new AdminConfigService(Path.Combine(directory, "ssh-address-rows.json"));
+        await config.SaveAsync([new("First", hosts[0], "root", proof, ManagementInspectionOnly: true),
+            new("Second", "VPN.EXAMPLE.", "other"), new("Third", hosts[2], "root")]);
+        var tunnel = new ClientConfigService(Path.Combine(directory, "vpn-address-rows.json"));
+        await tunnel.SaveAsync(new ClientConfig
+        {
+            Servers = [new() { ProfileId = ids[0], ServerIp = hosts[0], Enabled = false, HiddenFromRoutes = true },
+                new() { ProfileId = ids[1], ServerIp = hosts[1] }, new() { ProfileId = ids[2], ServerIp = hosts[2] }]
+        });
+        var dialogs = DispatchProxy.Create<IDialogService, ConnectionDialogs>();
+        var model = new MainViewModel(new TestLocalService(), tunnel, dialogs, access);
+        await model.Initialization;
+        using var panel = new AdminPanel(dialogs, _ => Task.FromResult(false), config)
+            { AdminModel = model, CardPinCheck = (_, _, _) => true };
+        await panel.ActivateAsync();
+        var list = (ListView)panel.FindName("VpsTable");
+        var details = (ContentControl)panel.FindName("VpsDetails");
+        var rows = list.Items.Cast<ServerAdministrationCard>().ToArray();
+        Require(rows.Length == 3 && rows.All(row => row.HasSeparateVpn && !row.HasIdentity && !row.ShowOperations &&
+            row.Profiles.Count == 0 && row.VpnAtSameHost is { HasNoSsh: true, Profiles.Count: 1 } vpn &&
+            vpn.ListStatus.Contains("сохранён") && !vpn.ShowOperations), "address grouping changed authority or lost the VPN status");
+        var window = new Window { Content = panel, Width = 800, Height = 520, ShowActivated = false };
+        try
+        {
+            window.Show();
+            await RenderAsync(window);
+            var link = Walk(list).OfType<TextBlock>().Where(text => text.IsVisible && text.DataContext == rows[0])
+                .SelectMany(text => text.Inlines.OfType<Hyperlink>()).Single();
+            link.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            await panel.RefreshQuickProfilesAsync();
+            Require(details.Content == rows[0].VpnAtSameHost && list.SelectedItem == rows[0] && access.StatusReads == 0,
+                "VPN link opened SSH or lost its row on refresh");
+            await RenderAsync(window);
+            VerifyVpnView(details);
+            Require(rows[0].VpnAtSameHost!.VpnStatus == "Сеанс управления MIGA не открыт.", "unexpected direct session status");
+            var connect = Walk(details).OfType<Button>().Single(button => button.IsVisible && button.IsEnabled &&
+                Equals(button.Content, "Подключиться по MIGA"));
+            Click(connect);
+            await RenderAsync(window);
+            var warning = ((ConnectionDialogs)dialogs).Warning;
+            Require(warning.Contains("miga_client.exe") && !warning.Contains("SSH") && connect.IsEnabled &&
+                !rows[0].VpnAtSameHost!.ShowOperations, "missing MIGA client reported the wrong channel or left a busy card");
+            ((Hyperlink)panel.FindName("BackToVps")).RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            await RenderAsync(window);
+            Click(Walk(list).OfType<Button>().Single(button => button.DataContext == rows[0] &&
+                Equals(button.Content, "Подключиться по SSH")));
+            await RenderAsync(window);
+            Require(details.Content == rows[0] && Walk(details).OfType<PasswordBox>().Single().IsVisible &&
+                Walk(details).OfType<TextBox>().Any(box => box.IsVisible && !box.IsReadOnly && box.Text == "First"),
+                "the SSH button did not open the matching editable record");
+            ((Hyperlink)panel.FindName("BackToVps")).RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            rows[1].Ssh!.ServerIp = hosts[2];
+            Require(list.Items.Count == 5 && !rows[1].HasSeparateVpn && !rows[2].HasSeparateVpn,
+                "multiple SSH entries at one address must stay independent");
+            rows[1].Ssh!.ServerIp = "VPN.EXAMPLE.";
+            Require(list.Items.Count == 3, "restoring an address did not restore the row");
+            var firstVpn = rows[0].VpnAtSameHost!;
+            await panel.RemoveCardAsync(rows[0]);
+            Require(list.Items.Contains(firstVpn) && !list.Items.Contains(rows[0]) && (await config.LoadAsync()).Count == 2,
+                "removing the SSH record removed the VPN card");
+            Require(await panel.OpenProfileCardAsync(firstVpn.Profiles.Single().Profile), "could not reopen VPN profile");
+            await RenderAsync(window);
+            VerifyVpnView(details);
+            await panel.RemoveCardAsync(rows[1].VpnAtSameHost!);
+            Require(list.Items.Contains(rows[1]) && !rows[1].HasSeparateVpn && (await config.LoadAsync()).Count == 2 &&
+                (await tunnel.LoadAsync()).Servers.Count == 3, "removing the VPN card changed SSH or routing");
+        }
+        finally { window.Close(); }
+    }
+
+    public class ConnectionDialogs : UnifiedServersTests.TestDialogs
+    {
+        internal string Warning { get; private set; } = "";
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method?.Name == nameof(IDialogService.ShowWarning)) Warning = (string)args![0]!;
+            return base.Invoke(method, args);
+        }
+    }
+
+    private static async Task VerifyDirectConnectionMessagesAsync()
+    {
+        await DirectServerAdminSession.WaitForReadyAsync(new StringReader("ready\n"), CancellationToken.None);
+        foreach (var (reply, cancelled, expected) in new[]
+        {
+            ("", false, "Не удалось открыть сеанс"),
+            ("unexpected", false, "Не удалось открыть сеанс"),
+            ("", true, "Истекло время")
+        })
+        {
+            try
+            {
+                await DirectServerAdminSession.WaitForReadyAsync(new StringReader(reply), new CancellationToken(cancelled));
+                throw new InvalidOperationException("unexpected direct session success");
+            }
+            catch (ServerAdminAccessException error)
+            {
+                var message = SshCommandErrors.UserMessage(error, useSshFallback: false);
+                Require(message.Contains(expected) && message.Contains("MIGA") && !message.Contains("SSH"),
+                    "direct connection warning lost the MIGA failure reason");
+            }
+        }
+        var failure = new IOException("private diagnostic");
+        var fallback = SshCommandErrors.UserMessage(failure, useSshFallback: false);
+        Require(!fallback.Contains("SSH") && !fallback.Contains(failure.Message) &&
+            SshCommandErrors.UserMessage(failure).Contains("SSH"), "connection warning used the wrong fallback");
+    }
+
+    private static void VerifyVpnView(ContentControl details)
+    {
+        var card = (ServerAdministrationCard)details.Content;
+        var labels = Walk(details).OfType<TextBlock>().Where(text => text.IsVisible).Select(text => text.Text).ToArray();
+        Require(labels.Contains(card.DisplayName) && labels.Contains(card.ServerIp) && labels.Contains(card.VpnStatus) &&
+            !labels.Contains("••••••••") && !labels.Any(label => label.Contains("SSH")) &&
+            !Walk(details).OfType<TextBox>().Any(box => box.IsVisible) &&
+            !Walk(details).OfType<PasswordBox>().Any(box => box.IsVisible) &&
+            !Walk(details).OfType<Button>().Any(button => button.IsVisible &&
+                button.Content is "Сохранить сервер" or "Переустановить службу…" or "Изменить"),
+            "VPN view omitted its status or displayed unbound SSH controls");
     }
 
     private static void VerifySharingForm(MainViewModel model, AdminCardProfile route, AdminCardProfile hidden)

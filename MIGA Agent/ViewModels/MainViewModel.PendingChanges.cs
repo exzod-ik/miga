@@ -62,7 +62,12 @@ public partial class MainViewModel
     private PendingEdits GetPendingEdits()
     {
         if (_effectiveConfig is not { } active) return new(false, null, null, null);
-        bool rulesChanged = SavedClientProfiles.Any(HasRuleChanges);
+        bool libraryChanged = !RuleLists.SequenceEqual(active.RuleLists) &&
+            !SameConfig(new() { RuleLists = RuleLists }, new() { RuleLists = active.RuleLists });
+        bool rulesChanged = libraryChanged || SavedClientProfiles.Any(tab =>
+            HasRuleChanges(tab) || FindRuleProfile(tab.ToServerEntry(false)) is { } original &&
+            (original.Binding.Manual != tab.RuleBinding.Manual || !original.Binding.Lists.OrderBy(x => x.Key)
+                .SequenceEqual(tab.RuleBinding.Lists.OrderBy(x => x.Key))));
         string mss = TunnelMaxMss;
         string log = LogLevel;
         bool dns = DnsResolverEnabled;
@@ -199,6 +204,7 @@ public partial class MainViewModel
             FullRoutingProfileId = config.FullRoutingProfileId,
             PrimaryProfileId = config.PrimaryProfileId,
             PendingPackageRouting = config.PendingPackageRouting,
+            RuleLists = config.RuleLists,
             Servers = config.Servers
         };
     }
@@ -212,9 +218,10 @@ public partial class MainViewModel
         var conflictingOptions = PendingOptionConflicts(GetPendingEdits());
         if (conflictingOptions.Count > 0 && !_dialogService.ShowIssuesConfirmation("Общие настройки требуют подтверждения",
             "Заменить указанные значения текущими правками?", conflictingOptions)) return false;
-        var issues = GetConflictIssues();
+        var issues = IsFullRouting ? new List<string>() : RulePlan.Create(CaptureClientConfig()).Warnings;
         if (issues.Count > 0 && !_dialogService.ShowIssuesConfirmation("Обнаружены пересечения настроек",
-            saveOnly ? "Правила пересекаются между серверами. Сохранить конфигурацию?" : "Правила пересекаются между серверами. Применить конфигурацию?", issues)) return false;
+            "Общие части правил будут пропущены. Без других совпадений трафик пойдёт напрямую. " +
+            (saveOnly ? "Сохранить?" : "Применить?"), issues)) return false;
         EnsureProfilesCanBeSaved();
 
         var desired = CaptureClientConfig();
@@ -271,6 +278,7 @@ public partial class MainViewModel
             }
 
             committed = true;
+            await CatalogImports.EnqueueAsync(desired.RuleLists);
             _restoringEdits = true;
             try
             {

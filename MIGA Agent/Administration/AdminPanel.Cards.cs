@@ -53,18 +53,13 @@ public partial class AdminPanel
         foreach (var card in next)
             card.Update(entries.Where(item => ReferenceEquals(item.Card, card)).Select(item => item.Server).ToArray(),
                 cardProfiles.Where(row => string.Equals(row.Fingerprint, card.Fingerprint, StringComparison.OrdinalIgnoreCase)).ToArray());
-        for (int index = cards.Count - 1; index >= 0; index--)
+        foreach (var removed in cards.Except(next))
         {
-            if (next.Contains(cards[index])) continue;
-            if (cards[index].DirectSession is not null) cards[index].SetDirectSession(null);
-            cards.RemoveAt(index);
+            removed.VpnAtSameHost = null;
+            if (removed.DirectSession is not null) removed.SetDirectSession(null);
         }
-        for (int index = 0; index < next.Length; index++)
-        {
-            int prior = cards.IndexOf(next[index]);
-            if (prior < 0) cards.Insert(index, next[index]);
-            else if (prior != index) cards.Move(prior, index);
-        }
+        cards = next;
+        RefreshServerRows();
         if (openedSsh is { IsDraft: false } &&
             entries.FirstOrDefault(item => ReferenceEquals(item.Server, openedSsh)).Card is { } replacement &&
             !ReferenceEquals(replacement, opened))
@@ -73,11 +68,45 @@ public partial class AdminPanel
         }
         else if (opened != null && openedSsh?.IsDraft != true && !cards.Contains(opened)) ShowVpsList();
         if (VpsDetails.Content is ServerAdministrationCard current && cards.Contains(current))
-            VpsTable.SelectedItem = current;
+            VpsTable.SelectedItem = RowFor(current);
         else if (selected != null && cards.Contains(selected))
-            VpsTable.SelectedItem = selected;
+            VpsTable.SelectedItem = RowFor(selected);
         else if (selected?.Ssh is { } selectedSsh && cards.Contains(GetSshCard(selectedSsh)))
             VpsTable.SelectedItem = GetSshCard(selectedSsh);
+    }
+
+    private ServerAdministrationCard RowFor(ServerAdministrationCard card) =>
+        serverRows.FirstOrDefault(row => ReferenceEquals(row.VpnAtSameHost, card)) ?? card;
+
+    private void RefreshServerRows()
+    {
+        var paired = new HashSet<ServerAdministrationCard>();
+        foreach (var row in cards)
+        {
+            var vpn = FindSeparateVpn(row);
+            row.VpnAtSameHost = vpn;
+            if (vpn != null) paired.Add(vpn);
+        }
+        var visible = cards.Where(card => !paired.Contains(card)).ToArray();
+        for (int index = serverRows.Count - 1; index >= 0; index--)
+            if (!visible.Contains(serverRows[index])) serverRows.RemoveAt(index);
+        for (int index = 0; index < visible.Length; index++)
+        {
+            int prior = serverRows.IndexOf(visible[index]);
+            if (prior < 0) serverRows.Insert(index, visible[index]);
+            else if (prior != index) serverRows.Move(prior, index);
+        }
+    }
+
+    private ServerAdministrationCard? FindSeparateVpn(ServerAdministrationCard row)
+    {
+        if (row.HasIdentity || row.Ssh is not { IsDraft: false } ssh) return null;
+        bool Matches(string host) => ManagedServerEntry.SameHost(host, ssh.ServerIp);
+        if (cards.Any(other => other != row && other.SshRecords.Any(record => Matches(record.ServerIp))))
+            return null;
+        var matches = cards.Where(card => card.Profiles.Any(profile => Matches(profile.Host))).Take(2).ToArray();
+        return matches is [{ HasNoSsh: true } vpn] && vpn.Profiles.All(profile =>
+            Matches(profile.Host) && Matches(profile.Profile.ServerIp)) ? vpn : null;
     }
 
     internal async Task<bool> OpenProfileCardAsync(ServerTabViewModel profile)
@@ -116,6 +145,12 @@ public partial class AdminPanel
                 if (ReferenceEquals(card.DirectSession, direct) && isCurrent?.Invoke() != false)
                     card.SetDirectSession(null);
             }
+        }
+        if (card.HasNoSsh && card.CanStartDirectSession &&
+            card.Profiles.All(item => item.Profile.HiddenFromRoutes && !item.Profile.Enabled))
+        {
+            card.ObserveVpnAccess(check, null, "Сеанс управления MIGA не открыт.");
+            return null;
         }
         if (!model.AdminLocalServiceRunning())
         {
@@ -185,7 +220,12 @@ public partial class AdminPanel
         DirectServerAdminSession session, AdminCardProfile target, Func<bool> current)
     {
         var request = ServerAdministration.ViaVpn((id, command) => session.RequestAsync(id, command, current));
-        var capabilities = await request(Guid.Empty, "client", "capabilities", null);
+        JsonElement capabilities;
+        try { capabilities = await request(Guid.Empty, "client", "capabilities", null); }
+        catch (ServerAdminOutcomeUnknownException)
+        {
+            throw new ServerAdminAccessException("Сеанс MIGA прервался при проверке прав администратора. Подключитесь повторно.");
+        }
         var channel = new ServerAdminChannel("MIGA", "vpn:" + target.ClientId, target.Host,
             capabilities, request, Direct: true);
         if (!current() || !card.Profiles.Contains(target) || !channel.Supports("management"))
@@ -239,7 +279,7 @@ public partial class AdminPanel
                 session.Dispose();
                 throw;
             }
-        });
+        }, viaMiga: true);
     }
 
     private async Task<(ServerAdminChannel? Channel, string? Failure)> FindSshChannelAsync(ServerAdministrationCard card,
@@ -282,7 +322,8 @@ public partial class AdminPanel
     {
         var ssh = requiredInitiator is null or "ssh" ? await FindSshChannelAsync(card, supported, onlinePorts) : default;
         return ssh.Channel ?? (requiredInitiator != "ssh" ? await FindVpnChannelAsync(card, requiredInitiator, supported) : null)
-            ?? throw new ServerAdminAccessException($"{ssh.Failure ?? card.AccessStatus} {card.VpnStatus}");
+            ?? throw new ServerAdminAccessException(card.HasNoSsh || requiredInitiator?.StartsWith("vpn:", StringComparison.Ordinal) == true
+                ? card.VpnStatus : $"{ssh.Failure ?? card.AccessStatus} {card.VpnStatus}");
     }
 
     private static bool IsChannelUnavailable(Exception error) => error is IOException or JsonException or
@@ -610,7 +651,7 @@ public partial class AdminPanel
         });
     }
 
-    private async Task WithCardAsync(ServerAdministrationCard card, Func<Task> action)
+    private async Task WithCardAsync(ServerAdministrationCard card, Func<Task> action, bool viaMiga = false)
     {
         if (card.Busy) return;
         card.Busy = true;
@@ -620,7 +661,7 @@ public partial class AdminPanel
             if (VpsDetails.IsVisible && ReferenceEquals(VpsDetails.Content, card)) await action();
         }
         catch (OperationCanceledException) { }
-        catch (Exception error) { dialogs.ShowWarning(SshCommandErrors.UserMessage(error)); }
+        catch (Exception error) { dialogs.ShowWarning(SshCommandErrors.UserMessage(error, useSshFallback: !viaMiga && card.HasSsh)); }
         finally
         {
             card.Busy = false;

@@ -1,0 +1,85 @@
+using System.IO;
+using System.Text.Json;
+using MIGA_Agent.Models;
+using MIGA_Agent.Services;
+
+internal static class RuleListTests
+{
+    internal static void Run()
+    {
+        Check(RuleCatalog.ResolveSource(null) == "https://miga.exzod.dev");
+        Check(RuleCatalog.ResolveSource("") == "https://miga.exzod.dev");
+        Check(RuleCatalog.ResolveSource("  ") == "https://miga.exzod.dev");
+        Check(RuleCatalog.ResolveSource(" https://example.org/rules ") == "https://example.org/rules");
+        Check(!RuleCatalog.Valid(RuleCatalog.ResolveSource("http://example.org")));
+
+        var a = new ServerEntry { ProfileId = "a", ServerIp = "example.org", ConnectionName = "A",
+            RedirectIps = ["1.1.1.1-1.1.1.10"], RedirectProcesses = ["one.exe", "two.exe"], RedirectDomains = ["*.example.org"] };
+        var b = new ServerEntry { ProfileId = "b", ServerIp = "example.net", ConnectionName = "B" };
+        var config = new ClientConfig { Servers = [a, b] };
+        var legacy = JsonSerializer.SerializeToNode(config)!;
+        legacy.AsObject().Remove("rule_lists");
+        foreach (var server in legacy["servers"]!.AsArray()) server!.AsObject().Remove("rule_binding");
+        var migrated = ClientConfigCodec.Decode(legacy.ToJsonString(), out _);
+        Check(migrated.Servers[0].Binding.Manual && migrated.Servers[0].RedirectProcesses.Count == 2);
+        var list = new RuleCatalog.Result(1, "Test", 2, "windows", "Author", ["ONE.EXE"], ["chat.example.org"],
+            ["1.1.1.4-1.1.1.6"]).ToList("https://example.org");
+        var renamed = list with { Name = "Renamed", Source = "https://example.org/rules", Version = 4 };
+        Check(RuleCatalog.LocalCopy([renamed], "https://EXAMPLE.org:443/rules/", 1) == renamed);
+        Check(RuleCatalog.LocalCopy([renamed], "https://example.org/rules", 2) == null);
+        Check(RuleCatalog.LocalCopy([renamed], "https://other.example.org/rules", 1) == null);
+        Check(RuleCatalog.LocalCopy([renamed], "https://example.org/Rules", 1) == null);
+        Check(RuleCatalog.LocalCopy([renamed], "https://example.org:8443/rules", 1) == null);
+        Check(RuleCatalog.LocalCopy([], "https://example.org/rules", 1) == null);
+        var shared = new RuleCatalog.Result(2, "Shared", 3, "universal", "Author", [], ["*.example.org"], ["8.8.8.8"]);
+        Check((shared with { Apps = null }).Compatible);
+        var common = shared.ToList("https://example.org");
+        Check(common.RemoteId == 2 && common.Version == 3 && common.Apps.Length == 0 &&
+            common.Domains.Single() == "*.example.org" && common.Ips.Single() == "8.8.8.8");
+        Check(!(shared with { Platform = "android" }).Compatible);
+        Check(!(shared with { Apps = ["foo.exe"] }).Compatible);
+        var imports = new CatalogImports();
+        string key = new('a', 64);
+        imports.Stage(list, null);
+        Check(imports.Committed([list]).Length == 0);
+        imports.Stage(list, key);
+        imports.Discard();
+        Check(imports.Committed([list]).Length == 0);
+        imports.Stage(list, key);
+        Check(imports.Committed([]).Length == 0);
+        imports.Stage(list, key);
+        Check(imports.Committed([list with { RemoteId = 5 }]).Length == 0);
+        imports.Stage(list, key);
+        var receipt = imports.Committed([list with { Name = "edited" }]).Single();
+        Check(receipt.Id == list.RemoteId && receipt.Source == list.Source && receipt.Key == key);
+        Check(imports.Committed([list with { Version = 3 }]).Length == 0);
+        string device = CatalogImports.Fingerprint(key, "device");
+        Check(device.Length == 64 && device == CatalogImports.Fingerprint(key, "device"));
+        Check(device != CatalogImports.Fingerprint(key, "other") && device != CatalogImports.Fingerprint(new('b', 64), "device"));
+        config.RuleLists.Add(list);
+        a.Binding.Lists[list.Id] = false;
+        b.Binding.Lists[list.Id] = true;
+        ClientConfigCodec.Validate(config);
+        var plan = RulePlan.Create(config);
+        Check(plan.Warnings.Count == 3 && plan.Routes[0].RedirectProcesses.SequenceEqual(["two.exe"]));
+        Check(plan.Routes[0].RedirectIps.SequenceEqual(["1.1.1.1-1.1.1.3", "1.1.1.7-1.1.1.10"]));
+        Check(plan.Routes[1].RedirectIps.Count == 0);
+        var saved = RulePlan.Encode(config, new());
+        var restored = ClientConfigCodec.Decode(System.Text.Encoding.UTF8.GetString(saved), out _);
+        Check(restored.Servers[0].RedirectIps.SequenceEqual(a.RedirectIps) && restored.Servers[1].RedirectProcesses.Count == 0);
+        Check(restored.RuleLists.Single().Version == 2 && restored.Servers[1].Binding.Lists[list.Id]);
+        a.Binding.Lists[list.Id] = true;
+        try { ClientConfigCodec.Validate(config); throw new Exception("Duplicate activation"); } catch (InvalidDataException) { }
+        b.Enabled = false;
+        ClientConfigCodec.Validate(config);
+        Check(RulePlan.Create(config).Warnings.Count == 0);
+        a.Binding = a.Binding with { Manual = false };
+        Check(RulePlan.Create(config).Routes[0].RedirectProcesses.SequenceEqual(["one.exe"]));
+        Console.WriteLine("Rule lists passed");
+    }
+
+    private static void Check(bool ok)
+    {
+        if (!ok) throw new Exception("Rule list assertion failed");
+    }
+}

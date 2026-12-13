@@ -481,6 +481,9 @@ class MultiTunnelEngineTest {
             device.input.add(syn)
             val auxiliarySyn = codec.decode(secondary.output.poll(2, TimeUnit.SECONDS), 7000)
             assertEquals(23456, FlowKey.from(Ipv4Packet.parse(auxiliarySyn)!!).sourcePort)
+            val observedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (!engine.auxiliaryDnsPortObserved(23456, "secondary", 2) && System.nanoTime() < observedDeadline)
+                Thread.sleep(10)
             assertTrue(engine.auxiliaryDnsPortObserved(23456, "secondary", 2))
             primary.input.add(ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302,
                 53, 12345, 6, framed(dns(33, true, 0x08080808))), 6000), 0x04040404, 6000))

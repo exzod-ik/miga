@@ -327,11 +327,14 @@ namespace MIGA_Agent.ViewModels
 
         // ========== Загрузка / выгрузка модели ==========
 
+        internal RuleBinding RuleBinding { get; set; } = new();
+
         public void LoadFrom(ServerEntry entry)
         {
             _suppressDirty = true;
             try
             {
+                RuleBinding = entry.Binding.Snapshot();
                 _protocol = entry.Protocol;
                 HiddenFromRoutes = entry.HiddenFromRoutes;
                 Enabled = entry.Enabled && !HiddenFromRoutes;
@@ -379,6 +382,7 @@ namespace MIGA_Agent.ViewModels
             ConnectionName = ConnectionName,
             ServerIp = ServerIp,
             ControlPorts = new PortRange { Start = ControlPortsStart, End = ControlPortsEnd },
+            Binding = includeRules ? RuleBinding.Snapshot() : new(),
             RedirectProcesses = includeRules ? RedirectProcesses.Select(i => i.Value).ToList() : [],
             RedirectIps = includeRules ? RedirectIps.Select(i => i.Value).ToList() : [],
             RedirectDomains = includeRules ? RedirectDomains.Select(i => i.Value).ToList() : []

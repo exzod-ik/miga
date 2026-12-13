@@ -43,6 +43,9 @@ public partial class RoutingEditor : UserControl
 
     internal void ShowProfile(string profileKey)
     {
+        RoutesTab.IsChecked = true;
+        ManualPanel.Visibility = Visibility.Collapsed;
+        ListsPanel.Visibility = Visibility.Visible;
         _requestedProfile = profileKey;
         ResetInput();
         if (IsVisible) RefreshServers();
@@ -59,7 +62,10 @@ public partial class RoutingEditor : UserControl
         _requestedProfile = null;
         ServerBox.SelectedItem = requested ?? (servers.Contains(selected) ? selected :
             servers.Contains(_model?.HomePrimary) ? _model!.HomePrimary : servers.FirstOrDefault());
+        RouteServer.ItemsSource = servers;
+        RouteServer.SelectedItem = SelectedServer;
         _loading = false;
+        RefreshLists();
         if (selected != SelectedServer) ResetInput();
         RefreshRules();
     }
