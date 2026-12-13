@@ -37,7 +37,18 @@ void TestBatchBoundaries() {
     data[0] = 0x44;
     Require(Ipv4BatchPacketLength(data.data(), data.size(), 0) == 0, "invalid IHL");
     data[0] = 0x65;
-    Require(Ipv4BatchPacketLength(data.data(), data.size(), 0) == 0, "unexpected IPv6");
+    Require(Ipv4BatchPacketLength(data.data(), 39, 0) == 0, "truncated IPv6 header");
+    std::vector<uint8_t> v6(48);
+    v6[0] = 0x61; v6[5] = 8; v6[6] = 17; v6[8] = 0x20; v6[24] = 0x26; v6[45] = 8;
+    SocketTuple tuple{};
+    bool syn = false;
+    Require(Ipv4BatchPacketLength(v6.data(), v6.size(), 0) == 48 &&
+        ReadSocketPacket(v6.data(), v6.size(), tuple, syn) && tuple.ipv6 && tuple.remote6[0] == 0x26, "IPv6 UDP");
+    auto other = tuple;
+    other.remote6[1] ^= 1;
+    Require(!(FlowKey::From(tuple) == FlowKey::From(other)), "IPv6 upper bits lost");
+    v6[5] = 9;
+    Require(!ReadSocketPacket(v6.data(), v6.size(), tuple, syn), "truncated IPv6 payload");
     Require(Ipv4BatchPacketLength(nullptr, 20, 0) == 0, "null buffer");
 }
 

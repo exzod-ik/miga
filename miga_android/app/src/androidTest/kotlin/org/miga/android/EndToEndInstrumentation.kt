@@ -38,12 +38,14 @@ import java.util.UUID
 
 class EndToEndInstrumentation : Instrumentation() {
     private var suite = ""
+    private var relayPort = 0
     private var stage = "fixture"
     private var activity: Activity? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         suite = arguments?.getString("suite").orEmpty()
+        relayPort = arguments?.getString("port")?.toIntOrNull() ?: 0
         start()
     }
 
@@ -52,7 +54,7 @@ class EndToEndInstrumentation : Instrumentation() {
         val status = try {
             check(targetContext.packageName == "org.miga.android.e2e")
             val localFixture = suite == "remove-admin-invitation" || suite == "copy-admin-invitation"
-            val config = if (localFixture || suite == "import-admin-invitation") JSONObject() else
+            val config = if (localFixture || suite == "import-admin-invitation" || suite == "dualstack") JSONObject() else
                 JSONObject(targetContext.filesDir.resolve("e2e.json").readText())
             val fixture = runBlocking {
                 when {
@@ -68,6 +70,7 @@ class EndToEndInstrumentation : Instrumentation() {
                     "provision" -> provision(config, expectFailure = false)
                     "reject-unreachable-bind" -> provision(config, expectFailure = true)
                     "transport" -> transport(config)
+                    "dualstack" -> DualStackTunnel(this@EndToEndInstrumentation, relayPort).run { stage = it }
                     "remove-admin-invitation" -> verifyAdministrationRemoval(checkNotNull(fixture))
                     "copy-admin-invitation" -> verifyAdministrationCopy(checkNotNull(fixture))
                     "import-admin-invitation" -> verifyAdministrationImport(checkNotNull(fixture))

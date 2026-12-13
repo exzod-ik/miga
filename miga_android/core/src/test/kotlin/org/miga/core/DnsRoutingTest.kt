@@ -67,6 +67,26 @@ class DnsRoutingTest {
             dst = 0x0afe5302, srcPort = 53, dstPort = 12345), send.profileId, send.generation)!!
     }
 
+    @Test fun aaaaUsesDomainProfileAndFullAddress() {
+        val servers = mapOf("primary" to 1L, "secondary" to 2L)
+        val routing = DnsRouting({ 1000 }, DomainRuleSet(listOf(
+            DomainRule("rule", "secondary", "www.example.com"))), "primary")
+        val query = dns(12, false).also { it[it.size - 3] = 28 }
+        val sends = routing.query(udp(query), servers)!!
+        fun address(id: Int) = java.net.InetAddress.getByName("2001:db8:$id::1").address
+        for (send in sends.reversed()) {
+            val wire = DnsParser.parse(send.packet.copyOfRange(28, send.packet.size))!!.id
+            val answer = ByteArrayOutputStream()
+            answer.write(dns(wire, true).also { it[it.size - 3] = 28; it[7] = 1 })
+            for (field in listOf(0xc00c, 28, 1, 0, 60, 16)) word(answer, field)
+            answer.write(address(send.generation.toInt()))
+            routing.answer(udp(answer.toByteArray(), 0x01010101, 0x0afe5302, 53, 12345), send.profileId, send.generation)
+        }
+        assertEquals(DnsRouting.Lookup.Match("secondary", IpAddress.read(address(2), 0, true)),
+            routing.lookup(IpAddress.read(address(1), 0, true), null, servers))
+        assertFalse(routing.lookup(IpAddress.read(address(3), 0, true), null, servers) is DnsRouting.Lookup.Match)
+    }
+
     @Test fun udpPairedAnswersKeepEachArrivalDeadline() {
         val servers = mapOf("primary" to 1L, "secondary" to 2L)
         for (auxiliaryFirst in listOf(false, true)) {

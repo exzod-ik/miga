@@ -240,6 +240,7 @@ struct V2ServerTests
         assert(impl.SessionAdminCommand(secondSession, *secondSession.active, list, lookup) == reply);
         assert(cacheHits == 2);
 
+        impl.ipv6 = true;
         impl.dataRunning = true;
         std::thread dataThread([&] { impl.DataLoop(); });
         pollfd ready{tun, POLLIN, 0};
@@ -256,6 +257,48 @@ struct V2ServerTests
         const auto before = std::atomic_load(&impl.dataSnapshot);
         exchange(first);
         exchange(second);
+        for (const auto protocol : {6, 17})
+        {
+            Bytes packet(protocol == 6 ? 60 : 48);
+            packet[0] = 0x83;
+            packet[5] = uint8_t(packet.size() - 40);
+            packet[6] = uint8_t(protocol);
+            packet[7] = 64;
+            packet[24] = 0x26;
+            packet[39] = 1;
+            if (protocol == 6) packet[52] = 0x50;
+            else { packet[45] = 8; packet[47] = 1; }
+            const auto transmit = [&](const Address6& source) {
+                std::copy(source.begin(), source.end(), packet.begin() + 8);
+                Bytes encrypted;
+                auto target = first.server;
+                target.sin_port = htons(first.parameters.port);
+                assert(EncryptData(first.keys.dataC2S, first.keys.prefixC2S, packet.data(), packet.size(), encrypted));
+                assert(Send(first.data, target, encrypted));
+            };
+            transmit(Virtual6(second.parameters.addresses.front().second));
+            assert(poll(&ready, 1, 150) == 0);
+            const auto local = Virtual6(first.parameters.addresses.front().second);
+            auto spoofed = local;
+            spoofed.front() ^= 1;
+            transmit(spoofed);
+            assert(poll(&ready, 1, 150) == 0);
+            transmit(local);
+            assert(poll(&ready, 1, 1000) > 0);
+            Bytes inner(packet.size());
+            assert(recv(tun, inner.data(), inner.size(), 0) == ssize_t(inner.size()));
+            packet[0] = 0x63;
+            assert(inner == packet);
+            std::swap_ranges(inner.begin() + 8, inner.begin() + 24, inner.begin() + 24);
+            assert(send(tun, inner.data(), inner.size(), 0) == ssize_t(inner.size()));
+            pollfd response{first.data, POLLIN, 0};
+            assert(poll(&response, 1, 1000) > 0);
+            Bytes encrypted(512), decoded;
+            const auto count = recv(first.data, encrypted.data(), encrypted.size(), 0);
+            inner[0] = 0x83;
+            assert(count > 0 && DecryptData(first.keys.dataS2C, first.keys.prefixS2C, encrypted.data(), size_t(count), decoded));
+            assert(decoded == inner);
+        }
         assert(invoke(controlSession, demote)["ok"] == true);
         assert(impl.SessionAdminCommand(firstSession, *firstSession.active, list, lookup)["error"] == "permission_denied");
         assert(impl.SessionAdminCommand(secondSession, *secondSession.active, list, lookup)["error"] == "permission_denied");

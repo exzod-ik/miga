@@ -167,6 +167,13 @@ std::string NetworkRuntime::Impl::Ip(uint32_t ip) {
 }
 
 std::string NetworkRuntime::Impl::Describe(const SocketTuple& tuple) {
+    if (tuple.ipv6) {
+        char local[INET6_ADDRSTRLEN]{}, remote[INET6_ADDRSTRLEN]{};
+        inet_ntop(AF_INET6, tuple.local6.data(), local, sizeof(local));
+        inet_ntop(AF_INET6, tuple.remote6.data(), remote, sizeof(remote));
+        return " protocol=" + std::to_string(tuple.protocol) + " local=[" + local + "]:" +
+            std::to_string(tuple.localPort) + " remote=[" + remote + "]:" + std::to_string(tuple.remotePort);
+    }
     return " protocol=" + std::to_string(tuple.protocol) + " local=" + Ip(tuple.localIp) + ":" +
         std::to_string(tuple.localPort) + " remote=" + Ip(tuple.remoteIp) + ":" + std::to_string(tuple.remotePort);
 }
@@ -189,7 +196,7 @@ void NetworkRuntime::Impl::SeedSockets() {
     for (bool udp : {false, true}) {
         WindowsSnapshot snapshot;
         const auto error = snapshot.Read(udp);
-        if (error != NO_ERROR) {Error("socket_snapshot_failed", error); continue;}
+        if (error != NO_ERROR) Error("socket_snapshot_failed", error);
         for (const auto& item : snapshot.entries) {
             auto identity = processes.Get(item.pid, LoadWindowsProcessIdentity);
             if (!identity->isAlive()) continue;
@@ -210,8 +217,8 @@ void NetworkRuntime::Impl::ConfigureProbes() {
             WindowsSnapshot snapshot; const auto error = snapshot.Read(false);
             const auto index = snapshot.MakeIndex();
             std::vector<std::optional<bool>> results; results.reserve(batch.size());
-            for (const auto& probe : batch) results.push_back(error == NO_ERROR ?
-                std::optional<bool>(WindowsSnapshot::Contains(index, probe.record->tuple, probe.record->owner->process)) : std::nullopt);
+            for (const auto& probe : batch)
+                results.push_back(snapshot.Contains(index, probe.record->tuple, probe.record->owner->process));
             if (error != NO_ERROR) Error("tcp_snapshot_failed", error);
             socketCommands.Push([this, batch, results] {
                 for (size_t i = 0; i < batch.size(); ++i) directory.Probed(batch[i], results[i], Clock::now());
@@ -224,9 +231,9 @@ void NetworkRuntime::Impl::ConfigureProbes() {
             const auto index = snapshot.MakeIndex();
             std::vector<std::optional<bool>> results; results.reserve(batch.size());
             for (const auto& probe : batch) {
-                SocketTuple tuple{probe.key.proto, probe.key.srcIp, probe.key.srcPort, probe.key.dstIp, probe.key.dstPort};
-                results.push_back(error == NO_ERROR ?
-                    std::optional<bool>(WindowsSnapshot::Contains(index, tuple, probe.owner->owner->process)) : std::nullopt);
+                SocketTuple tuple{probe.key.proto, probe.key.srcIp, probe.key.srcPort, probe.key.dstIp, probe.key.dstPort,
+                    probe.key.ipv6, probe.key.src6, probe.key.dst6};
+                results.push_back(snapshot.Contains(index, tuple, probe.owner->owner->process));
             }
             if (error != NO_ERROR) Error("tcp_snapshot_failed", error);
             networkCommands.Push([this, batch, results] {
@@ -622,9 +629,17 @@ void NetworkRuntime::Impl::SocketLoop() {
             std::vector<uint32_t> changed;
             for (size_t i = 0; i < receive.addressLength / sizeof(WINDIVERT_ADDRESS); ++i) {
                 const auto& address = receive.addresses[i];
-                if (address.IPv6 || (address.Socket.Protocol != 6 && address.Socket.Protocol != 17)) continue;
+                if (address.Socket.Protocol != 6 && address.Socket.Protocol != 17) continue;
                 SocketTuple tuple{address.Socket.Protocol, address.Socket.LocalAddr[0], address.Socket.LocalPort,
                     address.Socket.RemoteAddr[0], address.Socket.RemotePort};
+                if (address.IPv6) {
+                    tuple.ipv6 = true;
+                    tuple.localIp = tuple.remoteIp = 0;
+                    for (size_t word = 0; word < 4; ++word) {
+                        Write32(tuple.local6.data() + 4 * word, address.Socket.LocalAddr[3 - word]);
+                        Write32(tuple.remote6.data() + 4 * word, address.Socket.RemoteAddr[3 - word]);
+                    }
+                }
                 const auto pid = address.Socket.ProcessId;
                 const bool observesOwner = address.Event == WINDIVERT_EVENT_SOCKET_BIND ||
                     address.Event == WINDIVERT_EVENT_SOCKET_CONNECT || address.Event == WINDIVERT_EVENT_SOCKET_ACCEPT;
@@ -720,11 +735,19 @@ void NetworkRuntime::Impl::Request(const FlowKey& key) {
                 dnsQuery = !bypass && !forced && packet.view.tuple.protocol == 17 && packet.view.tuple.remotePort == 53;
                 if (dnsQuery) dnsOutput = dns.Query(packet, *current, processName, buffers, now);
                 else if (!bypass && !forced && !(packet.view.tuple.protocol == 6 && !packet.view.syn)) {
-                    if (const auto* server = dns.Select(*current, processName, packet.view.tuple.remoteIp, now, &decision.reason))
+                    if (packet.view.tuple.ipv6) {
+                        if (const auto* server = dns.Select6(*current, processName, packet.view.tuple.remote6, now, &decision.reason))
+                            decision.route = {FlowRoute::Kind::Tunnel, server->transport->id};
+                    } else if (const auto* server = dns.Select(*current, processName, packet.view.tuple.remoteIp, now, &decision.reason))
                         decision.route = {FlowRoute::Kind::Tunnel, server->transport->id,
                             dns.Translate(packet.view.tuple.remoteIp, server->transport->id, now)};
                 }
             }
+        }
+        if (!owner && packet.view.tuple.ipv6 && current->processes.empty()) {
+            decision.ownerIndependent = true;
+            if (const auto* server = dns.Select6(*current, {}, packet.view.tuple.remote6, now, &decision.reason))
+                decision.route = {FlowRoute::Kind::Tunnel, server->transport->id};
         }
         if (processName.empty() && owner && logger->isEnabled(LOGGER_LEVEL_DEBUG))
             processName = owner->owner->process->Name();
@@ -857,6 +880,10 @@ void NetworkRuntime::Impl::ExpireWaiting() {
             auto packet = Take(group);
             if (SyntheticAddress(packet.view.tuple.remoteIp)) {
                 Drop("synthetic_resolution_timeout");
+                continue;
+            }
+            if (packet.view.tuple.ipv6 && !config->processes.empty()) {
+                Drop("ipv6_owner_unresolved");
                 continue;
             }
             auto result = flows.Expire(packet.view, packet.address.Timestamp, now);
@@ -1003,7 +1030,9 @@ void NetworkRuntime::Impl::DrainSessions() {
         auto pending = std::move(sessionWaiting.front()); sessionWaiting.pop_front(); sessionWaitingBytes -= pending.packet.view.length;
         const auto* server = config->ById(pending.route.serverId);
         if (!server || now - pending.packet.received >= std::chrono::seconds(30)) {Drop("session_not_ready"); continue;}
-        if (!server->transport->session->HasAddress(pending.packet.view.tuple.localIp)) {
+        const auto& tuple = pending.packet.view.tuple;
+        if (!(tuple.ipv6 ? server->transport->session->HasAddress6(tuple.local6) :
+              server->transport->session->HasAddress(tuple.localIp))) {
             sessionWaitingBytes += pending.packet.view.length; sessionWaiting.push_back(std::move(pending)); continue;
         }
         Send(pending.packet, pending.route, pending.dirty);
@@ -1033,11 +1062,11 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         }
     }
     if (!remote) {
-        if (syntheticDns.Port() && view.tuple.protocol == 17 && view.tuple.remotePort == syntheticDns.Port()) {
+        if (!view.tuple.ipv6 && syntheticDns.Port() && view.tuple.protocol == 17 && view.tuple.remotePort == syntheticDns.Port()) {
             SyntheticResponse(bytes, address, view, 0, capturedAt);
             return;
         }
-        if (config->fullRoutingServerId && !Local(view.tuple.localIp)) {
+        if (config->fullRoutingServerId && (view.tuple.ipv6 ? (view.tuple.local6[0] & 0xe0) == 0x20 : !Local(view.tuple.localIp))) {
             Drop("full_routing_direct_inbound");
             return;
         }
@@ -1068,7 +1097,7 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     auto* inner = payload.bytes;
     size_t innerLength = payload.length;
     if (innerLength < 20) {Drop("invalid_inner_packet"); return;}
-    if (Read16(inner + 6) & 0x3fff) {
+    if ((inner[0] >> 4) == 4 && (Read16(inner + 6) & 0x3fff)) {
         context.append(reinterpret_cast<const char*>(&serverId), sizeof(serverId));
         const auto result = innerReassembler.Add(inner, innerLength, innerReassembled, context, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
@@ -1077,7 +1106,9 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
     }
     PacketView decoded;
     if (!decoded.Read(inner, innerLength)) {Drop("invalid_inner_packet"); return;}
-    const auto interfaceIndex = windowsRoutes.LocalInterface(htonl(decoded.tuple.remoteIp), address.Network.IfIdx);
+    address.IPv6 = decoded.tuple.ipv6;
+    const auto interfaceIndex = decoded.tuple.ipv6 ? windowsRoutes.LocalInterface6(decoded.tuple.remote6, address.Network.IfIdx)
+        : windowsRoutes.LocalInterface(htonl(decoded.tuple.remoteIp), address.Network.IfIdx);
     if (interfaceIndex != address.Network.IfIdx) {
         address.Network.IfIdx = interfaceIndex;
         address.Network.SubIfIdx = 0;
@@ -1086,7 +1117,7 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         Drop("full_routing_wrong_server");
         return;
     }
-    if (syntheticDns.Port() && decoded.tuple.protocol == 17 && decoded.tuple.remotePort == syntheticDns.Port()) {
+    if (!decoded.tuple.ipv6 && syntheticDns.Port() && decoded.tuple.protocol == 17 && decoded.tuple.remotePort == syntheticDns.Port()) {
         SyntheticResponse(inner, address, decoded, remote->transport->id, capturedAt);
         return;
     }
@@ -1146,6 +1177,7 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT
     }
     PacketView view;
     if (!view.Read(bytes, size)) {
+        if (address.Outbound && address.IPv6) {Drop("ipv6_invalid_packet"); return;}
         if (address.Outbound && size >= 20 && (bytes[0] >> 4) == 4 && SyntheticAddress(Read32(bytes + 16)))
             Drop("synthetic_invalid_packet");
         else if (config->fullRoutingServerId) Drop("full_routing_invalid_packet");
@@ -1162,7 +1194,7 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT
             return;
         }
     }
-    if (view.tuple.protocol == 17 && !(address.Outbound && SyntheticAddress(view.tuple.remoteIp))) {
+    if (!view.tuple.ipv6 && view.tuple.protocol == 17 && !(address.Outbound && SyntheticAddress(view.tuple.remoteIp))) {
         const auto tuple = address.Outbound ? view.tuple : view.IncomingTuple();
         if (diagnostics.DirectProbeMatches(tuple)) {
             if (address.Outbound) reinject.SendDirect(network, bytes, size, address);
@@ -1224,7 +1256,7 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
     bool allowSyntheticDns, Clock::time_point capturedAt, bool waitedForRoute) {
     const bool synthetic = SyntheticAddress(view.tuple.remoteIp);
     if (synthetic && !config->dnsResolverEnabled) {Drop("synthetic_dns_disabled"); return;}
-    if (allowSyntheticDns && config->dnsResolverEnabled && !synthetic && view.tuple.protocol == 17 && view.tuple.remotePort == 53) {
+    if (!view.tuple.ipv6 && allowSyntheticDns && config->dnsResolverEnabled && !synthetic && view.tuple.protocol == 17 && view.tuple.remotePort == 53) {
         auto current = config;
         Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now(), capturedAt, !config->fullRoutingServerId};
         if (!classifierCommands.TryPush([this, packet = std::move(packet), current] {
@@ -1247,7 +1279,11 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
     }
     if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(view.tuple))
         diagnostics.ObserveProbe(view.tuple, bytes, view.length);
-    if (Local(view.tuple.remoteIp)) {
+    if (view.tuple.ipv6 && (view.tuple.remote6[0] & 0xe0) != 0x20) {
+        reinject.SendDirect(network, bytes, view.length, address);
+        return;
+    }
+    if (!view.tuple.ipv6 && Local(view.tuple.remoteIp)) {
         if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(view.tuple) &&
             diagnostics.RejectFallback(view.tuple, {})) { Drop("diagnostic_destination_local"); return; }
         const bool privateDns = view.tuple.protocol == 17 && view.tuple.remotePort == 53 &&
@@ -1596,7 +1632,8 @@ bool NetworkRuntime::Impl::Start() {
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
-    network = api.open("ip and (tcp or (udp.SrcPort != 67 and udp.DstPort != 67 and udp.SrcPort != 68 and udp.DstPort != 68))",
+    network = api.open("(ip and (tcp or (udp.SrcPort != 67 and udp.DstPort != 67 and udp.SrcPort != 68 and udp.DstPort != 68)))"
+        " or (ipv6 and (tcp or udp))",
         WINDIVERT_LAYER_NETWORK, 0, 0);
     if (network == INVALID_HANDLE_VALUE) {Error("network_open_failed", GetLastError()); api.close(socket); socket = INVALID_HANDLE_VALUE; return false;}
     reinject.SetErrorHandler([this](DWORD code) {Error("reinject_send_failed", code);});

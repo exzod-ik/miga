@@ -36,5 +36,8 @@ object PublicRoutes {
         return subtract(first, excludedRoute) + subtract(sibling, excludedRoute)
     }
 
+    fun isPublic(address: IpAddress) = address.ipv6?.let { it.address[0].toInt() and 0xe0 == 0x20 }
+        ?: isPublic(address.ipv4)
+
     fun isPublic(address: Int) = excluded.none { contains(it, address) }
 }

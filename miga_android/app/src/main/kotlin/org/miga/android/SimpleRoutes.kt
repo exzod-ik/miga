@@ -189,7 +189,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
             val hint = when (type) {
                 RouteTab.APPS -> "Имена пакетов Android"
                 RouteTab.DOMAINS -> "Домены или *.example.org"
-                RouteTab.IP -> "IPv4, CIDR или диапазоны"
+                RouteTab.IP -> "IPv4/IPv6, CIDR или диапазоны"
             }
             AlertDialog(onDismissRequest = { if (!busy) manualInput = false },
                 title = { Text("Добавить правило") },

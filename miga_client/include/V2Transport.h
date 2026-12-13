@@ -6,8 +6,14 @@
 
 namespace miga::v2 {
 class V2Transport final : public runtime::ClientSession {
+    std::vector<Address6> local6_;
+    static constexpr uint32_t Local6Base = 0xf0000000;
 public:
     ProtocolV2Session native;
+    bool HasAddress6(const Address6& local) const override {
+        const auto it = std::find(local6_.begin(), local6_.end(), local);
+        return it != local6_.end() && HasAddress(Local6Base + uint32_t(it - local6_.begin()));
+    }
     V2Transport(Invitation invitation, uint32_t serverIp, SOCKET reservation,
                 ProtocolV2Session::LoginMode mode = ProtocolV2Session::LoginMode::Challenge)
         : native(std::move(invitation), serverIp, reservation, mode) {}

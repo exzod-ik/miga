@@ -1,4 +1,5 @@
 using System.IO;
+using System.Numerics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MIGA_Agent.Models;
@@ -65,7 +66,7 @@ internal sealed class RulePlan
         var plan = new RulePlan();
         var apps = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
         var domains = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
-        var bounds = new SortedDictionary<long, List<(int Server, int Delta)>>();
+        var bounds = new SortedDictionary<BigInteger, List<(int Server, int Delta)>>();
         var byId = config.RuleLists.ToDictionary(l => l.Id);
         for (int i = 0; i < config.Servers.Count; i++)
         {
@@ -102,7 +103,7 @@ internal sealed class RulePlan
             if (matches.Count > 1) Warn(domain, matches);
         }
         var current = new Dictionary<int, int>();
-        long previous = 0;
+        BigInteger previous = 0;
         foreach (var (point, changes) in bounds)
         {
             if (current.Count > 0)
@@ -131,10 +132,11 @@ internal sealed class RulePlan
         }
     }
 
-    private static string Address(long ip) => $"{ip >> 24}.{(ip >> 16) & 255}.{(ip >> 8) & 255}.{ip & 255}";
+    private static string Address(BigInteger ip) => ip > uint.MaxValue ? Ipv6Range.Format(ip) : $"{ip >> 24}.{(ip >> 16) & 255}.{(ip >> 8) & 255}.{ip & 255}";
 
-    private static (long First, long Last) Range(string value)
+    private static (BigInteger First, BigInteger Last) Range(string value)
     {
+        if (Ipv6Range.TryParse(value, out var range)) return (range.First, range.Last);
         var parts = value.Split('-');
         if (!ClientConfigCodec.TryReadIpv4(parts[0], out var first) ||
             !ClientConfigCodec.TryReadIpv4(parts[^1], out var last) || first > last)
@@ -168,7 +170,7 @@ internal sealed class RulePlan
         {
             if (x[i].Last < y[j].First) i++;
             else if (y[j].Last < x[i].First) j++;
-            else return Address(Math.Max(x[i].First, y[j].First));
+            else return Address(BigInteger.Max(x[i].First, y[j].First));
         }
         return null;
     }

@@ -54,6 +54,7 @@ public:
     virtual void SetMaximumPayload(size_t payload) = 0;
     virtual uint32_t Overhead() const = 0;
     virtual bool HasAddress(uint32_t local) const = 0;
+    virtual bool HasAddress6(const std::array<uint8_t, 16>&) const { return false; }
     virtual bool AcceptsPort(uint16_t port) const = 0;
     virtual bool IsControlTuple(uint32_t, uint16_t, uint16_t, bool) const { return false; }
     virtual const char* Send(uint8_t* packet, size_t size, uint32_t local, DatagramOutput& output,

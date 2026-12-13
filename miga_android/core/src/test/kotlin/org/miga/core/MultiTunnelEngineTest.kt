@@ -85,6 +85,81 @@ class MultiTunnelEngineTest {
     private fun server(id: String, generation: Long, transport: Transport, ip: Int, port: Int) =
         ServerTransport(id, generation, transport, TestCodec(port), ip)
 
+    @Test fun dualStackTcpUdpRespectAssignmentsIntervalsAndDirect() {
+        fun packet6(last: Int, protocol: Int, port: Int, reply: Boolean = false): ByteArray {
+            val bytes = ByteArray(if (protocol == 17) 48 else 60)
+            bytes[0] = 0x6a
+            bytes[5] = (bytes.size - 40).toByte()
+            bytes[6] = protocol.toByte()
+            bytes[7] = 64
+            java.net.InetAddress.getByName("fd53:4d49:4741:1::2").address.copyInto(bytes, if (reply) 24 else 8)
+            java.net.InetAddress.getByName("2001:db8::" + last.toString(16)).address.copyInto(bytes, if (reply) 8 else 24)
+            Ipv4Packet.put16(bytes, 40, if (reply) 443 else port)
+            Ipv4Packet.put16(bytes, 42, if (reply) port else 443)
+            if (protocol == 17) bytes[45] = 8 else bytes[52] = 0x50
+            Checksum.writeTransport(bytes, 40, protocol)
+            return bytes
+        }
+        val device = Device()
+        val app = Transport()
+        val rule = Transport()
+        val direct = LinkedBlockingQueue<ByteArray>()
+        val rules = StaticIpv4RuleSet(listOf(
+            StaticIpv4Rule("ipv4", "rule", Ipv4Interval.parse("8.8.8.4/30")),
+            StaticIpv4Rule("cidr", "rule", Ipv4Interval.parse("2001:db8::7/126")),
+            StaticIpv4Rule("range", "rule", Ipv4Interval.parse("2001:db8::a-2001:db8::f"))))
+        val engine = MultiTunnelEngine(device, { if (it.sourcePort == 4500) 42 else 41 },
+            mapOf(42 to "app"), "app", { 1000 }, { _, _, _ -> }, { _, _ -> }, rules = rules, allowDirect = true)
+        engine.start()
+        try {
+            engine.attach(server("app", 1, app, 7, 6000))
+            engine.attach(server("rule", 1, rule, 8, 6001))
+            engine.attachDirect(object : DirectPacketStack {
+                override fun send(packet: ByteArray) = direct.add(packet)
+                override fun close() {}
+            }, 2)
+            for (protocol in listOf(6, 17)) {
+                for (last in listOf(3, 4, 7, 8, 9, 10, 15, 16)) {
+                    val request = packet6(last, protocol, 4400)
+                    device.input.add(request)
+                    if (last in 4..7 || last in 10..15) {
+                        val sent = rule.output.poll(2, TimeUnit.SECONDS) ?: error("missing range match")
+                        assertTrue(request.contentEquals(codec.decode(sent, 6001)))
+                    } else assertTrue(request.contentEquals(direct.poll(2, TimeUnit.SECONDS)))
+                }
+                val request = packet6(4, protocol, 4500)
+                device.input.add(request)
+                assertTrue(request.contentEquals(codec.decode(app.output.poll(2, TimeUnit.SECONDS), 6000)))
+                val reply = packet6(4, protocol, 4500, true)
+                app.input.add(ReceivedDatagram(codec.encode(reply, 6000), 7, 6000))
+                assertTrue(reply.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+                val local = 0x0afe5302
+                val remote = 0x08080804
+                val payload = byteArrayOf(1, 2, 3)
+                val viaRule = packet(local, remote, 4400, 443, protocol, payload)
+                device.input.add(viaRule)
+                assertTrue(viaRule.contentEquals(codec.decode(rule.output.poll(2, TimeUnit.SECONDS), 6001)))
+                val bypass = packet(local, remote + 4, 4400, 443, protocol, payload)
+                device.input.add(bypass)
+                assertTrue(bypass.contentEquals(direct.poll(2, TimeUnit.SECONDS)))
+                val viaApp = packet(local, remote, 4500, 443, protocol, payload)
+                device.input.add(viaApp)
+                assertTrue(viaApp.contentEquals(codec.decode(app.output.poll(2, TimeUnit.SECONDS), 6000)))
+                val reply4 = packet(remote, local, 443, 4500, protocol, payload)
+                app.input.add(ReceivedDatagram(codec.encode(reply4, 6000), 7, 6000))
+                assertTrue(reply4.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+                app.input.add(ReceivedDatagram(codec.encode(reply, 6000), 7, 6000))
+                assertTrue(reply.contentEquals(device.output.poll(2, TimeUnit.SECONDS)))
+                assertTrue(Ipv4Packet.parse(reply.copyOf(reply.size - 1)) == null)
+                reply[8] = 0
+                assertTrue(Ipv4Packet.parse(reply) == null)
+            }
+            val invalid = packet6(4, 17, 4500)
+            Ipv4Packet.put16(invalid, 46, 0)
+            assertTrue(Ipv4Packet.parse(invalid) == null)
+        } finally { engine.close() }
+    }
+
     @Test fun fullModePinsDnsAndDataToOneServerWithoutOwnerOrFallback() {
         val device = Device()
         val chosen = Transport()

@@ -8,6 +8,16 @@ import org.junit.Test
 class StaticIpv4RulesTest {
     private fun ip(text: String) = Ipv4Interval.address(text).toInt()
 
+    @Test fun ipv6IntervalsRejectMixedFamiliesAndInvalidPrefixes() {
+        val range = Ipv4Interval.parse("2001:db8:1::f/124")
+        assertEquals(range, Ipv4Interval.parse("2001:db8:1::-2001:db8:1::f"))
+        assertEquals(range, Ipv4Interval.parse(Ipv4Interval.normalize("2001:db8:1::f/124")))
+        for (invalid in listOf("2001:db8::1/129", "::1", "2001:db8::2-2001:db8::1",
+            "2001:db8::1-1.1.1.1", "1.1.1.1-2001:db8::1", "2001:::1", "2001:db8::1%2")) {
+            assertThrows(IllegalArgumentException::class.java) { Ipv4Interval.parse(invalid) }
+        }
+    }
+
     @Test fun addressCidrAndRangeBoundaries() {
         val single = Ipv4Interval.parse("8.8.8.8")
         assertEquals("8.8.8.8", Ipv4Interval.canonical(single))

@@ -19,7 +19,7 @@ try {
     $env:MIGA_ANDROID_WORKSPACE = $work
     $gradleArgs = @('--offline', '--no-daemon', '--project-cache-dir', (Join-Path $work 'cache'),
         "-Pkotlin.project.persistent.dir=$work\kotlin", "-PmigaServerAssets=$assets", '-PmigaE2e=true',
-        ':app:assembleDebug', ':app:assembleDebugAndroidTest', ':app:testDebugUnitTest')
+        ':devicechecks:assembleDebug', ':app:assembleDebug', ':app:assembleDebugAndroidTest', ':app:testDebugUnitTest')
     Push-Location -LiteralPath $android
     try {
         & (Join-Path $android 'gradlew.bat') @gradleArgs
@@ -31,6 +31,7 @@ try {
     New-Item -ItemType Directory -Path $output | Out-Null
     Copy-Item -LiteralPath (Join-Path $work 'app/outputs/apk/debug/app-debug.apk') -Destination $output
     Copy-Item -LiteralPath (Join-Path $work 'app/outputs/apk/androidTest/debug/app-debug-androidTest.apk') -Destination $output
+    Copy-Item -LiteralPath (Join-Path $work 'devicechecks/outputs/apk/debug/devicechecks-debug.apk') -Destination $output
     Write-Output $output
 } finally {
     $env:MIGA_ANDROID_WORKSPACE = $previous

@@ -86,7 +86,7 @@ std::string TextIp(uint32_t host);
 int Command(std::vector<std::string> arguments, std::string *output, int input = -1);
 bool RunCommand(const std::vector<std::string> &arguments);
 bool Capture(const std::vector<std::string> &arguments, std::string &output);
-bool RemoveHooks(const std::string &table, const std::string &parent, const std::string &target);
+bool RemoveHooks(const std::string &table, const std::string &parent, const std::string &target, const std::string &tool = "iptables");
 bool RemovePortRule(uint16_t port, const std::string &target);
 bool SecureDirectory(const std::string &path);
 int LockStateDirectory(const std::string &directory, int operation);
@@ -316,6 +316,7 @@ class V2Server::Impl
     Bucket globalBucket;
     Clock::time_point nextMaintenance{};
     bool firewall = false;
+    bool ipv6 = false;
     Logger logger;
     std::atomic<uint64_t> udpSendErrors{0}, udpReceiveErrors{0};
     std::atomic<int> lastUdpSendError{0}, lastUdpReceiveError{0};
@@ -400,6 +401,29 @@ class V2Server::Impl
             return RemovePortRule(port, "DROP");
         return RunCommand({"iptables", "-w", "-I", "MIGA_V2_UDP", "-p", "udp", "--dport", value, "-j", "DROP"});
     }
+    bool SetupIpv6()
+    {
+        std::string forwarding, route;
+        const std::string prefix = "fd53:4d49:4741::/96";
+        if (!Capture({"sysctl", "-n", "net.ipv6.conf.all.forwarding"}, forwarding) || forwarding != "1\n" ||
+            !Capture({"ip", "-6", "route", "show", "default", "dev", interface}, route) || route.empty() ||
+            !RunCommand({"ip", "-6", "route", "add", prefix, "dev", "tun_miga"}))
+            return false;
+        RunCommand({"ip6tables", "-w", "-N", "MIGA_V2_FORWARD"});
+        RunCommand({"ip6tables", "-w", "-t", "nat", "-N", "MIGA_V2_NAT"});
+        return RunCommand({"ip6tables", "-w", "-F", "MIGA_V2_FORWARD"}) &&
+               RunCommand({"ip6tables", "-w", "-t", "nat", "-F", "MIGA_V2_NAT"}) &&
+               RemoveHooks("filter", "FORWARD", "MIGA_V2_FORWARD", "ip6tables") &&
+               RemoveHooks("nat", "POSTROUTING", "MIGA_V2_NAT", "ip6tables") &&
+               RunCommand({"ip6tables", "-w", "-A", "MIGA_V2_FORWARD", "-i", "tun_miga", "-s", prefix,
+                           "-o", interface, "-j", "ACCEPT"}) &&
+               RunCommand({"ip6tables", "-w", "-A", "MIGA_V2_FORWARD", "-i", interface, "-d", prefix,
+                           "-o", "tun_miga", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}) &&
+               RunCommand({"ip6tables", "-w", "-t", "nat", "-A", "MIGA_V2_NAT", "-s", prefix, "-o", interface,
+                           "-j", "MASQUERADE"}) &&
+               RunCommand({"ip6tables", "-w", "-t", "nat", "-A", "POSTROUTING", "-j", "MIGA_V2_NAT"}) &&
+               RunCommand({"ip6tables", "-w", "-I", "FORWARD", "1", "-j", "MIGA_V2_FORWARD"});
+    }
     bool SetupFirewall()
     {
         for (const auto *chain : {"MIGA_V2_UDP", "MIGA_V2_FORWARD"})
@@ -458,6 +482,14 @@ class V2Server::Impl
     }
     bool Conntrack(uint32_t address)
     {
+        if (ipv6)
+        {
+            const auto local = "fd53:4d49:4741::" + TextIp(address);
+            RunCommand({"conntrack", "-D", "-f", "ipv6", "-s", local});
+            std::string records;
+            if (!Capture({"conntrack", "-L", "-f", "ipv6", "-s", local}, records) || !records.empty())
+                return false;
+        }
         RunCommand({"conntrack", "-D", "-s", TextIp(address)});
         RunCommand({"conntrack", "-D", "-d", TextIp(address)});
         std::string source, destination;

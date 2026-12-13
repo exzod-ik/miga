@@ -25,6 +25,8 @@ internal static class RoutingRuleInput
 
     private static string? NormalizeIp(string value)
     {
+        if (value.Contains(':'))
+            return Ipv6Range.TryParse(value.Replace('–', '-').Replace('—', '-'), out var range) ? range.ToString() : null;
         var cidr = value.Split('/');
         if (cidr.Length == 1)
         {

@@ -267,7 +267,7 @@ internal static class UserPackageCodec
     private static InvalidDataException Invalid() => new("Некорректный или неподдерживаемый пользовательский пакет MIGA.");
 }
 
-internal readonly record struct Ipv4Range(uint First, uint Last)
+internal readonly record struct Ipv4Range(System.Numerics.BigInteger First, System.Numerics.BigInteger Last)
 {
     private static readonly Ipv4Range[] Excluded =
     [
@@ -284,6 +284,12 @@ internal readonly record struct Ipv4Range(uint First, uint Last)
     internal static bool TryParse(string value, out Ipv4Range range)
     {
         range = default;
+        if (value.Contains(':'))
+        {
+            if (!Ipv6Range.TryParse(value, out var ipv6)) return false;
+            range = new(ipv6.First, ipv6.Last);
+            return true;
+        }
         string[] parts = value.Trim().Split(['/', '-']);
         if (parts.Length is < 1 or > 2 || !ReadAddress(parts[0], out uint first)) return false;
         if (parts.Length == 1) { range = new(first, first); return true; }
@@ -318,6 +324,6 @@ internal readonly record struct Ipv4Range(uint First, uint Last)
         return new(address & mask, address | ~mask);
     }
 
-    private static string Dotted(uint address) =>
+    private static string Dotted(System.Numerics.BigInteger address) => address > uint.MaxValue ? Ipv6Range.Format(address) :
         $"{address >> 24}.{(address >> 16) & 255}.{(address >> 8) & 255}.{address & 255}";
 }

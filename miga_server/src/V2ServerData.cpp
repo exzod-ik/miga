@@ -25,6 +25,24 @@ void V2Server::Impl::DataLoop()
     plaintext.reserve(65536);
     encrypted.reserve(65536);
     const auto fromTun = [&](const DataSnapshot& snapshot, auto& buffer, size_t length) {
+        if (!length) return;
+        if ((buffer[0] >> 4) == 6)
+        {
+            size_t actual = 0;
+            if (!ipv6 || !ValidateIpv6(buffer.data(), length, actual) || actual != length) return;
+            const auto id = Get32(buffer.data() + 36);
+            const auto destination = Virtual6(id);
+            if (!std::equal(destination.begin(), destination.end(), buffer.data() + 24)) return;
+            const auto route = snapshot.routes.find(id);
+            if (route == snapshot.routes.end()) return;
+            auto &socket = *route->second.socket;
+            InFlight operation(socket);
+            buffer[0] = uint8_t(0x80 | (buffer[0] & 15));
+            if (operation.active && EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), length, encrypted))
+                SendDataToClient(socket, encrypted);
+            return;
+        }
+        if ((buffer[0] >> 4) != 4) return;
         if (length > MaxInner)
         {
             if (!FragmentInner(buffer.data(), length, fragments, icmp))
@@ -92,11 +110,25 @@ void V2Server::Impl::DataLoop()
                 SendDataToClient(socket, encrypted);
             return;
         }
-        const auto address = snapshot.routes.find(Get32(plaintext.data() + 12));
+        const bool v6 = kind == DataRecordKind::IPv6;
+        const auto id = Get32(plaintext.data() + (v6 ? 20 : 12));
+        if (v6)
+        {
+            const auto source = Virtual6(id);
+            if (!ipv6 || (plaintext[24] & 0xe0) != 0x20 ||
+                !std::equal(source.begin(), source.end(), plaintext.data() + 8)) return;
+        }
+        const auto address = snapshot.routes.find(id);
         if (address == snapshot.routes.end() || address->second.socket.get() != &socket)
             return;
         socket.received.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         socket.accepted.fetch_add(1, std::memory_order_relaxed);
+        if (v6)
+        {
+            plaintext[0] = uint8_t(0x60 | (plaintext[0] & 15));
+            tun.Write(plaintext.data(), actual);
+            return;
+        }
         if (diagnostics.Echo(plaintext.data(), actual, socket.diagnosticIdentity,
                              [&](uint8_t *packet, size_t size) {
                                  return EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, packet,

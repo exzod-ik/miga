@@ -1,10 +1,15 @@
 package org.miga.core
 
-/** Normalized inclusive IPv4 interval. Values are unsigned, stored in Long. */
-data class Ipv4Interval(val first: Long, val last: Long) {
-    init { require(first in 0..MAX && last in first..MAX) }
+import java.math.BigInteger
+import java.net.Inet6Address
+import java.net.InetAddress
 
-    fun contains(ip: Int): Boolean = (ip.toLong() and MAX) in first..last
+data class Ipv4Interval(val first: BigInteger, val last: BigInteger) {
+    constructor(first: Long, last: Long) : this(first.toBigInteger(), last.toBigInteger())
+    init { require(first.signum() >= 0 && first <= last && last.bitLength() <= 128) }
+
+    fun contains(ip: Int): Boolean = (ip.toLong() and MAX).toBigInteger() in first..last
+    fun contains(ip: BigInteger): Boolean = ip in first..last
     fun overlaps(other: Ipv4Interval): Boolean = first <= other.last && other.first <= last
 
     companion object {
@@ -19,7 +24,34 @@ data class Ipv4Interval(val first: Long, val last: Long) {
             return parts.fold(0L) { value, part -> (value shl 8) or part.toLong() }
         }
 
+        private fun parse6(text: String): Ipv4Interval {
+            fun numeric(value: String): BigInteger {
+                val raw = value.trim()
+                require(':' in raw && raw.all { it in "0123456789abcdefABCDEF:." })
+                val ip = runCatching { InetAddress.getByName(raw) }.getOrNull()
+                require(ip is Inet6Address)
+                return BigInteger(1, ip.address)
+            }
+            val parts = text.split('-', '/')
+            require(parts.size in 1..2)
+            val ip = numeric(parts.first())
+            val result = when {
+                '-' in text -> Ipv4Interval(ip, numeric(parts.last()))
+                '/' in text -> {
+                    val prefix = parts.last().toIntOrNull()
+                    require(prefix != null && prefix in 0..128 && parts.last().all { it in '0'..'9' })
+                    val bits = 128 - prefix
+                    val first = ip.shiftRight(bits).shiftLeft(bits)
+                    Ipv4Interval(first, first + BigInteger.ONE.shiftLeft(bits) - BigInteger.ONE)
+                }
+                else -> Ipv4Interval(ip, ip)
+            }
+            require(result.first.shiftRight(125) == BigInteger.ONE && result.last.shiftRight(125) == BigInteger.ONE)
+            return result
+        }
+
         fun parse(text: String): Ipv4Interval {
+            if (':' in text) return parse6(text.trim())
             val value = text.trim()
             val range = value.split('-')
             val interval = when {
@@ -56,8 +88,9 @@ data class Ipv4Interval(val first: Long, val last: Long) {
             return "${dotted(interval.first)}/$prefix"
         }
 
-        private fun dotted(value: Long): String = (24 downTo 0 step 8)
-            .joinToString(".") { ((value ushr it) and 255).toString() }
+        private fun dotted(value: BigInteger): String =
+            if (value.bitLength() > 32) InetAddress.getByAddress(value.toByteArray()).hostAddress!!
+            else (24 downTo 0 step 8).joinToString(".") { ((value.toLong() ushr it) and 255).toString() }
     }
 }
 
@@ -75,6 +108,13 @@ class StaticIpv4RuleSet(rules: List<StaticIpv4Rule>) {
         }
     }
 
+    fun profileFor(ip: IpAddress): String? {
+        val address = ip.ipv6 ?: return profileFor(ip.ipv4)
+        if (!PublicRoutes.isPublic(ip)) return null
+        val value = BigInteger(1, address.address)
+        return rows.firstOrNull { it.interval.contains(value) }?.profileId
+    }
+
     fun profileFor(ip: Int): String? = rows.firstOrNull { it.interval.contains(ip) }?.profileId
 }
 
@@ -88,7 +128,9 @@ sealed interface RouteDecision {
 
 /** DNS is selected separately before this ordinary-flow policy is called. */
 class StaticRoutePolicy(private val uidProfiles: Map<Int, String?>, private val rules: StaticIpv4RuleSet) {
-    fun decide(uid: Int, destinationIp: Int): RouteDecision {
+    fun decide(uid: Int, destinationIp: Int): RouteDecision = decide(uid, IpAddress(destinationIp))
+
+    fun decide(uid: Int, destinationIp: IpAddress): RouteDecision {
         if (uid < 0) return RouteDecision.UnknownOwner
         if (uid in uidProfiles) {
             return uidProfiles[uid]?.let(RouteDecision::Server) ?: RouteDecision.AmbiguousOwner

@@ -36,6 +36,10 @@ bool DnsMessage::Read(const uint8_t* packet, const PacketView& view) {
     if (!Name(data, size, offset, question) || offset + 4 > size || Read16(data + offset + 2) != 1) return false;
     type = Read16(data + offset); offset += 4;
     const auto answers = Read16(data + 6);
+    const bool read6 = response && (type == 28 || type == 255) && !(data[2] & 2) && !(data[3] & 15);
+    struct Answer6 { std::string owner; Ip6 address; uint32_t ttl; };
+    std::vector<Answer6> candidates;
+    std::unordered_map<std::string, std::pair<std::string, uint32_t>> aliases;
     for (size_t i = 0; i < answers; ++i) {
         std::string name;
         if (!Name(data, size, offset, name) || offset + 10 > size) return false;
@@ -46,7 +50,35 @@ bool DnsMessage::Read(const uint8_t* packet, const PacketView& view) {
         if (offset + bytes > size) return false;
         if (answerType == 1 && answerClass == 1 && bytes == 4 && (type == 1 || type == 255))
             addresses.emplace_back(Read32(data + offset), ttl);
+        if (read6 && answerClass == 1 && answerType == 28) {
+            if (bytes != 16) return false;
+            if ((data[offset] & 0xe0) == 0x20) {
+                Ip6 address{};
+                std::copy_n(data + offset, 16, address.begin());
+                candidates.push_back({std::move(name), address, ttl});
+            }
+        }
+        if (read6 && answerClass == 1 && answerType == 5) {
+            auto cursor = offset;
+            std::string target;
+            if (!Name(data, size, cursor, target) || cursor != offset + bytes) return false;
+            const auto [it, inserted] = aliases.emplace(name, std::make_pair(target, ttl));
+            if (!inserted && it->second.first != target) return false;
+        }
         offset += bytes;
+    }
+    if (!candidates.empty()) {
+        auto canonical = question;
+        uint32_t ttl = UINT32_MAX;
+        for (size_t depth = 0; ; ++depth) {
+            const auto it = aliases.find(canonical);
+            if (it == aliases.end()) break;
+            if (depth >= 16) return false;
+            canonical = it->second.first;
+            ttl = (std::min)(ttl, it->second.second);
+        }
+        for (const auto& item : candidates) if (item.owner == canonical)
+            addresses6.emplace_back(item.address, (std::min)(ttl, item.ttl));
     }
     return true;
 }
@@ -60,7 +92,7 @@ void DnsClassifier::Reconfigure(const Configuration& config) {
     version_ = config.version;
     decltype(dynamic_) updated;
     for (const auto& item : dynamic_) if (const auto* server = config.Domain(item.second.question)) {
-        const MappingKey key{item.first.ip, server->transport->id};
+        const MappingKey key{item.first.ip, server->transport->id, item.first.ip6};
         auto found = updated.find(key);
         if (found == updated.end() || found->second.expires < item.second.expires) updated[key] = item.second;
     }
@@ -95,6 +127,27 @@ const Server* DnsClassifier::Select(const Configuration& config, const std::stri
     return nullptr;
 }
 
+const Server* DnsClassifier::Select6(const Configuration& config, const std::string& process, const Ip6& ip,
+                                     Clock::time_point now, const char** reason) {
+    Reconfigure(config);
+    if (const auto* server = config.Process(process)) {
+        if (reason) *reason = "process_rule";
+        return server;
+    }
+    for (const auto& server : config.servers) if (server.rules.staticIPRule.matches6(ip)) {
+        if (reason) *reason = "static_ip_rule";
+        return &server;
+    }
+    for (const auto& server : config.servers) {
+        auto found = dynamic_.find({0, server.transport->id, ip});
+        if (found != dynamic_.end() && found->second.expires > now && config.Domain(found->second.question) == &server) {
+            if (reason) *reason = "dns_rule";
+            return &server;
+        }
+    }
+    return nullptr;
+}
+
 uint32_t DnsClassifier::Translate(uint32_t ip, size_t server, Clock::time_point now) const {
     auto found = translations_.find({ip, server});
     return found != translations_.end() && found->second.expires > now ? found->second.ip : 0;
@@ -107,7 +160,8 @@ std::vector<DnsClassifier::Output> DnsClassifier::Query(const Packet& packet, co
     const auto* primary = config.Process(process);
     if (!message.Read(packet) || message.response) {
         if (PrivateIpv4(packet.view.tuple.remoteIp)) return {{packet, {}}};
-        const auto* target = Select(config, process, packet.view.tuple.remoteIp, now);
+        const auto* target = packet.view.tuple.ipv6 ? Select6(config, process, packet.view.tuple.remote6, now, nullptr)
+            : Select(config, process, packet.view.tuple.remoteIp, now);
         return {{packet, target ? FlowRoute{FlowRoute::Kind::Tunnel, target->transport->id, 0} : FlowRoute{}}};
     }
     if (!primary) primary = config.Domain(message.question);
@@ -166,6 +220,14 @@ std::optional<Packet> DnsClassifier::Response(Packet packet, size_t serverId, co
         Write16(packet.bytes->data() + packet.view.header + 8, group.original);
     }
     if (const auto* domain = config.Domain(message.question)) {
+        for (const auto& address : message.addresses6) {
+            const MappingKey key{0, domain->transport->id, address.first};
+            const auto expires = now + std::chrono::seconds(address.second);
+            if (dynamic_.size() < 65536 || dynamic_.count(key)) {
+                dynamic_[key] = {expires, message.question};
+                dynamicDeadlines_.Set(key, expires);
+            } else ++overflows_;
+        }
         for (const auto& address : message.addresses) {
             const MappingKey key{address.first, domain->transport->id};
             const auto expires = now + std::chrono::seconds(address.second);
@@ -193,9 +255,13 @@ void DnsClassifier::Clear() {
     ResetIds(); overflows_ = 0; version_ = 0;
 }
 
-bool DnsClassifier::MappingKey::operator==(const MappingKey& other) const { return ip == other.ip && server == other.server; }
+bool DnsClassifier::MappingKey::operator==(const MappingKey& other) const { return ip == other.ip && server == other.server && ip6 == other.ip6; }
 
-size_t DnsClassifier::MappingHash::operator()(const MappingKey& key) const { return size_t(key.ip) ^ (key.server * 0x9e3779b9); }
+size_t DnsClassifier::MappingHash::operator()(const MappingKey& key) const {
+    size_t hash = size_t(key.ip) ^ (key.server * 0x9e3779b9);
+    if (!key.ip) for (auto byte : key.ip6) hash = (hash ^ byte) * 16777619u;
+    return hash;
+}
 
 std::optional<uint16_t> DnsClassifier::Allocate(Clock::time_point now) {
     if (queries_.size() >= 8192) Cleanup(now);

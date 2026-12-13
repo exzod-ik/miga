@@ -6,6 +6,8 @@
 #include <initializer_list>
 #include <iphlpapi.h>
 #include <atomic>
+#include <array>
+#include <map>
 #include <chrono>
 #include <unordered_map>
 
@@ -29,7 +31,10 @@ public:
     void Stop();
     DWORD Resolve(uint32_t destination, Route& route) const;
     uint32_t LocalInterface(uint32_t address, uint32_t preferred);
+    uint32_t LocalInterface6(const std::array<uint8_t, 16>& address, uint32_t preferred);
 private:
+    std::multimap<std::array<uint8_t, 16>, uint32_t> localInterfaces6_;
+    uint64_t localInterfaces6Revision_ = 0;
     std::unordered_multimap<uint32_t, uint32_t> localInterfaces_;
     uint64_t localInterfacesRevision_ = 0;
     std::atomic<uint64_t> revision_{1};

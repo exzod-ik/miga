@@ -1,8 +1,43 @@
 using System.IO;
+using System.Net;
+using System.Numerics;
 using System.Text.Json;
 using MIGA_Agent.Models;
 
 namespace MIGA_Agent.Services;
+
+internal readonly record struct Ipv6Range(BigInteger First, BigInteger Last)
+{
+    internal static bool TryParse(string text, out Ipv6Range range)
+    {
+        range = default;
+        var parts = text.Split(['/', '-'], StringSplitOptions.TrimEntries);
+        if (parts.Length > 2 || !Read(parts[0], out var first)) return false;
+        var last = first;
+        if (text.Contains('/'))
+        {
+            if (parts[1].Length is < 1 or > 3 || !parts[1].All(char.IsAsciiDigit) ||
+                !int.TryParse(parts[1], out var bits) || bits is < 3 or > 128) return false;
+            first = first >> (128 - bits) << (128 - bits);
+            last = first + (BigInteger.One << (128 - bits)) - 1;
+        }
+        else if (parts.Length == 2 && (!Read(parts[1], out last) || last < first)) return false;
+        range = new(first, last);
+        return true;
+    }
+
+    private static bool Read(string value, out BigInteger address)
+    {
+        address = 0;
+        if (value.Contains('%') || value.Contains('[') || !IPAddress.TryParse(value, out var ip) ||
+            ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return false;
+        address = new BigInteger(ip.GetAddressBytes(), true, true);
+        return (address >> 125) == 1;
+    }
+
+    internal static string Format(BigInteger address) => new IPAddress(address.ToByteArray(true, true)).ToString();
+    public override string ToString() => First == Last ? Format(First) : $"{Format(First)}-{Format(Last)}";
+}
 
 public static class ClientConfigCodec
 {
@@ -128,7 +163,7 @@ public static class ClientConfigCodec
             if (server.CredentialId is { } credential &&
                 (credential.Length != 32 || credential.Any(c => !char.IsAsciiHexDigitLower(c)))) throw Invalid();
             if (server.RedirectIps != null && server.RedirectIps.Any(value => value == null || !IsValidIpRule(value)))
-                throw new InvalidDataException("Правило IP должно содержать IPv4-адрес или диапазон IPv4 от меньшего адреса к большему.");
+                throw new InvalidDataException("Укажите адрес IPv4 или IPv6 либо диапазон одного семейства от меньшего адреса к большему.");
             foreach (var rules in new[] { server.RedirectProcesses, server.RedirectIps, server.RedirectDomains })
                 if (rules == null || rules.Count > MaxRuleCount || rules.Any(string.IsNullOrWhiteSpace)) throw Invalid();
         }
@@ -142,6 +177,7 @@ public static class ClientConfigCodec
 
     public static bool IsValidIpRule(string value)
     {
+        if (value.Contains(':')) return Ipv6Range.TryParse(value, out _);
         var endpoints = value.Split('-');
         if (endpoints.Length is < 1 or > 2 || !TryReadIpv4(endpoints[0], out uint first)) return false;
         return endpoints.Length == 1 || TryReadIpv4(endpoints[1], out uint last) && first <= last;

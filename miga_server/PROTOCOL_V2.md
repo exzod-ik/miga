@@ -18,6 +18,12 @@ Each bound socket accepts data only from its authenticated BIND endpoint. The de
 
 Protected READY/STATUS bodies contain accepted bound data/keepalive count and generation, each unsigned 64-bit big-endian. A successful BIND increments the generation and starts the new socket counter at zero. These counters are inside protected control messages and are never added to data packets. Lost READY can be recovered with STATUS. RESUME retains virtual addresses and conntrack, replaces keys and the work socket, and does not reserve an additional logical connection slot.
 
+## IPv6
+
+IPv6 forwarding is optional. The VPS needs working public IPv6, a default IPv6 route on the configured egress interface, `net.ipv6.conf.all.forwarding=1`, and IPv6 NAT support through `ip6tables`. The administrator must enable forwarding and ensure that the default route survives router advertisement changes. The service leaves host forwarding settings unchanged.
+
+At startup MIGA adds a route to `fd53:4d49:4741::/96` through `tun_miga` and configures the IPv6 MIGA_V2_FORWARD and MIGA_V2_NAT chains. Only after successful setup does the server advertise [data revision 2.2](../PROTOCOL_V2_IMPLEMENTATION.md#ipv6-data-revision-22). IPv4 remains available when IPv6 setup is unavailable. The server checks the full virtual source prefix, session assignment and public destination in `2000::/3`. Return packets use the full virtual destination. The server clears IPv6 conntrack state before reusing an assignment. The DNS resolver setting still refers to IPv4 and can return both A and AAAA records.
+
 ## Resource bounds
 
 - Configured active-session limit: 1–512; default 64. Reducing it preserves existing sessions.

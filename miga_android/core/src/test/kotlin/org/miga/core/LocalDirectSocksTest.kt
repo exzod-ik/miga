@@ -102,6 +102,47 @@ class LocalDirectSocksTest {
         }
     }
 
+    @Test fun ipv6TcpAndUdpUseFullSocksAddresses() {
+        val address = InetAddress.getByName("::1")
+        fun endpoint(port: Int) = byteArrayOf(4) + address.address + byteArrayOf((port ushr 8).toByte(), port.toByte())
+        LocalDirectSocks(factory, username, password, allowLoopbackForTests = true).use { proxy ->
+            ServerSocket(0, 1, address).use { listener ->
+                listener.soTimeout = 3000
+                handshake(proxy).use { client ->
+                    client.getOutputStream().write(byteArrayOf(5, 1, 0) + endpoint(listener.localPort))
+                    val reply = ByteArray(10)
+                    DataInputStream(client.getInputStream()).readFully(reply)
+                    assertEquals(0, reply[1].toInt())
+                    listener.accept().use { remote ->
+                        remote.soTimeout = 3000
+                        client.getOutputStream().write(79)
+                        assertEquals(79, remote.getInputStream().read())
+                        remote.getOutputStream().write(80)
+                        assertEquals(80, client.getInputStream().read())
+                    }
+                }
+            }
+            DatagramSocket(0, address).use { remote ->
+                remote.soTimeout = 3000
+                handshake(proxy).use { control ->
+                    val port = request(control, 3, 0)
+                    DatagramSocket(0, loopback).use { udp ->
+                        udp.soTimeout = 3000
+                        val bytes = byteArrayOf(0, 0, 0) + endpoint(remote.localPort) + byteArrayOf(42)
+                        udp.send(DatagramPacket(bytes, bytes.size, loopback, port))
+                        val received = DatagramPacket(ByteArray(128), 128)
+                        remote.receive(received)
+                        assertEquals(1, received.length)
+                        remote.send(received)
+                        val reply = DatagramPacket(ByteArray(128), 128)
+                        udp.receive(reply)
+                        assertArrayEquals(bytes, reply.data.copyOf(reply.length))
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun sessionLimitAndCloseAreFinite() {
         LocalDirectSocks(factory, username, password, maxSessions = 1, idleMillis = 1_000,
             allowLoopbackForTests = true).use { proxy ->

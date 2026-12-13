@@ -9,6 +9,7 @@ struct DnsMessage {
     uint16_t id = 0, type = 0;
     bool response = false;
     std::vector<std::pair<uint32_t, uint32_t>> addresses;
+    std::vector<std::pair<Ip6, uint32_t>> addresses6;
     static bool Name(const uint8_t* data, size_t size, size_t& offset, std::string& result);
     bool Read(const Packet& packet) { return Read(packet.bytes->data(), packet.view); }
     bool Read(const uint8_t* bytes, const PacketView& view);
@@ -20,6 +21,7 @@ public:
     void Reconfigure(const Configuration& config);
     struct Output { Packet packet; FlowRoute route; };
     const Server* Select(const Configuration& config, const std::string& process, uint32_t ip, Clock::time_point now, const char** reason = nullptr);
+    const Server* Select6(const Configuration& config, const std::string& process, const Ip6& ip, Clock::time_point now, const char** reason);
     uint32_t Translate(uint32_t ip, size_t server, Clock::time_point now) const;
     std::vector<Output> Query(const Packet& packet, const Configuration& config, const std::string& process,
         PacketBufferPool& pool, Clock::time_point now);
@@ -28,7 +30,7 @@ public:
     void Clear();
 private:
     struct MappingKey {
-        uint32_t ip = 0; size_t server = 0;
+        uint32_t ip = 0; size_t server = 0; Ip6 ip6{};
         bool operator==(const MappingKey& other) const;
     };
     struct MappingHash { size_t operator()(const MappingKey& key) const; };

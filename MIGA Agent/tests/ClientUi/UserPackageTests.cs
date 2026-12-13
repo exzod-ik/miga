@@ -581,8 +581,9 @@ internal static class UserPackageTests
             {
                 var qr = Elements(unavailable).OfType<Button>().Single(button => Equals(button.Content, "Показать QR-код"));
                 Fire(qr);
-                Assert(qr.IsEnabled && reads.SequenceEqual([second.ProfileId]) &&
-                    Elements(unavailable).OfType<TextBlock>().Any(text => text.Text == "Не удалось открыть или передать сохранённый VPN-доступ."),
+                Assert(qr.IsEnabled && unavailable.OwnedWindows.Count == 0 && reads.SequenceEqual([second.ProfileId]) &&
+                    Elements(unavailable).OfType<NotificationHost>().Single().Center.Items.Any(item =>
+                        item.Kind == NotificationKind.Error && item.Message == "Не удалось открыть или передать сохранённый VPN-доступ."),
                     "unavailable access opened a QR or left the action locked");
             }
             finally { unavailable.Close(); }

@@ -64,7 +64,7 @@ bool DiagnosticSession::RegisterDirectProbe(DWORD pid, const Json& request, bool
     auto process = controlEntry ? LoadInstalledMigaAgentIdentity(pid) : LoadWindowsProcessIdentity(pid);
     if (!process || !process->isAlive()) return false;
     miga::runtime::WindowsSnapshot snapshot;
-    if (snapshot.Read(true) != NO_ERROR) return false;
+    if (snapshot.Read(true, AF_INET) != NO_ERROR) return false;
     const auto ownsSocket = std::any_of(snapshot.entries.begin(), snapshot.entries.end(), [&](const auto& entry) {
         return entry.pid == pid && entry.tuple.protocol == 17 && entry.tuple.localPort == localPort &&
             (!entry.tuple.localIp || entry.tuple.localIp == localIp);

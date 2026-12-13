@@ -14,6 +14,9 @@ bool Exact(const SocketTuple& a, const SocketTuple& b) {
 }
 
 bool Matches(const SocketTuple& owner, const SocketTuple& packet) {
+    if (owner.ipv6 != packet.ipv6) return false;
+    if (owner.ipv6 && ((owner.local6 != Ip6{} && owner.local6 != packet.local6) ||
+        (owner.protocol == 6 && owner.remote6 != Ip6{} && owner.remote6 != packet.remote6))) return false;
     return owner.protocol == packet.protocol && owner.localPort == packet.localPort &&
         (!owner.localIp || owner.localIp == packet.localIp) &&
         (owner.protocol == 17 || ((!owner.remoteIp || owner.remoteIp == packet.remoteIp) &&
@@ -22,6 +25,11 @@ bool Matches(const SocketTuple& owner, const SocketTuple& packet) {
 
 bool PacketView::Read(const uint8_t* data, size_t size) {
     if (!ReadSocketPacket(data, size, tuple, syn, &tcp)) return false;
+    if (tuple.ipv6) {
+        header = 40;
+        length = 40 + (size_t(data[4]) << 8) + data[5];
+        return true;
+    }
     if ((data[6] & 0x20) != 0) return false;
     header = size_t(data[0] & 15) * 4;
     length = (size_t(data[2]) << 8) | data[3];
@@ -29,7 +37,7 @@ bool PacketView::Read(const uint8_t* data, size_t size) {
 }
 
 SocketTuple PacketView::IncomingTuple() const {
-    return {tuple.protocol, tuple.remoteIp, tuple.remotePort, tuple.localIp, tuple.localPort};
+    return {tuple.protocol, tuple.remoteIp, tuple.remotePort, tuple.localIp, tuple.localPort, tuple.ipv6, tuple.remote6, tuple.local6};
 }
 
 void SocketActivity::Touch(int64_t now) {

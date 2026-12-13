@@ -41,7 +41,7 @@ struct Message {
     ControlVersion version = ControlVersion::V20;
     Bytes extension{};
 };
-constexpr uint16_t Revision20 = 0x0200, Revision21 = 0x0201;
+constexpr uint16_t Revision20 = 0x0200, Revision21 = 0x0201, Revision22 = 0x0202;
 struct SessionKeys {
     ~SessionKeys();
     Key dataC2S{}, dataS2C{}, controlC2S{}, controlS2C{}, resume{};
@@ -102,7 +102,7 @@ bool EncryptKeepalive(const Key& key, const Prefix& prefix, Bytes& output, size_
 bool EncryptDataProbe(const Key& key, const Prefix& prefix, const Id& token, bool reply, Bytes& output);
 bool ReadDataProbe(const Key& key, const Bytes& plaintext, bool reply, Id& token);
 bool DecryptData(const Key& key, const Prefix& prefix, const uint8_t* packet, size_t length, Bytes& output);
-enum class DataRecordKind { Unknown, IPv4, Keepalive, ProbeRequest, ProbeReply, AdminRequest, AdminReply };
+enum class DataRecordKind { Unknown, IPv4, IPv6, Keepalive, ProbeRequest, ProbeReply, AdminRequest, AdminReply };
 struct AdminRecord {
     Id operation{};
     Bytes payload;
@@ -116,6 +116,10 @@ bool ReadAdminRecord(const SessionKeys& keys, const Bytes& plaintext, bool reply
                      ReplayWindow& replay, AdminRecord& record);
 DataRecordKind ClassifyDataRecord(uint8_t firstByte);
 bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool& keepalive);
+using Address6 = std::array<uint8_t, 16>;
+Address6 Virtual6(uint32_t address);
+bool ValidateIpv6(const uint8_t* packet, size_t available, size_t& length);
+bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Address6& to, bool source);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);
 void Put16(Bytes& bytes, uint16_t value);
 void Put32(Bytes& bytes, uint32_t value);

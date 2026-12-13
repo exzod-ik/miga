@@ -182,6 +182,46 @@ void Packets() {
     Bytes oversized(MaxInner + 1, 0); oversized[0] = 0x60;
     Require(!EncryptData(key, prefix, oversized.data(), oversized.size(), encrypted), "oversized keepalive accepted");
 }
+void Ipv6Packets() {
+    const Address6 original{0x20, 1, 0xd, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto assigned = Virtual6(0x0a000002);
+    for (const uint8_t protocol : {uint8_t(6), uint8_t(17)}) {
+        Bytes packet(protocol == 6 ? 61 : 49);
+        packet[0] = 0x6f; packet[6] = protocol; packet[7] = 64;
+        Set16(packet, 4, uint16_t(packet.size() - 40));
+        std::copy(original.begin(), original.end(), packet.begin() + 8);
+        packet[24] = 0x26; packet[39] = 1;
+        Set16(packet, 40, 5000); Set16(packet, 42, 443);
+        if (protocol == 6) packet[52] = 0x50;
+        else Set16(packet, 44, 9);
+        const auto checksum = [&] {
+            Bytes pseudo(packet.begin() + 8, packet.begin() + 40);
+            Put32(pseudo, uint32_t(packet.size() - 40)); Put32(pseudo, protocol);
+            pseudo.insert(pseudo.end(), packet.begin() + 40, packet.end());
+            return Sum(pseudo.data(), pseudo.size());
+        };
+        Set16(packet, protocol == 6 ? 56 : 46, checksum());
+        const auto request = packet;
+        Require(Translate6(packet.data(), packet.size(), original, assigned, true) && !checksum(), "IPv6 source checksum");
+        Bytes wire, decoded;
+        Require(EncryptData({}, {}, packet.data(), packet.size(), wire) &&
+                DecryptData({}, {}, wire.data(), wire.size(), decoded) && decoded == packet &&
+                ClassifyDataRecord(decoded.front()) == DataRecordKind::IPv6, "IPv6 padded roundtrip");
+        std::swap_ranges(packet.begin() + 8, packet.begin() + 24, packet.begin() + 24);
+        Require(!Translate6(packet.data(), packet.size(), Virtual6(0x0a000003), original, false), "IPv6 foreign destination");
+        Require(Translate6(packet.data(), packet.size(), assigned, original, false) && !checksum() &&
+                packet[0] == request[0], "IPv6 reply checksum and traffic class");
+        size_t length = 0;
+        Require(!ValidateIpv6(packet.data(), packet.size() - 1, length), "IPv6 truncated");
+        packet[6] = 44;
+        Require(!ValidateIpv6(packet.data(), packet.size(), length), "IPv6 fragment");
+        packet[6] = protocol;
+        if (protocol == 6) packet[52] = 0x40;
+        else Set16(packet, 46, 0);
+        Require(!ValidateIpv6(packet.data(), packet.size(), length), "IPv6 invalid transport");
+    }
+}
+
 void DataWireFormat() {
     const auto keys = DeriveSession(KeyFrom(0x40), KeyFrom(0x00), Id{1}, Id{2});
     const auto verifyData = [](const Key& key, const Prefix& prefix) {
@@ -382,6 +422,6 @@ void BusyRefusal() {
 }
 }
 int main() {
-    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); DataWireFormat(); TcpPackets(); Fragments(); ControlVersions(); AdminRecords(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
+    try { Require(Initialize(), "sodium init"); Invitations(); Cryptography(); Replay(); Packets(); Ipv6Packets(); DataWireFormat(); TcpPackets(); Fragments(); ControlVersions(); AdminRecords(); BusyRefusal(); std::cout << "Protocol v2 independent review tests passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

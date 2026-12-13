@@ -558,6 +558,7 @@ bool ReplayWindow::Accept(uint64_t counter) {
     return true;
 }
 DataRecordKind ClassifyDataRecord(uint8_t firstByte) {
+    if ((firstByte >> 4) == 8) return DataRecordKind::IPv6;
     if ((firstByte >> 4) == 4) return DataRecordKind::IPv4;
     if ((firstByte & 0xf0) == KeepaliveMarker) return DataRecordKind::Keepalive;
     if (firstByte == ProbeRequestMarker) return DataRecordKind::ProbeRequest;
@@ -578,6 +579,7 @@ bool ValidateInner(const uint8_t *p, size_t available, size_t &length, bool &kee
     if ((kind == DataRecordKind::AdminRequest || kind == DataRecordKind::AdminReply) &&
         (available + 8 <= AdminDatagramOverhead || available > MaxAdminDatagram - 8))
         return false;
+    if (kind == DataRecordKind::IPv6) return ValidateIpv6(p, available, length);
     if (kind != DataRecordKind::IPv4) {
         keepalive = true;
         length = available;
@@ -754,10 +756,37 @@ bool DecryptData(const Key &key, const Prefix &prefix, const uint8_t *packet, si
     output.resize(actual);
     return true;
 }
+Address6 Virtual6(uint32_t address) {
+    return {0xfd, 0x53, 0x4d, 0x49, 0x47, 0x41, 0, 0, 0, 0, 0, 0,
+            uint8_t(address >> 24), uint8_t(address >> 16), uint8_t(address >> 8), uint8_t(address)};
+}
+bool ValidateIpv6(const uint8_t* p, size_t available, size_t& length) {
+    if (!p || available < 40 || ((p[0] >> 4) != 6 && (p[0] >> 4) != 8)) return false;
+    const auto payload = Get16(p + 4);
+    length = 40u + payload;
+    if (length > available || length > MaxInner) return false;
+    if (p[6] == 17) return payload >= 8 && Get16(p + 44) == payload && Get16(p + 46) != 0;
+    if (p[6] != 6 || payload < 20) return false;
+    const auto header = (p[52] >> 4) * 4;
+    return header >= 20 && header <= payload;
+}
+bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Address6& to, bool source) {
+    size_t actual = 0;
+    if (!ValidateIpv6(packet, length, actual) || actual != length) return false;
+    auto* address = packet + (source ? 8 : 24);
+    if (!std::equal(from.begin(), from.end(), address)) return false;
+    auto* checksum = packet + (packet[6] == 6 ? 56 : 46);
+    for (size_t offset = 0; offset < 16; offset += 4)
+        AdjustChecksum(checksum, Get32(from.data() + offset), Get32(to.data() + offset));
+    if (packet[6] == 17 && !Get16(checksum)) checksum[0] = checksum[1] = 255;
+    std::copy(to.begin(), to.end(), address);
+    packet[0] = uint8_t((packet[0] & 15) | (source ? 0x80 : 0x60));
+    return true;
+}
 bool TranslateAddress(uint8_t *packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source) {
     size_t actual;
     bool keepalive;
-    if (!ValidateInner(packet, length, actual, keepalive) || keepalive)
+    if (!ValidateInner(packet, length, actual, keepalive) || keepalive || (packet[0] >> 4) != 4)
         return false;
     auto *address = packet + (source ? 12 : 16);
     if (Get32(address) != oldAddress)
