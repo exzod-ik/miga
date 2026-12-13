@@ -239,6 +239,12 @@ internal static class UserPackageTests
             shell.ShowInTaskbar = false;
             shell.Show();
             var editor = (RoutingEditor)shell.FindName("RoutesPanel");
+            var routes = (RadioButton)editor.FindName("RoutesTab");
+            routes.IsChecked = true;
+            routes.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            shell.UpdateLayout();
+            Program.VisualDescendants((StackPanel)editor.FindName("ListRows")).OfType<Button>()
+                .First(b => Equals(b.Content, "Открыть")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             var transfer = (Button)editor.FindName("PickButton");
             foreach (var tabName in new[] { "DomainTab", "AddressTab" })
             {

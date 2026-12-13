@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun prepareSnapshot(source: SavedSettings, committed: Boolean = false): SessionSettings {
         val installed = withContext(Dispatchers.IO) {
-            if (source.full.enabled || source.assignments.isEmpty()) emptySet()
+            if (source.full.enabled || source.assignments.isEmpty() && source.library.lists.none { it.apps.isNotEmpty() }) emptySet()
             else packageManager.getInstalledApplications(0).mapTo(HashSet()) { it.packageName }
         }
         return model.snapshot(installed, source, committed)
@@ -149,7 +149,8 @@ class MainActivity : ComponentActivity() {
         }
         if (live.full == next.full && live.sameRoutes(next) &&
             live.routeProfiles.map { it.copy(name = "") } == next.routeProfiles.map { it.copy(name = "") }) return null
-        if (next.enabledVpnProfiles.isEmpty()) {
+        if (next.enabledVpnProfiles.isEmpty() || !next.full.enabled &&
+            RoutePlan(next).noRouteAfterConflicts(DirectSupport.available(this))) {
             stopRequested()
             val stopped = kotlinx.coroutines.withTimeoutOrNull(15000) { VpnState.status.first { !editsLocked(it.phase) } }
             check(stopped?.phase == Phase.STOPPED) { "Остановка VPN не подтверждена." }

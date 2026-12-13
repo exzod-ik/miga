@@ -474,6 +474,16 @@
                                     </ComboBox>
                                 </DockPanel>
                             </Border>
+                            <Border Style="{StaticResource ShellCardStyle}" HorizontalAlignment="Left" MinWidth="440" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <Label Content="Источник правил" Target="{Binding ElementName=RulesUrl}"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBox x:Name="RulesUrl" Width="310" Margin="0,0,8,0" MaxLength="1024"/>
+                                        <Button Content="Сохранить" Click="SaveSource_Click"/>
+                                    </StackPanel>
+                                    <TextBlock x:Name="SourceStatus" TextWrapping="Wrap" MaxWidth="410"/>
+                                </StackPanel>
+                            </Border>
                             <Border Style="{StaticResource ShellCardStyle}" HorizontalAlignment="Left" MinWidth="440">
                                 <StackPanel>
                                     <StackPanel IsEnabled="{Binding CanInteractWithConfiguration}" Margin="0,0,0,16">

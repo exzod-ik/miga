@@ -128,7 +128,7 @@ namespace MIGA_Agent.Services
         private static async Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
         {
             ClientConfigCodec.Validate(config);
-            byte[] data = JsonSerializer.SerializeToUtf8Bytes(config, SerializerOptions);
+            byte[] data = RulePlan.Encode(config, SerializerOptions);
 
             await WriteGate.WaitAsync();
             try

@@ -38,14 +38,14 @@ object DomainNames {
     }
 }
 
-class DomainRuleSet(rules: List<DomainRule>) {
+class DomainRuleSet(rules: List<DomainRule>, skipConflicts: Boolean = false) {
     private val rows = rules.toList()
     fun isNotEmpty(): Boolean = rows.isNotEmpty()
 
     init {
         require(rows.map { it.id }.toSet().size == rows.size) { "Duplicate domain rule ID" }
         require(rows.all { DomainNames.pattern(it.pattern) == it.pattern }) { "Noncanonical domain rule" }
-        for (i in rows.indices) for (j in i + 1 until rows.size) {
+        if (!skipConflicts) for (i in rows.indices) for (j in i + 1 until rows.size) {
             val a = rows[i]; val b = rows[j]
             require(a.pattern != b.pattern) { "Duplicate domain rule" }
             if (a.profileId != b.profileId) require(!DomainNames.overlap(a.pattern, b.pattern)) {
@@ -54,6 +54,18 @@ class DomainRuleSet(rules: List<DomainRule>) {
         }
     }
 
-    fun profileFor(domain: String): String? = rows.firstOrNull { DomainNames.matches(it.pattern, domain) }?.profileId
+    fun profileFor(domain: String): String? {
+        if (rows.isEmpty()) return null
+        val name = DomainNames.normalize(domain)
+        var owner: String? = null
+        for (rule in rows) {
+            val wildcard = rule.pattern.startsWith("*.")
+            val suffix = rule.pattern.removePrefix("*.")
+            if (name != suffix && !(wildcard && name.endsWith(".$suffix"))) continue
+            if (owner != null && owner != rule.profileId) return null
+            owner = rule.profileId
+        }
+        return owner
+    }
 
 }

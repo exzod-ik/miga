@@ -24,6 +24,7 @@ namespace MIGA_Agent
         protected override async void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+            RuleCatalog.UseWebView(WebViewCatalog.LoadAsync);
             ThemePreference.Initialize(this);
             using var identity = WindowsIdentity.GetCurrent();
             instance = new Mutex(false, @"Local\MIGA.Client.Gui.v2-" + identity.User?.Value);

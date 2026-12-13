@@ -189,6 +189,11 @@ void DnsTests() {
     assert(dns.Translate(0xcb007110, 2, now) == 0xcb007120);
     assert(dns.Translate(0xcb007111, 2, now) == 0xcb007121);
     assert(!dns.Translate(0xcb007110, 2, now + std::chrono::seconds(61)));
+    config.servers[0].rules.wildcardDomainSuffixes = {"example.com"};
+    config.servers[1].rules.domainRules = {"chat.example.com"};
+    assert(!config.Domain("chat.example.com"));
+    assert(config.Domain("mail.example.com") == &config.servers[0]);
+    config.servers[0].rules.wildcardDomainSuffixes.clear();
     config.servers[1].rules.domainRules = {"example.com"};
     assert(dns.Response(DnsPacket(5555, true, {0xcb007130}), 0, config, now));
     assert(dns.Select(config, "unrelated.exe", 0xcb007130, now)->transport->id == 2);
@@ -208,6 +213,11 @@ void DnsTests() {
     assert(!dns.Translate(0xcb007181, 2, now + std::chrono::seconds(61)));
     config.servers[1].rules.processRules.push_back("chrome.exe");
     config.servers[0].rules.staticIPRule.ipRanges = {{0xcb007200, 0xcb0072ff}};
+    config.servers[0].rules.wildcardDomainSuffixes = {"example.com"};
+    config.servers[1].rules.domainRules = {"chat.example.com"};
+    assert(!config.Domain("chat.example.com"));
+    assert(config.Domain("mail.example.com") == &config.servers[0]);
+    config.servers[0].rules.wildcardDomainSuffixes.clear();
     config.servers[1].rules.domainRules = {"example.com"}; config.Index(); ++config.version;
     assert(config.Process("CHROME.EXE")->transport->id == 1);
     assert(dns.Response(DnsPacket(7777, true, {0xcb007201}), 0, config, now));

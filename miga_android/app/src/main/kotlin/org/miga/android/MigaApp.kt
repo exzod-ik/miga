@@ -90,6 +90,22 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     var routeTabName by rememberSaveable { mutableStateOf(RouteTab.APPS.name) }
     var routeProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var routeProfileChosen by rememberSaveable { mutableStateOf(false) }
+    var manualOpen by rememberSaveable { mutableStateOf(false) }
+    var showAssignments by rememberSaveable { mutableStateOf(false) }
+    var conflictPrompt by remember { mutableStateOf<Boolean?>(null) }
+    fun applyRules(exit: Boolean) {
+        val config = saved
+        if (config != null && !config.full.enabled && RoutePlan(config).conflicts.isNotEmpty()) conflictPrompt = exit
+        else onApply(exit)
+    }
+    conflictPrompt?.let { exit ->
+        val empty = saved?.let { RoutePlan(it).noRouteAfterConflicts(directAvailable) } == true
+        AlertDialog(onDismissRequest = { conflictPrompt = null }, title = { Text("Конфликт маршрутов") },
+            text = { Text(if (empty) "После исключения пересечений не останется маршрутов. VPN будет отключён, трафик пойдёт напрямую."
+                else "Общие части правил будут пропущены. Без других совпадений трафик пойдёт напрямую.") },
+            confirmButton = { TextButton({ conflictPrompt = null; onApply(exit) }) { Text("Применить") } },
+            dismissButton = { TextButton({ conflictPrompt = null }) { Text("Отмена") } })
+    }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     var assignedOnly by rememberSaveable { mutableStateOf(false) }
@@ -144,7 +160,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     MaterialTheme(colorScheme = colors) {
         if (exitPrompt) AlertDialog(onDismissRequest = { exitPrompt = false },
             title = { Text("Применить изменения перед выходом?") },
-            confirmButton = { TextButton({ exitPrompt = false; onApply(true) }) { Text("Применить") } },
+            confirmButton = { TextButton({ exitPrompt = false; applyRules(true) }) { Text("Применить") } },
             dismissButton = {
                 Row {
                     TextButton({ exitPrompt = false; onExit() }) { Text("Выйти без сохранения") }
@@ -173,7 +189,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         val perRow = if (maxWidth / LocalDensity.current.fontScale < 200.dp) 2 else 4
                         Column(Modifier.background(colors.surface).windowInsetsPadding(NavigationBarDefaults.windowInsets)) {
                             HorizontalDivider(color = colors.outlineVariant)
-                            Button(onClick = { onApply(false) }, enabled = dirty && !applying,
+                            Button(onClick = { applyRules(false) }, enabled = dirty && !applying,
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
                                 Text(if (applying) "Применяем…" else "Применить изменения")
                             }
@@ -248,16 +264,20 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                         else -> onStart()
                                     }
                                 }
-                                settings.assignments.isEmpty() && (!directAvailable ||
-                                    settings.ipv4Rules.isEmpty() && settings.domainRules.isEmpty()) -> {
+                                RoutePlan(settings).noRouteAfterConflicts(directAvailable) -> {
+                                    pageName = Page.ROUTES.name
+                                    showAssignments = true
+                                    manualOpen = false
+                                    scope.launch { snack.showSnackbar("Устраните конфликты. Нет доступных маршрутов.") }
+                                }
+                                !settings.hasRoutingRules(directAvailable) -> {
                                     pageName = Page.ROUTES.name
                                     scope.launch { snack.showSnackbar(if (directAvailable)
                                         needPublicRules else needRoutes) }
                                 }
                                 settings.profiles.any { profile -> profile.requiresInvitation &&
-                                    (profile.id in settings.assignments.values || directAvailable &&
-                                        (settings.ipv4Rules.any { it.profileId == profile.id } ||
-                                            settings.domainRules.any { it.profileId == profile.id })) } -> {
+                                    settings.activeLists(profile).any { it.apps.isNotEmpty() || directAvailable &&
+                                        (it.ips.isNotEmpty() || it.domains.isNotEmpty()) } } -> {
                                     pageName = Page.SERVERS.name
                                     scope.launch { snack.showSnackbar(needInvitation) }
                                 }
@@ -340,6 +360,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                             onAdministration = { sshVpsId = "profile:${profile.id}"; pageName = Page.VPS.name },
                             onRoutes = {
                                 routeProfile = profile.id
+                                manualOpen = false
+                                showAssignments = true
                                 routeProfileChosen = true
                                 advanced = false
                                 pageName = Page.ROUTES.name
@@ -369,10 +391,13 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 Page.ROUTES -> Column(base.imePadding().padding(horizontal = 15.dp, vertical = 12.dp)) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
                     if (saved == null) Text(stringResource(R.string.settings_unavailable))
-                    else if (saved!!.profiles.isEmpty()) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        VariantPanel { VariantRow("Нет серверов", "Добавьте сервер, чтобы назначить правила.") }
-                        VariantPrimaryButton("Добавить подключение", ::addConnection)
+                    else if (!manualOpen || saved!!.routeProfiles.isEmpty()) {
+                        RuleListsScreen(saved!!, model, applying, directAvailable, showAssignments, { showAssignments = it },
+                            routeProfile, { routeProfile = it; routeProfileChosen = true },
+                            { routeProfile = it; routeProfileChosen = true; advanced = false; manualOpen = true }, ::addConnection)
                     } else {
+                        BackHandler { manualOpen = false }
+                        TextButton({ manualOpen = false }) { Text("← Назад к маршрутам") }
                         val fullMode = (applied ?: saved)?.full?.enabled == true
                         val routeStatus: @Composable () -> Unit = {
                             if (fullMode) Text("Правила действуют в раздельном режиме.")
@@ -396,6 +421,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.SETTINGS -> PageColumn(base) {
                     Header(pageTitle(page), onBack = { pageName = settingsReturnPage })
+                    RulesSource(applying)
                     var themeMenu by remember { mutableStateOf(false) }
                     var connectionDetails by rememberSaveable { mutableStateOf(false) }
                     VariantPanel {
@@ -654,8 +680,7 @@ private fun pageIcon(page: Page) = when (page) {
         }
     }
     VariantPanel {
-        val ruleCount = saved.assignments.values.count { it == profile.id } +
-            saved.domainRules.count { it.profileId == profile.id } + saved.ipv4Rules.count { it.profileId == profile.id }
+        val ruleCount = saved.activeLists(profile).sumOf { it.count }
         VariantRow("Правила маршрутизации", "Правил: $ruleCount", leadingIcon = R.drawable.ic_nav_routes, onClick = onRoutes)
         HorizontalDivider()
         VariantRow("Поделиться приглашением", enabled = !applying && !profile.requiresInvitation,

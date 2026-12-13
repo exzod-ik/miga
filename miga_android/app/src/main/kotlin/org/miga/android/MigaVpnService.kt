@@ -430,7 +430,7 @@ class MigaVpnService : VpnService() {
                 settings.ipv4Rules else emptyList()),
             allowDirect = settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES,
             domainRules = org.miga.core.DomainRuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
-                settings.domainRules else emptyList()),
+                settings.domainRules else emptyList(), skipConflicts = true),
             fullProfileId = if (full) settings.profiles.keys.single() else null,
             auxiliaryDnsTcp = { query -> auxiliaryDnsTcp?.submit(query) })
         engine = created

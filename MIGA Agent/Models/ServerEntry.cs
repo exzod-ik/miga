@@ -52,6 +52,9 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("control_ports")]
         public PortRange ControlPorts { get; set; } = new PortRange();
 
+        [JsonPropertyName("rule_binding")]
+        public RuleBinding Binding { get; set; } = new();
+
         [JsonPropertyName("redirect_processes")]
         public List<string> RedirectProcesses { get; set; } = new List<string>();
 

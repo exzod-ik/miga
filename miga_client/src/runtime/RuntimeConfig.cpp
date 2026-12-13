@@ -48,8 +48,13 @@ const Server* Configuration::Process(const std::string& name) const {
 }
 
 const Server* Configuration::Domain(const std::string& name) const {
-    for (const auto& server : servers) if (server.rules.IsDomainRedirect(name)) return &server;
-    return nullptr;
+    const Server* match = nullptr;
+    for (const auto& server : servers) {
+        if (!server.rules.IsDomainRedirect(name)) continue;
+        if (match) return nullptr;
+        match = &server;
+    }
+    return match;
 }
 
 const Server* Configuration::ById(size_t id) const {

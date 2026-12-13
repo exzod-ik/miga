@@ -40,6 +40,9 @@ public static class ClientConfigCodec
         }
         else if (version == 1) config.Servers.Add(ReadServer(root, version));
         else throw Invalid();
+        if (root.TryGetProperty("rule_lists", out var lists))
+            config.RuleLists = lists.Deserialize<List<RuleList>>() ?? throw Invalid();
+        else if (config.Servers.Count != 0) migrated = true;
         Validate(config);
         return config;
     }
@@ -81,6 +84,15 @@ public static class ClientConfigCodec
             RedirectIps = ReadRules(element, "redirect_ips"),
             RedirectDomains = ReadRules(element, "redirect_domains")
         };
+        if (element.TryGetProperty("rule_binding", out var binding))
+            result.Binding = binding.Deserialize<RuleBinding>() ?? throw Invalid();
+        if (element.TryGetProperty("manual_rules", out var manual))
+        {
+            CheckObject(manual);
+            result.RedirectProcesses = ReadRules(manual, "redirect_processes");
+            result.RedirectDomains = ReadRules(manual, "redirect_domains");
+            result.RedirectIps = ReadRules(manual, "redirect_ips");
+        }
         if (!legacy && element.TryGetProperty("control_ports", out var control))
             result.ControlPorts = JsonSerializer.Deserialize<PortRange>(control.GetRawText()) ?? throw Invalid();
         return result;
@@ -92,6 +104,7 @@ public static class ClientConfigCodec
             config.TunnelMaxMss is < 1 or > 65535 || config.Servers == null || config.Servers.Count > 1000) throw Invalid();
         if (config.RoutingMode is not ("split" or "full") || config.FullRoutingProfileId == null ||
             (config.RoutingMode == "split" && config.FullRoutingProfileId.Length != 0)) throw Invalid();
+        RulePlan.Validate(config);
         var sharedIds = new HashSet<string>(StringComparer.Ordinal);
         var importSources = new HashSet<string>(StringComparer.Ordinal);
         foreach (var server in config.Servers)
