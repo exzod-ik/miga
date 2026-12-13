@@ -12,6 +12,7 @@ public:
     NetworkRuntime(ConfigManager* configuration, Logger* logger);
     ~NetworkRuntime();
     bool Start();
+    bool StartFromConfig();
     void Stop();
     bool ReloadConfig(const std::string& path, std::string* revision = nullptr);
     bool IsRunning() const;

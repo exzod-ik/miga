@@ -84,6 +84,17 @@ internal static class HomeRoutingTests
         Check(!await model.SaveAndApplyConfigurationAsync() && errors.Count == 2 &&
             errors.All(error => error.Contains("некорректный JSON")) &&
             (await File.ReadAllTextAsync(path)) == "{ invalid config", "Home overwrote a corrupt config");
+        Check(LocalServiceManager.ParseTunnelStatus("42:7:1:0", 42).State == ServiceControllerStatus.Stopped &&
+            LocalServiceManager.ParseTunnelStatus("42:8:2:0", 42).State == ServiceControllerStatus.StartPending &&
+            LocalServiceManager.ParseTunnelStatus("42:9:4:0", 42).State == ServiceControllerStatus.Running &&
+            LocalServiceManager.ParseTunnelStatus("42:10:3:0", 42).State == ServiceControllerStatus.StopPending &&
+            LocalServiceManager.ParseTunnelStatus("42:11:1:13", 42).Error == 13, "tunnel state mapping");
+        foreach (var stale in new[] { "41:1:4:0", "42:0:4:0", "42:2:99:0", "42:2:4", null })
+        {
+            try { LocalServiceManager.ParseTunnelStatus(stale, 42); }
+            catch (InvalidOperationException) { continue; }
+            throw new Exception("Invalid tunnel status accepted");
+        }
         Check(LocalServiceManager.MatchesReceipt("abcd\n42:3", "ABCD", 42) &&
             !LocalServiceManager.MatchesReceipt("abcd\n41:3", "ABCD", 42) &&
             !LocalServiceManager.MatchesReceipt("abcd\n42:0", "ABCD", 42),

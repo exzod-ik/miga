@@ -25,7 +25,7 @@ internal sealed class DirectServerAdminSession : IDisposable
             RedirectStandardInput = true, RedirectStandardOutput = true,
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8
         };
-        foreach (string argument in new[] { "--profile-admin-session", credentialId, fingerprint, clientId })
+        foreach (string argument in new[] { "--invitation-admin-session", fingerprint, clientId })
             start.ArgumentList.Add(argument);
         const string launchFailure = "Не удалось запустить miga_client.exe. Проверьте установку MIGA.";
         DirectServerAdminSession session;
@@ -40,6 +40,9 @@ internal sealed class DirectServerAdminSession : IDisposable
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var invitation = await new ProfileService().ExportAsync(credentialId, timeout.Token);
+            await session.process.StandardInput.WriteLineAsync(invitation.AsMemory(), timeout.Token);
+            await session.process.StandardInput.FlushAsync(timeout.Token);
             await WaitForReadyAsync(session.process.StandardOutput, timeout.Token);
             return session;
         }

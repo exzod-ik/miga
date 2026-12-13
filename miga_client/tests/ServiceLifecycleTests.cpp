@@ -36,8 +36,13 @@ public:
 
         Check(ready(), "prepared runtime must be allowed to report ready");
         if (scenario == Startup::Ready) {
+            for (DWORD code : {129u, 128u, 130u})
+                Check(handler(code, 0, nullptr, nullptr) == NO_ERROR && lastCommand == code && !stopRequested &&
+                    statuses.back().dwCurrentState == SERVICE_RUNNING, "tunnel control stopped the service");
+            Check(handler(131, 0, nullptr, nullptr) == ERROR_CALL_NOT_IMPLEMENTED, "unknown control accepted");
             Check(handler(SERVICE_CONTROL_STOP, 0, nullptr, nullptr) == NO_ERROR && stopRequested,
                 "a running service must accept STOP");
+            Check(handler(129, 0, nullptr, nullptr) == ERROR_SERVICE_CANNOT_ACCEPT_CTRL, "control during shutdown");
         }
         stopping();
         Stop();
@@ -50,7 +55,8 @@ public:
     }
 
     void RequestStop() { stopRequested = true; }
-    void RequestReloadConfig() {}
+    DWORD lastCommand = 0;
+    DWORD RequestTunnelCommand(DWORD code) { lastCommand = code; return NO_ERROR; }
     FakeLogger& GetLogger() { return logger; }
 
 private:
@@ -101,6 +107,12 @@ bool ConfigureRecovery(SC_HANDLE service, const RecoveryApi&) {
 }
 }
 
+static BOOL FakeSecurity(SC_HANDLE, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR descriptor) {
+    Check(info == DACL_SECURITY_INFORMATION && IsValidSecurityDescriptor(descriptor), "invalid service DACL");
+    return TRUE;
+}
+
+#define SetServiceObjectSecurity FakeSecurity
 #define CMigaClient FakeClient
 #define g_Client fakeClient
 #define RegisterServiceCtrlHandlerExW FakeRegister

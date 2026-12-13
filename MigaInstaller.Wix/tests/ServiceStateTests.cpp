@@ -105,7 +105,7 @@ int main() {
 
     Reset(SERVICE_STOPPED);
     Require(CaptureServiceState(1) == ERROR_SUCCESS && properties[L"MigaPriorServiceState"] == L"stopped", "capture stopped");
-    Require(Restore(L"RestoreNewMigaService") == ERROR_SUCCESS && starts == 0, "upgrade keeps stopped");
+    Require(Restore(L"RestoreNewMigaService") == ERROR_SUCCESS && starts == 1 && serviceState == SERVICE_RUNNING, "upgrade starts idle controller");
     serviceState = SERVICE_RUNNING;
     Require(Restore(L"RestoreOldMigaService") == ERROR_SUCCESS && serviceState == SERVICE_STOPPED,
         "rollback restores old stopped even if its installer starts it");

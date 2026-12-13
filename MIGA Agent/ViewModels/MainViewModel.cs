@@ -91,7 +91,7 @@ namespace MIGA_Agent.ViewModels
             _localService = localService;
             _configService = configService;
             _dialogService = dialogService;
-            _profileAccess = profileAccess ?? new ClientProfileAccess(configService);
+            _profileAccess = profileAccess ?? new ClientProfileAccess();
 
             Servers = new ObservableCollection<ServerTabViewModel>();
 
@@ -625,11 +625,11 @@ namespace MIGA_Agent.ViewModels
 
         private Task<bool> StartLocalServiceAsync(string? revision = null) => ChangeServiceStateAsync(
             _localService.Start, System.ServiceProcess.ServiceControllerStatus.Running,
-            "Запускается…", "Локальная служба запущена", "Ошибка запуска локальной службы", revision);
+            "Запускается…", "Туннель запущен", "Ошибка запуска туннеля", revision);
 
         private Task<bool> StopLocalServiceAsync() => ChangeServiceStateAsync(
             _localService.Stop, System.ServiceProcess.ServiceControllerStatus.Stopped,
-            "Останавливается…", "Локальная служба остановлена", "Ошибка остановки локальной службы");
+            "Останавливается…", "Туннель остановлен", "Ошибка остановки туннеля");
 
         private async Task<bool> ChangeServiceStateAsync(Action operation,
             System.ServiceProcess.ServiceControllerStatus expectedState, string pending, string success, string failure,
@@ -671,7 +671,7 @@ namespace MIGA_Agent.ViewModels
                 StopLocalServiceCommand.NotifyCanExecuteChanged();
             }
             if (error == null && _localState != expectedState)
-                error = "Локальная служба не осталась в ожидаемом состоянии.";
+                error = "Туннель не остался в ожидаемом состоянии.";
             if (error == null) _dialogService.ShowInfo(success);
             else _dialogService.ShowError(error, failure);
             return error == null;
@@ -683,7 +683,7 @@ namespace MIGA_Agent.ViewModels
             {
                 if (await Task.Run(() => _localService.GetStatus()) != System.ServiceProcess.ServiceControllerStatus.Running)
                 {
-                    if (!quietWhenStopped && reportOutcome) _dialogService.ShowInfo("Конфигурация сохранена и будет прочитана при запуске локальной службы.");
+                    if (!quietWhenStopped && reportOutcome) _dialogService.ShowInfo("Конфигурация сохранена и будет прочитана при запуске туннеля.");
                     return false;
                 }
 

@@ -16,7 +16,7 @@ public sealed partial class ProfileService
     {
         if (profileId.Length != 32 || profileId.Any(c => !char.IsAsciiHexDigitLower(c)))
             throw new InvalidDataException("Неверная ссылка на профиль.");
-        using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = "export", profile_id = profileId }), TimeSpan.FromSeconds(5), cancellationToken);
+        using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = "export", profile_id = profileId }), TimeSpan.FromSeconds(5), cancellationToken, 8192, storage: true);
         if (!reply.RootElement.GetProperty("ok").GetBoolean())
             throw new IOException("Сохранённое приглашение недоступно.");
         string value = reply.RootElement.GetProperty("invitation").GetString() ?? "";
@@ -127,17 +127,30 @@ public sealed partial class ProfileService
         return reply.RootElement.GetProperty("ok").GetBoolean();
     }
 
-    private static async Task<JsonDocument> RequestAsync(string request, TimeSpan duration, CancellationToken cancellationToken,
-        int responseLimit = 4096)
+    internal static async Task<bool> SaveConfigAsync(byte[] data, ClientConfigSnapshot? expected)
+    {
+        if (data.Length > 64 * 1024 * 1024) throw new IOException("Конфигурация MIGA превышает 64 МБ.");
+        var request = new Dictionary<string, object?> { ["operation"] = "save_config", ["size"] = data.Length };
+        if (expected != null) request["expected"] = expected.Revision?.ToLowerInvariant();
+        using var reply = await RequestAsync(JsonSerializer.Serialize(request), TimeSpan.FromSeconds(30),
+            CancellationToken.None, storage: true, payload: data);
+        if (reply.RootElement.GetProperty("ok").GetBoolean()) return true;
+        if (reply.RootElement.TryGetProperty("conflict", out var conflict) && conflict.GetBoolean()) return false;
+        throw new IOException("Локальная служба не смогла сохранить конфигурацию MIGA.");
+    }
+
+    internal static async Task<JsonDocument> RequestAsync(string request, TimeSpan duration, CancellationToken cancellationToken,
+        int responseLimit = 4096, bool storage = false, byte[]? payload = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(duration);
-        using var pipe = new NamedPipeClientStream(".", "MigaProfiles-v2", PipeDirection.InOut, PipeOptions.Asynchronous);
+        using var pipe = new NamedPipeClientStream(".", storage ? "MigaStorage-v1" : "MigaProfiles-v2", PipeDirection.InOut, PipeOptions.Asynchronous, System.Security.Principal.TokenImpersonationLevel.Identification);
         await pipe.ConnectAsync(timeout.Token);
         VerifyServerIdentity(pipe);
         using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
         using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, true);
         await writer.WriteLineAsync(request.AsMemory(), timeout.Token);
+        if (payload != null) await pipe.WriteAsync(payload, timeout.Token);
         var response = new StringBuilder();
         var buffer = new char[1];
         while (response.Length <= responseLimit)

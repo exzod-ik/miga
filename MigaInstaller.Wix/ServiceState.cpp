@@ -87,11 +87,11 @@ extern "C" __declspec(dllexport) UINT WINAPI CaptureServiceState(MSIHANDLE insta
     DWORD state = 0;
     if (const auto error = StableState(service.value, state)) return Fail(install, L"capture service state", error);
     const auto value = state == SERVICE_RUNNING ? L"running" : L"stopped";
-    for (const auto name : {L"MigaPriorServiceState", L"RestoreOldMigaService", L"RestoreNewMigaService"}) {
+    for (const auto name : {L"MigaPriorServiceState", L"RestoreOldMigaService"}) {
         if (const auto error = MsiSetPropertyW(install, name, value))
             return Fail(install, L"save service state", error);
     }
-    return ERROR_SUCCESS;
+    return MsiSetPropertyW(install, L"RestoreNewMigaService", L"running");
 }
 
 extern "C" __declspec(dllexport) UINT WINAPI RestoreServiceState(MSIHANDLE install) {

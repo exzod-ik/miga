@@ -3,6 +3,7 @@
 #include "runtime/WindowsSnapshot.h"
 #include <algorithm>
 #include <sddl.h>
+#include "TunnelControl.h"
 
 namespace {
 uint32_t ProbeSequence(const uint8_t* p, size_t n) {
@@ -250,7 +251,7 @@ void DiagnosticSession::Sent(uint64_t session, bool success, uint32_t sequence) 
 
 void DiagnosticSession::Serve(Begin begin) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) return;
+    if (!miga::service::ControlDescriptor(false, &descriptor)) return;
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
     while (!stopping_.load()) {
         HANDLE pipe = CreateNamedPipeW(L"\\\\.\\pipe\\MigaDiagnostics-v1", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,

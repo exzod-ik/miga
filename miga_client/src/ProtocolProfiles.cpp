@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <array>
 #include "ProtocolProfiles.h"
+#include "TunnelControl.h"
 #include "ProtocolCatalog.h"
 #include "nlohmann/json.hpp"
 #include <filesystem>
@@ -107,6 +108,11 @@ void ProtocolProfiles::Start(Status status, Diagnostic diagnostic, Compatibility
     onlinePortsTarget_ = std::move(onlinePortsTarget);
     stopping_.store(false);
     thread_ = std::thread([this] { Serve(); });
+}
+void ProtocolProfiles::StartStorage() {
+    Stop();
+    stopping_.store(false);
+    thread_ = std::thread([this] { Serve(true); });
 }
 void ProtocolProfiles::Stop() {
     stopping_.store(true);
@@ -270,16 +276,62 @@ bool ProtocolProfiles::Load(const std::string &id, miga::v2::Invitation &invitat
     SecureZeroMemory(plaintext.data(), plaintext.size());
     return success;
 }
-void ProtocolProfiles::Serve() {
+namespace {
+bool SaveConfig(HANDLE pipe, const nlohmann::json& request, bool& conflict) {
+    const auto size = request.at("size").get<size_t>();
+    if (!size || size > 64 * 1024 * 1024) return false;
+    std::string data(size, '\0');
+    for (size_t offset = 0; offset < size;) {
+        DWORD count = 0;
+        if (!ReadFile(pipe, data.data() + offset, static_cast<DWORD>(size - offset), &count, nullptr) || !count)
+            return false;
+        offset += count;
+    }
+    const auto config = nlohmann::json::parse(data, nullptr, false);
+    if (!config.is_object() || config.value("config_version", 0) != 2 || !config.at("servers").is_array()) return false;
+    struct File {
+        HANDLE handle;
+        ~File() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    };
+    File lock{CreateFileW(L"config.json.write-lock", GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+        FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+    if (lock.handle == INVALID_HANDLE_VALUE) return false;
+    if (request.contains("expected")) {
+        const auto& expected = request.at("expected");
+        const bool exists = std::filesystem::exists(L"config.json");
+        conflict = exists != !expected.is_null();
+        if (exists && !conflict) {
+            std::ifstream input("config.json", std::ios::binary);
+            if (!input) return false;
+            std::string current{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+            unsigned char hash[crypto_hash_sha256_BYTES];
+            char hex[sizeof(hash) * 2 + 1];
+            crypto_hash_sha256(hash, reinterpret_cast<const unsigned char*>(current.data()), current.size());
+            sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
+            conflict = expected != hex;
+        }
+        if (conflict) return false;
+    }
+    constexpr auto temporary = L"config.json.service.tmp";
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output.write(data.data(), static_cast<std::streamsize>(data.size()));
+    output.close();
+    if (output && MoveFileExW(temporary, L"config.json", MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW(temporary);
+    return false;
+}
+}
+
+void ProtocolProfiles::Serve(bool storage) {
     if (!miga::v2::Initialize())
         return;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr))
+    if (!miga::service::ControlDescriptor(false, &descriptor))
         return;
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
     while (!stopping_.load()) {
         HANDLE pipe =
-            CreateNamedPipeW(L"\\\\.\\pipe\\MigaProfiles-v2", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            CreateNamedPipeW(storage ? L"\\\\.\\pipe\\MigaStorage-v1" : L"\\\\.\\pipe\\MigaProfiles-v2", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                              PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 8192, 8192, 0, &security);
         if (pipe == INVALID_HANDLE_VALUE)
             break;
@@ -287,7 +339,7 @@ void ProtocolProfiles::Serve() {
             std::string line;
             char byte;
             DWORD count = 0;
-            while (!stopping_.load() && line.size() <= 8192 && ReadFile(pipe, &byte, 1, &count, nullptr) && count) {
+            while (!stopping_.load() && line.size() <= (storage ? 65536u : 8192u) && ReadFile(pipe, &byte, 1, &count, nullptr) && count) {
                 if (byte == '\n')
                     break;
                 line.push_back(byte);
@@ -296,10 +348,29 @@ void ProtocolProfiles::Serve() {
             try {
                 auto request = nlohmann::json::parse(line);
                 const auto operation = request.value("operation", "");
-                if (operation == "import" && request.contains("invitation") && request["invitation"].is_string()) {
+                if (storage && operation == "save_config") {
+                    bool conflict = false;
+                    const bool saved = SaveConfig(pipe, request, conflict);
+                    response = {{"ok", saved}, {"conflict", conflict}};
+                } else if (storage && operation == "remove_unreferenced") {
+                    response = {{"ok", RemoveUnreferenced(request.value("profile_id", ""))}};
+                } else if (operation == "import" && request.contains("invitation") && request["invitation"].is_string()) {
                     std::string id;
                     auto invitation = request["invitation"].get<std::string>();
-                    if (Save(invitation, id))
+                    miga::runtime::ProfileInfo requested;
+                    const auto* provider = miga::runtime::protocols.Parse(invitation, requested);
+                    if (provider && request.contains("existing")) {
+                        for (const auto& item : request.at("existing")) {
+                            miga::runtime::ProfileInfo existing;
+                            const auto profile = item.get<std::string>();
+                            if (ValidId(profile) && miga::runtime::LoadProfile(profile, existing) == provider &&
+                                existing.identity == requested.identity) {
+                                id = profile;
+                                break;
+                            }
+                        }
+                    }
+                    if (!id.empty() || Save(invitation, id))
                         response = {{"ok", true}, {"profile_id", id}};
                     SecureZeroMemory(invitation.data(), invitation.size());
                 } else if (operation == "update_ports" || operation == "control_ports_target") {
@@ -404,7 +475,8 @@ void ProtocolProfiles::Serve() {
             }
             SecureZeroMemory(line.data(), line.size());
             auto text = response.dump() + "\n";
-            WriteFile(pipe, text.data(), static_cast<DWORD>(text.size()), &count, nullptr);
+            if (WriteFile(pipe, text.data(), static_cast<DWORD>(text.size()), &count, nullptr))
+                FlushFileBuffers(pipe);
             SecureZeroMemory(text.data(), text.size());
             auto& privateResult = response.contains("result") ? response["result"] : response;
             for (const auto* field : {"invitation", "versioned_invitation"}) {

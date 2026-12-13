@@ -520,7 +520,7 @@
                                     <StackPanel IsEnabled="{Binding CanInteractWithConfiguration}">
                                         <TextBlock Text="Диагностика" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                            <TextBlock x:Name="DiagnosticsServiceStatus" Text="{Binding ServiceStatus, StringFormat=Локальная служба · {0}}"
+                                            <TextBlock x:Name="DiagnosticsServiceStatus" Text="{Binding ServiceStatus, StringFormat=Туннель · {0}}"
                                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center"/>
                                             <Button x:Name="RefreshDiagnosticsStatusButton" Content="Обновить статус" ToolTip="Обновить статус"
                                                     AutomationProperties.Name="Обновить статус" Style="{StaticResource RefreshButtonStyle}"

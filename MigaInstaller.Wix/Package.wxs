@@ -24,7 +24,7 @@
       <Custom Action="RestoreOldMigaService" After="InstallInitialize" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
       <InstallExecute Sequence="6500" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
       <RemoveExistingProducts After="InstallExecute" Condition="WIX_UPGRADE_DETECTED AND NOT Installed" />
-      <Custom Action="StopReplacementMigaService" After="RemoveExistingProducts" Condition='MigaPriorServiceState = "running" AND WIX_UPGRADE_DETECTED AND NOT Installed' />
+      <Custom Action="StopReplacementMigaService" After="RemoveExistingProducts" Condition='MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed' />
       <Custom Action="RestoreNewMigaService" After="StopReplacementMigaService" Condition="MigaPriorServiceState AND WIX_UPGRADE_DETECTED AND NOT Installed" />
     </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" />
@@ -102,6 +102,13 @@
     </ComponentGroup>
     <ComponentGroup Id="ClientPayload" Directory="INSTALLFOLDER">
       <Files Include="$(var.PayloadDir)\WinDivert.dll;$(var.PayloadDir)\WinDivert64.sys" />
+      <Component Id="TunnelOperator" Guid="*" Bitness="always64" NeverOverwrite="yes">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\MIGA\Tunnel">
+          <RegistryValue Name="OperatorSid" Type="string" Value="[UserSID]" KeyPath="yes" />
+          <RegistryValue Name="Mode" Type="string" Value="[MigaPriorServiceState]" />
+          <RegistryValue Name="Status" Type="string" Value="idle" />
+        </RegistryKey>
+      </Component>
       <Component Id="ClientService" Guid="*" Bitness="always64">
         <File Id="ClientExe" Source="$(var.PayloadDir)\miga_client.exe" KeyPath="yes" />
         <ServiceInstall Id="InstallClient" Name="MigaClient"
@@ -109,14 +116,14 @@
                         Description="Redirects traffic of specified processes and IP addresses"
                         Type="ownProcess" Start="auto" ErrorControl="normal"
                         Arguments="--service" Vital="yes" />
-        <!-- First installation has no config; start from the GUI after configuring. -->
-        <ServiceControl Id="ControlClient" Name="MigaClient" Stop="both" Remove="uninstall" Wait="yes" />
+        <ServiceControl Id="ControlClient" Name="MigaClient" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
       <Component Id="Diagnostics" Guid="*" Bitness="always64">
         <File Id="DiagnosticsExe" Source="$(var.PayloadDir)\Diagnostics\miga_diagnostics.exe" KeyPath="yes" />
       </Component>
       <Component Id="ClientGui" Guid="*" Bitness="always64">
         <File Id="ClientGuiExe" Source="$(var.ClientPublishDir)\MIGA.exe" KeyPath="yes">
+          <PermissionEx Sddl="D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)" />
           <Shortcut Id="MigaStartMenuShortcut" Directory="ProgramMenuFolder" Name="MIGA" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="MigaIcon.exe" />
         </File>
         <ProgId Id="MIGA.Client.Invitation.2" Description="Приглашение MIGA" Icon="ClientGuiExe" Advertise="no">
