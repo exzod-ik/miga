@@ -19,23 +19,29 @@ int main() {
 
     struct Socket { int fd; };
     struct Snapshot { std::vector<std::shared_ptr<Socket>> sockets; };
-    int device[2], wire[2];
+    int device[2], wire[2], retired[2];
     assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, device) == 0);
     assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, wire) == 0);
+    assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, retired) == 0);
     TunDevice tun;
     tun.Adopt(device[0]);
-    const auto snapshot = std::make_shared<const Snapshot>(Snapshot{{std::make_shared<Socket>(Socket{wire[0]})}});
+    const auto source = std::make_shared<Socket>(Socket{wire[0]});
+    auto snapshot = std::make_shared<const Snapshot>(Snapshot{{std::make_shared<Socket>(Socket{retired[0]}), source}});
+    const auto updated = std::make_shared<const Snapshot>(Snapshot{{source}});
     std::atomic<bool> active{true};
     assert(write(device[1], "tun", 3) == 3);
+    assert(write(retired[1], "retired", 7) == 7);
     assert(write(wire[1], "wire", 4) == 4);
     bool sent = false;
     RunDatagramLoop(active, snapshot, tun,
         [&](const Snapshot&, auto& data, size_t length) {
             assert(length == 3 && std::memcmp(data.data(), "tun", 3) == 0);
+            std::atomic_store(&snapshot, updated);
             sent = true;
         },
-        [&](const Snapshot&, size_t index, const sockaddr_in&, const uint8_t* data, size_t length) {
-            assert(sent && index == 0 && length == 4 && std::memcmp(data, "wire", 4) == 0);
+        [&](const Snapshot& routes, size_t index, const sockaddr_in&, const uint8_t* data, size_t length) {
+            assert(&routes == updated.get() && index == 0 && routes.sockets[index] == source);
+            assert(sent && length == 4 && std::memcmp(data, "wire", 4) == 0);
             assert(tun.Write(data, length));
             active.store(false);
         }, [](int) { assert(false); });
@@ -45,6 +51,8 @@ int main() {
     close(device[1]);
     close(wire[0]);
     close(wire[1]);
+    close(retired[0]);
+    close(retired[1]);
     const ServerProtocol duplicate[] = {providers[0], providers[0]};
     assert(!SelectProtocol({{"protocol", 2}}, duplicate));
 }

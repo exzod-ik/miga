@@ -192,7 +192,7 @@ internal class RoutePlan(saved: SavedSettings) {
         val manualIps = saved.ipv4Rules.associateBy { it.profileId to Ipv4Interval.parse(it.expression) }
         val packages = mutableMapOf<String, MutableSet<String>>()
         val patterns = mutableMapOf<String, MutableSet<String>>()
-        val points = sortedMapOf<Long, MutableList<Pair<String, Int>>>()
+        val points = sortedMapOf<java.math.BigInteger, MutableList<Pair<String, Int>>>()
         saved.routeProfiles.forEach { profile ->
             val id = profile.id
             saved.activeLists(profile).forEach { list ->
@@ -200,7 +200,7 @@ internal class RoutePlan(saved: SavedSettings) {
                 list.domains.forEach { patterns.getOrPut(it) { mutableSetOf() }.add(id) }
                 list.ips.map(Ipv4Interval::parse).forEach { ip ->
                     points.getOrPut(ip.first) { mutableListOf() }.add(id to 1)
-                    points.getOrPut(ip.last + 1) { mutableListOf() }.add(id to -1)
+                    points.getOrPut(ip.last + java.math.BigInteger.ONE) { mutableListOf() }.add(id to -1)
                 }
             }
         }
@@ -216,10 +216,10 @@ internal class RoutePlan(saved: SavedSettings) {
             if (matches.size > 1) warn(name, matches)
         }
         val current = mutableMapOf<String, Int>()
-        var start = 0L
+        var start = java.math.BigInteger.ZERO
         points.forEach { (point, changes) ->
             if (current.isNotEmpty()) {
-                val interval = Ipv4Interval(start, point - 1)
+                val interval = Ipv4Interval(start, point - java.math.BigInteger.ONE)
                 val range = Ipv4Interval.canonical(interval)
                 if (current.size == 1) {
                     val owner = current.keys.single()

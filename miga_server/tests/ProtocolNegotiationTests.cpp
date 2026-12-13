@@ -210,7 +210,7 @@ struct V2ServerTests
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         const auto resumed = client.Snapshot();
-        assert(resumed && resumed->wireGeneration > old->wireGeneration && resumed->admin);
+        assert(resumed && resumed->wireGeneration > old->wireGeneration && resumed->admin && resumed->ipv6Supported);
         assert(call(key(), Json{{"operation", "capabilities"}})["client_roles"] == true);
         return updateId;
     }
@@ -308,6 +308,7 @@ struct V2ServerTests
                 assert(impl.store.Add(row));
             }
 
+            impl.ipv6 = true;
             Invitation old;
             assert(ParseInvitation(FormatInvitation(issued), old) && !old.controlVersion);
 
@@ -317,7 +318,7 @@ struct V2ServerTests
             std::atomic<bool> running{true};
             std::thread worker([&] { impl.Run(running); });
             const auto active = Connect(client);
-            assert(active && active->admin && active->dataProbeSupported && active->wireGeneration == 1);
+            assert(active && active->admin && active->dataProbeSupported && active->ipv6Supported && active->wireGeneration == 1);
             mutationId = CheckAdmin(client, data, tun, record.id, [&] {
                 running.store(false);
                 worker.join();
@@ -350,7 +351,7 @@ struct V2ServerTests
             std::atomic<bool> running{true};
             std::thread worker([&] { impl.Run(running); });
             const auto active = Connect(client);
-            assert(active && active->admin && active->wireGeneration == 1);
+            assert(active && active->admin && !active->ipv6Supported && active->wireGeneration == 1);
             CheckReadConflicts(client, data, mutationId);
             const std::array freshReads{std::make_pair(Id{100}, Json{{"operation", "capabilities"}}),
                                         std::make_pair(Id{101}, Json{{"operation", "list"}})};

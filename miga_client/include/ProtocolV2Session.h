@@ -43,6 +43,7 @@ struct SessionSnapshot {
     uint16_t port = 0;
     uint64_t generation = 0;
     bool dataProbeSupported = false;
+    bool ipv6Supported = false;
     uint64_t wireGeneration = 0;
     std::shared_ptr<SessionAdminExchange> admin;
     ControlVersion version = ControlVersion::V20;
@@ -110,7 +111,7 @@ private:
     void ConfigureReady(SessionSnapshot& pending, const Message& response);
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
-    bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort = 0);
+    bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort = 0, bool ipv6 = false);
     enum class ExchangeResult { Unavailable, Rejected, Received };
     ExchangeResult Exchange(const Bytes& packet, uint16_t port, const Message& request, Operation expected, const SessionSnapshot* session, Message& response, Clock::time_point deadline, uint16_t sourcePort = 0, PathStage stage = PathStage::None, const Bytes* helloFingerprint = nullptr);
     bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0, PathStage stage = PathStage::None);

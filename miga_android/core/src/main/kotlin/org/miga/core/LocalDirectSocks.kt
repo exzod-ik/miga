@@ -22,7 +22,35 @@ interface DirectSocketFactory {
     fun udp(): DatagramSocket
 }
 
-/** Loopback-only SOCKS5 upstream for a packet stack. No DNS or IPv6 forwarding. */
+internal object SocksUdp {
+    fun decode(bytes: ByteArray, length: Int): DatagramPacket? {
+        if (length !in 10..bytes.size || bytes[0].toInt() != 0 || bytes[1].toInt() != 0 || bytes[2].toInt() != 0)
+            return null
+        val header = when (bytes[3].toInt()) {
+            1 -> 10
+            4 -> 22
+            else -> return null
+        }
+        if (length < header) return null
+        val destination = InetAddress.getByAddress(bytes.copyOfRange(4, header - 2))
+        if (destination.address.size != header - 6) return null
+        val port = ((bytes[header - 2].toInt() and 255) shl 8) or (bytes[header - 1].toInt() and 255)
+        return DatagramPacket(bytes, header, length - header, destination, port)
+    }
+
+    fun encode(packet: DatagramPacket): ByteArray {
+        val address = packet.address.address
+        val header = 6 + address.size
+        val response = ByteArray(packet.length + header)
+        response[3] = if (address.size == 16) 4 else 1
+        address.copyInto(response, 4)
+        response[header - 2] = (packet.port ushr 8).toByte()
+        response[header - 1] = packet.port.toByte()
+        packet.data.copyInto(response, header, packet.offset, packet.offset + packet.length)
+        return response
+    }
+}
+
 class LocalDirectSocks(
     private val sockets: DirectSocketFactory,
     private val username: String,
@@ -156,10 +184,12 @@ class LocalDirectSocks(
             output.write(byteArrayOf(1, if (authenticated) 0 else 1))
             if (!authenticated || input.readUnsignedByte() != 5) return
             val command = input.readUnsignedByte()
-            if (input.readUnsignedByte() != 0 || input.readUnsignedByte() != 1) {
+            val reserved = input.readUnsignedByte()
+            val type = input.readUnsignedByte()
+            if (reserved != 0 || (type != 1 && type != 4)) {
                 reply(output, 8, loopback, 0); return
             }
-            val destination = InetAddress.getByAddress(ByteArray(4).also(input::readFully))
+            val destination = InetAddress.getByAddress(ByteArray(if (type == 4) 16 else 4).also(input::readFully))
             val port = input.readUnsignedShort()
             when (command) {
                 1 -> connectTcp(session, destination, port)
@@ -226,10 +256,9 @@ class LocalDirectSocks(
                 catch (_: SocketException) { return@launch }
                 val source = InetSocketAddress(packet.address, packet.port)
                 if (!packet.address.isLoopbackAddress || (peer.get() != null && peer.get() != source)) continue
-                if (packet.length < 10 || bytes[0].toInt() != 0 || bytes[1].toInt() != 0 ||
-                    bytes[2].toInt() != 0 || bytes[3].toInt() != 1) continue
-                val destination = InetAddress.getByAddress(bytes.copyOfRange(4, 8))
-                val port = ((bytes[8].toInt() and 255) shl 8) or (bytes[9].toInt() and 255)
+                val outgoing = SocksUdp.decode(bytes, packet.length) ?: continue
+                val destination = outgoing.address
+                val port = outgoing.port
                 if (!publicDestination(destination, port)) continue
                 if (peer.get() == null) peer.compareAndSet(null, source)
                 val permitted = synchronized(destinations) {
@@ -237,7 +266,6 @@ class LocalDirectSocks(
                     else { destinations.add(InetSocketAddress(destination, port)); true }
                 }
                 if (!permitted) continue
-                val outgoing = DatagramPacket(bytes, 10, packet.length - 10, destination, port)
                 if (!session.sendUdp(remote, outgoing)) return@launch
                 lastActivity.set(System.nanoTime())
                 udpPackets.incrementAndGet()
@@ -250,15 +278,9 @@ class LocalDirectSocks(
                 try { remote.receive(packet) } catch (_: SocketTimeoutException) { continue }
                 catch (_: SocketException) { return@launch }
                 val target = peer.get() ?: continue
-                val address = packet.address.address
-                if (address.size != 4 || packet.length + 10 > bytes.size) continue
+                if (packet.length + 6 + packet.address.address.size > bytes.size) continue
                 if (synchronized(destinations) { InetSocketAddress(packet.address, packet.port) !in destinations }) continue
-                val response = ByteArray(packet.length + 10)
-                response[3] = 1
-                address.copyInto(response, 4)
-                response[8] = (packet.port ushr 8).toByte()
-                response[9] = packet.port.toByte()
-                bytes.copyInto(response, 10, 0, packet.length)
+                val response = SocksUdp.encode(packet)
                 if (!session.sendUdp(relay, DatagramPacket(response, response.size, target))) return@launch
                 lastActivity.set(System.nanoTime())
             }
@@ -273,10 +295,9 @@ class LocalDirectSocks(
         inbound.join(1_500)
     }
 
-    private fun publicDestination(address: InetAddress, port: Int): Boolean = address is Inet4Address &&
-        port in 1..65535 && (PublicRoutes.isPublic(address.address.fold(0) { acc, octet ->
-            (acc shl 8) or (octet.toInt() and 255)
-        }) || (allowLoopbackForTests && address.isLoopbackAddress))
+    private fun publicDestination(address: InetAddress, port: Int): Boolean =
+        port in 1..65535 && (allowLoopbackForTests && address.isLoopbackAddress ||
+            PublicRoutes.isPublic(IpAddress.read(address.address, 0, address !is Inet4Address)))
 
     private fun reply(output: java.io.OutputStream, code: Int, address: InetAddress, port: Int) {
         output.write(byteArrayOf(5, code.toByte(), 0, 1) + address.address +

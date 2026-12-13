@@ -44,11 +44,11 @@
 
 
 
-    <string name="ip_expression">IPv4, CIDR или диапазон</string><string name="domain_expression">Домен или *.example.com</string><string name="choose_server">Сервер</string>
+    <string name="ip_expression">IPv4/IPv6, CIDR или диапазон</string><string name="domain_expression">Домен или *.example.com</string><string name="choose_server">Сервер</string>
     <string name="save">Сохранить</string><string name="unsaved_changes">Несохранённые изменения</string><string name="discard_question">Отменить правки?</string>
     <string name="discard">Отменить правки</string><string name="continue_editing">Продолжить</string>
     <string name="error_name">Укажите имя сервера до 80 символов</string><string name="error_endpoint">Проверьте IPv4-адрес и диапазон UDP-портов</string>
-    <string name="error_ip">Проверьте IPv4, CIDR или диапазон</string>
+    <string name="error_ip">Проверьте IPv4/IPv6, CIDR или диапазон</string>
     <string name="error_domain">Укажите домен</string><string name="error_server">Выберите сервер</string>
     <string name="notification_title">M.I.G.A. · Туннель запущен</string><string name="notification_stop">Остановить</string>
     <string name="notification_starting">M.I.G.A. · Запуск туннеля</string><string name="notification_servers">Работают серверы: %1$d из %2$d</string>
@@ -64,12 +64,12 @@
     <string name="open_invitation_file">Загрузить одиночное приглашение .miga</string>
     <string name="error_invitation_file">Не удалось прочитать приглашение. Выберите действительный файл .miga.</string>
     <string name="replace_migrated_invitation">Приглашение будет добавлено в сервер «%1$s». Его правила сохранятся.</string>
-    <string name="full_mode">Весь публичный IPv4 через сервер</string>
+    <string name="full_mode">Весь публичный IPv4 и IPv6 через сервер</string>
     <string name="split_mode">По правилам</string>
     <string name="select_full_server">Выберите сервер для полного режима</string>
-    <string name="full_strict">Блокировать IPv6 и локальные сети</string>
-    <string name="full_scope">Публичный IPv4 TCP/UDP и системный DNS идут через сервер. IPv6 и локальная сеть идут напрямую. Запрос приложения к локальному DNS также может идти напрямую. При обрыве туннельный трафик блокируется.</string>
-    <string name="full_scope_strict">Публичный IPv4 TCP/UDP и системный DNS идут через сервер. IPv6 и локальная сеть заблокированы. При обрыве туннельный трафик блокируется.</string>
+    <string name="full_strict">Блокировать локальные сети</string>
+    <string name="full_scope">Публичный IPv4 и IPv6 TCP/UDP и системный DNS идут через сервер. Локальная сеть доступна напрямую. Запрос приложения к локальному DNS также может идти напрямую. При обрыве туннельный трафик блокируется.</string>
+    <string name="full_scope_strict">Публичный IPv4 и IPv6 TCP/UDP и системный DNS идут через сервер. Локальная сеть заблокирована. При обрыве туннельный трафик блокируется.</string>
     <string name="await_server_reply">Ожидаем подтверждённый ответ сервера</string>
     <string name="split_traffic">Разделение трафика</string>
     <string name="disable_split">Выключить разделение трафика?</string>

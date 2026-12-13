@@ -457,6 +457,17 @@ internal static class Program
     }
 
 
+    private static void OpenManualRules(RoutingEditor editor)
+    {
+        var routes = (RadioButton)editor.FindName("RoutesTab");
+        routes.IsChecked = true;
+        routes.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        editor.UpdateLayout();
+        VisualDescendants((StackPanel)editor.FindName("ListRows")).OfType<Button>()
+            .First(button => Equals(button.Content, "Открыть")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        editor.UpdateLayout();
+    }
+
     private static async Task CheckRoutingWindowAsync(MainViewModel model, IDialogService dialogs, TestDialogs messages)
     {
         var resources = Application.Current.Resources.MergedDictionaries;
@@ -609,6 +620,7 @@ internal static class Program
             ((RadioButton)main.FindName("NavRoutes")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
             main.UpdateLayout();
             var router = (RoutingEditor)main.FindName("RoutesPanel");
+            OpenManualRules(router);
             var entry = (Button)router.FindName("PickButton");
             var menu = ((Button)router.FindName("ListMenuButton")).ContextMenu;
             ((MenuItem)menu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
@@ -1038,6 +1050,7 @@ internal static class Program
             routes.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await window.Dispatcher.InvokeAsync(window.UpdateLayout, System.Windows.Threading.DispatcherPriority.Render);
             var editor = (RoutingEditor)window.FindName("RoutesPanel");
+            OpenManualRules(editor);
             var applications = (RadioButton)editor.FindName("ApplicationTab");
             var domains = (RadioButton)editor.FindName("DomainTab");
             domains.IsChecked = true;

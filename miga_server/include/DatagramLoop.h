@@ -1,5 +1,6 @@
 #pragma once
 #include "TunDevice.h"
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <netinet/in.h>
@@ -39,6 +40,8 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
             if (!(descriptors[index].revents & POLLIN))
                 continue;
             size_t received = 16;
+            std::shared_ptr<const Snapshot> routes;
+            size_t socketIndex = 0;
             if (index != 0)
             {
                 for (size_t i = 0; i < messages.size(); ++i)
@@ -61,6 +64,16 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
                     continue;
                 }
                 received = static_cast<size_t>(count);
+                routes = std::atomic_load(&dataSnapshot);
+                socketIndex = index - 1;
+                if (routes != snapshot)
+                {
+                    const auto &sockets = routes->sockets;
+                    const auto found = std::find(sockets.begin(), sockets.end(), snapshot->sockets[socketIndex]);
+                    if (found == sockets.end())
+                        continue;
+                    socketIndex = static_cast<size_t>(found - sockets.begin());
+                }
             }
             for (size_t batch = 0; batch < received; ++batch)
             {
@@ -71,7 +84,7 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
                     onTun(*snapshot, buffer, static_cast<size_t>(length));
                 }
                 else if (!(messages[batch].msg_hdr.msg_flags & MSG_TRUNC))
-                    onDatagram(*snapshot, index - 1, peers[batch], receiveBuffers[batch].data(), messages[batch].msg_len);
+                    onDatagram(*routes, socketIndex, peers[batch], receiveBuffers[batch].data(), messages[batch].msg_len);
             }
         }
     }

@@ -43,7 +43,7 @@ int main() {
         std::ofstream file(path);
         file << R"({"protocol":2,"log_level":"warning","servers":[{"protocol":2,"profile_id":"first","redirect_processes":[")"
             << (revised ? "new.exe" : "App.EXE")
-            << R"("],"redirect_ips":["203.0.113.20-203.0.113.30","203.0.113.1-203.0.113.22"]},{"protocol":2,"profile_id":"second","redirect_processes":["app.exe","other.exe"],"redirect_ips":["203.0.113.10-203.0.113.40"]}]})";
+            << R"("],"redirect_ips":["203.0.113.20-203.0.113.30","203.0.113.1-203.0.113.22","2001:db8::7/126","2001:db8::a-2001:db8::f"]},{"protocol":2,"profile_id":"second","redirect_processes":["app.exe","other.exe"],"redirect_ips":["203.0.113.10-203.0.113.40"]}]})";
     };
     Logger logger;
     std::vector<std::string> loadedProfiles;
@@ -56,6 +56,12 @@ int main() {
     Require(config.Load(path), "load fixture");
     Require(config.GetLogLevel() == LOGGER_LEVEL_WARNING, "warning configuration level");
     const auto& first = config.GetServers()[0];
+    Ip6 address{0x20, 1, 0xd, 0xb8};
+    for (uint8_t suffix = 0; suffix < 17; ++suffix) {
+        address.back() = suffix;
+        Require(first.staticIPRule.matches6(address) == ((suffix >= 4 && suffix <= 7) || (suffix >= 10 && suffix <= 15)),
+            "IPv6 CIDR and interval boundaries");
+    }
     Require(first.processRules[0] == "app.exe", "process names normalized while loading");
     Require(first.staticIPRule.ipRanges.size() == 1 && first.staticIPRule.matches(0xCB00710Au), "loaded static range normalization");
     writeFixture(true);

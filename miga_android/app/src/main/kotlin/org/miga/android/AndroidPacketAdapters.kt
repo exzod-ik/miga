@@ -126,11 +126,8 @@ class TunPacketDevice(private val descriptor: ParcelFileDescriptor) : PacketDevi
 
 class AndroidConnectionOwnerResolver(private val manager: ConnectivityManager) : ConnectionOwnerResolver {
     override fun ownerUid(flow: FlowKey): Int = manager.getConnectionOwnerUid(flow.protocol,
-        InetSocketAddress(flow.sourceIp.toAddress(), flow.sourcePort),
-        InetSocketAddress(flow.destinationIp.toAddress(), flow.destinationPort))
-
-    private fun Int.toAddress() = InetAddress.getByAddress(byteArrayOf(
-        (this ushr 24).toByte(), (this ushr 16).toByte(), (this ushr 8).toByte(), toByte()))
+        InetSocketAddress(flow.source.inet(), flow.sourcePort),
+        InetSocketAddress(flow.destination.inet(), flow.destinationPort))
 }
 
 /** Every physical DIRECT socket is protected and bound before connect/send. */

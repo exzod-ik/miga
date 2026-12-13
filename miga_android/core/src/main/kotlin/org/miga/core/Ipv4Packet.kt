@@ -1,6 +1,5 @@
 package org.miga.core
 
-/** Bounded, byte-oriented IPv4 parser. Inner fragments are intentionally rejected. */
 data class Ipv4Packet(
     val bytes: ByteArray,
     val headerLength: Int,
@@ -9,18 +8,31 @@ data class Ipv4Packet(
     val destinationPort: Int,
     val transportHeaderLength: Int,
 ) {
+    val ipv6 get() = u8(bytes, 0) ushr 4 == 6
+
     companion object {
         fun parse(input: ByteArray, verifyChecksums: Boolean = true): Ipv4Packet? =
             parseOwned(input, verifyChecksums)?.let { it.copy(bytes = input.copyOf()) }
 
         internal fun parseOwned(input: ByteArray, verifyChecksums: Boolean = true): Ipv4Packet? {
-            if (input.size !in 20..65535 || (input[0].toInt() ushr 4 and 15) != 4) return null
-            val ihl = (input[0].toInt() and 15) * 4
-            if (ihl !in 20..60 || input.size < ihl || u16(input, 2) != input.size) return null
-            if (u16(input, 6) and 0xbfff != 0) return null // reserved, offset or MF; DF is allowed
-            val protocol = u8(input, 9)
+            if (input.size !in 20..65535) return null
+            val version = u8(input, 0) ushr 4
+            val ihl = when (version) {
+                4 -> {
+                    val size = (u8(input, 0) and 15) * 4
+                    if (size !in 20..60 || input.size < size || u16(input, 2) != input.size ||
+                        u16(input, 6) and 0xbfff != 0) return null
+                    size
+                }
+                6 -> {
+                    if (input.size < 40 || 40 + u16(input, 4) != input.size) return null
+                    40
+                }
+                else -> return null
+            }
+            val protocol = u8(input, if (version == 6) 6 else 9)
             if (protocol != 6 && protocol != 17) return null
-            if (verifyChecksums && !Checksum.valid(input, 0, ihl)) return null
+            if (version == 4 && verifyChecksums && !Checksum.valid(input, 0, ihl)) return null
             val length = input.size - ihl
             val headerLength = when (protocol) {
                 6 -> {

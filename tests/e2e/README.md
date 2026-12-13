@@ -10,6 +10,8 @@
 | Linux | Обновление установленной службы штатным скриптом, повторная проверка готовности и сохранности клиентов | `linux.py --update` |
 | Windows и Linux | Установка MSI, регистрация службы и наличие Agent, импорт и экспорт DPAPI-профиля, TCP/UDP через WinDivert, раздельный и полный режимы, горячая смена режима, повторный запуск, остановка и удаление MSI | `windows.ps1` |
 | Android и Linux | Реальные VpnService, TUN и TCP/UDP в маршрутизации по приложениям, статическим правилам IPv4 и в полном режиме, остановка между режимами | `android.ps1 -Suite transport` |
+| Android и Linux | IPv4 и IPv6 в одной VPN-сессии, TCP, UDP, DNS A и AAAA, NAT44 и NAT66 на изолированной ВМ | `dualstack.py` |
+| Windows и Linux | IPv4 и IPv6 через WinDivert, прямой UDP между ВМ, режимы split и full, перезапуск службы, NAT44 и NAT66 | `windows_dualstack.py` |
 
 Тест с неназначенным IPv4 проверяет, что установка завершается ошибкой и служба остаётся неактивной. Запускайте его на чистой Linux-ВМ.
 
@@ -53,6 +55,35 @@ adb -s $serial shell cmd appops set --user $testUser org.miga.android.e2e ACTIVA
 ./tests/e2e/android.ps1 -Adb adb -Serial $serial -AndroidUser $testUser -Config $transportJson -Suite transport -Invitation "$inviteDir/android.miga"
 ```
 
+## IPv4 и IPv6 через Android VPN по USB
+
+Для этого сценария достаточно телефона с ADB и одноразовой Linux-ВМ. На ПК нужны Python 3.9+, OpenSSH и обычное окружение сборки Android. На ВМ нужны Python 3.9+, iproute2, iptables и ip6tables с NAT, /dev/net/tun, поддержка сетевых пространств имён и SSH с пробросом портов. Используйте root только на изолированном стенде. Заранее проверьте и сохраните ключ SSH-хоста. Освободите TCP 42618 на телефоне и в ВМ.
+
+Укажите путь к совместимому с ВМ бинарнику сервера из текущей ветки в `$server`, серийный номер устройства в `$serial`, SSH-адрес стенда в `$target`. Сборка при доступном устройстве обновляет Device Checks и запускает проверки SOCKS. Для нового стенда установите три тестовых пакета. Во время прогона тестовое приложение заменит активный VPN пользователя Android.
+
+```powershell
+$env:ANDROID_SERIAL = $serial
+$apkDir = ./tests/e2e/build-android.ps1 -ServerBinary $server | Select-Object -Last 1
+adb -s $serial install -r -t "$apkDir/app-debug.apk"
+adb -s $serial install -r -t "$apkDir/app-debug-androidTest.apk"
+adb -s $serial install -r -t "$apkDir/devicechecks-debug.apk"
+adb -s $serial shell cmd appops set --user 0 org.miga.android.e2e ACTIVATE_VPN allow
+python -B tests/e2e/dualstack.py --server $server --host $target --serial $serial
+```
+
+Для нестандартного SSH-порта, отдельного ключа и файла доверенных хостов используйте `--ssh-port`, `--identity` и `--known-hosts`. Для повторного прогона достаточно последней команды.
+
+Сценарий создаёт временные пространства имён для MIGA и узла с эхо-сервисами и DNS. Одноразовое приглашение поступает по защищённому каналу. Внешние датаграммы MIGA передаются по USB через ADB и SSH. Внутри работают Android VpnService, Linux TUN, маршрутизация и NAT обеих версий IP. Проверка не требует публичного IPv6 и не измеряет потери во внешней UDP-сети.
+
+Device Checks проверяет адреса и маршруты VPN, затем отправляет по IPv4 и IPv6 UDP на 48 и 1200 байт без повторов и TCP на 4096 байт. DNS-запросы A и AAAA для одноразовых имён в зоне `.test` идут по IPv4. Телефон сверяет ответы побайтно, включая исходный DNS ID. Linux проверяет адрес отправителя после NAT. Сценарий сверяет SHA-256 запросов с обеих сторон, исключая только заменяемый в туннеле DNS ID. Для успеха нужны все восемь совпадений без дубликатов, остановка VPN и завершение стенда.
+
+После тестов на выделенном устройстве удалите временные пакеты и восстановите прежнее подключение в обычной MIGA. Device Checks остаётся для штатных проверок.
+
+```powershell
+adb -s $serial uninstall org.miga.android.e2e.test
+adb -s $serial uninstall org.miga.android.e2e
+```
+
 ## Windows
 
 На чистой Windows-ВМ запустите Windows PowerShell 5.1 или PowerShell 7 от администратора. Укажите итоговый MSI и приглашение, выданное Linux-тестом. Каталог `$work` должен ещё не существовать. Установка MSI и запуск WinDivert выполняются внутри этой ВМ.
@@ -60,6 +91,22 @@ adb -s $serial shell cmd appops set --user $testUser org.miga.android.e2e ACTIVA
 ```powershell
 ./tests/e2e/windows.ps1 -Msi $msi -Invitation "$inviteDir/windows.miga" -EchoAddress $echoIp -EchoPort $echoPort -Workspace $work
 ```
+
+## IPv4 и IPv6 через WinDivert в VirtualBox
+
+Запускайте `windows_dualstack.py` с хоста. Нужны PowerShell 7, Python 3.9+, OpenSSH, запущенные Windows- и Linux-ВМ с общей внутренней сетью VirtualBox. Весь трафик между ними идёт по этой сети. В Linux нужны те же зависимости, что для Android, и поддержка ipvlan. Укажите в `--interface` поднятый внутренний интерфейс Linux. Внешний адаптер Linux нужен только для SSH с хоста.
+
+В тестовой Windows-ВМ установите MSI текущей ветки в стандартный каталог. Оставьте службу MigaClient запущенной, туннель остановленным, а Agent закрытым. Отключите кабель внешнего адаптера ВМ. Должен остаться один активный адаптер с отключённым DHCP IPv4 и включённым IPv6. Получите его номер через `Get-NetAdapter` в гостевой ОС. Нужны Guest Additions и локальный помощник `Invoke-MigaGuest.ps1`, который вызывает `VBoxManage guestcontrol` от администратора гостевой ОС. Интерфейс помощника включает параметры `-Vm`, `-Operation run|copyto`, `-GuestArguments string[]`. Храните учётные данные гостя вне репозитория.
+
+```powershell
+python -B tests/e2e/windows_dualstack.py --server $server --host $target --ssh-port $port --identity $key --known-hosts $knownHosts --interface $linuxInterface --guest-control $helper --vm $vm --index $ifIndex
+```
+
+В `$server` передайте Linux-бинарник из той же ветки, в `$target` — SSH-адрес одноразового стенда с правами root. Сценарий создаёт новую сессию с одноразовым приглашением и временные адреса в сетях `192.0.2.128/30` и `2001:db8:18:3::/64`. В Linux прямой транзит с внутреннего интерфейса запрещён. До подключения и после отключения TCP и UDP обеих версий IP должны быть недоступны напрямую.
+
+В раздельном режиме проверяются статические правила IPv4 и IPv6 и доменное правило `*.issue18.test` при выключенном синтетическом DNS. Затем сценарий переключает службу в полный режим без перезапуска и повторяет проверку после перезапуска службы. В каждом из трёх этапов сверяются хэш применённой конфигурации и PID службы. По каждому семейству выполняются однократные UDP-запросы на 48 и 1200 байт и обмен TCP на 4096 байт, затем DNS A и AAAA через IPv4. Успех требует всех 24 ответов, точного совпадения SHA-256 запросов на Windows и за NAT44/NAT66, отсутствия дубликатов и завершения очистки.
+
+Сценарий сохраняет прежний файл конфигурации, возвращает его после прогона, удаляет тестовый профиль, адреса и маршруты. MSI остаётся установленным. Публичная доступность IPv6 этим стендом не проверяется.
 
 ## Поддерживающие регрессии
 

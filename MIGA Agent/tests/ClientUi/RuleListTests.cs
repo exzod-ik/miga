@@ -13,6 +13,16 @@ internal static class RuleListTests
         Check(RuleCatalog.ResolveSource(" https://example.org/rules ") == "https://example.org/rules");
         Check(!RuleCatalog.Valid(RuleCatalog.ResolveSource("http://example.org")));
 
+        Check(Ipv6Range.TryParse("2001:db8::7/126", out var prefix) && prefix.ToString() == "2001:db8::4-2001:db8::7");
+        Check(!Ipv6Range.TryParse("2001:db8::1/129", out _) && !Ipv6Range.TryParse("2001:db8::2-2001:db8::1", out _));
+        Check(!Ipv6Range.TryParse("2001:db8::1-8.8.8.8", out _));
+        var dual = RulePlan.Create(new ClientConfig { Servers = [
+            new ServerEntry { RedirectIps = ["2001:db8::/126", "8.8.8.8"] },
+            new ServerEntry { RedirectIps = ["2001:db8::2-2001:db8::5"] }
+        ] });
+        Check(dual.Routes[0].RedirectIps.SequenceEqual(["8.8.8.8", "2001:db8::-2001:db8::1"]));
+        Check(dual.Routes[1].RedirectIps.SequenceEqual(["2001:db8::4-2001:db8::5"]));
+
         var a = new ServerEntry { ProfileId = "a", ServerIp = "example.org", ConnectionName = "A",
             RedirectIps = ["1.1.1.1-1.1.1.10"], RedirectProcesses = ["one.exe", "two.exe"], RedirectDomains = ["*.example.org"] };
         var b = new ServerEntry { ProfileId = "b", ServerIp = "example.net", ConnectionName = "B" };

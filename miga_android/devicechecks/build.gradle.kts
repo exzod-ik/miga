@@ -76,7 +76,7 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("debug")
             if (devices.size != 1) {
                 val reason = if (devices.isEmpty()) "No authorized Android phone available."
                     else "Several Android devices available. Set ANDROID_SERIAL to select one."
-                logger.warn("WARNING: $reason 13 LocalDirectSocks tests NOT RUN.")
+                logger.warn("WARNING: $reason 14 LocalDirectSocks tests NOT RUN.")
                 return@doLast
             }
 
@@ -93,10 +93,10 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("debug")
             fun result(key: String) = lines.singleOrNull { it.startsWith("INSTRUMENTATION_RESULT: $key=") }
                 ?.substringAfter('=')?.toIntOrNull()
             check(lines.singleOrNull { it.startsWith("INSTRUMENTATION_CODE:") } == "INSTRUMENTATION_CODE: -1" &&
-                result("tests") == 13 && result("failures") == 0 && result("ignored") == 0) {
+                result("tests") == 14 && result("failures") == 0 && result("ignored") == 0) {
                 "LocalDirectSocks device tests failed or incomplete. See the instrumentation output above."
             }
-            logger.lifecycle("LocalDirectSocks: 13/13 passed on Android")
+            logger.lifecycle("LocalDirectSocks: 14/14 passed on Android")
         }
     }
 }

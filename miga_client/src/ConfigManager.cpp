@@ -63,6 +63,28 @@ bool ConfigManager::ParseIPRules(const json& config, ServerConfig& server) {
             string ipStr = ipJson.get<string>();
             size_t dashPos = ipStr.find('-');
 
+            if (ipStr.find(':') != string::npos) {
+                const auto slash = ipStr.find('/');
+                const auto split = (std::min)(dashPos, slash);
+                Ip6 first{}, last{};
+                if (inet_pton(AF_INET6, ipStr.substr(0, split).c_str(), first.data()) != 1) return false;
+                last = first;
+                if (slash != string::npos) {
+                    const auto prefix = ipStr.substr(slash + 1);
+                    if (prefix.empty() || prefix.size() > 3 || prefix.find_first_not_of("0123456789") != string::npos) return false;
+                    const int bits = std::stoi(prefix);
+                    if (bits < 3 || bits > 128) return false;
+                    for (int i = bits; i < 128; ++i) {
+                        const auto mask = uint8_t(0x80 >> (i % 8));
+                        first[i / 8] &= uint8_t(~mask);
+                        last[i / 8] |= mask;
+                    }
+                } else if (dashPos != string::npos &&
+                    inet_pton(AF_INET6, ipStr.substr(dashPos + 1).c_str(), last.data()) != 1) return false;
+                if (first > last || (first[0] & 0xe0) != 0x20 || (last[0] & 0xe0) != 0x20) return false;
+                server.staticIPRule.ranges6.emplace_back(first, last);
+                continue;
+            }
             IPRange range;
             if (dashPos != string::npos) {
                 string startStr = ipStr.substr(0, dashPos);
@@ -287,7 +309,21 @@ bool IPRule::matches(uint32_t ip) const {
     return it != ipRanges.begin() && std::prev(it)->contains(ip);
 }
 
+bool IPRule::matches6(const Ip6& ip) const {
+    const auto it = std::upper_bound(ranges6.begin(), ranges6.end(), ip,
+        [](const Ip6& value, const auto& range) { return value < range.first; });
+    return it != ranges6.begin() && ip <= std::prev(it)->second;
+}
+
 void IPRule::Normalize() {
+    std::sort(ranges6.begin(), ranges6.end());
+    size_t merged = 0;
+    for (const auto& range : ranges6) {
+        if (merged && range.first <= ranges6[merged - 1].second)
+            ranges6[merged - 1].second = (std::max)(ranges6[merged - 1].second, range.second);
+        else ranges6[merged++] = range;
+    }
+    ranges6.resize(merged);
     std::sort(ipRanges.begin(), ipRanges.end(), [](const IPRange& a, const IPRange& b) {
         return a.startIP < b.startIP;
     });

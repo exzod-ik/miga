@@ -1,4 +1,5 @@
 #include "TunnelRouteCache.h"
+#include <algorithm>
 
 uint64_t TunnelRouteCache::Revision() const { return revision_.load(); }
 
@@ -7,7 +8,7 @@ TunnelRouteCache::~TunnelRouteCache() { Stop(); }
 DWORD TunnelRouteCache::Start() {
     Stop();
     auto code = NotifyRouteChange2(AF_INET, RouteChanged, this, FALSE, &routeNotification_);
-    if (code == NO_ERROR) code = NotifyUnicastIpAddressChange(AF_INET, AddressChanged, this, FALSE, &addressNotification_);
+    if (code == NO_ERROR) code = NotifyUnicastIpAddressChange(AF_UNSPEC, AddressChanged, this, FALSE, &addressNotification_);
     if (code == NO_ERROR) code = NotifyIpInterfaceChange(AF_INET, InterfaceChanged, this, FALSE, &interfaceNotification_);
     if (code != NO_ERROR) Stop();
     ++revision_;
@@ -62,6 +63,26 @@ uint32_t TunnelRouteCache::LocalInterface(uint32_t address, uint32_t preferred) 
     for (auto match = first; match != end; ++match) {
         if (match->second == preferred) return preferred;
     }
+    return first == end ? preferred : first->second;
+}
+
+uint32_t TunnelRouteCache::LocalInterface6(const std::array<uint8_t, 16>& address, uint32_t preferred) {
+    const auto revision = Revision();
+    if (localInterfaces6Revision_ != revision) {
+        PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+        if (GetUnicastIpAddressTable(AF_INET6, &table) != NO_ERROR) return preferred;
+        localInterfaces6_.clear();
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            std::array<uint8_t, 16> ip{};
+            std::copy_n(row.Address.Ipv6.sin6_addr.s6_addr, 16, ip.begin());
+            localInterfaces6_.emplace(ip, row.InterfaceIndex);
+        }
+        FreeMibTable(table);
+        localInterfaces6Revision_ = revision;
+    }
+    const auto [first, end] = localInterfaces6_.equal_range(address);
+    for (auto it = first; it != end; ++it) if (it->second == preferred) return preferred;
     return first == end ? preferred : first->second;
 }
 

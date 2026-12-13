@@ -47,6 +47,7 @@ class HevDirectPacketStack(
                 tunnel:
                   mtu: ${TunnelPacketLimits.TUN_MTU}
                   ipv4: 10.254.83.2
+                  ipv6: 'fd53:4d49:4741:1::2'
                   icmp: 'off'
                 socks5:
                   address: 127.0.0.1

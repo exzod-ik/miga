@@ -13,10 +13,12 @@ static miga::v2::ProtocolV2Session& Native(const std::shared_ptr<miga::runtime::
 
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
-    static void Ready(ProtocolV2Session& session, uint16_t port) {
+    static void Ready(ProtocolV2Session& session, uint16_t port, bool ipv6 = false) {
         auto state = std::make_shared<SessionSnapshot>();
         state->port = port;
         state->addresses.emplace(0xc0000201, 0x0a420001);
+        state->ipv6Supported = ipv6;
+        if (ipv6) state->addresses.emplace(0xf0000000, 0x0a420002);
         Random(state->keys.dataC2S.data(), state->keys.dataC2S.size());
         Random(state->keys.dataS2C.data(), state->keys.dataS2C.size());
         session.Publish(state);
@@ -195,6 +197,29 @@ void DnsTests() {
     assert(config.Domain("mail.example.com") == &config.servers[0]);
     config.servers[0].rules.wildcardDomainSuffixes.clear();
     config.servers[1].rules.domainRules = {"example.com"};
+    auto aaaa = DnsPacket(5566, true, {0});
+    auto& bytes = *aaaa.bytes;
+    const auto rr = bytes.size() - 16;
+    bytes.resize(bytes.size() + 12);
+    Write16(bytes.data() + rr - 4, 28);
+    Write16(bytes.data() + rr + 2, 28);
+    Write16(bytes.data() + rr + 10, 16);
+    Ip6 destination{0x20, 1, 0xd, 0xb8};
+    destination.back() = 22;
+    std::copy(destination.begin(), destination.end(), bytes.begin() + rr + 12);
+    Write16(bytes.data() + 2, uint16_t(bytes.size()));
+    Write16(bytes.data() + 24, uint16_t(bytes.size() - 20));
+    assert(aaaa.view.Read(bytes.data(), bytes.size()) && dns.Response(aaaa, 0, config, now));
+    assert(dns.Select6(config, "unrelated.exe", destination, now, nullptr) == config.ById(2));
+    Write16(bytes.data() + rr, 0xc014);
+    DnsMessage unrelated;
+    assert(unrelated.Read(aaaa) && unrelated.addresses6.empty());
+    Write16(bytes.data() + rr, 0xc00c);
+    Write16(bytes.data() + rr + 10, 15);
+    DnsMessage shortAnswer;
+    assert(!shortAnswer.Read(aaaa));
+    assert(dns.Select6(config, "chrome.exe", destination, now, nullptr) == config.ById(1));
+    assert(!dns.Select6(config, "unrelated.exe", destination, now + std::chrono::seconds(61), nullptr));
     assert(dns.Response(DnsPacket(5555, true, {0xcb007130}), 0, config, now));
     assert(dns.Select(config, "unrelated.exe", 0xcb007130, now)->transport->id == 2);
     config.servers[1].rules.domainRules.clear();
@@ -530,6 +555,7 @@ struct NetworkRuntimeTests {
         RouteRefresh(logger, source);
         V2PendingTests(logger, source);
         SummaryPreservesPendingTests(logger, source);
+        SnapshotFamilyTests();
         DiagnosticObservationTests();
         FullRoutingDiagnosticTests(logger, source);
         {
@@ -743,6 +769,7 @@ struct NetworkRuntimeTests {
         assert(runtime->dns.Select(*runtime->config, "unrelated.exe", 0xcb007160, Clock::now())->transport->id == 1);
         DelayedConnect(*runtime);
         V2SessionAddressTests(logger, source);
+        DualStackSessionTests(logger, source);
         UnicodeProcessRules();
         DnsTests();
         ReloadTests(logger, source);
@@ -800,6 +827,76 @@ struct NetworkRuntimeTests {
         for (size_t i = 0; i < 8; ++i) runtime->DrainSessions();
         assert(runtime->sessionWaiting.empty() && runtime->sessionWaitingBytes == 0 && submissions.size() == before);
     }
+    static void DualStackSessionTests(Logger& logger, ConfigManager& source) {
+        using namespace miga::v2;
+        for (const bool supported : {false, true}) for (const auto protocol : {6, 17}) {
+            auto runtime = Fixture(logger, source);
+            auto& session = Native(runtime->config->ById(1)->transport->session);
+            ProtocolV2SessionTestAccess::Ready(session, 20001, supported);
+            const auto state = session.Snapshot();
+            const auto roundTrip = [&](Packet packet, bool ipv6) {
+                runtime->directory.Observe(packet.view.tuple,
+                    std::make_shared<const SocketOwner>(SocketOwner{Identity(100, "chrome.exe"), 10, 100}), Clock::now());
+                const auto before = submissions.size();
+                Receive(*runtime, packet);
+                Pump(*runtime);
+                if (ipv6 && !supported) { assert(submissions.size() == before); return; }
+                assert(submissions.size() == before + 1);
+                const auto& wire = submissions.back();
+                Bytes plain;
+                assert(DecryptData(state->keys.dataC2S, state->keys.prefixC2S, wire.data() + 28, wire.size() - 28, plain));
+                assert(plain.size() == packet.bytes->size());
+                if (ipv6) {
+                    assert(plain[0] == 0x8a && Get32(plain.data() + 20) == 0x0a420002);
+                    std::swap_ranges(plain.begin() + 8, plain.begin() + 24, plain.begin() + 24);
+                } else {
+                    assert(plain[0] == 0x45 && Get32(plain.data() + 12) == 0x0a420001);
+                    assert(Get32(plain.data() + 16) == 0xcb007101 && plain[9] == protocol);
+                    std::swap_ranges(plain.begin() + 12, plain.begin() + 16, plain.begin() + 16);
+                }
+                const size_t header = ipv6 ? 40 : 20;
+                Write16(plain.data() + header, 443); Write16(plain.data() + header + 2, 5000);
+                if (protocol == 6) plain[header + 13] = 0x12;
+                if (!ipv6) WinDivertHelperCalcChecksums(plain.data(), static_cast<UINT>(plain.size()), nullptr, 0);
+                Bytes response;
+                assert(EncryptData(state->keys.dataS2C, state->keys.prefixS2C, plain.data(), plain.size(), response));
+                TunnelDatagram wrapper;
+                Bytes outer;
+                assert(wrapper.Build(response.data(), response.size(), htonl(0xc6336401), htonl(0xc0000201),
+                    20001, 60001, 1, 1500, [&](const uint8_t* bytes, size_t length, size_t, bool) {
+                        outer.assign(bytes, bytes + length); return true;
+                    }));
+                WINDIVERT_ADDRESS address{}; address.Timestamp = 250;
+                runtime->PacketReceived(outer.data(), outer.size(), address);
+                assert(submissions.size() == before + 2);
+                const auto& reply = submissions.back();
+                assert(reply.size() == packet.bytes->size());
+                assert(Read16(reply.data() + header) == 443 && Read16(reply.data() + header + 2) == 5000);
+                if (ipv6) {
+                    assert(reply[0] == 0x6a);
+                    assert(std::equal(packet.bytes->begin() + 8, packet.bytes->begin() + 24, reply.begin() + 24));
+                } else {
+                    assert(reply[0] == 0x45 && Read32(reply.data() + 16) == 0xc0000201);
+                    assert(Read32(reply.data() + 12) == 0xcb007101 && reply[9] == protocol);
+                    if (protocol == 17) assert(reply[28] == 42);
+                }
+                submissions.resize(before);
+            };
+            auto packet = MakePacket(protocol == 6);
+            packet.address.IPv6 = 1;
+            auto& data = *packet.bytes;
+            data.assign(protocol == 6 ? 60 : 48, 0);
+            data[0] = 0x6a; data[5] = uint8_t(data.size() - 40); data[6] = uint8_t(protocol); data[7] = 64;
+            data[8] = 0x20; data[9] = 1; data[23] = 8; data[24] = 0x26; data[39] = 1;
+            Write16(data.data() + 40, 5000); Write16(data.data() + 42, 443);
+            if (protocol == 6) { data[52] = 0x50; data[53] = 2; }
+            else data[45] = 8;
+            assert(packet.view.Read(data.data(), data.size()));
+            roundTrip(std::move(packet), true);
+            roundTrip(MakePacket(protocol == 6), false);
+        }
+    }
+
     static void V2SessionAddressTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         const auto* server = runtime->config->ById(2);
@@ -835,6 +932,22 @@ struct NetworkRuntimeTests {
         assert(submissions.back().size() == 40 && Read32(submissions.back().data() + 16) == 0xc0000201);
         submissions.resize(before);
     }
+    static void SnapshotFamilyTests() {
+        WindowsSnapshot snapshot;
+        const auto owner = Identity(100, "chrome.exe");
+        const SocketTuple v4{6, 0xc0000201, 5000, 0xcb007101, 443};
+        SocketTuple v6{6, 0, 5000, 0, 443, true};
+        v6.local6[0] = 0x20;
+        v6.remote6[0] = 0x26;
+        snapshot.entries.push_back({v4, owner->pid});
+        const auto index = snapshot.MakeIndex();
+        assert(snapshot.Contains(index, v4, owner) == true);
+        assert(snapshot.Contains(index, v6, owner) == false);
+        snapshot.ipv6Error = ERROR_INSUFFICIENT_BUFFER;
+        assert(snapshot.Contains(index, v4, owner) == true);
+        assert(!snapshot.Contains(index, v6, owner).has_value());
+    }
+
     static void DiagnosticObservationTests() {
         DiagnosticSession diagnostics;
         const auto owner = Identity(102, "miga_diagnostics.exe");
@@ -1343,6 +1456,12 @@ struct NetworkRuntimeTests {
         int size = sizeof(bound);
         assert(getsockname(udp, reinterpret_cast<sockaddr*>(&bound), &size) == 0);
         const SocketTuple boundTuple{17, ntohl(bound.sin_addr.s_addr), ntohs(bound.sin_port), INADDR_LOOPBACK, 3478};
+        WindowsSnapshot sockets;
+        assert(sockets.Read(true, AF_INET) == NO_ERROR);
+        assert(std::none_of(sockets.entries.begin(), sockets.entries.end(), [](const auto& entry) { return entry.tuple.ipv6; }));
+        assert(std::any_of(sockets.entries.begin(), sockets.entries.end(), [&](const auto& entry) {
+            return entry.pid == GetCurrentProcessId() && Matches(entry.tuple, boundTuple);
+        }));
         const DiagnosticSession::Json registration{{"local_ip", boundTuple.localIp}, {"local_port", boundTuple.localPort},
             {"remote_ip", boundTuple.remoteIp}};
         assert(!runtime->diagnostics.RegisterDirectProbe(0, registration));

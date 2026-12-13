@@ -1,9 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
+
+using Ip6 = std::array<uint8_t, 16>;
 
 struct SocketTuple {
     uint8_t protocol = 0;
@@ -11,6 +14,8 @@ struct SocketTuple {
     uint16_t localPort = 0;
     uint32_t remoteIp = 0;
     uint16_t remotePort = 0;
+    bool ipv6 = false;
+    Ip6 local6{}, remote6{};
 };
 
 struct TcpPacketState {
@@ -28,6 +33,8 @@ struct FlowKey {
     uint16_t srcPort;
     uint32_t dstIp;
     uint16_t dstPort;
+    bool ipv6 = false;
+    Ip6 src6{}, dst6{};
 
     bool operator==(const FlowKey& o) const;
     static FlowKey From(const SocketTuple& tuple);

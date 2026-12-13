@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "PacketTypes.h"
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@ struct IPRange {
 
 struct IPRule {
     std::vector<IPRange> ipRanges;
+    std::vector<std::pair<Ip6, Ip6>> ranges6;
+    bool matches6(const Ip6& ip) const;
 
     bool matches(uint32_t ip) const;
 

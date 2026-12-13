@@ -13,7 +13,9 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
     data class Send(val profileId: String, val generation: Long, val packet: ByteArray)
     data class Answer(val packet: ByteArray?, val accepted: Boolean)
     sealed interface Lookup {
-        data class Match(val profileId: String, val actualIp: Int) : Lookup
+        data class Match(val profileId: String, val actualIp: IpAddress) : Lookup {
+            constructor(profileId: String, ip: Int) : this(profileId, IpAddress(ip))
+        }
         data object None : Lookup
         data object Ambiguous : Lookup
     }
@@ -25,10 +27,10 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
                                var primary: TimedAddresses? = null, var delivered: Boolean = false,
                                val auxiliary: MutableMap<String, TimedAddresses> = mutableMapOf())
     private data class Record(val domain: String, val profile: String, val generation: Long,
-                              val exposedIp: Int, val actualIp: Int?, val deadline: Long,
+                              val exposedIp: IpAddress, val actualIp: IpAddress?, val deadline: Long,
                               val waiting: Boolean = false, val conflict: Boolean = false,
                               val sourceTime: Long = 0)
-    private data class RecordKey(val domain: String, val profile: String, val exposedIp: Int)
+    private data class RecordKey(val domain: String, val profile: String, val exposedIp: IpAddress)
     data class TcpQuery(val token: Long, val profileId: String, val generation: Long,
                         val message: ByteArray)
     data class TcpObservation(val queries: List<TcpQuery>, val accepted: Boolean)
@@ -165,8 +167,8 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
                 sourceTime = sourceTime)
     }
 
-    private fun putRecord(domain: String, profile: String, generation: Long, exposedIp: Int,
-                          actualIp: Int?, ttl: Long, waiting: Boolean = false,
+    private fun putRecord(domain: String, profile: String, generation: Long, exposedIp: IpAddress,
+                          actualIp: IpAddress?, ttl: Long, waiting: Boolean = false,
                           positiveDeadline: Long = clock.elapsedMillis() + minOf(ttl, 3600L) * 1000,
                           sourceTime: Long = ++nextOrder) {
         val now = clock.elapsedMillis()
@@ -217,7 +219,11 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
     }
 
     @Synchronized
-    fun lookup(ip: Int, preferredProfile: String?, generations: Map<String, Long>): Lookup {
+    fun lookup(ip: Int, preferredProfile: String?, generations: Map<String, Long>): Lookup =
+        lookup(IpAddress(ip), preferredProfile, generations)
+
+    @Synchronized
+    fun lookup(ip: IpAddress, preferredProfile: String?, generations: Map<String, Long>): Lookup {
         prune()
         if (clock.elapsedMillis() < saturatedUntil) {
             totals = totals.copy(ambiguous = totals.ambiguous + 1); return Lookup.Ambiguous
@@ -362,7 +368,7 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
                     return TcpObservation(emptyList(), false)
                 }
                 state.questions.getOrPut(identity) { ArrayDeque() }.addLast(token)
-                if (dns.question.type == 1 && dns.question.klass == 1 && secondary.isNotEmpty()) {
+                if ((dns.question.type == 1 || dns.question.type == 28) && dns.question.klass == 1 && secondary.isNotEmpty()) {
                     if (tcpPending.size >= maxPending) {
                         totals = totals.copy(limits = totals.limits + 1)
                     } else {
@@ -503,7 +509,17 @@ object PacketRewrite {
         return copy
     }
 
+    fun address(packet: Ipv4Packet, ip: IpAddress, destination: Boolean): ByteArray {
+        if (ip.ipv6 == null) return address(packet, ip.ipv4, destination)
+        require(packet.ipv6)
+        val copy = packet.bytes.copyOf()
+        ip.ipv6.address.copyInto(copy, if (destination) 24 else 8)
+        Checksum.writeTransport(copy, packet.headerLength, packet.protocol)
+        return copy
+    }
+
     fun address(packet: Ipv4Packet, ip: Int, destination: Boolean): ByteArray {
+        require(!packet.ipv6)
         val copy = packet.bytes.copyOf(); val offset = if (destination) 16 else 12
         Ipv4Packet.put16(copy, offset, ip ushr 16); Ipv4Packet.put16(copy, offset + 2, ip)
         Checksum.writeIpv4(copy, packet.headerLength)

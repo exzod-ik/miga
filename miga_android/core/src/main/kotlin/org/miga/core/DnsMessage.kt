@@ -4,7 +4,9 @@ import java.util.Locale
 
 /** Strict bounded DNS decoder. Only answer-section A records reachable from the question are trusted. */
 data class DnsQuestion(val name: String, val type: Int, val klass: Int)
-data class DnsAddress(val address: Int, val ttl: Long)
+data class DnsAddress(val address: IpAddress, val ttl: Long) {
+    constructor(address: Int, ttl: Long) : this(IpAddress(address), ttl)
+}
 data class DnsMessage(val id: Int, val response: Boolean, val truncated: Boolean, val rcode: Int,
                       val question: DnsQuestion, val addresses: List<DnsAddress>)
 
@@ -54,7 +56,7 @@ object DnsParser {
         var offset = 12
         val (rawQuestion, next) = name(offset); require(rawQuestion.isNotEmpty()); offset = next
         val question = DnsQuestion(DomainNames.normalize(rawQuestion), u16(offset), u16(offset + 2)); offset += 4
-        data class Record(val owner: String, val type: Int, val ttl: Long, val target: String?, val ip: Int?)
+        data class Record(val owner: String, val type: Int, val ttl: Long, val target: String?, val ip: IpAddress?)
         val answers = ArrayList<Record>()
         for (index in 0 until count) {
             val (owner, afterName) = name(offset); offset = afterName
@@ -63,20 +65,21 @@ object DnsParser {
             require(offset + length <= data.size)
             if (index < u16(6) && klass == 1) {
                 if (type == 1) require(length == 4)
+                if (type == 28) require(length == 16)
                 val target = if (type == 5) name(offset).also { require(it.second == offset + length) }.first else null
-                val ip = if (type == 1 && length == 4) u32(offset).toInt() else null
+                val ip = if (type == 1 || type == 28) IpAddress.read(data, offset, type == 28) else null
                 answers.add(Record(owner, type, ttl, target, ip))
             }
             offset += length
         }
         require(offset == data.size)
         val found = ArrayList<DnsAddress>()
-        if (flags and 0x8000 != 0 && flags and 0x0200 == 0 && flags and 15 == 0 && question.type == 1 && question.klass == 1) {
+        if (flags and 0x8000 != 0 && flags and 0x0200 == 0 && flags and 15 == 0 && (question.type == 1 || question.type == 28) && question.klass == 1) {
             var current = question.name; var ttl = Long.MAX_VALUE
             val seen = HashSet<String>()
             for (depth in 0 until MAX_DEPTH) {
                 if (!seen.add(current)) break
-                answers.filter { it.owner == current && it.type == 1 && it.ip != null }.forEach {
+                answers.filter { it.owner == current && it.type == question.type && it.ip != null }.forEach {
                     found.add(DnsAddress(it.ip!!, minOf(ttl, it.ttl)))
                 }
                 val cname = answers.firstOrNull { it.owner == current && it.type == 5 && it.target != null }

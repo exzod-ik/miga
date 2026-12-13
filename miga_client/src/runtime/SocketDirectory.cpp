@@ -11,7 +11,7 @@ uint64_t SocketDirectory::Version(const SocketTuple& tuple) const { return revis
 
 OwnerRecord SocketDirectory::Observe(SocketTuple tuple, std::shared_ptr<const SocketOwner> owner, Clock::time_point now) {
     std::unique_lock lock(mutex_);
-    if (tuple.protocol == 17) { tuple.remoteIp = 0; tuple.remotePort = 0; }
+    if (tuple.protocol == 17) { tuple.remoteIp = 0; tuple.remote6 = {}; tuple.remotePort = 0; }
     const auto key = PortKey(tuple);
     auto found = ports_.find(key);
     if (found != ports_.end()) {

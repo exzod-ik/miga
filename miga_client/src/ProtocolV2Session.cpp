@@ -983,9 +983,10 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
             return Connect(localAddress);
         }
     }
-    return Activate(reply, hash, deadline, request.version, sourcePort);
+    const auto keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
+    return Activate(reply, hash, deadline, request.version, sourcePort, OffersProtocol(response, keys.controlS2C, Revision22));
 }
-bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort) {
+bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort, bool ipv6) {
     const auto [first, last] = ControlPorts();
     if (reply.port < 1024 || (reply.port >= first && reply.port <= last) || reply.addresses.empty() || reply.addresses.size() > 16) return false;
     auto pending = std::make_shared<SessionSnapshot>();
@@ -993,6 +994,7 @@ bool ProtocolV2Session::Activate(const OpenReply& reply, const Key& hash, Clock:
     pending->keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
     pending->port = reply.port;
     pending->version = version;
+    pending->ipv6Supported = ipv6;
     pending->upgraded = upgradingProtocol_ && version == ControlVersion::V21;
     for (const auto& address : reply.addresses) {
         if (!address.first || !address.second || std::any_of(pending->addresses.begin(), pending->addresses.end(), [&address](const auto& item) { return item.second == address.second; }) || !pending->addresses.emplace(address).second) return false;
@@ -1093,7 +1095,7 @@ bool ProtocolV2Session::Resume(const SessionSnapshot& session) {
         const auto existing = session.addresses.find(address.first);
         if (existing == session.addresses.end() || existing->second != address.second) return false;
     }
-    return Activate(reply, hash_, deadline, session.version);
+    return Activate(reply, hash_, deadline, session.version, 0, session.ipv6Supported);
 }
 void ProtocolV2Session::CloseSession(const SessionSnapshot& session) {
     Message close{Operation::Close, NewRequest(), {}, session.version};

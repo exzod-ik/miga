@@ -147,7 +147,7 @@ public partial class RoutingEditor : UserControl
     {
         RedirectKind.Process => "Одно имя EXE на строку, например browser.exe.",
         RedirectKind.Domain => "Домен или маска поддоменов, например *.example.org.",
-        _ => "IPv4, CIDR или диапазон, по одному на строку."
+        _ => "IPv4/IPv6, CIDR или диапазон, по одному на строку."
     };
 
     private void RefreshComposer()

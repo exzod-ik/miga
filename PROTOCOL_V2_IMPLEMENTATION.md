@@ -12,6 +12,12 @@ MIGA 1.4.0 registers v2 as its only production protocol family. The [registratio
 - `miga_server/V2Server`: separate control/session transport, virtual-address routes, ordinary UDP data workers and TUN forwarding. `ClientStore` persists invitation records and accepted-handshake history in SQLite. Server resource bounds, administrative commands and isolated-test details are documented in `miga_server/PROTOCOL_V2.md`.
 - The Agent registers `ProtocolV2Invitation.Parse` in [ProtocolCatalog.cs](MIGA%20Agent/Models/ProtocolCatalog.cs). The UI uses `ProtocolInvitation` and `ProfileService`. Both platforms invoke `install.sh --install` or `install.sh --update` over SSH. The [server entry point](miga_server/install.sh) dispatches to the v2 scripts.
 
+## IPv6 data revision 2.2
+
+A server with IPv6 forwarding advertises `0x0202` in the existing authenticated HELLO_REPLY offer. This is a data extension. The invitation and control exchange stay at 2.0 or 2.1. The client verifies the offer with the session control key and retains the result on RESUME. Without the offer it keeps IPv4 working and drops IPv6 selected for the tunnel. Older clients ignore the additional revision.
+
+Each virtual IPv4 assignment also identifies one IPv6 address in `fd53:4d49:4741::/96` with that assignment in its last 32 bits. The client translates the source and the reverse destination with a transport checksum adjustment. The encrypted data record replaces the IPv6 version nibble with 8 to distinguish it from keepalive records using 6. The remaining header bits are unchanged. The receiver trims padding using the IPv6 payload length. Only unfragmented TCP and UDP immediately following the fixed header are supported. IPv6 UDP checksums are mandatory.
+
 ## Session administration
 
 An authenticated 2.1 READY advertises session administration in bit 62 of the generation word. Bit 63 continues to signal data probe support and bits 0–61 remain the generation. BIND and STATUS provide the same flags for the current bound socket. RESUME publishes the capability with the replacement generation and cancels outstanding requests from the retired path.

@@ -204,7 +204,7 @@ int Command(std::vector<std::string> arguments, std::string *output, int input)
                   arguments[0] == "ip" ? interfaceRetry : otherRetry;
     if (Clock::now().time_since_epoch().count() < retry.load(std::memory_order_relaxed))
         return -1;
-    if (arguments[0] == "iptables")
+    if (arguments[0] == "iptables" || arguments[0] == "ip6tables")
     {
         const auto wait = std::find(arguments.begin(), arguments.end(), "-w");
         if (wait != arguments.end() && (wait + 1 == arguments.end() || (wait + 1)->front() == '-'))
@@ -398,10 +398,10 @@ bool RuleTokens(const std::string &line, std::vector<std::string> &arguments)
         arguments.push_back(token);
     return true;
 }
-bool RemoveHooks(const std::string &table, const std::string &parent, const std::string &target)
+bool RemoveHooks(const std::string &table, const std::string &parent, const std::string &target, const std::string &tool)
 {
     std::string rules;
-    if (!Capture({"iptables", "-w", "-t", table, "-S", parent}, rules))
+    if (!Capture({tool, "-w", "-t", table, "-S", parent}, rules))
         return false;
     std::istringstream lines(rules);
     std::string line;
@@ -419,7 +419,7 @@ bool RemoveHooks(const std::string &table, const std::string &parent, const std:
         if (!own)
             continue;
         arguments[0] = "-D";
-        arguments.insert(arguments.begin(), {"iptables", "-w", "-t", table});
+        arguments.insert(arguments.begin(), {tool, "-w", "-t", table});
         if (!RunCommand(arguments))
             return false;
     }
@@ -844,6 +844,7 @@ bool V2Server::Impl::Initialize(const std::string &path)
         schedule = ScheduleKey(shared);
         if (!tun.Open(TextIp(subnet + 1) + "/16", RunCommand) || !SetupFirewall())
             return false;
+        ipv6 = SetupIpv6();
         std::vector<uint32_t> oldAddresses;
         std::vector<uint16_t> oldPorts;
         if (!store.ReservedAddresses(oldAddresses) || !store.ReservedPorts(oldPorts) || oldPorts.size() > 1024)
@@ -1864,8 +1865,9 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         return;
     }
     session->pending->keys = DeriveSession(parameters.secret, session->handshake, session->client, session->id);
-    const auto supported = uint32_t(portStart) + 2 <= portEnd
+    auto supported = uint32_t(portStart) + 2 <= portEnd
         ? std::vector<uint16_t>{Revision20, Revision21} : std::vector<uint16_t>{Revision20};
+    if (ipv6) supported.push_back(Revision22);
     response.extension = EncodeProtocolOffer(response, session->pending->keys.controlS2C, supported);
     Bytes output = Seal(envelope, EncodeMessage(response));
     if (output.empty() || firstReplies.size() >= static_cast<size_t>(maxSessions) * 1024)

@@ -21,11 +21,11 @@ object Checksum {
     fun valid(data: ByteArray, start: Int, length: Int) = finish(sum(data, start, length)) == 0
 
     private fun pseudoSum(data: ByteArray, protocol: Int, length: Int): Long =
-        sum(data, 12, 8) + protocol + length
+        (if (data[0].toInt() ushr 4 == 6) sum(data, 8, 32) else sum(data, 12, 8)) + protocol + length
 
     fun validTransport(data: ByteArray, offset: Int, protocol: Int): Boolean {
         val length = data.size - offset
-        if (protocol == 17 && u16(data, offset + 6) == 0) return true // IPv4 UDP checksum optional
+        if (protocol == 17 && u16(data, offset + 6) == 0) return data[0].toInt() ushr 4 == 4
         return finish(sum(data, offset, length, pseudoSum(data, protocol, length))) == 0
     }
 

@@ -10,6 +10,8 @@
 
 namespace {
 using namespace miga::v2;
+constexpr uint32_t tunnelAddress = 0x0afe5302;
+constexpr Address6 tunnelAddress6{0xfd, 0x53, 0x4d, 0x49, 0x47, 0x41, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2};
 struct Context {
     std::atomic<int> data{-1};
     std::shared_ptr<ProtocolV2Session> session;
@@ -72,7 +74,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
             mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent);
         context->session->SetMaximumPayload(1408);
         const auto controlCopy = dup(control);
-        constexpr uint32_t tunnelAddress = 0x0afe5302;
+
         if (controlCopy < 0 || !context->session->Start(tunnelAddress, controlCopy)) return 0;
         return reinterpret_cast<jlong>(context.release());
     } catch (...) { return 0; }
@@ -151,11 +153,18 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_e
         if (!context) return nullptr;
         auto packet = Read(env, input);
         size_t actual = 0; bool keepalive = false;
-        if (!ValidateInner(packet.data(), packet.size(), actual, keepalive) || keepalive || actual != packet.size()) return nullptr;
-        const auto original = Get32(packet.data() + 12);
+        const bool v6 = !packet.empty() && (packet[0] >> 4) == 6;
+        if (v6 ? !ValidateIpv6(packet.data(), packet.size(), actual)
+               : !ValidateInner(packet.data(), packet.size(), actual, keepalive) || keepalive || (packet[0] >> 4) != 4) return nullptr;
+        if (actual != packet.size()) return nullptr;
+        const auto original = v6 ? tunnelAddress : Get32(packet.data() + 12);
         const auto state = context->session->Snapshot();
         if (!state || !state->addresses.count(original)) { context->session->RequestAddress(original); return nullptr; }
-        if (port != state->port || !TranslateAddress(packet.data(), packet.size(), original, state->addresses.at(original), true)) return nullptr;
+        if (port != state->port) return nullptr;
+        const auto id = state->addresses.at(original);
+        if (v6) {
+            if (!state->ipv6Supported || !Translate6(packet.data(), packet.size(), tunnelAddress6, Virtual6(id), true)) return nullptr;
+        } else if (!TranslateAddress(packet.data(), packet.size(), original, id, true)) return nullptr;
         Bytes output;
         if (!EncryptData(state->keys.dataC2S, state->keys.prefixC2S, packet.data(), packet.size(), output, 1408)) return nullptr;
         return Write(env, output);
@@ -176,6 +185,11 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_miga_android_ProtocolV2Native_d
         if (context->session->ReceiveSessionAdmin(*state, output)) return nullptr;
         const auto path = context->UpdateProbePath(*state);
         if (output.empty()) return nullptr;
+        if (ClassifyDataRecord(output[0]) == DataRecordKind::IPv6) {
+            if (!state->ipv6Supported || !state->addresses.count(tunnelAddress) ||
+                !Translate6(output.data(), output.size(), Virtual6(state->addresses.at(tunnelAddress)), tunnelAddress6, false)) return nullptr;
+            return Write(env, output);
+        }
         if ((output[0] >> 4) != 4) {
             Id token{};
             if (!context->awaitingProbeReply ||

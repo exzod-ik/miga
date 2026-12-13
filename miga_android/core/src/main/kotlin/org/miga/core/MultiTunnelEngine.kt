@@ -61,7 +61,7 @@ class MultiTunnelEngine(
     private data class Active(val server: ServerTransport, val reader: Thread)
     private data class DirectActive(val stack: DirectPacketStack, val generation: Long)
     private data class AuxiliaryPort(val profileId: String, val generation: Long, var observed: Boolean = false)
-    private data class Pin(val id: String?, val generation: Long, var seen: Long, val actualIp: Int? = null)
+    private data class Pin(val id: String?, val generation: Long, var seen: Long, val actualIp: IpAddress? = null)
     private data class ServerFlow(val id: String, val generation: Long, val wire: FlowKey)
     private sealed interface Target {
         data class Server(val value: ServerTransport) : Target
@@ -261,7 +261,7 @@ class MultiTunnelEngine(
         val packet = Ipv4Packet.parseOwned(bytes) ?: run { malformedOutgoing.incrementAndGet(); return }
         val key = FlowKey.from(packet)
         val now = clock.elapsedMillis()
-        if (fullProfileId != null && !PublicRoutes.isPublic(key.destinationIp)) return
+        if (fullProfileId != null && !PublicRoutes.isPublic(key.destination)) return
         if (fullProfileId == null && packet.protocol == 17 && key.destinationPort == 53 &&
             key.destinationIp == DNS_ADDRESS) {
             val message = DnsParser.parse(packet.bytes.copyOfRange(packet.headerLength + 8, packet.bytes.size))
@@ -312,7 +312,7 @@ class MultiTunnelEngine(
         if (maxMss < 1) return
         val clamped = packet.clampMssForSend(maxMss) ?: return
         val actualIp = synchronized(lock) { pins[key]?.actualIp }
-        val payload = if (actualIp != null && actualIp != key.destinationIp)
+        val payload = if (actualIp != null && actualIp != key.destination)
             PacketRewrite.address(packet.copy(bytes = clamped), actualIp, true) else clamped
         if (fullProfileId == null && packet.protocol == 6 && key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS) {
             val generations = synchronized(lock) { active.mapValues { it.value.server.generation } }
@@ -366,7 +366,7 @@ class MultiTunnelEngine(
                 retiredAuxiliaryPorts[key.sourcePort]?.let { now < it } == true
             }) return null
         if (synchronized(lock) { unknown[key]?.let { now >= it && now - it < 5_000 } == true }) return null
-        var mappedIp: Int? = null
+        var mappedIp: IpAddress? = null
         val auxiliary = if (key.protocol == 6 && key.destinationPort == 53 &&
             key.destinationIp == DNS_ADDRESS && key.sourceIp == VPN_ADDRESS)
             synchronized(lock) { auxiliaryPorts[key.sourcePort] } else null
@@ -385,11 +385,11 @@ class MultiTunnelEngine(
                 }
             } else {
             val uid = try { owner.ownerUid(key) } catch (_: Exception) { -1 }
-            val basic = routePolicy.decide(uid, key.destinationIp)
+            val basic = routePolicy.decide(uid, key.destination)
             val lookup = when (basic) {
-                is RouteDecision.Server -> if (uid in uidProfiles) dnsRouting?.lookup(key.destinationIp, basic.profileId,
+                is RouteDecision.Server -> if (uid in uidProfiles) dnsRouting?.lookup(key.destination, basic.profileId,
                     synchronized(lock) { active.mapValues { it.value.server.generation } }) else null
-                RouteDecision.Direct -> dnsRouting?.lookup(key.destinationIp, null,
+                RouteDecision.Direct -> dnsRouting?.lookup(key.destination, null,
                     synchronized(lock) { active.mapValues { it.value.server.generation } })
                 else -> null
             }
@@ -512,7 +512,7 @@ class MultiTunnelEngine(
             .coerceAtMost(TunnelPacketLimits.TUNNEL_MAX_MSS)
         val clamped = if (maxMss > 0) packet.clampMssForSend(maxMss) else null
         val payload = if (clamped != null && key != wireKey)
-            PacketRewrite.address(packet.copy(bytes = clamped), key.destinationIp, false) else clamped
+            PacketRewrite.address(packet.copy(bytes = clamped), key.destination, false) else clamped
         if (payload == null) { update(event.id, event.generation) { it.copy(malformed = it.malformed + 1) }; return }
         val stillOwned = synchronized(lock) {
             val pin = livePin(key, now)
@@ -543,7 +543,7 @@ class MultiTunnelEngine(
 
     private fun serverFlow(key: FlowKey, pin: Pin): ServerFlow? = pin.id?.let {
         val address = pin.actualIp
-        val wire = if (address != null && address != key.destinationIp) key.copy(destinationIp = address) else key
+        val wire = if (address != null && address != key.destination) key.copy(destination = address) else key
         ServerFlow(it, pin.generation, wire)
     }
 

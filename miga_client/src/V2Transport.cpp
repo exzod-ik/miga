@@ -79,6 +79,19 @@ runtime::DiagnosticAccess V2Transport::OpenDiagnostics() {
 const char* V2Transport::Send(uint8_t* work, size_t size, uint32_t local, runtime::DatagramOutput& output,
                               Bytes& icmp, bool& pending) {
     const auto state = native.Snapshot();
+    const bool v6 = size && (work[0] >> 4) == 6;
+    Address6 source{};
+    if (v6) {
+        if (size < 40 || size > MaxInner) return "v2_ipv6_invalid";
+        if (state && !state->ipv6Supported) return "v2_ipv6_unavailable";
+        std::copy_n(work + 8, 16, source.begin());
+        auto it = std::find(local6_.begin(), local6_.end(), source);
+        local = Local6Base + uint32_t(it - local6_.begin());
+        if (it == local6_.end()) {
+            if (local6_.size() >= 16) return "v2_ipv6_address_limit";
+            local6_.push_back(source);
+        }
+    }
     if (!state || !state->addresses.count(local)) {
         native.RequestAddress(local);
         pending = true;
@@ -86,7 +99,10 @@ const char* V2Transport::Send(uint8_t* work, size_t size, uint32_t local, runtim
     }
     output.prepare(output.context);
     const auto transmit = [&](uint8_t* packet, size_t length, bool lastInner) {
-        if (!TranslateAddress(packet, length, local, state->addresses.at(local), true)) return false;
+        const auto id = state->addresses.at(local);
+        if (v6) {
+            if (!Translate6(packet, length, source, Virtual6(id), true)) return false;
+        } else if (!TranslateAddress(packet, length, local, id, true)) return false;
         const auto maximumPayload = output.mtu > 28 ? output.mtu - 28 : 0;
         const auto capacity = (std::max)(length + 8, (std::min)(size_t(256), size_t(maximumPayload)));
         return output.builder.BuildGenerated(capacity, [&](uint8_t* data, size_t available) {
@@ -120,6 +136,17 @@ runtime::DecodedPacket V2Transport::Decode(const uint8_t* packet, size_t size, u
     if (native.ReceiveSessionAdmin(*state, decoded)) return {};
     if (adminOnly) return {nullptr, 0, "full_routing_wrong_server"};
     auto* inner = decoded.data();
+    if (!decoded.empty() && ClassifyDataRecord(inner[0]) == DataRecordKind::IPv6) {
+        if (!state->ipv6Supported || decoded.size() < 40) return {nullptr, 0, "v2_ipv6_unavailable"};
+        const auto id = Get32(inner + 36);
+        for (const auto& [local, assigned] : state->addresses) {
+            const auto index = local - Local6Base;
+            if (id == assigned && index < local6_.size() &&
+                Translate6(inner, decoded.size(), Virtual6(id), local6_[index], false))
+                return {inner, decoded.size()};
+        }
+        return {nullptr, 0, "v2_unknown_address"};
+    }
     if (decoded.size() < 20 || (inner[0] >> 4) != 4) return {nullptr, 0, "v2_invalid_response"};
     const auto virtualIp = Get32(inner + 16);
     const auto original = std::find_if(state->addresses.begin(), state->addresses.end(),
