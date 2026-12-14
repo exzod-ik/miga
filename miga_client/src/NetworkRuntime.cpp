@@ -15,6 +15,44 @@ void TranslateDirect(uint8_t* bytes, const PacketView& view, WINDIVERT_ADDRESS& 
     WinDivertHelperCalcChecksums(bytes, static_cast<UINT>(view.length), &address, 0);
 }
 
+void RejectSyntheticConnection(const Packet& packet, AsyncTunnelSender& sender, HANDLE network) {
+    const auto& view = packet.view;
+    const auto& tuple = view.tuple;
+    if (!packet.address.Outbound || tuple.ipv6 || (tuple.protocol != 6 && tuple.protocol != 17)) return;
+
+    std::array<uint8_t, 28 + 60 + 8> reply{};
+    auto* data = reply.data();
+    const auto* original = packet.bytes->data();
+    size_t length;
+    if (tuple.protocol == 6) {
+        if (!view.syn || (view.tcp.flags & 0x15)) return;
+        const auto tcpHeader = size_t(original[view.header + 12] >> 4) * 4;
+        const auto payload = static_cast<uint32_t>(view.length - view.header - tcpHeader);
+        length = 40;
+        data[9] = IPPROTO_TCP;
+        Write16(data + 20, tuple.remotePort);
+        Write16(data + 22, tuple.localPort);
+        Write32(data + 28, view.tcp.sequence + payload + 1);
+        data[32] = 0x50;
+        data[33] = 0x14;
+    } else {
+        length = 28 + view.header + 8;
+        data[9] = IPPROTO_ICMP;
+        data[20] = 3;
+        data[21] = 1;
+        std::copy_n(original, view.header + 8, data + 28);
+    }
+    data[0] = 0x45;
+    data[8] = 64;
+    Write16(data + 2, static_cast<uint16_t>(length));
+    Write32(data + 12, tuple.remoteIp);
+    Write32(data + 16, tuple.localIp);
+    WINDIVERT_ADDRESS address{};
+    address.Network = packet.address.Network;
+    if (WinDivertHelperCalcChecksums(data, static_cast<UINT>(length), &address, 0))
+        sender.SendDirect(network, data, length, address);
+}
+
 constexpr uint16_t BootstrapDnsPort = 53;
 constexpr uint16_t BootstrapDnsPayload = 1232;
 constexpr size_t MaximumHostsBytes = 1024 * 1024;
@@ -801,6 +839,7 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
         diagnostics.Observe(first.view.tuple, decision.owner->owner->process, decision.route, decision.reason);
     if (SyntheticAddress(first.view.tuple.remoteIp) &&
         decision.route.kind == FlowRoute::Kind::Unavailable) {
+        if (decision.negativeDnsAnswer) RejectSyntheticConnection(first, reinject, network);
         while (!group.packets.empty()) {Take(group); Drop(decision.reason);}
         RemoveWaiting(key);
         return;

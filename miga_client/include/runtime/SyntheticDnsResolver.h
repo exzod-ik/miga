@@ -49,7 +49,11 @@ private:
         std::vector<uint8_t> wire;
         Clock::time_point expires;
         uint32_t wakeAddress = 0;
+    };
+    struct Lookup {
         std::vector<Packet> listeners;
+        std::unordered_set<size_t> pendingServers;
+        uint8_t responseCode = 3;
     };
     struct Answer {
         std::vector<uint32_t> addresses;
@@ -57,13 +61,13 @@ private:
         uint16_t responseCode = 0;
     };
     bool StartQuery(const Key& key, const Packet& origin, PacketBufferPool& buffers,
-        Clock::time_point now, Outputs& outputs, uint32_t wakeAddress = 0, const Packet* listener = nullptr);
+        Clock::time_point now, Outputs& outputs, uint32_t wakeAddress = 0, bool clientQuery = false);
     static void QueueQuery(const QueryState& state, PacketBufferPool& buffers, Clock::time_point now, Outputs& outputs);
     const Answer* Resolve(const Key& key, const Packet& origin, PacketBufferPool& buffers,
         Clock::time_point now, Outputs& outputs, uint32_t wakeAddress);
     void Reply(const Packet& query, std::span<const uint8_t> wire, PacketBufferPool& buffers, Outputs& outputs);
     void FailClient(const Packet& query, PacketBufferPool& buffers, Outputs& outputs);
-    void AnswerClient(const Packet& query, const Answer& answer, PacketBufferPool& buffers, Outputs& outputs);
+    void Complete(const Key& key, const Answer* answer, PacketBufferPool& buffers, Outputs& outputs);
     bool Configure(const Configuration& config);
     void Start();
     Logger* logger_;
@@ -71,6 +75,7 @@ private:
     std::unordered_map<uint16_t, QueryState> queries_;
     DeadlineIndex<uint16_t> deadlines_;
     std::unordered_map<Key, uint16_t, KeyHash> pending_;
+    std::unordered_map<Key, Lookup, KeyHash> lookups_;
     std::unordered_map<Key, Answer, KeyHash> cache_;
     std::unordered_map<uint32_t, uint32_t> upstreams_;
     SOCKET socket_ = INVALID_SOCKET;

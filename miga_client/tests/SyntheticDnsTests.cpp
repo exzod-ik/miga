@@ -116,6 +116,14 @@ void NegativeTtl() {
     reply[3] &= 0xf0;
     const auto noData = ReadSyntheticDnsResponse(reply);
     assert(noData && noData->responseCode == 0 && noData->addresses.empty() && noData->negativeTtl == 30);
+    const uint8_t ns[] = {0xc0, 0x0c, 0, 2, 0, 1, 0, 0, 0, 90, 0, 2, 0xc0, 0x0c};
+    auto referral = BuildSyntheticDnsAnswer(question, {}, 0);
+    referral[9] = 1;
+    referral.insert(referral.end(), std::begin(ns), std::end(ns));
+    assert(ReadSyntheticDnsResponse(referral)->referral);
+    referral[9] = 2;
+    referral.insert(referral.end(), std::begin(soa), std::end(soa));
+    assert(!ReadSyntheticDnsResponse(referral)->referral);
     const auto positive = ReadSyntheticDnsResponse(BuildSyntheticDnsAnswer(question, 0xc6120001u, 0, 70000));
     assert(positive && positive->addresses[0].second == 70000);
     reply.pop_back();

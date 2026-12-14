@@ -32,10 +32,11 @@
             readPacket(packet);
             return packet;
         };
-        const auto answer = [&](const std::vector<uint8_t>& query, uint32_t address, uint32_t ttl = 60) {
+        const auto answer = [&](const std::vector<uint8_t>& query, std::optional<uint32_t> address,
+            uint32_t ttl = 60, uint8_t code = 0) {
             const auto question = ParseSyntheticDnsQuestion(std::span<const uint8_t>(query).subspan(28));
             assert(question);
-            const auto wire = BuildSyntheticDnsAnswer(*question, address, 0, ttl);
+            const auto wire = BuildSyntheticDnsAnswer(*question, address, code, ttl);
             return dns(wire, {17, Read32(query.data() + 16), 53, Read32(query.data() + 12),
                 Read16(query.data() + 20)}, false);
         };
@@ -95,6 +96,7 @@
             receive(query);
             assert(submissions.size() == before + 3);
             fromServer(answer(secondQuery, shared), 2);
+            assert(submissions.size() == before + 5);
             receive(answer(directQuery, shared));
             assert(submissions.size() == before + 5);
             fromServer(answer(firstQuery, shared), 1);
@@ -155,11 +157,12 @@
         const auto directQuery = submissions[before + 1];
         const auto lateQuery = unwrap(submissions[before + 2], 2);
         fromServer(answer(firstQuery, shared), 2);
-        receive(answer(directQuery, 0xcb007180, 20));
         assert(submissions.size() == before + 3);
+        receive(answer(directQuery, 0xcb007180, 20));
+        assert(submissions.size() == before + 4);
         fromServer(answer(firstQuery, shared, 120), 1);
         assert(submissions.size() == before + 4);
-        const auto tunnelIp = dnsAddress(1001, 53001, 120);
+        const auto tunnelIp = dnsAddress(1001, 53001, 20);
         assert(directIp != tunnelIp);
 
         const uint32_t local = 0xc0000201, real = 0xcb007180;
@@ -308,28 +311,108 @@
         receive(unknown);
         assert(submissions.size() == before);
 
-        const auto missing = BuildSyntheticDnsQuery("missing.example", 1, 1004);
-        receive(dns(missing, {17, 0xc0000201, 53000, resolver, 53}, true));
+        const auto queryName = [&](const char* name, uint16_t id) {
+            receive(dns(BuildSyntheticDnsQuery(name, 1, id), {17, local, 53000, resolver, 53}, true));
+        };
+        const auto negative = [&](const std::vector<uint8_t>& query, uint8_t code) {
+            return answer(query, std::nullopt, 0, code);
+        };
+        const auto checkNegative = [&](size_t index, uint16_t id, uint8_t code) {
+            const auto& reply = submissions.at(index);
+            assert(Read16(reply.data() + 28) == id);
+            const auto parsed = ReadSyntheticDnsResponse(std::span<const uint8_t>(reply).subspan(28));
+            assert(parsed && parsed->responseCode == code && parsed->addresses.empty());
+        };
+
+        queryName("wpad.example", 1004);
         assert(submissions.size() == before + 3);
-        const auto missingDirect = submissions[before];
-        const auto missingQuestion = ParseSyntheticDnsQuestion(std::span<const uint8_t>(missingDirect).subspan(28));
-        assert(missingQuestion);
-        const auto negative = BuildSyntheticDnsAnswer(*missingQuestion, {}, 3);
-        receive(dns(negative, {17, resolver, 53, 0xc0000201, port}, false));
+        receive(negative(submissions[before], 3));
+        queryName("wpad.example", 1008);
+        fromServer(negative(unwrap(submissions[before + 2], 2), 3), 2);
+        assert(submissions.size() == before + 3);
+        fromServer(negative(unwrap(submissions[before + 1], 1), 3), 1);
+        assert(submissions.size() == before + 5);
+        checkNegative(before + 3, 1004, 3);
+        checkNegative(before + 4, 1008, 3);
+
+        for (const uint8_t code : {0, 2}) {
+            before = submissions.size();
+            queryName("empty.example", 1009);
+            fromServer(negative(unwrap(submissions[before + 1], 1), code), 1);
+            receive(negative(submissions[before], 3));
+            assert(submissions.size() == before + 3);
+            fromServer(negative(unwrap(submissions[before + 2], 2), 0), 2);
+            assert(submissions.size() == before + 4);
+            checkNegative(before + 3, 1009, code);
+        }
+
+        before = submissions.size();
+        queryName("split.example", 1010);
+        receive(negative(submissions[before], 3));
+        assert(submissions.size() == before + 3);
+        fromServer(answer(unwrap(submissions[before + 1], 1), shared), 1);
         assert(submissions.size() == before + 4);
-        const auto missingIp = dnsAddress(1004, 53000, 0);
-        auto missingFlow = MakePacket(true, 53208);
-        Write32(missingFlow.bytes->data() + 16, missingIp);
-        readPacket(missingFlow);
-        observe(missingFlow, 111, "unrelated.exe");
-        receive(missingFlow);
-        receive(other(1, local, missingIp, 8, 16));
+        const auto splitIp = dnsAddress(1010);
+        const auto connectToSplit = [&](Packet packet, uint64_t endpoint, const char* process) {
+            Write32(packet.bytes->data() + 16, splitIp);
+            readPacket(packet);
+            observe(packet, endpoint, process);
+            receive(packet);
+            return packet;
+        };
+        const auto checkLocalError = [&](size_t length, uint8_t protocol) {
+            const auto& reply = submissions.back();
+            assert(!lastSubmissionOutbound && reply.size() == length && reply[9] == protocol);
+            assert(Read32(reply.data() + 12) == splitIp && Read32(reply.data() + 16) == local);
+            auto recalculated = reply;
+            assert(WinDivertHelperCalcChecksums(recalculated.data(), static_cast<UINT>(length), nullptr, 0));
+            assert(reply == recalculated);
+        };
+        connectToSplit(MakePacket(true, 53208, 80), 111, "unrelated.exe");
+        assert(submissions.size() == before + 5);
+        checkLocalError(40, 6);
+        const auto& reset = submissions.back();
+        assert(Read16(reset.data() + 20) == 80 && Read16(reset.data() + 22) == 53208);
+        assert(reset[33] == 0x14 && Read32(reset.data() + 28) == 124);
+        auto invalidSyn = MakePacket(true, 53210);
+        (*invalidSyn.bytes)[33] = 0x12;
+        connectToSplit(invalidSyn, 113, "unrelated.exe");
+        receive(other(1, local, splitIp, 8, 16));
+        assert(submissions.size() == before + 5);
+        const auto deniedUdp = connectToSplit(MakePacket(false, 53209), 112, "late.exe");
+        assert(submissions.size() == before + 5);
+        fromServer(negative(unwrap(submissions[before + 2], 2), 0), 2);
+        assert(submissions.size() == before + 6);
+        checkLocalError(56, 1);
+        const auto& unreachable = submissions.back();
+        assert(unreachable[20] == 3 && unreachable[21] == 1);
+        assert(std::equal(deniedUdp.bytes->begin(), deniedUdp.bytes->begin() + 28, unreachable.begin() + 28));
+        connectToSplit(MakePacket(true, 53211), 114, "chrome.exe");
+        assert(submissions.size() == before + 7 && Read32(unwrap(submissions.back(), 1).data() + 16) == shared);
+
+        before = submissions.size();
+        queryName("partial.example", 1011);
+        fromServer(negative(unwrap(submissions[before + 1], 1), 2), 1);
+        assert(submissions.size() == before + 3);
+        receive(answer(submissions[before], shared));
+        assert(submissions.size() == before + 4);
+        const auto partialIp = dnsAddress(1011);
+        auto failed = MakePacket(true, 53212);
+        Write32(failed.bytes->data() + 16, partialIp);
+        readPacket(failed);
+        observe(failed, 115, "chrome.exe");
+        receive(failed);
+        assert(submissions.size() == before + 4);
+        fromServer(negative(unwrap(submissions[before + 2], 2), 3), 2);
         assert(submissions.size() == before + 4);
 
-        const auto timeout = BuildSyntheticDnsQuery("timeout.example", 1, 1005);
-        receive(dns(timeout, {17, 0xc0000201, 53000, resolver, 53}, true));
-        assert(submissions.size() == before + 7);
-        const auto firstTimeoutQuery = submissions[before + 4];
+        before = submissions.size();
+        queryName("timeout.example", 1005);
+        assert(submissions.size() == before + 3);
+        const auto firstTimeoutQuery = submissions[before];
+        fromServer(negative(unwrap(submissions[before + 1], 1), 3), 1);
+        fromServer(negative(unwrap(submissions[before + 2], 2), 3), 2);
+        assert(submissions.size() == before + 3);
         SyntheticDnsResolver::Outputs retries;
         const auto retryTime = Clock::now() + std::chrono::milliseconds(2100);
         runtime->syntheticDns.Cleanup(retryTime, *runtime->config, runtime->buffers, retries);
