@@ -129,13 +129,26 @@ function migrate(PDO $db, int $version): void {
         sql($db, "INSERT IGNORE INTO miga_smtp (id,settings) VALUES(1,'{}')");
         sql($db, 'UPDATE miga_settings SET version=6 WHERE id=1 AND version=5');
     }
-    if ($version < 7) {
-        $row = sql($db,'SELECT * FROM miga_settings WHERE id=1')->fetch(PDO::FETCH_ASSOC);
-        foreach (array_keys(CLIENTS) as $platform) {
-            if (!array_key_exists($platform.'_release', $row))
-                sql($db, "ALTER TABLE miga_settings ADD COLUMN {$platform}_release MEDIUMTEXT NULL");
+    $current = schema($db);
+    if ($current < SCHEMA) migratePortal($db,$current,SCHEMA,require __DIR__.'/migrations.php');
+}
+
+function migratePortal(PDO $db, int $from, int $to, array $steps): void {
+    ensure(schema($db) === $from && $to > $from,'Проверьте версию базы данных.');
+    $undo = [];
+    try {
+        for ($i = $from + 1; $i <= $to; $i++) {
+            ensure(isset($steps[$i]),'В выпуске отсутствует шаг миграции.');
+            $undo[] = $steps[$i]($db);
         }
-        sql($db, 'UPDATE miga_settings SET version=7 WHERE id=1 AND version=6');
+        ensure(sql($db,'UPDATE miga_settings SET version=? WHERE id=1 AND version=?',[$to,$from])->rowCount() === 1);
+    } catch (Throwable $error) {
+        try {
+            foreach (array_reverse($undo) as $rollback) $rollback();
+        } catch (Throwable) {
+            throw new InvalidArgumentException('Откат базы не завершён. Проверьте резервную копию.');
+        }
+        throw $error;
     }
 }
 

@@ -1,6 +1,15 @@
 <?php
 declare(strict_types=1);
 $source = is_file(__DIR__ . '/src/repository.php') ? __DIR__ . '/src' : __DIR__ . '/../src';
+$portalLock = null;
+if (is_file($source.'/../config.php')) {
+    $portalLock = @fopen($source.'/../config.php','rb');
+    if (!$portalLock || !flock($portalLock,LOCK_SH | LOCK_NB)) {
+        http_response_code(503);
+        header('Retry-After: 5');
+        exit;
+    }
+}
 require $source . '/repository.php';
 
 header('Content-Type: application/json; charset=utf-8');

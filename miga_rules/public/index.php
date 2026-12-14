@@ -1,6 +1,15 @@
 <?php
 declare(strict_types=1);
 $source = is_file(__DIR__ . '/src/repository.php') ? __DIR__ . '/src' : __DIR__ . '/../src';
+$portalLock = null;
+if (is_file($source.'/../config.php')) {
+    $portalLock = @fopen($source.'/../config.php','rb');
+    if (!$portalLock || !flock($portalLock,LOCK_SH | LOCK_NB)) {
+        http_response_code(503);
+        header('Retry-After: 5');
+        exit;
+    }
+}
 require $source . '/repository.php';
 
 require $source . '/views.php';
@@ -8,6 +17,7 @@ require $source . '/account.php';
 require $source . '/recovery.php';
 require $source . '/recovery-views.php';
 require $source . '/admin.php';
+require $source . '/portal.php';
 $nonce = base64_encode(random_bytes(18));
 ini_set('display_errors', '0');
 header("Content-Security-Policy: default-src 'self'; script-src 'nonce-$nonce'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'");
@@ -144,9 +154,18 @@ function handle(PDO $db, string $action, ?array $user, int $version): void {
         renewSession();
         go('catalog');
     }
+    if ($action === 'portal-update') {
+        global $portalLock;
+        ensure(!empty($user['admin']) && $version === SCHEMA && is_resource($portalLock));
+        $migrator = param('migration_user') === '' ? $db : connectDb(migrationAccount(require CONFIG));
+        $installed = portalInstall(dirname(CONFIG),FTP_LAYOUT,param('release'),$portalLock,db:$migrator);
+        go('upgrade','Портал обновлён до версии '.$installed.'.');
+    }
     if ($action === 'upgrade') {
         ensure(!empty($user['admin']) && param('backup') === 'yes' && $version < SCHEMA);
         $migrator = connectDb(migrationAccount(require CONFIG));
+        global $portalLock;
+        ensure(is_resource($portalLock) && flock($portalLock,LOCK_EX | LOCK_NB),'Портал занят. Повторите попытку.');
         migrate($migrator, schema($migrator));
         recordEvent($migrator, 'upgrade', (int)$user['id']);
         renewSession();
@@ -261,7 +280,7 @@ function page(PDO $db, string $page, ?array $user, int $version): void {
     if ($page === 'upgrade') {
         ensure(!empty($user['admin']));
         echo '<h1>Обновление репозитория</h1>';
-        if ($version === SCHEMA) { echo 'Установлена актуальная версия базы данных.'; return; }
+        if ($version === SCHEMA) { portalPage(); return; }
         ensure($version < SCHEMA, 'Загрузите новую версию приложения');
         echo '<p>Шаг 1 из 2 · Версия базы ', $version, ' → ', SCHEMA, '</p>';
         form('upgrade');
@@ -375,7 +394,7 @@ try {
         'admin-reset','invite','review'=>'?p=admin',
         'forgot','reset','confirm'=>'?p=forgot',
         'publish'=>'?p=publish',
-        'upgrade'=>'?p=upgrade',
+        'upgrade','portal-update'=>'?p=upgrade',
         default=>'?'
     };
     echo '<h1>Действие не выполнено</h1><p>',h($e instanceof InvalidArgumentException || $e instanceof Throttled ? $e->getMessage() :
