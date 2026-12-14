@@ -12,7 +12,7 @@ try {
     foreach ($file in 'index.php','api.php','style.css','favicon.ico') {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $PSScriptRoot "public\$file"),$file)
     }
-    foreach ($file in 'account','admin','captcha','captcha-image','mail','recovery','recovery-views','repository','security','smtp','views') {
+    foreach ($file in 'account','admin','captcha','captcha-image','mail','recovery','recovery-views','repository','security','smtp','updates','views') {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $PSScriptRoot "src\$file.php"),"src/$file.php")
     }
 } finally { $archive.Dispose() }

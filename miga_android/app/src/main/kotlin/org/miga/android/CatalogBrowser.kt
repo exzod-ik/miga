@@ -134,7 +134,7 @@ internal class CatalogBrowser(private val context: Context) {
         val value = text.trim()
         if (value.length > MaxLength || !value.startsWith("{")) return false
         return try {
-            JSONObject(value).has("lists")
+            JSONObject(value).let { it.has("lists") || it.has("update") }
         } catch (_: Exception) {
             false
         }

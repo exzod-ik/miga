@@ -181,18 +181,34 @@ function handle(PDO $db, string $action, ?array $user, int $version): void {
         go('catalog', 'Список опубликован');
     }
     ensure(!empty($user['admin']), 'Нет прав администратора');
+    if ($action === 'github_release') {
+        header('Content-Type: application/json; charset=utf-8');
+        try {
+            throttle($db,'github-release',(string)$user['id'],30,60);
+            echo json_encode(['files'=>githubRelease(param('link'),param('platform'))],JSON_THROW_ON_ERROR);
+        } catch (Throwable $e) {
+            http_response_code(400);
+            echo json_encode(['error'=>$e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось получить данные релиза.']);
+        }
+        exit;
+    }
     if ($action === 'settings') {
+        ensure(param('release_settings') === '1', 'Обновите страницу настроек.');
+        $metadata = [];
         ensure(isset(MODES[param('mode')]));
         foreach (array_keys(CLIENTS) as $platform) {
             $url = param($platform);
             ensure($url === '' || (strlen($url) <= 1024 && filter_var($url, FILTER_VALIDATE_URL) &&
                 parse_url($url, PHP_URL_SCHEME) === 'https' && parse_url($url, PHP_URL_USER) === null), 'Нужна HTTPS-ссылка');
+            $item = releaseMetadata($url,trim(param($platform.'_version')),trim(param($platform.'_size')),
+                trim(param($platform.'_sha256')),trim(param($platform.'_changes')));
+            $metadata[] = $item === null ? null : json_encode($item,JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
         }
         ensure(param('captcha_settings') === '1', 'Обновите страницу настроек.');
         $db->beginTransaction();
         try {
-            sql($db, 'UPDATE miga_settings SET registration=?,windows_url=?,android_url=? WHERE id=1',
-                [param('mode'),param('windows'),param('android')]);
+            sql($db, 'UPDATE miga_settings SET registration=?,windows_url=?,android_url=?,windows_release=?,android_release=? WHERE id=1',
+                [param('mode'),param('windows'),param('android'),...$metadata]);
             sql($db, 'UPDATE miga_captcha SET registration=?,login=? WHERE id=1',
                 [(int)(param('captcha_registration') === '1'),(int)(param('captcha_login') === '1')]);
             recordEvent($db, 'settings', (int)$user['id']);
@@ -270,10 +286,13 @@ function page(PDO $db, string $page, ?array $user, int $version): void {
         echo '<h1>Скачать MIGA</h1>';
         echo '<div class="downloads">';
         foreach (CLIENTS as $key => $label) {
+            $release = publishedUpdate($options,$key);
             $url = $options[$key.'_url'];
             if (preg_match('~^https://localhost(?::[0-9]+)?(/downloads/[a-z0-9_.-]+\.(?:msi|apk))$~iD', $url, $match))
                 $url = $match[1];
             echo '<article class="panel"><span class="file ',$key,'">',icon($key),'</span><h2>',h($label),'</h2>',
+                $release ? '<p>Версия '.h($release['version']).' · '.round($release['size']/1048576,1).' МБ</p>' : '',
+                !empty($release['changes']) ? '<details><summary>Что нового</summary><p>'.nl2br(h($release['changes'])).'</p></details>' : '',
                 $url ? '<a class="button" href="'.h($url).'">'.icon('download').'Скачать</a>' : '<small>Ссылка пока не задана</small>','</article>';
         }
         echo '</div>';
@@ -390,6 +409,39 @@ echo $content; ?>
 </main>
 <script nonce="<?=h($nonce)?>">
 document.querySelector('.notice button')?.addEventListener('click', event => event.currentTarget.closest('.notice').remove())
+for (const button of document.querySelectorAll('[data-release]')) {
+    button.addEventListener('click', async () => {
+        const platform = button.dataset.release
+        const link = prompt('Ссылка на релиз GitHub', 'https://github.com/exzod-ik/miga/releases/tag/')
+        if (!link) return
+        const fields = button.form.elements
+        button.disabled = true
+        button.textContent = 'Получаем данные…'
+        try {
+            const response = await fetch(location.pathname, {
+                method: 'POST',
+                body: new URLSearchParams({action: 'github_release', platform, link, csrf: fields.csrf.value})
+            })
+            const data = await response.json()
+            if (data.error) return alert(data.error)
+            const files = data.files
+            let file = files[0]
+            if (files.length > 1) {
+                const number = prompt('Укажите номер файла\n' + files.map((item,i) => (i+1) + '. ' + item.name).join('\n'))
+                if (!number) return
+                file = files[Number(number)-1]
+                if (!file) return alert('Некорректный номер файла')
+            }
+            fields[platform].value = file.url
+            for (const key of ['version','size','sha256','changes']) fields[platform+'_'+key].value = file[key]
+            if (!file.sha256) alert('GitHub не вернул SHA-256. Заполните поле вручную.')
+        } catch { alert('Не удалось получить релиз. Проверьте подключение и сеанс администратора.') }
+        finally {
+            button.disabled = false
+            button.textContent = 'Заполнить из GitHub'
+        }
+    })
+}
 const linkToken = document.querySelector('input[name=token]')
 if (linkToken && /^#[a-f0-9]{64}$/.test(location.hash)) {
     linkToken.value = location.hash.slice(1)

@@ -40,6 +40,7 @@ namespace MIGA_Agent.Views
             _dialogService = dialogService;
             try { RulesUrl.Text = RuleCatalog.Source; }
             catch (Exception error) { SourceStatus.Text = error.Message; }
+            InitializeUpdates();
             ThemeSelection.SelectedValue = ThemePreference.Selected;
             ThemeSelection.SelectionChanged += ThemeSelection_Changed;
             _adminConfig = adminConfig;
@@ -115,6 +116,10 @@ namespace MIGA_Agent.Views
             {
                 var value = RulesUrl.Text.Trim();
                 RulesUrl.Text = RuleCatalog.Save(value);
+                _updates.ChangeSource(RulesUrl.Text);
+                _updates.Save();
+                UpdateStatus.Text = "";
+                ShowRelease();
                 SourceStatus.Text = value.Length == 0 ? "Выбран источник по умолчанию." : "Источник сохранён.";
             }
             catch (Exception error) { SourceStatus.Text = error.Message; }
@@ -407,7 +412,7 @@ namespace MIGA_Agent.Views
             if (_forceClose)
                 return;
 
-            if (DataContext is MainViewModel active && !active.CanInteractWithConfiguration)
+            if (_startingInstaller || DataContext is MainViewModel active && !active.CanInteractWithConfiguration)
             {
                 e.Cancel = true;
                 return;

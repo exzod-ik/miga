@@ -82,7 +82,7 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     $runtime = $relative.StartsWith('Runtime\', [StringComparison]::OrdinalIgnoreCase)
     if ($name -match '(?i)\.(log|pdb|p12|pem|key|dpapi)$' -or $name -in @('MIGA Agent.exe','MIGA Client.exe','MIGA Admin.exe') -or ($name -match '(?i)\.json$' -and (!$runtime -or $name -notin @('Microsoft.NETCore.App.deps.json', 'Microsoft.NETCore.App.runtimeconfig.json', 'Microsoft.WindowsDesktop.App.deps.json', 'Microsoft.WindowsDesktop.App.runtimeconfig.json')))) { throw "Forbidden payload: $relative" }
     $expectedFeature = switch -Regex ($name) {
-        '^(MIGA\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
+        '^(MIGA\.exe|MigaUpdater\.exe|miga_client\.exe|miga_diagnostics\.exe|WinDivert\.dll|WinDivert64\.sys)$' { 'Client'; break }
         '^(miga_server|install\.sh|install-v2\.sh|update-v2\.py|ServerVersion\.inc|prepare-dependencies\.sh)$' { 'Client'; break }
         default { 'Common' }
     }
@@ -113,7 +113,7 @@ if ($shortcuts.Count -ne 2 -or @($shortcuts | Where-Object Name -ne 'MIGA').Coun
     @($shortcuts | Where-Object Directory -eq 'DesktopFolder').Count -ne 1) {
     throw 'Expected one MIGA shortcut in the Start menu and one on the desktop.'
 }
-foreach ($required in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe','miga_server','install.sh','install-v2.sh','update-v2.py','ServerVersion.inc','prepare-dependencies.sh')) {
+foreach ($required in @('MIGA.exe','MigaUpdater.exe','miga_client.exe','miga_diagnostics.exe','miga_server','install.sh','install-v2.sh','update-v2.py','ServerVersion.inc','prepare-dependencies.sh')) {
     if (!$targetPaths.ContainsKey($required)) { throw "Missing unified payload: $required" }
 }
 $service = $xml.SelectSingleNode('//*[local-name()="ServiceInstall" and @Name="MigaClient"]')
@@ -124,6 +124,25 @@ if ($controls.Count -ne 1 -or !([int]$controls[0][0] -band 1)) { throw 'MSI must
 $operator = @(Query 'SELECT `Value` FROM `Registry` WHERE `Name` = ''OperatorSid''' 1)
 if ($operator.Count -ne 1 -or $operator[0][0] -ne '[UserSID]') { throw 'Missing per-user tunnel authorization.' }
 if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client') { throw 'Service is outside the mandatory application feature.' }
+$msiSigner = (Get-AuthenticodeSignature -LiteralPath $MsiPath).SignerCertificate
+if ($msiSigner) {
+    $updater = Join-Path $stage 'MigaUpdater.exe'
+    & $updater --verify $MsiPath $productVersion | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Updater rejected signed MSI.' }
+    & $updater --verify $MsiPath '0.0.0' | Out-Null
+    if ($LASTEXITCODE -ne 1620) { throw 'Updater failed version check.' }
+    $damaged = Join-Path $ReportDirectory 'damaged.msi'
+    Copy-Item -LiteralPath $MsiPath -Destination $damaged
+    $stream = [IO.File]::Open($damaged,'Open','ReadWrite','None')
+    try {
+        $stream.Position = [long]($stream.Length / 2)
+        $byte = $stream.ReadByte()
+        $stream.Position--
+        $stream.WriteByte($byte -bxor 1)
+    } finally { $stream.Dispose() }
+    & $updater --verify $damaged $productVersion | Out-Null
+    if ($LASTEXITCODE -ne 13) { throw 'Updater failed integrity check.' }
+}
 $clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA.deps.json') -Raw
 if ($clientDeps -notmatch 'SSH.NET' -or $clientDeps -notmatch 'System.ServiceProcess.ServiceController') { throw 'MIGA does not reference both SSH and the local service.' }
 $sdkVersion = (& dotnet --version).Trim()

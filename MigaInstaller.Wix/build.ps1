@@ -11,6 +11,7 @@ param(
     [string]$WinDivertArchive,
     [string]$OutputDirectory,
     [string]$VerificationDirectory,
+    [string]$StageForWix,
     [switch]$Verify
 )
 $ErrorActionPreference = 'Stop'
@@ -110,6 +111,15 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ZXing-LICENSE.txt') -Destination $payload
     & $msbuild (Join-Path $PSScriptRoot 'ServiceState.vcxproj') /t:Build /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64
     if ($LASTEXITCODE -ne 0) { throw 'Installer service-state helper build failed.' }
+    & $msbuild (Join-Path $PSScriptRoot 'MigaUpdater.vcxproj') /t:Build /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64
+    if ($LASTEXITCODE -ne 0) { throw 'Updater build failed.' }
+    Copy-Item -LiteralPath (Join-Path $env:MigaOutputRoot 'MigaUpdater\bin\x64\Release\MigaUpdater.exe') -Destination $payload
+    if ($StageForWix) {
+        New-Item -ItemType Directory -Path $StageForWix -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath (Join-Path $env:MigaOutputRoot 'ServiceState\bin\x64\Release\ServiceState.dll') -Destination $StageForWix
+        Copy-Item -LiteralPath $payload -Destination $StageForWix -Recurse
+        return
+    }
     & dotnet build (Join-Path $PSScriptRoot 'MigaInstaller.Wix.wixproj') --configuration Release "/p:ProductVersion=$ProductVersion" "/p:PayloadDir=$payload" "/p:ClientPublishDir=$clientPublishDir" "/p:DotNetRuntimeVersion=$DotNetRuntimeVersion"
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed.' }
     $relativePackage = "MigaInstaller.Wix\bin\Release\ru-RU\MIGA-$ProductVersion-x64.msi"
@@ -119,7 +129,8 @@ try {
     $finalPackage = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($finalPackage)
     if ($Verify) {
         $verificationWork = Join-Path $work 'verification'
-        & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'tests\VerifyPackage.ps1') -MsiPath $package -PayloadDir $payload -BuildOutputRoot $env:MigaOutputRoot -RuntimeVersion $DotNetRuntimeVersion -ReportDirectory $verificationWork -PublishedMsiPath $finalPackage
+        $verifyShell = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Process -Id $PID).Path } else { (Get-Command pwsh.exe -ErrorAction Stop).Source }
+        & $verifyShell -NoProfile -File (Join-Path $PSScriptRoot 'tests\VerifyPackage.ps1') -MsiPath $package -PayloadDir $payload -BuildOutputRoot $env:MigaOutputRoot -RuntimeVersion $DotNetRuntimeVersion -ReportDirectory $verificationWork -PublishedMsiPath $finalPackage
         if ($LASTEXITCODE -ne 0) { throw 'MSI payload verification failed.' }
     }
     New-Item -ItemType Directory -Path (Split-Path $finalPackage -Parent) -Force | Out-Null
