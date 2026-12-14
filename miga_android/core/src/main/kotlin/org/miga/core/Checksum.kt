@@ -38,6 +38,11 @@ object Checksum {
         put16(data, checksumOffset, value)
     }
 
+    internal fun echo(data: ByteArray, header: Int, ipv6: Boolean): Int {
+        val length = data.size - header
+        return finish(sum(data, header, length, if (ipv6) pseudoSum(data, 58, length) else 0L))
+    }
+
     fun writeIpv4(data: ByteArray, headerLength: Int) {
         put16(data, 10, 0)
         put16(data, 10, finish(sum(data, 0, headerLength)))
