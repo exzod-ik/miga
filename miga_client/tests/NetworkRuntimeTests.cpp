@@ -47,6 +47,7 @@ struct ProtocolV2SessionTestAccess {
 namespace {
 std::vector<std::vector<uint8_t>> submissions;
 std::mutex submissionMutex;
+bool lastSubmissionOutbound = false;
 struct SendState {DWORD length; bool cancelled = false;};
 std::unordered_map<OVERLAPPED*, SendState> pendingSends;
 BOOL PendingSend(HANDLE, const VOID*, UINT length, UINT*, UINT64,
@@ -98,8 +99,9 @@ BOOL WINAPI CancelMock(HANDLE, OVERLAPPED* operation) {
 BOOL CloseMock(HANDLE) {return TRUE;}
 BOOL ShutdownMock(HANDLE, WINDIVERT_SHUTDOWN) {return TRUE;}
 BOOL SendMock(HANDLE, const VOID* data, UINT length, UINT* sent, UINT64,
-    const WINDIVERT_ADDRESS*, UINT addresses, OVERLAPPED*) {
+    const WINDIVERT_ADDRESS* metadata, UINT addresses, OVERLAPPED*) {
     std::lock_guard lock(submissionMutex);
+    lastSubmissionOutbound = metadata[addresses / sizeof(WINDIVERT_ADDRESS) - 1].Outbound != 0;
     size_t offset = 0;
     for (UINT i = 0; i < addresses / sizeof(WINDIVERT_ADDRESS); ++i) {
         const auto size = Ipv4BatchPacketLength(static_cast<const uint8_t*>(data), length, offset);

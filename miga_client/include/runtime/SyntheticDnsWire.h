@@ -23,6 +23,7 @@ struct SyntheticDnsResponse {
     uint32_t negativeTtl = 0;
     uint16_t responseCode = 0;
     bool truncated = false;
+    bool referral = false;
 };
 
 std::optional<std::string> NormalizeSyntheticDnsName(std::string_view name);

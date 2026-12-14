@@ -203,6 +203,8 @@ std::optional<SyntheticDnsResponse> ReadSyntheticDnsResponse(std::span<const uin
             seenOpt = true;
             response.responseCode |= static_cast<uint16_t>((record.ttl >> 24) << 4);
         }
+        if (index >= answerCount && index < answerCount + authorityCount && record.klass == 1 && record.type == 2)
+            response.referral = true;
         if (index >= answerCount && index < answerCount + authorityCount && record.klass == 1 && record.type == 6) {
             const auto end = record.dataOffset + record.dataSize;
             auto member = record.dataOffset;
@@ -224,6 +226,7 @@ std::optional<SyntheticDnsResponse> ReadSyntheticDnsResponse(std::span<const uin
     if (offset != data.size())
         return std::nullopt;
     response.negativeTtl = negativeTtl.value_or(0);
+    if (negativeTtl) response.referral = false;
     if (response.responseCode != 0) return response;
 
     std::string current = response.name;

@@ -104,6 +104,7 @@ void SyntheticDnsResolver::Stop() {
     queries_.clear();
     deadlines_.Clear();
     pending_.clear();
+    lookups_.clear();
     cache_.clear();
     upstreams_.clear();
 }
@@ -121,6 +122,7 @@ bool SyntheticDnsResolver::Configure(const Configuration& config) {
         queries_.clear();
         deadlines_.Clear();
         pending_.clear();
+        lookups_.clear();
         cache_.clear();
         upstreams_.clear();
         listeners_ = 0;
@@ -142,20 +144,18 @@ void SyntheticDnsResolver::Cleanup(Clock::time_point now, const Configuration& c
             QueueQuery(state, buffers, now, outputs);
             continue;
         }
-        for (const auto& listener : state.listeners) FailClient(listener, buffers, outputs);
-        listeners_ -= state.listeners.size();
+        Complete(state.key, nullptr, buffers, outputs);
         pending_.erase(state.key);
         queries_.erase(found);
     }
 }
 
 bool SyntheticDnsResolver::StartQuery(const Key& key, const Packet& origin, PacketBufferPool& buffers,
-    Clock::time_point now, Outputs& outputs, uint32_t wakeAddress, const Packet* listener) {
+    Clock::time_point now, Outputs& outputs, uint32_t wakeAddress, bool clientQuery) {
     if (!key.upstream || !key.source) return false;
     if (const auto pending = pending_.find(key); pending != pending_.end()) {
         auto& state = queries_.at(pending->second);
         if (wakeAddress) state.wakeAddress = wakeAddress;
-        if (listener) {state.listeners.push_back(*listener); ++listeners_;}
         return true;
     }
     if (queries_.size() >= maxQueries) return false;
@@ -169,15 +169,14 @@ bool SyntheticDnsResolver::StartQuery(const Key& key, const Packet& origin, Pack
     if (wire.empty()) return false;
     const SocketTuple tuple{17, key.source, Port(), key.upstream, 53};
     QueryState state{key, tuple, origin.address, std::move(wire), now + queryLifetime, wakeAddress};
-    if (listener) {state.listeners.push_back(*listener); ++listeners_;}
     const auto position = queries_.emplace(id, std::move(state)).first;
     pending_.emplace(key, id);
     deadlines_.Set(id, now + retryDelay);
     cache_.erase(key);
     QueueQuery(position->second, buffers, now, outputs);
-    if (listener) {
-        outputs.back().packet.captured = listener->captured;
-        outputs.back().packet.waitedForRoute = listener->waitedForRoute;
+    if (clientQuery) {
+        outputs.back().packet.captured = origin.captured;
+        outputs.back().packet.waitedForRoute = origin.waitedForRoute;
     }
     return true;
 }
@@ -209,15 +208,31 @@ void SyntheticDnsResolver::FailClient(const Packet& query, PacketBufferPool& buf
     if (question) Reply(query, BuildSyntheticDnsAnswer(*question, {}, 2), buffers, outputs);
 }
 
-void SyntheticDnsResolver::AnswerClient(const Packet& query, const Answer& answer, PacketBufferPool& buffers, Outputs& outputs) {
-    const auto question = ParseSyntheticDnsQuestion(Payload(query));
-    if (!question) return;
-    if (answer.responseCode != 0 && answer.responseCode != 3) {
-        FailClient(query, buffers, outputs);
-        return;
+void SyntheticDnsResolver::Complete(const Key& key, const Answer* answer, PacketBufferPool& buffers, Outputs& outputs) {
+    const auto found = lookups_.find({key.name, 0, key.upstream, key.source});
+    if (found == lookups_.end()) return;
+    auto& lookup = found->second;
+    if (!lookup.pendingServers.erase(key.server)) return;
+
+    std::optional<uint32_t> address;
+    uint32_t ttl = 0;
+    if (answer && !answer->addresses.empty()) {
+        address = store_.FindOrAllocate(key.name);
+        lookup.responseCode = address ? 0 : 2;
+        ttl = answer->ttl;
+    } else {
+        if (!answer || (answer->responseCode != 0 && answer->responseCode != 3))
+            lookup.responseCode = 2;
+        else if (answer->responseCode == 0 && lookup.responseCode == 3)
+            lookup.responseCode = 0;
+        if (!lookup.pendingServers.empty()) return;
     }
-    const auto address = store_.FindOrAllocate(question->name);
-    Reply(query, BuildSyntheticDnsAnswer(*question, address, address ? 0 : 2, answer.ttl), buffers, outputs);
+    for (const auto& listener : lookup.listeners) {
+        const auto question = ParseSyntheticDnsQuestion(Payload(listener));
+        if (question) Reply(listener, BuildSyntheticDnsAnswer(*question, address, lookup.responseCode, ttl), buffers, outputs);
+    }
+    listeners_ -= lookup.listeners.size();
+    lookups_.erase(found);
 }
 
 bool SyntheticDnsResolver::Query(const Packet& packet, const Configuration& config, PacketBufferPool& buffers,
@@ -235,17 +250,30 @@ bool SyntheticDnsResolver::Query(const Packet& packet, const Configuration& conf
     if (upstreams_.size() >= 64 && !upstreams_.contains(packet.view.tuple.localIp)) upstreams_.clear();
     upstreams_[packet.view.tuple.localIp] = upstream;
     Cleanup(now, config, buffers, outputs);
-    Key key{*normalized, replyServer, upstream, packet.view.tuple.localIp};
-    if (!StartQuery(key, packet, buffers, now, outputs, 0, &packet))
-        FailClient(packet, buffers, outputs);
-    if (replyServer) {
-        key.server = 0;
-        StartQuery(key, packet, buffers, now, outputs);
+    Key key{*normalized, 0, upstream, packet.view.tuple.localIp};
+    const auto [found, inserted] = lookups_.try_emplace(key);
+    auto& lookup = found->second;
+    if (inserted) {
+        const auto start = [&](size_t server) {
+            key.server = server;
+            if (StartQuery(key, packet, buffers, now, outputs, 0, true))
+                lookup.pendingServers.insert(server);
+            else
+                lookup.responseCode = 2;
+        };
+        start(replyServer);
+        if (replyServer) start(0);
+        for (const auto& server : config.servers) {
+            if (server.transport->id != replyServer) start(server.transport->id);
+        }
+        if (lookup.pendingServers.empty()) {
+            lookups_.erase(found);
+            FailClient(packet, buffers, outputs);
+            return true;
+        }
     }
-    for (const auto& server : config.servers) {
-        key.server = server.transport->id;
-        if (key.server != replyServer) StartQuery(key, packet, buffers, now, outputs);
-    }
+    lookup.listeners.push_back(packet);
+    ++listeners_;
     return true;
 }
 
@@ -281,7 +309,11 @@ void SyntheticDnsResolver::Route(const Packet& packet, const Configuration& conf
     const auto id = server ? server->transport->id : 0;
     const auto* answer = Resolve({*name, id, upstream, packet.view.tuple.localIp}, packet, buffers, now, outputs, ip);
     if (!answer) {decision.resolutionPending = true; return;}
-    if (answer->addresses.empty()) return;
+    if (answer->addresses.empty()) {
+        decision.negativeDnsAnswer = answer->responseCode == 0 || answer->responseCode == 3;
+        if (decision.negativeDnsAnswer) decision.reason = "synthetic_dns_negative";
+        return;
+    }
     decision.route = {id ? FlowRoute::Kind::Tunnel : FlowRoute::Kind::Direct, id, answer->addresses.front()};
     decision.reason = "synthetic_address_resolved";
 }
@@ -306,15 +338,15 @@ void SyntheticDnsResolver::Response(const Packet& packet, size_t server, const C
             answer.ttl = answer.addresses.empty() ? ttl : (std::min)(answer.ttl, ttl);
             answer.addresses.push_back(address);
         }
+        if (answer.addresses.empty() && (!message->addresses.empty() || message->referral)) answer.responseCode = 2;
     }
     if (answer.responseCode == 3 && logger_)
         logger_->log(LOGGER_LEVEL_WARNING, "synthetic_dns_nxdomain name=" + LogValue(message->name) +
             " server_id=" + std::to_string(server));
-    for (const auto& listener : state.listeners) AnswerClient(listener, answer, buffers, outputs);
+    Complete(state.key, &answer, buffers, outputs);
     wakeAddress = state.wakeAddress;
     if (cache_.size() >= maxCachedAnswers) cache_.erase(cache_.begin());
     cache_.insert_or_assign(state.key, std::move(answer));
-    listeners_ -= state.listeners.size();
     pending_.erase(state.key);
     deadlines_.Erase(found->first);
     queries_.erase(found);
