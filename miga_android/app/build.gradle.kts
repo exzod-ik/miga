@@ -100,9 +100,11 @@ dependencies {
 }
 
 val protocolNativeInputs = rootProject.fileTree("..") {
+    include("miga_android/app/src/main/cpp/ProtocolV3Jni.cpp")
     include("miga_android/build-v2.py", "miga_android/app/src/main/cpp/ProtocolV2Jni.cpp")
     include("miga_client/src/ProtocolV2Session.cpp", "miga_client/include/ProtocolV2Session.h")
-    include("Shared/ProtocolV2.*", "Shared/ProtocolV2Packets.*", "Shared/ControlPortSignature.h", "Shared/InternetChecksum.*", "Shared/nlohmann/**/*.hpp")
+    include("miga_client/src/ProtocolV3Session.cpp", "miga_client/include/ProtocolV3Session.h")
+    include("Shared/ProtocolV2.*", "Shared/ProtocolV3.*", "Shared/ProtocolV2Packets.*", "Shared/ControlPortSignature.h", "Shared/InternetChecksum.*", "Shared/nlohmann/**/*.hpp")
     include("dependencies/manifest.json", "dependencies/libsodium-*.tar.gz", "dependencies/noise-c-*.tar.gz")
 }
 val protocolAbis = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")

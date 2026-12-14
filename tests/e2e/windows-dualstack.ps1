@@ -1,4 +1,6 @@
-param([Parameter(Mandatory)][int]$InterfaceIndex)
+param([Parameter(Mandatory)][int]$InterfaceIndex,
+      [ValidateSet('auto','v2','3.0')][string]$Transport = 'auto',
+      [switch]$ExpectUnavailable, [switch]$MeasureStream)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -40,6 +42,7 @@ function Wait-Tunnel([int]$State) {
 
 function Set-TestMode([string]$Mode) {
     $server = @{protocol=2; profile_id=$profileId; redirect_domains=@('*.issue18.test')}
+    if ($Transport -ne 'auto') { $server.transport = $Transport }
     $settings = @{protocol=2; routing_mode=$Mode; log_level='info'; dns_resolver_enabled=$false; servers=@($server)}
     if ($Mode -eq 'split') { $server.redirect_ips = @("$v4", "$v6/128") }
     else { $settings.full_routing_profile_id = $profileId }
@@ -119,6 +122,48 @@ function Confirm-Probe($Phase, $Name, [byte[]]$Request, [byte[]]$Answer, [byte[]
     Write-Output "PROBE $Phase $Name $digest"
 }
 
+function Test-Stream {
+    $clientSocket = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new($local4, 0))
+    try {
+        $clientSocket.NoDelay = $true
+        $clientSocket.Connect($v4, 42019)
+        $stream = $clientSocket.GetStream()
+        $stream.ReadTimeout = 10000
+        $stream.WriteTimeout = 10000
+        $sample = [byte[]]::new(32)
+        $random.GetBytes($sample)
+        $received = [byte[]]::new(32)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        for ($i=0; $i -lt 33; $i++) {
+            if ($i -eq 1) { $timer.Restart() }
+            $stream.Write($sample, 0, 32)
+            $offset = 0
+            while ($offset -lt 32) {
+                $read = $stream.Read($received, $offset, 32 - $offset)
+                if (!$read) { throw 'EOF in latency probe' }
+                $offset += $read
+            }
+            if ([Convert]::ToBase64String($sample) -cne [Convert]::ToBase64String($received)) { throw 'Bad latency echo' }
+        }
+        $rtt = [math]::Round($timer.Elapsed.TotalMilliseconds / 32, 2)
+        $bytes = [byte[]]::new(1048576)
+        $random.GetBytes($bytes)
+        $timer.Restart()
+        $stream.Write($bytes, 0, $bytes.Length)
+        $answer = [byte[]]::new(32)
+        $offset = 0
+        while ($offset -lt 32) {
+            $read = $stream.Read($answer, $offset, 32 - $offset)
+            if (!$read) { throw 'EOF in stream probe' }
+            $offset += $read
+        }
+        $timer.Stop()
+        if ([Convert]::ToBase64String($sha.ComputeHash($bytes)) -cne [Convert]::ToBase64String($answer)) { throw 'Bad TCP digest' }
+        $rate = [math]::Round(8.388608 / $timer.Elapsed.TotalSeconds, 2)
+        Write-Output "PASS TCP IPv4 RTT_ms=$rtt upload_Mbps=$rate"
+    } finally { $clientSocket.Dispose() }
+}
+
 function Test-Traffic([string]$Phase) {
     foreach ($address in @($v4, $v6)) {
         $family = if ($address.Equals($v4)) { 'v4' } else { 'v6' }
@@ -185,16 +230,23 @@ try {
     $changed = $true
     Set-TestMode split
     Send-Control 129
-    Wait-Config split
-    Test-Traffic split
-    Set-TestMode full
-    Send-Control 128
-    Wait-Config full
-    Test-Traffic full
-    Write-Output 'STAGE restart'
-    Restart-Service MigaClient
-    Wait-Config full
-    Test-Traffic restart
+    if ($ExpectUnavailable) {
+        Start-Sleep -Seconds 32
+        Test-Isolation
+        Write-Output 'PASS no transport fallback'
+    } else {
+        Wait-Config split
+        Test-Traffic split
+        Set-TestMode full
+        Send-Control 128
+        Wait-Config full
+        Test-Traffic full
+        if ($MeasureStream) { Test-Stream }
+        Write-Output 'STAGE restart'
+        Restart-Service MigaClient
+        Wait-Config full
+        Test-Traffic restart
+    }
     Send-Control 130
     Wait-Tunnel 1
     Test-Isolation

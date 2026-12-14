@@ -230,9 +230,15 @@ public partial class MainViewModel
 
     internal bool AdminLocalServiceRunning() => _localService.GetStatus() == ServiceControllerStatus.Running;
 
-    internal Task<DirectServerAdminSession> OpenDirectAdminSessionAsync(AdminCardProfile profile) =>
-        DirectServerAdminSession.OpenAsync(_configService.ConfigFilePath, profile.Profile.StoredCredentialId ?? profile.Id,
+    internal bool DirectAdminAllowed => _savedMaxProtocolVersion != "2.0";
+
+    internal Task<DirectServerAdminSession> OpenDirectAdminSessionAsync(AdminCardProfile profile)
+    {
+        if (!DirectAdminAllowed)
+            throw new ServerAdminAccessException("Для управления сервером через MIGA нужна версия протокола не ниже 2.1.");
+        return DirectServerAdminSession.OpenAsync(_configService.ConfigFilePath, profile.Profile.StoredCredentialId ?? profile.Id,
             profile.Fingerprint, profile.ClientId);
+    }
 
     internal ServerAdminRequest AdminCardRequest(AdminCardProfile profile) =>
         ServerAdministration.ViaProfile(_profileAccess, profile.Id, profile.Fingerprint, profile.ClientId);

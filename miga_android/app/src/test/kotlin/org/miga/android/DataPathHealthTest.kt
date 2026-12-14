@@ -91,6 +91,25 @@ class DataPathHealthTest {
         assertFalse(health.noResponse(41_000))
     }
 
+    @Test fun probeExceptionRequestsPathRecoveryWithoutStoppingOtherPaths() {
+        val failed = DataPathHealth()
+        val healthy = DataPathHealth()
+        for (path in listOf(failed, healthy)) {
+            path.usePath(1)
+            path.sent(0)
+        }
+        assertTrue(failed.check(15_000) { throw java.net.SocketException("probe failed") })
+        assertFalse(failed.noResponse(20_000))
+        assertFalse(failed.check(20_000) { error("waiting for new traffic") })
+        assertFalse(healthy.check(15_000) { true })
+        healthy.replied()
+        assertFalse(healthy.noResponse(20_000))
+        failed.usePath(2)
+        failed.sent(20_000)
+        assertFalse(failed.check(35_000) { true })
+        assertTrue(failed.noResponse(40_000))
+    }
+
     @Test fun failedLocalSendsDoNotCountAsMissingServerReplies() {
         val health = DataPathHealth()
         health.usePath(1)

@@ -13,6 +13,7 @@ interface PacketDevice : Closeable {
 data class ReceivedDatagram(val bytes: ByteArray, val sourceIp: Int, val sourcePort: Int, val receivedAtNanos: Long? = null)
 
 interface DatagramTransport : Closeable {
+    fun deferTcp(packet: ByteArray): Boolean = false
     fun receive(): ReceivedDatagram?
     fun send(bytes: ByteArray, destinationPort: Int)
     fun send(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray) = send(bytes, destinationPort)

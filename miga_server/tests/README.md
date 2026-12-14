@@ -8,6 +8,10 @@ Protocol v2 isolated storage and session tests use the production SQLite store a
 
 Run `python3 miga_server/tests/run-v2-tests.py` from a Linux checkout. It builds the pinned dependencies locally, compiles the SQLite store test, the common Windows/Linux wire-vector review, and the private runtime fixture, then executes them with C++17 and `-Wall -Wextra -Werror`. OpenSSL headers/libraries must already be available; set `MIGA_OPENSSL_PREFIX` for a local static installation. See [the runtime notes](../PROTOCOL_V2.md) for resource bounds and unverified live scenarios.
 
+Run `python3 miga_server/tests/run-v2-tests.py v3-benchmark` explicitly for the CPU benchmark. Repeat with `Build/protocol-v2/linux-tests/v3-benchmark --idle-255` to populate 255 extra synthetic session and allocation entries. The benchmark uses one authenticated loopback client, the server event loops and a datagram socketpair in place of TUN. It excludes periodic maintenance. Keep both builds on the same logical CPU with `taskset -c 0` and alternate their order.
+
+Each `DATA` line lists burst size, IP protocol, IP packet size and five server CPU samples in ns per packet. Each sample covers 8192 packets per direction after a 1024-packet warm-up per direction. The benchmark subtracts the driving thread's CPU time from process CPU time and checks payloads and order. Each `STORE` line gives CPU ns per pair of SQLite lookups (`Get` and `IsRevoked`) over 4096 pairs. These measurements exclude elapsed network time and the cost of a real TUN interface.
+
 Interface IP cache tests (Linux only, no root, TUN or firewall changes):
 
 ```sh

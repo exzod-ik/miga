@@ -39,12 +39,20 @@ import java.util.UUID
 class EndToEndInstrumentation : Instrumentation() {
     private var suite = ""
     private var relayPort = 0
+    private var transportMode = "auto"
+    private var resumePath = false
+    private var maximum = "auto"
+    private var directServer = false
     private var stage = "fixture"
     private var activity: Activity? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         suite = arguments?.getString("suite").orEmpty()
+        transportMode = arguments?.getString("transport") ?: "auto"
+        resumePath = arguments?.getString("recover") == "true"
+        maximum = arguments?.getString("maxProtocolVersion") ?: "auto"
+        directServer = arguments?.getString("directServer") == "true"
         relayPort = arguments?.getString("port")?.toIntOrNull() ?: 0
         start()
     }
@@ -54,7 +62,7 @@ class EndToEndInstrumentation : Instrumentation() {
         val status = try {
             check(targetContext.packageName == "org.miga.android.e2e")
             val localFixture = suite == "remove-admin-invitation" || suite == "copy-admin-invitation"
-            val config = if (localFixture || suite == "import-admin-invitation" || suite == "dualstack") JSONObject() else
+            val config = if (localFixture || suite == "import-admin-invitation" || suite in listOf("dualstack", "socket")) JSONObject() else
                 JSONObject(targetContext.filesDir.resolve("e2e.json").readText())
             val fixture = runBlocking {
                 when {
@@ -63,14 +71,15 @@ class EndToEndInstrumentation : Instrumentation() {
                     else -> null
                 }
             }
-            activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            if (suite != "socket") activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             runOnMainSync { activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             runBlocking {
                 when (suite) {
                     "provision" -> provision(config, expectFailure = false)
                     "reject-unreachable-bind" -> provision(config, expectFailure = true)
                     "transport" -> transport(config)
-                    "dualstack" -> DualStackTunnel(this@EndToEndInstrumentation, relayPort).run { stage = it }
+                    "socket" -> DualStackTunnel(this@EndToEndInstrumentation, relayPort).socketCheck(transportMode, resumePath) { stage = it }
+                    "dualstack" -> DualStackTunnel(this@EndToEndInstrumentation, relayPort).run(directServer, maximum) { stage = it }
                     "remove-admin-invitation" -> verifyAdministrationRemoval(checkNotNull(fixture))
                     "copy-admin-invitation" -> verifyAdministrationCopy(checkNotNull(fixture))
                     "import-admin-invitation" -> verifyAdministrationImport(checkNotNull(fixture))

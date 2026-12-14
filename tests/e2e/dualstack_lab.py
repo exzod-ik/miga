@@ -24,6 +24,14 @@ FRAME = struct.Struct("!HHH")
 BINARY = Path.cwd() / "miga_server"
 
 
+output_lock = threading.Lock()
+
+
+def emit(*fields):
+    with output_lock:
+        print(*fields, flush=True)
+
+
 def run(*args):
     return subprocess.check_output(args, text=True, timeout=12)
 
@@ -54,11 +62,14 @@ def configure(server, peer):
 
 
 @contextmanager
-def start_server(ns, root, host):
+def start_server(ns, root, host, *, local_observer=False):
     config = root / "fixture.json"
-    config.write_text(json.dumps(dict(protocol=2, host=host, interface="wan", virtual_subnet="10.82.0.0/16",
-                                      control_ports=[26010, 26019], max_sessions=4, dns_server=DNS,
-                                      state_directory=str(root / "state"))))
+    settings = dict(protocol=2, host=host, interface="wan", virtual_subnet="10.82.0.0/16",
+                    control_ports=[26010, 26019], max_sessions=4, dns_server=DNS,
+                    state_directory=str(root / "state"))
+    if os.getenv("MIGA_TEST_V3") != "default":
+        settings["enable_transport_3"] = os.getenv("MIGA_TEST_V3") == "1"
+    config.write_text(json.dumps(settings))
     server = subprocess.Popen(["ip", "netns", "exec", ns, BINARY, "--config", config], cwd=root,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     try:
@@ -75,7 +86,51 @@ def start_server(ns, root, host):
                 raise RuntimeError(f"Missing {tool} NAT")
         reply = run(BINARY, "client", "add", "--name", "dualstack", "--limit", "1", "--request-id",
                     secrets.token_hex(16), "--config", config, "--json")
-        yield json.loads(reply)["versioned_invitation"].encode("ascii")
+        stopped = threading.Event()
+
+        def sessions_snapshot():
+            if not local_observer:
+                return json.loads(run(BINARY, "session", "list", "--config", config, "--json"))["sessions"]
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                client.settimeout(3)
+                client.connect(str(root / "state/admin.sock"))
+                credentials = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                if struct.unpack("3i", credentials)[1] != os.geteuid():
+                    raise PermissionError("Unexpected administrator socket owner")
+                client.sendall(b'{"scope":"session","operation":"list"}')
+                return json.loads(client.recv(65536))["sessions"]
+
+        def observe():
+            last = None
+            sessions = {}
+            failures = 0
+            while not stopped.wait(0.5 if local_observer else 0.3):
+                try:
+                    rows = sessions_snapshot()
+                except (subprocess.CalledProcessError, OSError, KeyError, ValueError):
+                    failures += 1
+                    if failures >= 3:
+                        emit("ACTIVE unavailable")
+                        return
+                    continue
+                failures = 0
+                active = [row["protocol"] for row in rows if row["state"] == "active"]
+                if os.environ.get("MIGA_HANDOVER") == "1":
+                    ids = [sessions.setdefault(row["id"], len(sessions) + 1)
+                           for row in rows if row["state"] == "active"]
+                    if ids:
+                        emit("SESSION " + " ".join(map(str, ids)))
+                if active != last and active:
+                    emit("ACTIVE " + ",".join(active))
+                last = active
+
+        observer = threading.Thread(target=observe, daemon=True)
+        observer.start()
+        try:
+            yield json.loads(reply)["versioned_invitation"].encode("ascii")
+        finally:
+            stopped.set()
+            observer.join(13)
     finally:
         server.terminate()
         try:
@@ -106,35 +161,96 @@ def dns_reply(query):
 def record(label, request, source):
     expected = "2001:db8:18:1::1" if label.startswith("v6") else "192.0.2.1"
     outcome = "NAT" if source == expected else "WRONG_SOURCE"
-    print(outcome, label, hashlib.sha256(request).hexdigest(), flush=True)
+    emit(f"{outcome} {label} {hashlib.sha256(request).hexdigest()}")
 
 
 def responder(sock, family, protocol):
     while True:
-        if protocol == "tcp":
+        if protocol == "stream":
+            client, peer = sock.accept()
+            with client:
+                client.settimeout(12)
+                if peer[0] != "192.0.2.1":
+                    raise RuntimeError("Wrong TCP stream source")
+                for _ in range(33):
+                    client.sendall(receive(client, 32))
+                client.sendall(hashlib.sha256(receive(client, 1048576)).digest())
+        elif protocol == "tcp":
             client, peer = sock.accept()
             with client:
                 client.settimeout(6)
-                data = receive(client, 4096)
+                try:
+                    data = receive(client, 4096)
+                    client.sendall(data)
+                except (OSError, EOFError):
+                    emit(f"TCP_ERROR {family}")
+                    continue
                 record(f"{family}-tcp-{len(data)}", data, peer[0])
-                client.sendall(data)
         else:
             data, peer = sock.recvfrom(4096)
             if protocol == "dns":
                 reply = dns_reply(data)
                 if reply is None:
                     continue
-                record("dns-A" if data[-3] == 1 else "dns-AAAA", data[2:], peer[0])
+                label = "dns-A" if data[-3] == 1 else "dns-AAAA"
+                request = data[2:]
             else:
-                reply = data
-                record(f"{family}-udp-{len(data)}", data, peer[0])
+                reply = request = data
+                label = f"{family}-udp-{len(data)}"
             sock.sendto(reply, peer)
+            record(label, request, peer[0])
+
+
+def tcp_continuity(listener, family):
+    expected = "192.0.2.1" if family == "v4" else "2001:db8:18:1::1"
+    while True:
+        client, peer = listener.accept()
+        with client:
+            emit(f"STREAM OPEN {family}")
+            client.settimeout(35)
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            digest = hashlib.sha256()
+            count = 0
+            phase = 0
+            seen = [0, 0, 0]
+            try:
+                if peer[0] != expected:
+                    raise ValueError("Unexpected NAT source")
+                while True:
+                    first = client.recv(256)
+                    if not first:
+                        break
+                    frame = first + receive(client, 256 - len(first))
+                    sequence, marker = struct.unpack_from("!II", frame)
+                    if sequence != count or marker > 2 or marker not in (phase, phase + 1) or count >= 600:
+                        raise ValueError("Invalid stream sequence")
+                    client.sendall(frame)
+                    digest.update(frame)
+                    count += 1
+                    phase = marker
+                    seen[phase] += 1
+                    if seen[phase] == 5:
+                        emit(f"STREAM PHASE {family} {phase} {count}")
+                if min(seen) < 5:
+                    raise ValueError("Incomplete stream")
+                emit(f"STREAM DONE {family} {count} {digest.hexdigest()}")
+            except (OSError, EOFError, ValueError) as error:
+                emit(f"STREAM ERROR {family} {type(error).__name__}")
 
 
 def start_responders(peer):
     enter_namespace(peer)
+    stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    stream.bind((ECHO4, 42019))
+    stream.listen()
+    threading.Thread(target=responder, args=(stream, "v4", "stream"), daemon=True).start()
     for host in [ECHO4, ECHO6, DNS]:
         ipv6 = host == ECHO6
+        if host != DNS and os.environ.get("MIGA_TEST_TCP") == "1":
+            listener = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind((host, 42020))
+            listener.listen()
+            threading.Thread(target=tcp_continuity, args=(listener, "v6" if ipv6 else "v4"), daemon=True).start()
         for protocol in (["dns"] if host == DNS else ["tcp", "udp"]):
             sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET,
                                  socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM)
@@ -157,6 +273,7 @@ def receive(conn, size):
 def relay(conn, invitation, deadline):
     clients = {}
     ports = set()
+    attempts = other = 0
 
     def announce():
         for row in Path("/proc/net/udp").read_text().splitlines()[1:]:
@@ -177,6 +294,7 @@ def relay(conn, invitation, deadline):
             for sock in ready:
                 if sock == conn:
                     if not conn.recv(1, socket.MSG_PEEK):
+                        emit("REQUESTS", attempts, other)
                         return
                     target, client, size = FRAME.unpack(receive(conn, FRAME.size))
                     if target not in ports or not 0 < size <= 4096:
@@ -187,7 +305,12 @@ def relay(conn, invitation, deadline):
                         udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                         udp.bind(("127.0.0.2", 0))
                         clients[client] = udp
-                    clients[client].sendto(receive(conn, size), ("127.0.0.1", target))
+                    request = receive(conn, size)
+                    if request[:2] == b"\0\x03" and request[4:8] == b"\x21\x12\xa4\x42":
+                        attempts += 1
+                    else:
+                        other += 1
+                    clients[client].sendto(request, ("127.0.0.1", target))
                 else:
                     data, (source, port) = sock.recvfrom(4096)
                     if source != "127.0.0.1":
@@ -223,13 +346,13 @@ def main():
         with start_server(server, Path(directory), host) as invitation:
             start_responders(peer)
             if windows:
-                print("READY", invitation.decode("ascii"), flush=True)
+                emit("READY", invitation.decode("ascii"))
                 if not select.select([sys.stdin], [], [], 300)[0] or sys.stdin.readline().strip() != "STOP":
                     raise RuntimeError("Windows runner disconnected")
             else:
                 enter_namespace(server)
                 ticket = secrets.token_hex(24)
-                print("READY", ticket, flush=True)
+                emit("READY", ticket)
                 ready, _, _ = select.select([listener, sys.stdin], [], [], 75)
                 if listener not in ready:
                     raise TimeoutError("No USB client")
@@ -239,7 +362,7 @@ def main():
                     if not hmac.compare_digest(receive(conn, 48), ticket.encode("ascii")):
                         raise ValueError("Wrong test ticket")
                     relay(conn, invitation, time.monotonic() + 140)
-    print("STOPPED", flush=True)
+    emit("STOPPED")
 
 
 if __name__ == "__main__":

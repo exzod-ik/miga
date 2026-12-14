@@ -11,11 +11,13 @@ internal data class SessionRefusal(val reason: Int, val retryAfterMs: Int)
 
 internal interface ProtocolTransport : DatagramTransport, SessionCodec {
     fun sessionReady(): Boolean
+    fun transportStatus(): String = ""
     fun refusal(): SessionRefusal?
     fun dataPathReady(): Boolean
     fun legacyDataPathActive(): Boolean = false
     fun dataPathNoResponse(now: Long): Boolean
-    fun physicalPathChanged(observed: PhysicalPath?): Boolean
+    fun readyPath3(): Pair<Network, Long>? = null
+    fun updatePhysicalPath(target: Network, observed: PhysicalPath?): Boolean
     fun rebind(target: Network, path: PhysicalPath?)
     fun checkDataPath(now: Long): Boolean
     fun lease(): DatagramTransport

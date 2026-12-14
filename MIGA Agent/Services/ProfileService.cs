@@ -103,7 +103,9 @@ public sealed partial class ProfileService
             throw new IOException("Неизвестное состояние подключения.");
         string? action = reply.RootElement.TryGetProperty("login_action", out var value) ? value.GetString() : null;
         string? reason = reply.RootElement.TryGetProperty("reason", out var reasonValue) ? reasonValue.GetString() : null;
-        if (reason is not ("server_busy" or "invitation_busy")) reason = null;
+        if (reason is not ("server_busy" or "invitation_busy" or "allocate_denied" or "binding_denied" or
+            "invitation_limit" or "server_limit" or "probe_timeout" or "login_timeout" or "commit_unknown" or
+            "commit_expired" or "channel_expired" or "allocation_expired" or "renewal_timeout")) reason = null;
         uint retryAfterMs = 0;
         if (reason is not null && reply.RootElement.TryGetProperty("retry_after_ms", out var retryValue) &&
             retryValue.ValueKind == JsonValueKind.Number && retryValue.TryGetUInt32(out var parsedRetry) &&
@@ -112,8 +114,11 @@ public sealed partial class ProfileService
         string? protocol = reply.RootElement.TryGetProperty("protocol", out var version) ? version.GetString() : null;
         return new(state, action == "try_legacy" ? action : null, reason, retryAfterMs)
         {
-            Protocol = protocol != null && ProtocolCatalog.Current.Supports(new(protocol)) ? protocol : null,
-            AdminReady = state == "ready" && ProtocolCatalog.Current.SupportsAdministration(protocol) &&
+            Protocol = protocol is "3.0" || protocol != null && ProtocolCatalog.Current.Supports(new(protocol)) ? protocol : null,
+            Generation = reply.RootElement.TryGetProperty("generation", out var gen) && gen.TryGetUInt64(out var number) ? number : 0,
+            Ipv6 = reply.RootElement.TryGetProperty("ipv6", out var ipv6) && ipv6.ValueKind == JsonValueKind.True,
+            Stage = protocol == "3.0" && reply.RootElement.TryGetProperty("stage", out var stage) ? stage.GetString() : null,
+            AdminReady = state == "ready" && (protocol == "3.0" || ProtocolCatalog.Current.SupportsAdministration(protocol)) &&
                 reply.RootElement.TryGetProperty("session_admin_ready", out var admin) && admin.ValueKind == JsonValueKind.True
         };
     }

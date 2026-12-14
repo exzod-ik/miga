@@ -57,6 +57,8 @@ namespace MIGA_Agent.Views
                 }
                 if (e.PropertyName is nameof(MainViewModel.SavedClientProfiles) or nameof(MainViewModel.HomePrimary))
                     RefreshOpenedTunnelProfile(viewModel);
+                if (e.PropertyName == nameof(MainViewModel.DirectAdminAllowed) && !viewModel.DirectAdminAllowed)
+                    _adminPanel?.CloseDirectSessions();
                 if (e.PropertyName == nameof(MainViewModel.ServiceStatus) && _adminPanel != null)
                     _ = _adminPanel.RefreshSelectedAdminAccessAsync();
             };

@@ -286,6 +286,8 @@ internal static class PendingOptionTests
             !model.ApplyConfigurationCommand.CanExecute(null) && (await store.ReadSnapshotAsync()).Revision == revision &&
             runtime.Starts == 0 && runtime.Stops == 0 && runtime.Applied == 0,
             "saving the theme changed the VPN configuration or required Apply");
+        model.MaxProtocolVersion = "2.1";
+        Check(model.HasUnsavedChanges && model.NeedsCloseConfirmation, "protocol limit edit not marked as pending");
         model.TunnelMaxMss = "1300";
         model.SaveThemeImmediately(originalTheme);
         Check(themes.SequenceEqual([selectedTheme, originalTheme]) && model.NeedsCloseConfirmation &&
@@ -314,7 +316,7 @@ internal static class PendingOptionTests
         decisions.Accept = true;
         Check(await model.SaveAndApplyConfigurationAsync(), "explicit conflict resolution didn't apply");
         current = await store.LoadAsync();
-        Check(current.TunnelMaxMss == 1300 && current.LogLevel == "warning" && !current.DnsResolverEnabled && runtime.Applied == 1 && !File.Exists(draftFile),
+        Check(current.MaxProtocolVersion == "2.1" && current.TunnelMaxMss == 1300 && current.LogLevel == "warning" && !current.DnsResolverEnabled && runtime.Applied == 1 && !File.Exists(draftFile),
             "confirmed apply did not commit the chosen fields");
 
         model.TunnelMaxMss = "1250";

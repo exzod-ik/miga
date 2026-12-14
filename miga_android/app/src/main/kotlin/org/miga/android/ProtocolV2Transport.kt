@@ -44,7 +44,8 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
     private val connectivity: ConnectivityManager? = context.getSystemService(ConnectivityManager::class.java)
     private val identity = profile.loginKey
     private val pin = challengePin(identity)
-    private val legacy = profile.protocol != "2.1" && (identity.isEmpty() || !policy.getBoolean(pin, false))
+    private val limitToV20 = profile.transport == "2.0"
+    private val legacy = limitToV20 || (profile.protocol != "2.1" && (identity.isEmpty() || !policy.getBoolean(pin, false)))
     private var confirmed = false
     private var droppedEncodes = 0
     private var sendFailures = 0
@@ -56,7 +57,124 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
     private var legacyReplyPath = 0L
     private val pathGate = PhysicalPathRebindGate()
 
+    private val v3Pin = "transport3/" + identity
+    private val require3 = profile.transport == "3.0" ||
+        (profile.transport == "auto" && identity.isNotEmpty() && policy.getBoolean(v3Pin, false))
+    private var active3: ProtocolV3Path? = null
+    private var candidate3: ProtocolV3Path? = null
+    private var candidateNetwork: Network? = null
+    private var pendingTcp: PendingTcp? = null
+
+    private fun flushTcp(path: ProtocolV3Path, started: Long) {
+        val now = SystemClock.elapsedRealtime()
+        var sent = 0
+        try {
+            pendingTcp?.drain(now) { packet ->
+                val bytes = path.encode(packet) ?: return@drain
+                path.socket.send(DatagramPacket(bytes, bytes.size, server, path.port))
+                sent++
+            }
+        } catch (_: java.io.IOException) {
+            Log.w(TAG, "Resume TCP send failed")
+        }
+        if (sent > 0) health.sent(now)
+        Log.i(TAG, "Resume confirmed in ${now - started} ms, deferred TCP sent=$sent")
+    }
+
+    private fun activate3() {
+        if (handle != 0L) {
+            ProtocolV2Native.close(handle)
+            handle = 0L
+        }
+        control.close()
+        if (service != null && !BIND_TO_NETWORK && !server.isLoopbackAddress) boundNetwork.bindSocket(data)
+        active3 = ProtocolV3Path(profile, data, server)
+        confirmed = false
+        health.usePath(0L)
+    }
+
+    private fun rebind3(target: Network, path: PhysicalPath?, previous: ProtocolV3Path) {
+        candidate3?.let {
+            if (candidateNetwork == target || !it.awaitingChallenge) return
+            candidate3 = null
+            candidateNetwork = null
+            it.close(false)
+        }
+        if (target == boundNetwork && connectivity?.getNetworkCapabilities(target) == null) return
+        val started = SystemClock.elapsedRealtime()
+        val socket = DatagramSocket(null)
+        try {
+            socket.soTimeout = 150
+            socket.receiveBufferSize = DATA_RECEIVE_BUFFER_BYTES
+            socket.bind(InetSocketAddress(0))
+            check((service ?: MigaVpnService.current)?.protect(socket) != false)
+            if (!server.isLoopbackAddress) target.bindSocket(socket)
+            val next = ProtocolV3Path(profile, socket, server, previous)
+            candidate3 = next
+            candidateNetwork = target
+            kotlin.concurrent.thread(name = "MIGA Resume") {
+                val buffer = ByteArray(65508)
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    while (true) {
+                        synchronized(lock) {
+                            if (closed || candidate3 !== next || active3 !== previous) return@thread
+                            next.tick()
+                            if (next.failed) return@thread
+                        }
+                        try {
+                            packet.length = buffer.size
+                            socket.receive(packet)
+                        } catch (_: SocketTimeoutException) { continue }
+                        if (packet.address != server || packet.port != next.port) continue
+                        synchronized(lock) {
+                            if (closed || candidate3 !== next || active3 !== previous) return@thread
+                            next.receive(buffer.copyOf(packet.length))
+                            if (next.generation != 0L) {
+                                data = socket
+                                active3 = next
+                                candidate3 = null
+                                candidateNetwork = null
+                                boundNetwork = target
+                                pathGate.confirm(path)
+                                health.usePath(next.generation)
+                                previous.close(false)
+                                flushTcp(next, started)
+                                return@thread
+                            }
+                        }
+                    }
+                } catch (_: java.io.IOException) {
+                    Log.w(TAG, "Resume socket unavailable")
+                } finally {
+                    synchronized(lock) {
+                        if (candidate3 === next) {
+                            candidate3 = null
+                            candidateNetwork = null
+                            next.close(false)
+                        }
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            candidate3?.close(false)
+            candidate3 = null
+            candidateNetwork = null
+            socket.close()
+            Log.w(TAG, "Resume preparation failed")
+        }
+    }
+
     private fun confirmedPort(): Int {
+        active3?.let { path ->
+            if (candidate3?.committing == true || path.generation == 0L) return 0
+            if (!confirmed) {
+                if (identity.isNotEmpty() && !policy.edit().putBoolean(v3Pin, true).commit()) return 0
+                confirmed = true
+                Log.i(TAG, "MIGA 3.0 " + path.status)
+            }
+            return path.port
+        }
         val activePort = if (handle == 0L) 0 else ProtocolV2Native.port(handle)
         if (activePort != 0 && !confirmed) {
             if (identity.isNotEmpty() && ProtocolV2Native.hasNegotiatedUpgrade(handle)) {
@@ -67,12 +185,48 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         return activePort
     }
 
+    override fun transportStatus(): String = synchronized(lock) {
+        val current = candidate3 ?: active3
+        if (current != null) {
+            val status = current.status
+            val message = when {
+                status.startsWith("ready/") -> "поколение " + current.generation +
+                    if (status.endsWith("/dual")) " · IPv4 + IPv6" else " · IPv4"
+                status.startsWith("phase/") -> listOf("запуск", "запрос NONCE", "Allocate", "ChannelBind",
+                    "Noise", "привязка", "проба", "Commit", "статус Commit", "готово", "ошибка",
+                    "Commit не подтверждён", "закрыто").getOrNull(status.substringAfter('/').toIntOrNull() ?: -1) ?: "подключение"
+                else -> status
+            }
+            "MIGA 3.0 · $message"
+        } else if (handle != 0L && ProtocolV2Native.ready(handle)) {
+            if (!legacy || ProtocolV2Native.hasNegotiatedUpgrade(handle)) "MIGA 2.1" else "MIGA 2.0"
+        } else ""
+    }
+
     override fun sessionReady(): Boolean = synchronized(lock) {
-        confirmedPort() != 0 && ProtocolV2Native.ready(handle)
+        confirmedPort() != 0 && (active3 != null || ProtocolV2Native.ready(handle))
     }
 
     override suspend fun requestSessionAdmin(operation: java.util.UUID, command: ByteArray,
                                     isCurrent: () -> Boolean): JSONObject = administrationLock.withLock {
+        val path = synchronized(lock) { active3 }
+        if (path != null) {
+            synchronized(lock) {
+                requireAdministrationRoute(isCurrent)
+                if (closed || active3 !== path || candidate3 != null || !path.request(operation, command))
+                    throw AdministrationPreflightError("session_not_ready")
+            }
+            val deadline = SystemClock.elapsedRealtime() + 4200
+            while (SystemClock.elapsedRealtime() < deadline) {
+                kotlinx.coroutines.delay(35)
+                val answer = synchronized(lock) {
+                    if (closed || active3 !== path || !isCurrent()) throw AdministrationError("operation_outcome_unknown")
+                    path.reply()
+                }
+                if (answer != null) return@withLock JSONObject(answer.toString(Charsets.UTF_8))
+            }
+            throw AdministrationError("operation_outcome_unknown")
+        }
         val dispatch = IntArray(1)
         val authorization = BooleanSupplier(isCurrent)
         val (session, datagramLimit) = synchronized(lock) {
@@ -117,6 +271,7 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         else ProtocolV2Native.probePath(handle).takeUnless { it == retiredPath } ?: 0L
 
     override fun dataPathReady(): Boolean = synchronized(lock) {
+        if (active3 != null) return@synchronized confirmedPort() != 0
         val path = currentPath()
         path != 0L && ProtocolV2Native.authenticatedPath(handle, path, latestDecode = false)
     }
@@ -128,17 +283,39 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
 
     override fun dataPathNoResponse(now: Long): Boolean = synchronized(lock) {
         val path = currentPath()
+        if (active3 != null) {
+            health.usePath(active3!!.generation)
+            return@synchronized candidate3 == null && health.noResponse(now, false)
+        }
         health.usePath(path)
         val passiveOnly = path != 0L && path != initialProbePath && ProtocolV2Native.legacyPath(handle, path)
         health.noResponse(now, passiveOnly)
     }
 
-    override fun physicalPathChanged(observed: PhysicalPath?): Boolean {
-        return synchronized(lock) { pathGate.requiresRebind(observed, SystemClock.elapsedRealtime()) }
+    override fun readyPath3(): Pair<Network, Long>? = synchronized(lock) {
+        val path = active3 ?: return@synchronized null
+        if (closed || candidate3 != null || !confirmed || path.generation == 0L) null
+        else boundNetwork to path.generation
+    }
+
+    override fun updatePhysicalPath(target: Network, observed: PhysicalPath?): Boolean = synchronized(lock) {
+        val now = SystemClock.elapsedRealtime()
+        if (active3 != null) {
+            val next = candidate3
+            if (next != null) candidateNetwork != target && next.awaitingChallenge
+            else pathGate.requiresBoundRebind(boundNetwork.networkHandle, target.networkHandle, observed, now)
+        } else {
+            if (service != null && !BIND_TO_NETWORK && !confirmed && profile.transport == "auto") boundNetwork = target
+            pathGate.requiresRebind(observed, now)
+        }
     }
 
     override fun rebind(target: Network, path: PhysicalPath?) {
         check(!closed) { "Retired VPN capture" }
+        synchronized(lock) {
+            check(!closed)
+            active3?.let { rebind3(target, path, it); return }
+        }
         val freshData = DatagramSocket(null)
         val freshControl = try {
             DatagramSocket(null)
@@ -202,10 +379,10 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             try { data.receiveBufferSize = DATA_RECEIVE_BUFFER_BYTES }
             catch (_: SocketException) { Log.w(TAG, "UDP data receive buffer request rejected") }
             data.soTimeout = 150
-            for (socket in listOf(data, control)) {
+            for (socket in if (require3) listOf(data) else listOf(data, control)) {
                 socket.bind(InetSocketAddress(0))
                 check((service ?: MigaVpnService.current)?.protect(socket) != false) { "VPN socket protection failed" }
-                if (service == null) initialNetwork.bindSocket(socket)
+                if (service == null && !server.isLoopbackAddress) initialNetwork.bindSocket(socket)
                 else if (BIND_TO_NETWORK) {
                     try {
                         initialNetwork.bindSocket(socket)
@@ -222,17 +399,21 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
                 "egress=${egress.label} egress_handle=${initialPath?.networkHandle} mobile=$mobile warmup=${warmupLabel(warmup, mobile)}")
             val effectiveBuffer = try { data.receiveBufferSize } catch (_: SocketException) { null }
             Log.i(TAG, "UDP data receive buffer requested=$DATA_RECEIVE_BUFFER_BYTES actual=$effectiveBuffer local_port=${data.localPort}")
-            ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
+            if ((limitToV20 || profile.transport == "v2") && identity.isNotEmpty()) policy.edit().remove(v3Pin).apply()
+            if (require3) activate3()
+            else ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
                     handle = ProtocolV2Native.open(profile.invitation, profile.serverIp, dataFd.fd, controlFd.fd,
-                        legacy, mobile, warmup.count, warmup.size, warmup.fill, warmup.pauseMs, warmup.content)
+                        legacy, mobile, warmup.count, warmup.size, warmup.fill, warmup.pauseMs, warmup.content,
+                        profile.transport == "auto", limitToV20)
                 }
             }
-            check(handle != 0L) { "Cannot initialize protocol v2" }
+            check(active3 != null || handle != 0L) { "Cannot initialize MIGA transport" }
         } catch (error: Throwable) { close(); throw error }
     }
     override val port: Int get() = synchronized(lock) { confirmedPort() }
     override fun encode(packet: ByteArray, port: Int): ByteArray? = synchronized(lock) {
+        active3?.let { return@synchronized if (port != 0 && port == confirmedPort()) it.encode(packet) else null }
         if (handle == 0L) return@synchronized null
         if (ProtocolV2Native.sendStale(handle)) throw SocketException("Tunnel send activity expired")
         val encoded = ProtocolV2Native.encode(handle, packet, port)
@@ -252,6 +433,13 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         decodePacket(datagram, port, receivedAtNanos)
 
     private fun decodePacket(datagram: ByteArray, port: Int, receivedAtNanos: LongArray?): ByteArray? = synchronized(lock) {
+        active3?.let {
+            if (port != it.port || candidate3?.committing == true) return@synchronized null
+            val ip = it.receive(datagram)
+            health.usePath(it.generation)
+            if (it.replied() || ip != null) health.replied()
+            return@synchronized ip
+        }
         if (handle == 0L) return@synchronized null
         if (confirmedPort() == 0) return@synchronized null
         val before = currentPath()
@@ -287,6 +475,10 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             throw error
         }
         synchronized(lock) {
+            active3?.let {
+                health.usePath(it.generation)
+                health.sent(SystemClock.elapsedRealtime())
+            }
             if (handle != 0L) {
                 ProtocolV2Native.dataSent(handle, destinationPort)
                 val path = currentPath()
@@ -296,6 +488,14 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         }
     }
     override fun checkDataPath(now: Long): Boolean = synchronized(lock) {
+        active3?.let {
+            val generation = it.generation
+            if (generation == 0L || candidate3 != null) return@synchronized it.failed
+            health.usePath(generation)
+            return@synchronized health.check(now) {
+                it.queueProbe().also { queued -> if (queued) Log.i(TAG, "MIGA 3.0 data probe queued") }
+            }
+        }
         if (handle == 0L) return@synchronized false
         if (ProtocolV2Native.sendStale(handle)) return@synchronized true
         val path = currentPath()
@@ -317,7 +517,16 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         val packet = receivePacket
         while (!closed && !retired()) {
             packet.length = receiveBuffer.size
-            val socket = data
+            val socket = synchronized(lock) {
+                if (closed || retired()) return null
+                if (handle != 0L && ProtocolV2Native.transfer(handle)) activate3()
+                active3?.let {
+                    pendingTcp?.expire(SystemClock.elapsedRealtime())
+                    it.tick()
+                    if (it.failed) throw SocketException("MIGA 3.0 " + it.status)
+                }
+                data
+            }
             try { socket.receive(packet) }
             catch (_: SocketTimeoutException) { continue }
             catch (error: SocketException) {
@@ -327,6 +536,17 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             }
             val receivedAt = System.nanoTime()
             if (retired()) return null
+            if (synchronized(lock) {
+                val path3 = active3
+                if (closed || socket !== data) true
+                else if (path3 == null) false
+                else if (packet.address != server || packet.port != path3.port) true
+                else if (path3.generation == 0L) {
+                    path3.receive(receiveBuffer.copyOf(packet.length))
+                    confirmedPort()
+                    true
+                } else false
+            }) continue
             if (receivedDatagrams < 5) {
                 receivedDatagrams++
                 Log.i(TAG, "rx datagram size=${packet.length} from=${packet.address.hostAddress}:${packet.port}")
@@ -342,6 +562,12 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
 
     override fun lease(): DatagramTransport = object : DatagramTransport {
         private val retired = AtomicBoolean()
+        private val deferred = PendingTcp()
+        override fun deferTcp(packet: ByteArray): Boolean = synchronized(lock) {
+            if (retired.get() || closed || !confirmed || active3 == null) return@synchronized false
+            pendingTcp = deferred
+            deferred.offer(packet, SystemClock.elapsedRealtime())
+        }
         override fun receive() = receiveUntil(retired::get)
         override fun send(bytes: ByteArray, destinationPort: Int) = sendOnLease(bytes, destinationPort, null)
         override fun send(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray) =
@@ -350,13 +576,24 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             if (retired.get()) throw SocketException("Retired VPN capture")
             sendPacket(bytes, destinationPort, submittedAtNanos)
         }
-        override fun close() { retired.set(true) }
+        override fun close() = synchronized(lock) {
+            retired.set(true)
+            deferred.clear()
+            if (pendingTcp === deferred) pendingTcp = null
+        }
     }
 
     override fun close() {
         synchronized(lock) {
             if (closed) return
             closed = true
+            candidate3?.close(false)
+            candidate3 = null
+            candidateNetwork = null
+            pendingTcp?.clear()
+            pendingTcp = null
+            active3?.close(true)
+            active3 = null
             if (handle != 0L) { confirmedPort(); ProtocolV2Native.close(handle); handle = 0L }
             data.close()
             control.close()

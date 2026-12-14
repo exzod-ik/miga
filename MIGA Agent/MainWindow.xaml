@@ -514,6 +514,14 @@
                                     </StackPanel>
                                     <StackPanel IsEnabled="{Binding CanInteractWithConfiguration}" Margin="0,0,0,16">
                                         <TextBlock Text="Подключение" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                        <Label Content="Максимальная версия протокола" Target="{Binding ElementName=ProtocolLimitBox}"/>
+                                        <ComboBox x:Name="ProtocolLimitBox" SelectedValuePath="Tag" Margin="0,0,0,8"
+                                                  SelectedValue="{Binding MaxProtocolVersion, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                            <ComboBoxItem Tag="auto" Content="Максимальная поддерживаемая"/>
+                                            <ComboBoxItem Tag="3.0" Content="Не выше 3.0"/>
+                                            <ComboBoxItem Tag="2.1" Content="Не выше 2.1"/>
+                                            <ComboBoxItem Tag="2.0" Content="Не выше 2.0"/>
+                                        </ComboBox>
                                         <DockPanel LastChildFill="False">
                                             <Label Content="TCP MSS, байт" Target="{Binding ElementName=ConnectionMssBox}" VerticalAlignment="Center"/>
                                             <TextBox x:Name="ConnectionMssBox" Width="140" HorizontalAlignment="Left" Margin="8,0,0,0"

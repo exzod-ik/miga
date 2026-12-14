@@ -255,6 +255,18 @@ bool ProtocolProfiles::HasNegotiatedV21(const std::string& id, const miga::v2::I
     return ReadProfile(id, ".version", record) && record == LoginIdentity(invitation) + "2.1";
 }
 
+bool ProtocolProfiles::HasNegotiatedV3(const std::string& id, const miga::v2::Invitation& invitation) {
+    std::string record;
+    return ReadProfile(id, ".version", record) && record == LoginIdentity(invitation) + "3.0";
+}
+
+bool ProtocolProfiles::RememberNegotiatedV3(const std::string& id, const miga::v2::Invitation& invitation, bool enabled) {
+    miga::v2::Invitation stored;
+    if (!Load(id, stored) || LoginIdentity(stored) != LoginIdentity(invitation)) return false;
+    if (HasNegotiatedV3(id, stored) == enabled) return true;
+    return WriteProfile(Root(), LoginIdentity(stored) + (enabled ? "3.0" : "2"), id, true, ".version");
+}
+
 bool ProtocolProfiles::RememberNegotiatedV21(const std::string& id) {
     miga::v2::Invitation invitation;
     return Load(id, invitation) && (HasNegotiatedV21(id, invitation) ||
@@ -458,6 +470,9 @@ void ProtocolProfiles::Serve(bool storage) {
                         if (!detail.protocol.empty()) {
                             response["protocol"] = detail.protocol;
                             response["session_admin_ready"] = detail.adminReady;
+                            response["generation"] = detail.generation;
+                            response["ipv6"] = detail.ipv6;
+                            if (!detail.stage.empty()) response["stage"] = detail.stage;
                         }
                         if (!detail.reason.empty())
                         {

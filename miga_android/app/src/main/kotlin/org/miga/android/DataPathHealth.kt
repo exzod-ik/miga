@@ -49,7 +49,11 @@ internal class DataPathHealth {
                 return true
             }
         }
-        if (probe()) deadline = now + 5_000
+        val queued = try { probe() } catch (_: Exception) {
+            replied()
+            return true
+        }
+        if (queued) deadline = now + 5_000
         return false
     }
 }

@@ -46,6 +46,16 @@ internal class PhysicalPathRebindGate(private val settleMillis: Long = PHYSICAL_
         confirmed = path
     }
 
+    fun requiresBoundRebind(bound: Long, target: Long, observed: PhysicalPath?, now: Long): Boolean {
+        if (target != bound) return true
+        val matched = observed?.takeIf { it.networkHandle == target }
+        if (matched != null && (configuredPathUnknown || confirmed?.networkHandle != bound)) {
+            confirm(matched)
+            return false
+        }
+        return requiresRebind(matched, now)
+    }
+
     fun requiresRebind(observed: PhysicalPath?, now: Long): Boolean {
         if (observed == null) {
             clearPending()

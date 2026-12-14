@@ -1022,6 +1022,35 @@ class MultiTunnelEngineTest {
         } finally { engine.close() }
     }
 
+    @Test fun defersOnlyUnsentInnerTcpOnSendFailureOrCommit() {
+        for (committing in listOf(false, true)) {
+            val device = Device()
+            val deferred = LinkedBlockingQueue<ByteArray>()
+            val failures = LinkedBlockingQueue<String>()
+            val failing = Transport().apply { failSend = true }
+            val transport = object : DatagramTransport by failing {
+                override fun deferTcp(packet: ByteArray) = deferred.add(packet)
+            }
+            val session = object : SessionCodec by codec {
+                override val port = if (committing) 0 else 6000
+                override fun encode(packet: ByteArray, port: Int) =
+                    if (committing) null else codec.encode(packet, port)
+            }
+            val engine = MultiTunnelEngine(device, { 11 }, mapOf(11 to "one"), "one", { 1000 },
+                { _, _, _ -> }, { id, _ -> failures.add(id) })
+            engine.use {
+                engine.start()
+                engine.attach(ServerTransport("one", 1, transport, session, 0x08080808))
+                val tcp = packet(0x0afe5302, 0x04040404, 1001, 443, 6, byteArrayOf(42))
+                device.input.add(packet(0x0afe5302, 0x04040404, 1002, 443))
+                device.input.add(tcp)
+                assertTrue(tcp.contentEquals(deferred.poll(2, TimeUnit.SECONDS)))
+                if (committing) assertTrue(failures.isEmpty())
+                else repeat(2) { assertEquals("one", failures.poll(2, TimeUnit.SECONDS)) }
+            }
+        }
+    }
+
     @Test fun failedServerDoesNotFailOverAndKnownFlowKeepsOtherRoute() {
         val device = Device(); val first = Transport(); val second = Transport()
         val failures = LinkedBlockingQueue<String>()

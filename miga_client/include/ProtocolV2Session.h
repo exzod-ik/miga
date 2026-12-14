@@ -70,6 +70,14 @@ public:
                       int warmupSize = 1000, int warmupFill = 0,
                       int warmupPause = 150, int warmupContent = 0);
     ~ProtocolV2Session();
+    void LimitToV20() {
+        loginMode_.store(LoginMode::LegacyUtc);
+        limitToV20_ = true;
+    }
+    void SetTransportOffer(uint16_t revision, std::function<void(uint32_t)> activate) {
+        nextTransport_ = revision;
+        activateTransport_ = std::move(activate);
+    }
     bool Start(uint32_t localAddress, SOCKET control = INVALID_SOCKET);
     void Stop();
     std::shared_ptr<const SessionSnapshot> Snapshot() const;
@@ -109,6 +117,11 @@ private:
     enum class PathStage { None, Bootstrap, Hello, Bind, MobileBind, Resume };
     void Publish(std::shared_ptr<const SessionSnapshot> state);
     void ConfigureReady(SessionSnapshot& pending, const Message& response);
+    bool limitToV20_ = false;
+    uint16_t nextTransport_ = 0;
+    bool privateLoginConfirmed_ = false;
+    bool transferred_ = false;
+    std::function<void(uint32_t)> activateTransport_;
     void Run(uint32_t localAddress);
     bool Connect(uint32_t localAddress);
     bool Activate(const OpenReply& reply, const Key& hash, Clock::time_point deadline, ControlVersion version, uint16_t readyPort = 0, bool ipv6 = false);

@@ -78,6 +78,20 @@ class PhysicalPathTest {
 
     private fun address(last: Int) = InetAddress.getByAddress(byteArrayOf(10, 0, 2, last.toByte()))
 
+    @Test fun boundSocketFollowsSelectedNetworkEvenWithoutRouteMeasurement() {
+        val gate = PhysicalPathRebindGate()
+        gate.confirm(cellular)
+        assertTrue(gate.requiresBoundRebind(cellular.networkHandle, wifi.networkHandle, null, 0L))
+        assertTrue(gate.requiresBoundRebind(cellular.networkHandle, wifi.networkHandle, cellular, 1L))
+        gate.confirm(null)
+        assertFalse(gate.requiresBoundRebind(wifi.networkHandle, wifi.networkHandle, cellular, 2L))
+        assertFalse(gate.requiresBoundRebind(wifi.networkHandle, wifi.networkHandle, wifi, 3L))
+        assertEquals(wifi, gate.path)
+        val renewed = wifi.copy(source = address(17))
+        assertFalse(gate.requiresBoundRebind(wifi.networkHandle, wifi.networkHandle, renewed, 4L))
+        assertTrue(gate.requiresBoundRebind(wifi.networkHandle, wifi.networkHandle, renewed, 10_004L))
+    }
+
     @Test fun networkHandleOrTypeChangeRebindsOnFirstObservation() {
         val gate = PhysicalPathRebindGate()
         gate.confirm(wifi)

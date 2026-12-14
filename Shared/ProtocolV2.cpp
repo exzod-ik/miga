@@ -334,6 +334,33 @@ bool HasControlRequest(const Bytes& bytes, const Id& request) {
     return bytes.size() >= RequestOffset + request.size() &&
         std::equal(request.begin(), request.end(), bytes.begin() + RequestOffset);
 }
+Bytes PrivateLogin(const Key& server, const Message& request) {
+    auto plain = EncodeMessage(request);
+    const auto size = plain.size() + crypto_box_SEALBYTES;
+    if (plain.empty() || size + 44 > MaxControl) return {};
+    Bytes out;
+    Put16(out, 0);
+    Put16(out, uint16_t(size));
+    out.resize(4 + size);
+    const auto result = crypto_box_seal(out.data() + 4, plain.data(), plain.size(), server.data());
+    sodium_memzero(plain.data(), plain.size());
+    if (result != 0) return {};
+    return out;
+}
+
+bool OpenPrivateLogin(const Key& server, const Key& secret, const Bytes& outer, Message& request) {
+    if (outer.size() < 4 || outer.size() > MaxControl || Get16(outer.data()) != 0) return false;
+    const auto size = Get16(outer.data() + 2);
+    if (size <= crypto_box_SEALBYTES || size > outer.size() - 4) return false;
+    Bytes plain(size - crypto_box_SEALBYTES);
+    if (crypto_box_seal_open(plain.data(), outer.data() + 4, size, server.data(), secret.data()) != 0)
+        return false;
+    const bool decoded = DecodeMessage(plain, request);
+    sodium_memzero(plain.data(), plain.size());
+    return decoded && (request.operation == Operation::Hello || request.operation == Operation::FreshHello ||
+                       request.operation == Operation::Bootstrap || request.operation == Operation::ServiceBootstrap);
+}
+
 Bytes Seal(const Key &key, const Bytes &plaintext, size_t minimum, size_t maximum) {
     const auto needed = plaintext.size() + 40;
     if (needed > MaxControl || minimum > maximum || maximum > MaxControl)
@@ -770,7 +797,7 @@ bool ValidateIpv6(const uint8_t* p, size_t available, size_t& length) {
     const auto header = (p[52] >> 4) * 4;
     return header >= 20 && header <= payload;
 }
-bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Address6& to, bool source) {
+bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Address6& to, bool source, bool legacyTag) {
     size_t actual = 0;
     if (!ValidateIpv6(packet, length, actual) || actual != length) return false;
     auto* address = packet + (source ? 8 : 24);
@@ -780,7 +807,7 @@ bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Addr
         AdjustChecksum(checksum, Get32(from.data() + offset), Get32(to.data() + offset));
     if (packet[6] == 17 && !Get16(checksum)) checksum[0] = checksum[1] = 255;
     std::copy(to.begin(), to.end(), address);
-    packet[0] = uint8_t((packet[0] & 15) | (source ? 0x80 : 0x60));
+    packet[0] = uint8_t((packet[0] & 15) | (source && legacyTag ? 0x80 : 0x60));
     return true;
 }
 bool TranslateAddress(uint8_t *packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source) {

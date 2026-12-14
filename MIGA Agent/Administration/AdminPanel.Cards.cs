@@ -270,7 +270,12 @@ public partial class AdminPanel
             var session = await model.OpenDirectAdminSessionAsync(target);
             try
             {
-                await ReadDirectChannelAsync(card, session, target, Current);
+                await ReadDirectChannelAsync(card, session, target, () => model.DirectAdminAllowed && Current());
+                if (!model.DirectAdminAllowed || !Current())
+                {
+                    session.Dispose();
+                    return;
+                }
                 card.SetDirectSession(session, target);
                 card.VpnStatus = "MIGA · Администратор сервера";
             }

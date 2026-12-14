@@ -332,7 +332,7 @@ class MigaVpnService : VpnService() {
                 safeConnectionEvent {
                     controllers.forEach { (id, controller) ->
                         controller.available(network, currentRank)
-                        if (controller.activeNetwork == network && transports[id]?.physicalPathChanged(paths[id]) == true)
+                        if (controller.activeNetwork == network && transports[id]?.updatePhysicalPath(network, paths[id]) == true)
                             controller.failed(controller.token)
                     }
                 }
@@ -385,6 +385,7 @@ class MigaVpnService : VpnService() {
                         if (transport.checkDataPath(now)) {
                             controller.failed(controller.token)
                         }
+                        VpnState.updateTransport(id, transports[id]?.transportStatus().orEmpty())
                         VpnState.updateServerResponse(id, transports[id]?.dataPathNoResponse(now) == true)
                         val refusal = transport.refusal()
                         VpnState.updateServerRefusal(id, refusal?.reason ?: 0, refusal?.retryAfterMs ?: 0)
@@ -438,12 +439,15 @@ class MigaVpnService : VpnService() {
         return created
     }
 
+    internal fun readyPath3(id: String): Pair<Network, Long>? =
+        transports[id]?.readyPath3()?.takeIf { it.first == controllers[id]?.activeNetwork }
+
     private fun rebindTransport(id: String, network: Network, token: Long, force: Boolean): Boolean {
         val transport = transports[id] ?: return false
         if (controllers[id]?.token != token) return false
         if (engine?.readerAlive(id, token) != true) return false
         val path = physicalPaths[network]?.get(id)
-        if (!force && !transport.physicalPathChanged(path)) return true
+        if (!force && !transport.updatePhysicalPath(network, path)) return true
         if (!transport.sessionReady() && transport.refusal() == null) return false
         return try {
             transport.rebind(network, path)

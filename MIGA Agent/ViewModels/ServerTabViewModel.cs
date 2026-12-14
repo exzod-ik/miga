@@ -150,9 +150,35 @@ namespace MIGA_Agent.ViewModels
             try
             {
                 var state = await new ProfileService().GetSessionStatusAsync(ProfileId ?? throw new InvalidOperationException());
+                if (state.Protocol == "3.0")
+                {
+                    var stage = (state.Reason ?? state.Stage) switch
+                    {
+                        "allocate_denied" => "отказ Allocate",
+                        "binding_denied" => "ошибка привязки",
+                        "invitation_limit" or "server_limit" => "лимит подключений",
+                        "probe_timeout" => "нет ответа на пробу",
+                        "login_timeout" => "нет ответа 3.0",
+                        "commit_unknown" or "uncertain" or "status" => "Commit не подтверждён",
+                        "commit_expired" or "channel_expired" or "allocation_expired" or "renewal_timeout" => "срок канала истёк",
+                        "ready" => "подключено",
+                        "probe" => "проба",
+                        "allocate" => "Allocate",
+                        "channel_bind" => "ChannelBind",
+                        "bind" => "привязка",
+                        "noise" => "Noise",
+                        "commit" => "Commit",
+                        "failed" => "ошибка входа",
+                        _ => "подключение"
+                    };
+                    ConnectionStatus = $"3.0 · {stage}" + (state.Generation == 0 ? "" :
+                        $" · поколение {state.Generation} · {(state.Ipv6 ? "IPv4 + IPv6" : "IPv4")}");
+                    return;
+                }
                 ConnectionStatus = state.State switch
                 {
-                    "ready" => "Подключено",
+                    "ready" => state.Protocol == null ? "Подключено" :
+                        $"Подключено · {state.Protocol} · {(state.Ipv6 ? "IPv4 + IPv6 (2.2)" : "IPv4")}",
                     "connecting" => "Подключение выполняется",
                     "recovering" => "Восстановление подключения",
                     _ => state.State == "unavailable" && state.Reason is not null

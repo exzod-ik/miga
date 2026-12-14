@@ -20,6 +20,9 @@ struct SessionStatus {
     uint32_t retryAfterMs = 0;
     std::string protocol;
     bool adminReady = false;
+    uint64_t generation = 0;
+    bool ipv6 = false;
+    std::string stage{};
 };
 
 struct DiagnosticAccess {

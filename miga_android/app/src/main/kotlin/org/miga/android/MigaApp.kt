@@ -446,7 +446,25 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         }
                     }
                     saved?.let { settings ->
+                        var limitMenu by remember { mutableStateOf(false) }
+                        fun label(limit: ProtocolLimit) = if (limit == ProtocolLimit.Automatic)
+                            "Максимальная поддерживаемая" else "Не выше ${limit.value}"
                         VariantPanel {
+                            Box {
+                                VariantRow("Максимальная версия протокола", label(settings.protocolLimit),
+                                    enabled = !applying, onClick = { limitMenu = true })
+                                DropdownMenu(limitMenu, { limitMenu = false }) {
+                                    ProtocolLimit.entries.forEach { limit ->
+                                        DropdownMenuItem(text = { Text(label(limit)) }, onClick = {
+                                            limitMenu = false
+                                            model.setProtocolLimit(limit)
+                                        }, trailingIcon = {
+                                            if (settings.protocolLimit == limit) RadioButton(true, onClick = null)
+                                        })
+                                    }
+                                }
+                            }
+                            HorizontalDivider()
                             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -880,6 +898,7 @@ private fun pageIcon(page: Page) = when (page) {
     status.servers.forEach { (id, server) ->
         val name = saved?.profiles?.firstOrNull { it.id == id }?.name ?: id
         Text("$name · ${connectionLabel(server.state)}", style = MaterialTheme.typography.titleMedium)
+        if (server.transport.isNotEmpty()) Text(server.transport)
         if (server.refusalReason != 0) Text(busyDescription(server.refusalReason, server.retryAfterMs))
         Text(stringResource(R.string.packet_counts, server.stats.sent, server.stats.received))
         if (server.noResponse) Text(stringResource(R.string.no_server_reply))

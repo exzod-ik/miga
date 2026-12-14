@@ -229,6 +229,9 @@ struct V2ServerTests
     {
         impl.logger.setLevel(LOGGER_LEVEL_NONE);
         impl.firewall = true;
+        impl.bindSessionPort = [](uint16_t port, int, uint32_t address) {
+            return BindPort(port, 256 * 1024, address);
+        };
         impl.directory = directory;
         impl.listenAddress = htonl(INADDR_LOOPBACK);
         impl.host = invitation.host;
@@ -315,6 +318,7 @@ struct V2ServerTests
             const int data = BindPort(0, 256 * 1024, impl.listenAddress);
             assert(data >= 0);
             ProtocolV2Session client(old, impl.listenAddress, data, ProtocolV2Session::LoginMode::LegacyUtc);
+            client.SetTransportOffer(v3::Revision, [](uint32_t) { assert(false); });
             std::atomic<bool> running{true};
             std::thread worker([&] { impl.Run(running); });
             const auto active = Connect(client);
@@ -337,6 +341,34 @@ struct V2ServerTests
             assert(!impl.quarantine.empty());
             client.Stop();
             close(data);
+            close(tun);
+        }
+        {
+            V2Server upgrade;
+            auto &impl = *upgrade.impl_;
+            const auto tun = PrepareServer(impl, directory, privateKey, issued);
+            impl.Start3();
+            for (bool versioned : {false, true})
+            {
+                Invitation profile = issued;
+                if (versioned) profile.controlVersion = ControlVersion::V21;
+                const auto data = BindPort(0, 256 * 1024, impl.listenAddress);
+                assert(data >= 0);
+                ProtocolV2Session client(profile, impl.listenAddress, data);
+                std::promise<uint32_t> transferred;
+                auto result = transferred.get_future();
+                client.SetTransportOffer(v3::Revision, [&](uint32_t ip) { transferred.set_value(ip); });
+                std::atomic<bool> running{true};
+                std::thread worker([&] { impl.Run(running); });
+                assert(client.Start(0xc0a80102));
+                assert(result.wait_for(std::chrono::seconds(12)) == std::future_status::ready);
+                assert(result.get() == 0xc0a80102 && !client.Snapshot());
+                client.Stop();
+                running.store(false);
+                worker.join();
+                assert(impl.sessions.empty());
+                close(data);
+            }
             close(tun);
         }
         {

@@ -16,7 +16,8 @@ internal object ProtocolV2Native {
     init { System.loadLibrary("miga-v2") }
     external fun open(invitation: String, ip: Int, data: Int, control: Int, legacyUtc: Boolean,
                       mobile: Boolean, warmupCount: Int, warmupSize: Int, warmupFill: Int,
-                      warmupPause: Int, warmupContent: Int): Long
+                      warmupPause: Int, warmupContent: Int, automatic: Boolean = false, limitToV20: Boolean = false): Long
+    external fun transfer(handle: Long): Boolean
     external fun rebind(handle: Long, data: Int, control: Int, mobile: Boolean,
                         warmupCount: Int, warmupSize: Int, warmupFill: Int,
                         warmupPause: Int, warmupContent: Int): Boolean

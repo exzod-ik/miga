@@ -11,6 +11,9 @@ public sealed record ProfileSessionStatus(string State, string? CompatibilityAct
 {
     internal string? Protocol { get; init; }
     internal bool AdminReady { get; init; }
+    internal string? Stage { get; init; }
+    internal ulong Generation { get; init; }
+    internal bool Ipv6 { get; init; }
 }
 
 public interface IClientProfileAccess

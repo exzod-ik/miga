@@ -24,9 +24,11 @@ class DualStackProbe : Instrumentation() {
     private val echo4 = InetAddress.getByName("192.88.99.9")
     private val echo6 = InetAddress.getByName("2001:db8:18:2::9")
     private var stage = "foreground"
+    private var continuity = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        continuity = arguments?.getString("continuity") == "true"
         start()
     }
 
@@ -42,10 +44,15 @@ class DualStackProbe : Instrumentation() {
                 check(SystemClock.elapsedRealtime() < deadline)
                 Thread.sleep(100)
             }
-            echo("v4", echo4, local4)
-            dns(1, echo4)
-            dns(28, echo6)
-            echo("v6", echo6, local6)
+            if (continuity) {
+                stage = "TCP continuity"
+                TcpContinuity(this).run(echo4, local4, echo6, local6, result)
+            } else {
+                echo("v4", echo4, local4)
+                dns(1, echo4)
+                dns(28, echo6)
+                echo("v6", echo6, local6)
+            }
             check(hasRoutes(manager))
             Activity.RESULT_OK
         } catch (failure: Exception) {

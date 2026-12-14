@@ -22,7 +22,7 @@ output = args.output.resolve()
 output.parent.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
     binary = Path(temporary) / "miga_server"
-    native = ["DiagnosticLoad", "ProtocolV2", "ProtocolV2Packets", "InternetChecksum", "Logger", "LogFormat", "LogTime"]
+    native = ["DiagnosticLoad", "ProtocolV2", "ProtocolV3", "ProtocolV2Packets", "InternetChecksum", "Logger", "LogFormat", "LogTime"]
     cmd = [cc, "-std=c++17", "-O2", "-pthread", "-static-libstdc++", "-static-libgcc",
            "-I" + str(root / "Shared"), "-I" + str(root / "miga_server/include"), "-I" + str(libs / "include")]
     header = (args.openssl_prefix / "include/openssl/opensslv.h").read_text()

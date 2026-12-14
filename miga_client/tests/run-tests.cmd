@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0..\.."
 if not exist Build\tests mkdir Build\tests
 set V2INCLUDES=/DSODIUM_STATIC /I dependencies\libsodium-1.0.22\src\libsodium\include /I dependencies\noise-c-cfe25410979a87391bb9ac8d4d4bef64e9f268c6\include
-set V2SOURCES=miga_client\src\ProtocolCatalog.cpp miga_client\src\V2Transport.cpp miga_client\src\V2DirectAdmin.cpp Shared\DiagnosticLoad.cpp Shared\ProtocolV2.cpp Shared\ProtocolV2Packets.cpp Shared\InternetChecksum.cpp miga_client\src\ProtocolProfiles.cpp miga_client\src\ProtocolV2Session.cpp
+set V2SOURCES=miga_client\src\ProtocolCatalog.cpp miga_client\src\V2Transport.cpp miga_client\src\V3Transport.cpp miga_client\src\ProtocolV3Session.cpp Shared\ProtocolV3.cpp miga_client\src\V2DirectAdmin.cpp Shared\DiagnosticLoad.cpp Shared\ProtocolV2.cpp Shared\ProtocolV2Packets.cpp Shared\InternetChecksum.cpp miga_client\src\ProtocolProfiles.cpp miga_client\src\ProtocolV2Session.cpp
 set V2LIBS=crypt32.lib advapi32.lib shell32.lib Build\protocol-v2\lib\libsodium.lib Build\protocol-v2\lib\noiseprotocol.lib
 copy /y miga_client\windivert\x64\WinDivert.dll Build\tests\WinDivert.dll >nul
 if not "%errorlevel%"=="0" exit /b 1

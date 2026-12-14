@@ -379,8 +379,17 @@ class MultiTunnelEngine(
         try {
             val port = server.codec.port
             val encoded = server.codec.encode(payload, port)
-            if (encoded == null) { update(server.profileId, server.generation) { it.copy(encodeDrops = it.encodeDrops + 1) }; return }
-            val delay = submitToTunnel(server, encoded, port, event.receivedAtNanos)
+            if (encoded == null) {
+                if (port == 0 && packet.protocol == 6 && server.transport.deferTcp(payload)) return
+                update(server.profileId, server.generation) { it.copy(encodeDrops = it.encodeDrops + 1) }
+                return
+            }
+            val delay = try {
+                submitToTunnel(server, encoded, port, event.receivedAtNanos)
+            } catch (error: IOException) {
+                if (packet.protocol == 6) server.transport.deferTcp(payload)
+                throw error
+            }
             if (packet.protocol == 6 && packet.bytes[packet.headerLength + 13].toInt() and 2 != 0 &&
                 key.destinationPort == 53 && key.destinationIp == DNS_ADDRESS &&
                 key.sourceIp == VPN_ADDRESS) synchronized(lock) {
