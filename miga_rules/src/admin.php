@@ -37,9 +37,18 @@ function portalSettings(PDO $db, array $options): void {
         '<input type="hidden" name="captcha_settings" value="1">';
     foreach (['registration'=>'При регистрации','login'=>'При входе после трёх ошибок за 15 минут'] as $key=>$label)
         echo '<label><input type="checkbox" name="captcha_',$key,'" value="1"', $captcha[$key] ? ' checked' : '', '> ',$label,'</label>';
-    echo '</fieldset></div></section><section class="panel"><h2>',icon('download'),'Ссылки на дистрибутивы</h2>',
-        '<p>Укажите HTTPS-ссылки для страницы «Скачать MIGA».</p><div class="admin-fields">';
-    foreach (CLIENTS as $key=>$label) field($key,$label,'url',$options[$key.'_url'],false);
+    echo '</fieldset></div></section><section class="panel"><h2>',icon('download'),'Дистрибутивы</h2>',
+        '<input type="hidden" name="release_settings" value="1">',
+        '<p>Для проверки обновлений укажите версию, размер и SHA-256. Для простой ссылки оставьте все дополнительные поля пустыми.</p><div class="admin-fields">';
+    foreach (CLIENTS as $key=>$label) {
+        $release = publishedUpdate($options,$key);
+        echo '<div><h3>',h($label),'</h3><button class="secondary" type="button" data-release="',$key,'">Заполнить из GitHub</button>';
+        field($key,'Ссылка на скачивание','url',$options[$key.'_url'],false);
+        field($key.'_version','Версия','text',$release['version'] ?? '',false);
+        field($key.'_size','Размер в байтах','number',(string)($release['size'] ?? ''),false);
+        field($key.'_sha256','SHA-256','text',$release['sha256'] ?? '',false);
+        echo '<label>Описание изменений<textarea rows="6" name="',$key,'_changes">',h($release['changes'] ?? ''),'</textarea></label></div>';
+    }
     echo '</div></section>';
     submit('Сохранить настройки');
 }

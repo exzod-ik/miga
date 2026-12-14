@@ -185,6 +185,9 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 .editor .more { padding-bottom: 16px }
 .downloads { display: grid; grid-template-columns: repeat(2,1fr); gap: 24px }
 .downloads article { display: flex; align-items: center; flex-wrap: wrap; gap: 16px }
+.downloads details { flex-basis: 100%; overflow-wrap: anywhere }
+.downloads summary { cursor: pointer }
+.admin-fields > div:has([data-release]) { display: grid; gap: 12px; min-width: 0 }
 .downloads h2 { margin-right: auto }
 .downloads .file { flex-basis: 48px; height: 48px }
 .downloads .icon { width: 22px; height: 22px }

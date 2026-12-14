@@ -69,9 +69,7 @@ internal static class RuleCatalog
         if (!Valid(source)) throw new InvalidDataException("Задайте источник правил в настройках.");
         var receipt = importing && id > 0 ? "&import_key=1" : "";
         var url = $"{source}/api.php?platform=windows&include_universal=1&q={Uri.EscapeDataString(query)}&id={id}&page={page}{receipt}";
-        string body;
-        try { body = await Document(url); }
-        catch (CatalogBrowserUnavailableException) { body = await DirectAsync(url); }
+        var body = await ReadDocument(url);
         var value = body.TrimStart();
         if (value.StartsWith('<')) throw new InvalidDataException("Источник вернул HTML вместо каталога. Проверьте компонент WebView2.");
         using var doc = JsonDocument.Parse(value);
@@ -80,6 +78,12 @@ internal static class RuleCatalog
             string.IsNullOrWhiteSpace(r.Name) || r.Name.Length > 100 || r.Version <= 0 || id != 0 && r.Id != id))
             throw new InvalidDataException("Источник вернул некорректный ответ.");
         return rows;
+    }
+
+    internal static async Task<string> ReadDocument(string url)
+    {
+        try { return await Document(url); }
+        catch (CatalogBrowserUnavailableException) { return await DirectAsync(url); }
     }
 
     private static async Task<string> DirectAsync(string url) =>

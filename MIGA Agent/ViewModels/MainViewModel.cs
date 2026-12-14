@@ -142,9 +142,11 @@ namespace MIGA_Agent.ViewModels
         [RelayCommand(CanExecute = nameof(CanApplyConfiguration))]
         private async Task ApplyConfiguration() => await ApplyConfigurationAsync();
 
-        private bool CanApplyConfiguration() => CanInteractWithConfiguration && !_serviceTransitionInProgress &&
+        internal bool CanUpdateClient => CanInteractWithConfiguration && !_serviceTransitionInProgress && Servers.All(server => !server.IsBusy);
+
+        private bool CanApplyConfiguration() => CanUpdateClient &&
             (!(HasClientEdits || _exchangeNeedsReload || ReconnectRequired) || _localState is ServiceControllerStatus.Running or ServiceControllerStatus.Stopped) &&
-            Servers.All(server => !server.IsBusy) && HasPreparedChanges;
+            HasPreparedChanges;
 
         [RelayCommand]
         private void AddServer()

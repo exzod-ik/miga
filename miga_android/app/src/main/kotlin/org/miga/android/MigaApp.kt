@@ -67,6 +67,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     val splitPrompt by model.splitPrompt.collectAsStateWithLifecycle()
     var exitPrompt by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val updates = remember(context) { UpdateView(context,scope) }
     val dark = when (theme) {
         ThemeChoice.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
         ThemeChoice.DARK -> true
@@ -158,6 +159,10 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         if (status.phase == Phase.UNAVAILABLE) snack.showSnackbar(startFailed)
     }
     MaterialTheme(colorScheme = colors) {
+        updates.Observe(snack, dirty && !applying && editor == Editor.NONE, {
+            !applying && !model.dirty.value && !model.administrationBusy() && editor == Editor.NONE &&
+                model.status.value.phase !in setOf(Phase.STOPPING, Phase.PREPARING, Phase.STARTING)
+        }, { if (dirty && !applying) applyRules(false) })
         if (exitPrompt) AlertDialog(onDismissRequest = { exitPrompt = false },
             title = { Text("Применить изменения перед выходом?") },
             confirmButton = { TextButton({ exitPrompt = false; applyRules(true) }) { Text("Применить") } },
@@ -421,7 +426,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.SETTINGS -> PageColumn(base) {
                     Header(pageTitle(page), onBack = { pageName = settingsReturnPage })
-                    RulesSource(applying)
+                    RulesSource(applying || updates.busy, updates::resetSource)
                     var themeMenu by remember { mutableStateOf(false) }
                     var connectionDetails by rememberSaveable { mutableStateOf(false) }
                     VariantPanel {
@@ -468,6 +473,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.ABOUT -> PageColumn(base) {
                     Header(pageTitle(page), onBack = { pageName = Page.SETTINGS.name })
+                    updates.Panel()
                     VariantPanel {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(stringResource(R.string.version,

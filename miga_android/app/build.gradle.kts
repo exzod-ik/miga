@@ -32,7 +32,7 @@ android {
         applicationId = "org.miga.android"
         minSdk = 29
         targetSdk = 37
-        versionCode = 21
+        versionCode = 22
         versionName = "1.4.0"
         testInstrumentationRunner = when {
             endToEnd -> "org.miga.android.EndToEndInstrumentation"

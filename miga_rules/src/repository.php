@@ -2,8 +2,9 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/security.php';
+require_once __DIR__ . '/updates.php';
 
-const SCHEMA = 6;
+const SCHEMA = 7;
 const CONFIG = __DIR__ . '/../config.php';
 const MODES = ['open' => 'Открытая', 'moderated' => 'С одобрением администратора', 'invite' => 'Только по приглашению'];
 const CLIENTS = ['windows' => 'Windows', 'android' => 'Android'];
@@ -59,7 +60,8 @@ function migrate(PDO $db, int $version): void {
     if ($version < 1) {
         sql($db, "CREATE TABLE miga_settings (
             id TINYINT PRIMARY KEY, version INT NOT NULL, registration VARCHAR(16) NOT NULL,
-            windows_url VARCHAR(1024) NOT NULL DEFAULT '', android_url VARCHAR(1024) NOT NULL DEFAULT ''
+            windows_url VARCHAR(1024) NOT NULL DEFAULT '', android_url VARCHAR(1024) NOT NULL DEFAULT '',
+            windows_release MEDIUMTEXT NULL, android_release MEDIUMTEXT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         sql($db, "CREATE TABLE IF NOT EXISTS miga_users (
             id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64) NOT NULL UNIQUE,
@@ -126,6 +128,14 @@ function migrate(PDO $db, int $version): void {
             ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         sql($db, "INSERT IGNORE INTO miga_smtp (id,settings) VALUES(1,'{}')");
         sql($db, 'UPDATE miga_settings SET version=6 WHERE id=1 AND version=5');
+    }
+    if ($version < 7) {
+        $row = sql($db,'SELECT * FROM miga_settings WHERE id=1')->fetch(PDO::FETCH_ASSOC);
+        foreach (array_keys(CLIENTS) as $platform) {
+            if (!array_key_exists($platform.'_release', $row))
+                sql($db, "ALTER TABLE miga_settings ADD COLUMN {$platform}_release MEDIUMTEXT NULL");
+        }
+        sql($db, 'UPDATE miga_settings SET version=7 WHERE id=1 AND version=6');
     }
 }
 

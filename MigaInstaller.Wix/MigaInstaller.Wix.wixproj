@@ -7,7 +7,13 @@
     <Cultures>ru-RU</Cultures>
     <ProductVersion Condition="'$(ProductVersion)' == ''">1.4.0</ProductVersion>
     <OutputName>MIGA-$(ProductVersion)-x64</OutputName>
-    <PayloadDir Condition="'$(PayloadDir)' == ''">$(MSBuildThisFileDirectory)..\Build\MigaInstaller.Wix\payload</PayloadDir>
+    <WixStage Condition="'$(PayloadDir)' == ''">$(MigaWorkRoot)MigaInstaller.Wix\stage-$([System.Guid]::NewGuid().ToString('N'))</WixStage>
+    <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
+    <PayloadDir Condition="'$(WixStage)' != ''">$(WixStage)\payload</PayloadDir>
+    <ClientPublishDir Condition="'$(WixStage)' != ''">$(PayloadDir)\Client</ClientPublishDir>
+    <ServiceStateDll Condition="'$(WixStage)' != ''">$(WixStage)\ServiceState.dll</ServiceStateDll>
+    <SignOutput Condition="'$(Configuration)' == 'Release'">true</SignOutput>
+    <SignOutputCabs>false</SignOutputCabs>
     <ClientPublishDir Condition="'$(ClientPublishDir)' == ''">$(MSBuildThisFileDirectory)..\Build\MIGA Agent\publish</ClientPublishDir>
     <DotNetRuntimeVersion Condition="'$(DotNetRuntimeVersion)' == ''">10.0.14</DotNetRuntimeVersion>
     <ServiceStateDll Condition="'$(ServiceStateDll)' == ''">$(MigaOutputRoot)ServiceState\bin\x64\Release\ServiceState.dll</ServiceStateDll>
@@ -24,7 +30,16 @@
   <ItemGroup>
     <PackageReference Include="WixToolset.UI.wixext" Version="7.0.0" />
   </ItemGroup>
-  <Target Name="CheckPayload" BeforeTargets="BeforeBuild">
+  <Target Name="SignMsi" Condition="'@(SignMsi)' != ''">
+    <Exec EnvironmentVariables="PSModulePath=$(SystemRoot)\System32\WindowsPowerShell\v1.0\Modules" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)sign-msi.ps1&quot; -MsiPath &quot;%(SignMsi.FullPath)&quot;" />
+    <Exec Condition="Exists('$(USERPROFILE)\.miga\windows-release\signing-key.dpapi')" Command="&quot;$(PayloadDir)\MigaUpdater.exe&quot; --verify &quot;%(SignMsi.FullPath)&quot; &quot;$(ProductVersion)&quot;" />
+  </Target>
+  <Target Name="CleanupWixStage" AfterTargets="Build" Condition="'$(WixStage)' != '' And Exists('$(WixStage)')">
+    <RemoveDir Directories="$(WixStage)" />
+  </Target>
+  <Target Name="CheckPayload" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Condition="'$(WixStage)' != ''" EnvironmentVariables="PSModulePath=$(SystemRoot)\System32\WindowsPowerShell\v1.0\Modules" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)build.ps1&quot; -StageForWix &quot;$(WixStage)&quot; -ProductVersion &quot;$(ProductVersion)&quot;" />
+    <Error Condition="!Exists('$(PayloadDir)\MigaUpdater.exe')" Text="Updater missing." />
     <Error Condition="!Exists('$(ServiceStateDll)')" Text="Installer service-state helper missing. Run build.ps1." />
     <Error Condition="!Exists('$(PayloadDir)\miga_client.exe') Or !Exists('$(PayloadDir)\miga_server')" Text="Payload missing. Run build.ps1 in MigaInstaller.Wix first." />
     <Error Condition="!Exists('$(PayloadDir)\Diagnostics\miga_diagnostics.exe') Or Exists('$(PayloadDir)\Diagnostics\miga_diagnostics.dll') Or Exists('$(PayloadDir)\Diagnostics\coreclr.dll')" Text="Diagnostics single-file publication missing. Run build.ps1." />

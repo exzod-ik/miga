@@ -302,6 +302,7 @@
                         </RadioButton>
                     </StackPanel>
                     <StackPanel Grid.Row="1" Margin="8,0,8,16">
+                        <Button x:Name="NewVersion" Visibility="Collapsed" Click="ShowUpdates_Click" HorizontalAlignment="Center" Margin="0,0,0,4"/>
                         <TextBlock x:Name="AppVersionText" HorizontalAlignment="Center" Margin="0,0,0,4"
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
                         <TextBlock HorizontalAlignment="Center">
@@ -475,17 +476,42 @@
                                 </DockPanel>
                             </Border>
                             <Border Style="{StaticResource ShellCardStyle}" HorizontalAlignment="Left" MinWidth="440" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <Label Content="Источник правил" Target="{Binding ElementName=RulesUrl}"/>
+                                <StackPanel x:Name="SourceEditor">
+                                    <Label Content="Источник правил и обновлений" Target="{Binding ElementName=RulesUrl}"/>
                                     <StackPanel Orientation="Horizontal">
                                         <TextBox x:Name="RulesUrl" Width="310" Margin="0,0,8,0" MaxLength="1024"/>
                                         <Button Content="Сохранить" Click="SaveSource_Click"/>
                                     </StackPanel>
+                                    <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" MaxWidth="410" Text="Выбирайте доверенный портал. Он предоставляет правила и ссылки на установщики."/>
                                     <TextBlock x:Name="SourceStatus" TextWrapping="Wrap" MaxWidth="410"/>
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource ShellCardStyle}" HorizontalAlignment="Left" MinWidth="440">
                                 <StackPanel>
+                                    <StackPanel x:Name="UpdatesCard" Width="410" Margin="0,0,0,16">
+                                        <TextBlock Text="Обновления" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                        <CheckBox x:Name="AutoCheck" Click="SaveUpdates" Content="Проверять обновления раз в сутки"/>
+                                        <CheckBox x:Name="AutoDownload" Click="SaveUpdates" Content="Скачивать обновления автоматически"/>
+                                        <Button x:Name="CheckNow" Content="Проверить обновления" Click="CheckNow_Click" HorizontalAlignment="Left" Margin="0,8"/>
+                                        <TextBlock x:Name="LastChecked" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                        <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap"/>
+                                        <DockPanel x:Name="DownloadPanel" Visibility="Collapsed">
+                                            <Button Content="Отмена" DockPanel.Dock="Right" Click="CancelDownload_Click"/>
+                                            <ProgressBar x:Name="DownloadBar" Height="6" Margin="0,0,10,0"/>
+                                        </DockPanel>
+                                        <StackPanel x:Name="ReleasePanel" Visibility="Collapsed">
+                                            <TextBlock x:Name="ReleaseSummary" Margin="0,10,0,6" FontWeight="SemiBold"/>
+                                            <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto">
+                                                <TextBlock x:Name="Changes" TextWrapping="Wrap"/>
+                                            </ScrollViewer>
+                                            <TextBlock TextWrapping="Wrap" Margin="0,8" Text="При установке приложение перезапустится, соединение временно прервётся."/>
+                                            <StackPanel x:Name="ReleaseActions" Orientation="Horizontal">
+                                                <Button x:Name="InstallUpdate" Click="InstallUpdate_Click" Content="Обновить"/>
+                                                <Button Click="Later_Click" Content="Позже" Margin="8,0,0,0"/>
+                                                <Button Click="SkipUpdate_Click" Content="Пропустить версию" Margin="8,0,0,0"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </StackPanel>
                                     <StackPanel IsEnabled="{Binding CanInteractWithConfiguration}" Margin="0,0,0,16">
                                         <TextBlock Text="Подключение" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
                                         <DockPanel LastChildFill="False">

@@ -1,0 +1,138 @@
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#include <windows.h>
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <msiquery.h>
+#include <shellapi.h>
+#include <string>
+#include <cstdio>
+#include <memory>
+
+namespace {
+bool SignedByPublisher(const wchar_t* path, HANDLE handle) {
+    WINTRUST_FILE_INFO file{};
+    file.cbStruct = sizeof(file);
+    file.pcwszFilePath = path;
+    file.hFile = handle;
+    WINTRUST_DATA trust{};
+    trust.cbStruct = sizeof(trust);
+    trust.dwUIChoice = WTD_UI_NONE;
+    trust.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trust.dwUnionChoice = WTD_CHOICE_FILE;
+    trust.pFile = &file;
+    trust.dwStateAction = WTD_STATEACTION_VERIFY;
+    trust.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_DISABLE_MD2_MD4;
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const auto result = WinVerifyTrust(nullptr, &policy, &trust);
+    bool match = false;
+    if (result == ERROR_SUCCESS || result == static_cast<LONG>(CERT_E_UNTRUSTEDROOT)) {
+        auto data = WTHelperProvDataFromStateData(trust.hWVTStateData);
+        auto signer = data ? WTHelperGetProvSignerFromChain(data, 0, FALSE, 0) : nullptr;
+        auto leaf = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
+        if (leaf && leaf->pCert && signer->psSigner && signer->psSigner->HashAlgorithm.pszObjId &&
+            strcmp(signer->psSigner->HashAlgorithm.pszObjId, szOID_NIST_sha256) == 0 &&
+            CertVerifyTimeValidity(nullptr, leaf->pCert->pCertInfo) == 0) {
+            const auto& key = leaf->pCert->pCertInfo->SubjectPublicKeyInfo.PublicKey;
+            BYTE digest[32]{};
+            DWORD size = sizeof(digest);
+            if (CryptHashCertificate2(L"SHA256", 0, nullptr, key.pbData, key.cbData, digest, &size)) {
+                char text[65]{};
+                for (int i = 0; i < 32; ++i) sprintf_s(text + i * 2, 3, "%02X", digest[i]);
+                match = strcmp(text, MIGA_PUBLISHER) == 0;
+            }
+        }
+    }
+    trust.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &policy, &trust);
+    return match;
+}
+
+std::wstring Property(MSIHANDLE db, const wchar_t* name) {
+    PMSIHANDLE view, row;
+    std::wstring query = L"SELECT `Value` FROM `Property` WHERE `Property`='";
+    query += name;
+    query += L"'";
+    wchar_t value[128]{};
+    DWORD size = _countof(value);
+    if (MsiDatabaseOpenViewW(db, query.c_str(), &view) || MsiViewExecute(view, 0) ||
+        MsiViewFetch(view, &row) || MsiRecordGetStringW(row, 1, value, &size)) return {};
+    return value;
+}
+
+bool CheckPackage(const wchar_t* path, const wchar_t* version) {
+    PMSIHANDLE db, summary;
+    if (MsiOpenDatabaseW(path, MSIDBOPEN_READONLY, &db) || MsiGetSummaryInformationW(db, nullptr, 0, &summary)) return false;
+    wchar_t platform[128]{};
+    DWORD size = _countof(platform);
+    UINT type = 0;
+    if (MsiSummaryInfoGetPropertyW(summary, 7, &type, nullptr, nullptr, platform, &size)) return false;
+    return wcsncmp(platform, L"x64;", 4) == 0 && Property(db, L"ProductVersion") == version &&
+        Property(db, L"UpgradeCode") == L"{2654C1FC-1389-4A26-8E91-7BC1FEF638DC}";
+}
+
+struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
+using Handle = std::unique_ptr<void, Close>;
+
+int Run(int count, wchar_t** args) {
+    if (count != 4 && count != 6) return ERROR_INVALID_PARAMETER;
+    if (count == 4 && wcscmp(args[1],L"--verify")) return ERROR_INVALID_PARAMETER;
+    if (count == 6 && wcscmp(args[1],L"--install")) return ERROR_INVALID_PARAMETER;
+    const std::wstring path = args[2];
+    if (path.size() < 5 || path.substr(path.size()-4) != L".msi" || path.find(L'"') != std::wstring::npos)
+        return ERROR_INVALID_PARAMETER;
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) { file.release(); return ERROR_FILE_NOT_FOUND; }
+    if (!SignedByPublisher(path.c_str(),file.get())) return ERROR_INVALID_DATA;
+    if (!CheckPackage(path.c_str(),args[3])) return ERROR_INSTALL_PACKAGE_INVALID;
+    if (count == 4) return 0;
+
+    Handle parent(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, wcstoul(args[4],nullptr,10)));
+    Handle started(OpenEventW(EVENT_MODIFY_STATE,FALSE,args[5]));
+    wchar_t client[MAX_PATH]{}, system[MAX_PATH]{};
+    DWORD size = _countof(client);
+    if (!parent || !started || !QueryFullProcessImageNameW(parent.get(),0,client,&size) ||
+        !GetSystemDirectoryW(system,_countof(system))) return ERROR_INVALID_PARAMETER;
+    const std::wstring executable = std::wstring(system) + L"\\msiexec.exe";
+    const std::wstring options = L"/i \"" + path + L"\" /passive /norestart";
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    launch.lpVerb = L"runas";
+    launch.lpFile = executable.c_str();
+    launch.lpDirectory = system;
+    launch.lpParameters = options.c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&launch)) return static_cast<int>(GetLastError());
+    Handle installer(launch.hProcess);
+    SetEvent(started.get());
+    WaitForSingleObject(installer.get(),INFINITE);
+    DWORD code = ERROR_INSTALL_FAILURE;
+    GetExitCodeProcess(installer.get(),&code);
+    file.reset();
+    if (code == ERROR_SUCCESS || code == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        DeleteFileW(path.c_str());
+        if (code == ERROR_SUCCESS_REBOOT_REQUIRED) {
+            MessageBoxW(nullptr,L"Для завершения обновления перезагрузите компьютер.",L"M.I.G.A.",MB_ICONINFORMATION);
+            return 0;
+        }
+    } else {
+        std::wstring message = L"Не удалось обновить M.I.G.A. Код Windows Installer: " + std::to_wstring(code);
+        MessageBoxW(nullptr,message.c_str(),L"M.I.G.A.",MB_ICONERROR);
+    }
+    if (WaitForSingleObject(parent.get(),30000) == WAIT_OBJECT_0 &&
+        reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",client,nullptr,nullptr,SW_SHOWNORMAL)) <= 32)
+        MessageBoxW(nullptr,L"Запустите M.I.G.A. из меню «Пуск».",L"M.I.G.A.",MB_ICONWARNING);
+    return 0;
+}
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    int count = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(),&count);
+    if (!args) return ERROR_INVALID_PARAMETER;
+    const int result = Run(count,args);
+    LocalFree(args);
+    return result;
+}

@@ -82,6 +82,8 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             }
         })
     }
+    internal fun administrationBusy() = administrationScreens.values.any { it.busy.value }
+
     internal fun administrationScreen(cardId: String) = administrationScreens.getOrPut(cardId, ::AdministrationScreenState)
     internal fun closeAdministration(cardId: String) { administrationScreens.remove(cardId) }
 

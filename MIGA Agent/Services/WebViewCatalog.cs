@@ -154,7 +154,7 @@ internal static class WebViewCatalog
         try
         {
             using var doc = JsonDocument.Parse(value);
-            return doc.RootElement.TryGetProperty("lists", out _);
+            return doc.RootElement.TryGetProperty("lists", out _) || doc.RootElement.TryGetProperty("update", out _);
         }
         catch (JsonException) { return false; }
     }

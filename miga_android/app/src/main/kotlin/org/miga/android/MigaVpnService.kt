@@ -557,6 +557,7 @@ class MigaVpnService : VpnService() {
             return
         }
         if (current !== this) return
+        if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
         val cleanup = release()
         VpnState.update(Phase.REVOKED, "VPN permission revoked${cleanup?.let { "; $it" } ?: ""}")
         stopSelf()
@@ -571,6 +572,7 @@ class MigaVpnService : VpnService() {
     }
 
     private fun stopSession() {
+        if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
         VpnState.update(Phase.STOPPING, "Stopping")
         val cleanup = release()
         if (cleanup == null) VpnState.update(Phase.STOPPED, "Stopped by user")

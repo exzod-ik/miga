@@ -121,6 +121,7 @@
       <Component Id="Diagnostics" Guid="*" Bitness="always64">
         <File Id="DiagnosticsExe" Source="$(var.PayloadDir)\Diagnostics\miga_diagnostics.exe" KeyPath="yes" />
       </Component>
+      <Files Include="$(var.PayloadDir)\MigaUpdater.exe" />
       <Component Id="ClientGui" Guid="*" Bitness="always64">
         <File Id="ClientGuiExe" Source="$(var.ClientPublishDir)\MIGA.exe" KeyPath="yes">
           <PermissionEx Sddl="D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)" />

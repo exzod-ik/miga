@@ -24,20 +24,23 @@ private val Context.catalogPreferences get() = getSharedPreferences("rule_catalo
 internal fun Context.rulesSource() = RuleCatalog.resolveSource(catalogPreferences.getString("source", null))
 
 @Composable
-internal fun RulesSource(locked: Boolean) {
+internal fun RulesSource(locked: Boolean, changed: () -> Unit) {
     val context = LocalContext.current
     var url by rememberSaveable { mutableStateOf(context.rulesSource()) }
     var message by remember { mutableStateOf("") }
     VariantPanel {
         OutlinedTextField(url, { url = it; message = "" }, singleLine = true, enabled = !locked,
             modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 10.dp, end = 12.dp),
-            label = { Text("Источник правил") }, placeholder = { Text("https://") })
+            label = { Text("Источник правил и обновлений") }, placeholder = { Text("https://") })
+        Text("Выбирайте доверенный портал. Он предоставляет правила и ссылки на APK.",
+            Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
         TextButton({
             val value = url.trim()
             if (value.isNotEmpty() && !RuleList.validSource(value)) message = "Проверьте HTTPS-адрес"
             else {
                 context.catalogPreferences.edit().putString("source", value.trimEnd('/')).apply()
                 url = context.rulesSource()
+                changed()
                 message = if (value.isEmpty()) "Выбран источник по умолчанию" else "Источник сохранён"
             }
         }, enabled = !locked) { Text("Сохранить") }
