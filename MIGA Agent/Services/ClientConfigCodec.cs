@@ -55,6 +55,7 @@ public static class ClientConfigCodec
         migrated = hasLegacyVersion || !hasVersion || version == 1;
         var config = new ClientConfig
         {
+            MaxProtocolVersion = ReadString(root, "max_protocol_version", "auto"),
             LogLevel = ReadString(root, "log_level", "none"),
             DnsResolverEnabled = ReadBoolean(root, "dns_resolver_enabled", true),
             RoutingMode = ReadString(root, "routing_mode", "split"),
@@ -71,7 +72,16 @@ public static class ClientConfigCodec
         if (root.TryGetProperty("servers", out var servers))
         {
             if (servers.ValueKind != JsonValueKind.Array || servers.GetArrayLength() > 1000) throw Invalid();
-            foreach (var server in servers.EnumerateArray()) config.Servers.Add(ReadServer(server, version));
+            bool useLegacyLimit = !root.TryGetProperty("max_protocol_version", out _);
+            foreach (var server in servers.EnumerateArray())
+            {
+                config.Servers.Add(ReadServer(server, version));
+                if (!server.TryGetProperty("transport", out _)) continue;
+                string mode = ReadString(server, "transport", "auto");
+                if (mode is not ("auto" or "v2" or "3.0")) throw Invalid();
+                if (useLegacyLimit && mode == "v2") config.MaxProtocolVersion = "2.1";
+                migrated = true;
+            }
         }
         else if (version == 1) config.Servers.Add(ReadServer(root, version));
         else throw Invalid();
@@ -136,6 +146,7 @@ public static class ClientConfigCodec
     public static void Validate(ClientConfig config)
     {
         if (config.ConfigVersion != 2 || config.LogLevel is not ("none" or "error" or "warning" or "info" or "debug") ||
+            config.MaxProtocolVersion is not ("auto" or "2.0" or "2.1" or "3.0") ||
             config.TunnelMaxMss is < 1 or > 65535 || config.Servers == null || config.Servers.Count > 1000) throw Invalid();
         if (config.RoutingMode is not ("split" or "full") || config.FullRoutingProfileId == null ||
             (config.RoutingMode == "split" && config.FullRoutingProfileId.Length != 0)) throw Invalid();

@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace miga::v2
 {
@@ -105,6 +107,9 @@ class ClientStore
 
   private:
     sqlite3 *db_ = nullptr;
+    std::mutex lookupMutex_;
+    sqlite3_stmt *getClient_ = nullptr;
+    sqlite3_stmt *revoked_ = nullptr;
     int64_t lastWall_ = 0;
     bool Execute(const char *sql);
     AdminMutationClaim ClaimAdminMutation(const ClientId *initiator, const ClientId &operation,

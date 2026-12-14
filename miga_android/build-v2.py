@@ -26,8 +26,11 @@ dependency_manifest = root / "dependencies/manifest.json"
 manifest = json.loads(dependency_manifest.read_text())
 native_sources = [
     root / "miga_android/app/src/main/cpp/ProtocolV2Jni.cpp",
+    root / "miga_android/app/src/main/cpp/ProtocolV3Jni.cpp",
     root / "miga_client/src/ProtocolV2Session.cpp",
+    root / "miga_client/src/ProtocolV3Session.cpp",
     root / "Shared/ProtocolV2.cpp",
+    root / "Shared/ProtocolV3.cpp",
     root / "Shared/ProtocolV2Packets.cpp",
     root / "Shared/InternetChecksum.cpp",
 ]
@@ -35,7 +38,9 @@ inputs = native_sources + [
     Path(__file__).resolve(),
     dependency_manifest,
     root / "miga_client/include/ProtocolV2Session.h",
+    root / "miga_client/include/ProtocolV3Session.h",
     root / "Shared/ProtocolV2.h",
+    root / "Shared/ProtocolV3.h",
     root / "Shared/ProtocolV2Packets.h",
     root / "Shared/ControlPortSignature.h",
     root / "Shared/InternetChecksum.h",

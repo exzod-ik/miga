@@ -706,6 +706,14 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
         socket = dataPath ? reservation_.load() : control;
         entryEpoch = socketEpoch_.load(std::memory_order_relaxed);
     }
+    const bool privateLogin = nextTransport_ && !session && (stage == PathStage::Hello || stage == PathStage::Bootstrap);
+    Bytes protectedPacket;
+    if (privateLogin) {
+        auto inner = PrivateLogin(invitation_.serverKey, request);
+        if (inner.empty()) return ExchangeResult::Rejected;
+        protectedPacket = Seal(envelope_, inner);
+        if (protectedPacket.empty()) return ExchangeResult::Rejected;
+    }
     const bool mobileBind = stage == PathStage::MobileBind && session;
     Id statusRequest{};
     bool statusSent = false;
@@ -719,8 +727,11 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
             if (daySecond < 300) destination = dailyPrevious_.load();
             else if (daySecond >= 86100) destination = dailyNext_.load();
         }
+        const bool confidential = privateLogin && (privateLoginConfirmed_ || attempt < 2);
+        if (confidential && !privateLoginConfirmed_) delay /= 2;
+        const auto& outgoing = confidential ? protectedPacket : packet;
 #ifdef __ANDROID__
-        if (stage != PathStage::None && !PrepareMobilePath(socket, destination, entryEpoch, deadline, stage, packet))
+        if (stage != PathStage::None && !PrepareMobilePath(socket, destination, entryEpoch, deadline, stage, outgoing))
             return outcome;
 #endif
         if (mobileBind && attempt == 0) delay = 150;
@@ -728,7 +739,7 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
             std::lock_guard lock(mutex_);
             if (stopping_.load() || socketEpoch_.load(std::memory_order_relaxed) != entryEpoch || Clock::now() >= deadline)
                 return outcome;
-            if (!Send(socket, serverIp_, destination, packet)) return outcome;
+            if (!Send(socket, serverIp_, destination, outgoing)) return outcome;
             if (mobileBind && attempt == 1) {
                 statusRequest = NewRequest();
                 UpdatePorts();
@@ -770,6 +781,7 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
                     return ExchangeResult::Received;
                 }
             } else if (incoming.operation == expected) {
+                if (confidential) privateLoginConfirmed_ = true;
                 response = std::move(incoming);
                 return ExchangeResult::Received;
             }
@@ -968,7 +980,23 @@ bool ProtocolV2Session::Connect(uint32_t localAddress) {
     Key hash{};
     OpenReply reply;
     if (!noise.Read(response.body, replyPayload) || !noise.Complete() || !noise.Hash(hash) || !DecodeOpenReply(replyPayload, reply)) return false;
-    if (request.version == ControlVersion::V20 && uint32_t(first) + 2 <= last) {
+    if (!limitToV20_ && nextTransport_ && activateTransport_) {
+        SessionSnapshot initial;
+        initial.session = reply.session;
+        initial.keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
+        initial.version = request.version;
+        if (OffersProtocol(response, initial.keys.controlS2C, nextTransport_)) {
+            counter_ = 0;
+            receiveWindow_ = {};
+            Message closed;
+            Control(initial, Operation::Close, {}, Operation::Close, closed, port,
+                (std::min)(deadline, Clock::now() + std::chrono::seconds(2)), port);
+            transferred_ = true;
+            if (!stopping_.load()) activateTransport_(localAddress);
+            return false;
+        }
+    }
+    if (!limitToV20_ && request.version == ControlVersion::V20 && uint32_t(first) + 2 <= last) {
         SessionSnapshot initial;
         initial.session = reply.session;
         initial.keys = DeriveSession(reply.secret, hash, invitation_.clientId, reply.session);
@@ -1273,6 +1301,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             }
             state_.store(State::Connecting);
             if (!Connect(localAddress)) {
+                if (transferred_) return;
                 const auto busyUntil = busyUntil_.exchange(0);
                 const auto now = NowMillis();
                 if (busyUntil > now) {

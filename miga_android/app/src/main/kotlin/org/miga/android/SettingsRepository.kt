@@ -32,13 +32,17 @@ data class ServerProfile(
     val hiddenFromRoutes: Boolean = false,
 )
 
+enum class ProtocolLimit(val value: String, val transport: String) {
+    Automatic("auto", "auto"), V30("3.0", "auto"), V21("2.1", "v2"), V20("2.0", "2.0")
+}
+
 enum class CaptureMode { ASSIGNED_APPS, PUBLIC_IPV4_RULES, FULL_PUBLIC_IPV4 }
 
 data class SavedIpv4Rule(val id: String, val profileId: String, val expression: String)
 data class SavedDomainRule(val id: String, val profileId: String, val pattern: String)
 
 data class SavedSettings(
-    val schemaVersion: Int = 9,
+    val schemaVersion: Int = 11,
     val profiles: List<ServerProfile> = emptyList(),
     val activeProfileId: String? = null,
     val assignments: Map<String, String> = emptyMap(),
@@ -48,6 +52,7 @@ data class SavedSettings(
     val domainRules: List<SavedDomainRule> = emptyList(),
     val full: FullPreferences = FullPreferences(),
     val library: RuleLibrary = RuleLibrary(),
+    val protocolLimit: ProtocolLimit = ProtocolLimit.Automatic,
 ) {
     val vpnProfiles get() = profiles.filterNot { it.requiresInvitation }
     val routeProfiles get() = profiles.filterNot { it.hiddenFromRoutes }
@@ -156,6 +161,7 @@ object SettingsCodec {
                 out.writeUTF(rule.id); out.writeUTF(rule.profileId); out.writeUTF(rule.pattern)
             }
             settings.library.write(out)
+            out.writeUTF(settings.protocolLimit.value)
         }
         require(bytes.size() <= 1_000_000) { "Настройки превышают допустимый размер" }
         return Base64.getEncoder().encodeToString(bytes.toByteArray())
@@ -168,13 +174,20 @@ object SettingsCodec {
             if (bytes.size > 1_000_000) throw SettingsCorrupt("Settings are too large")
             val input = DataInputStream(ByteArrayInputStream(bytes))
             val version = input.readInt()
-            if (version !in 1..9) throw SettingsCorrupt("Unsupported settings version $version; settings were kept")
+            if (version !in 1..11) throw SettingsCorrupt("Unsupported settings version $version; settings were kept")
             val count = input.readInt()
             if (count !in 0..100) throw SettingsCorrupt("Invalid profile count")
+            var limit = ProtocolLimit.Automatic
             val profiles = List(count) {
                 ServerProfile(input.readUTF(), input.readUTF(), input.readUTF(), input.readInt(), input.readInt(), input.readUTF(),
                     if (version >= 6) input.readBoolean() else version < 5, if (version >= 7) input.readBoolean() else true,
-                    if (version >= 8) input.readBoolean() else false)
+                    if (version >= 8) input.readBoolean() else false).also {
+                    if (version == 10) when (input.readUTF()) {
+                        "v2" -> limit = ProtocolLimit.V21
+                        "auto", "3.0" -> Unit
+                        else -> throw SettingsCorrupt("Invalid transport")
+                    }
+                }
             }
             val active = if (input.readBoolean()) input.readUTF() else null
             val selectedCount = input.readInt()
@@ -201,6 +214,10 @@ object SettingsCodec {
                 List(size) { SavedDomainRule(input.readUTF(), input.readUTF(), input.readUTF()) }
             } else emptyList()
             val library = if (version >= 9) RuleLibrary.read(input) else RuleLibrary()
+            if (version >= 11) {
+                val value = input.readUTF()
+                limit = ProtocolLimit.entries.singleOrNull { it.value == value } ?: throw SettingsCorrupt("Invalid protocol limit")
+            }
             if (input.available() != 0) throw SettingsCorrupt("Invalid settings document")
             val profileIds = profiles.map { it.id }.toSet()
             require(rules.all { it.profileId in profileIds && UUID.fromString(it.id).toString() == it.id })
@@ -210,7 +227,7 @@ object SettingsCodec {
                 .distinctBy { Ipv4Interval.parse(it.expression) }
             val normalizedDomains = domains.map { it.copy(pattern = DomainNames.pattern(it.pattern)) }
                 .distinctBy { it.pattern }
-            return SavedSettings(9, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains, library = library).also(::validate)
+            return SavedSettings(11, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains, library = library, protocolLimit = limit).also(::validate)
         } catch (ex: SettingsCorrupt) {
             throw ex
         } catch (_: Exception) {
@@ -219,7 +236,7 @@ object SettingsCodec {
     }
 
     fun validate(settings: SavedSettings) {
-        if (settings.schemaVersion != 9 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
+        if (settings.schemaVersion != 11 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
         settings.library.validate(settings)
         if (settings.profiles.size > 100 || settings.profiles.map { it.id }.toSet().size != settings.profiles.size ||
             settings.profiles.map { it.secretRef }.toSet().size != settings.profiles.size) throw SettingsCorrupt("Invalid profiles")
@@ -371,12 +388,12 @@ class SettingsRepository(
         val invitation = parseServerQr(secret.invitation)
         if (invitation.address == update.host && invitation.publicKey == update.key &&
             invitation.firstPort == update.first && invitation.lastPort == update.last)
-            return before to SessionValidator.server(profile, secret)
+            return before to SessionValidator.server(profile, secret, before.protocolLimit.transport)
         val replacement = update.apply(invitation)
         val saved = saveProfile(profile.id, profile.name, profile.address, update.first.toString(), update.last.toString(),
             replacement, expectedSecretRef = profile.secretRef, allowDuringSession = true)
         val updated = saved.vpnProfiles.single { it.id == profileId }
-        return saved to SessionValidator.server(updated, replacement)
+        return saved to SessionValidator.server(updated, replacement, saved.protocolLimit.transport)
     }
 
     suspend fun renameProfile(id: String, name: String, address: String): SavedSettings = mutex.withLock {
@@ -405,8 +422,9 @@ class SettingsRepository(
         administrationTarget(id)?.identity
 
     internal suspend fun hiddenAdministrationSession(id: String): ServerSession = mutex.withLock {
-        val profile = settingsStore.read().decode().profiles.single { it.id == id && it.hiddenFromRoutes }
-        SessionValidator.server(profile, secretStore.get(profile.secretRef))
+        val saved = settingsStore.read().decode()
+        val profile = saved.profiles.single { it.id == id && it.hiddenFromRoutes }
+        SessionValidator.server(profile, secretStore.get(profile.secretRef), saved.protocolLimit.transport)
     }
 
     internal suspend fun administrationTarget(id: String): VpnAdminTarget? = mutex.withLock {
@@ -555,6 +573,10 @@ class SettingsRepository(
     }
 
     suspend fun setStrictFullMode(strict: Boolean) = mutate { it.copy(full = it.full.copy(strict = strict)) }
+
+    suspend fun setProtocolLimit(limit: ProtocolLimit) = mutate(allowDuringSession = true) {
+        it.copy(protocolLimit = limit)
+    }
 
     suspend fun selectProfile(id: String): SavedSettings = mutate {
         require(it.profiles.any { profile -> profile.id == id }) { "Profile no longer exists" }
@@ -739,7 +761,7 @@ class SettingsRepository(
         if (saved.full.enabled) {
             val profile = requireNotNull(saved.primaryVpnProfile) { "Выберите сервер" }
             require(!profile.requiresInvitation) { "Введите новое приглашение MIGA для сервера ${profile.name}" }
-            val session = SessionValidator.server(profile, secretStore.get(profile.secretRef))
+            val session = SessionValidator.server(profile, secretStore.get(profile.secretRef), saved.protocolLimit.transport)
             return@withLock SessionSettings(mapOf(profile.id to session), emptyMap(), captureMode = CaptureMode.FULL_PUBLIC_IPV4,
                 strictFullMode = saved.full.strict, source = saved)
         }
@@ -769,7 +791,7 @@ class SettingsRepository(
             "Введите новое приглашение MIGA для серверов: ${pending.joinToString { it.name }}. Правила сохранены."
         }
         val profiles = required.associate { profile ->
-            profile.id to SessionValidator.server(profile, secretStore.get(profile.secretRef))
+            profile.id to SessionValidator.server(profile, secretStore.get(profile.secretRef), saved.protocolLimit.transport)
         }
         val rules = if (mode == CaptureMode.PUBLIC_IPV4_RULES)
             ipRules.map { StaticIpv4Rule(it.id, it.profileId, Ipv4Interval.parse(it.expression)) }

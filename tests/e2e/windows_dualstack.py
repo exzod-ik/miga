@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import tempfile
 
-from dualstack import EXPECTED, lab
+from dualstack import EXPECTED, lab, verify_protocol
 
 PHASES = ("split", "full", "restart")
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -76,15 +76,27 @@ def run(args):
             try:
                 guest(args, "copyto", script.resolve(), remote + ".ps1")
                 guest(args, "copyto", ticket, remote + ".ticket")
-                lines = powershell(args, f"& '{remote}.ps1' -InterfaceIndex {args.index}")
+                flags = " -ExpectUnavailable" if args.transport == "3.0" and not args.v3 else ""
+                if args.measure_stream:
+                    flags += " -MeasureStream"
+                lines = powershell(args, f"& '{remote}.ps1' -InterfaceIndex {args.index} -Transport '{args.transport}'{flags}")
             except Exception:
                 for line in stop():
+                    if line.startswith("ACTIVE "):
+                        print("Linux", line)
                     if line.startswith(("NAT ", "WRONG_SOURCE ")):
                         print("Linux received", line.split()[1])
                 raise
             finally:
                 powershell(args, f"[IO.File]::Delete('{remote}.ticket'); [IO.File]::Delete('{remote}.ps1')")
-            verify(lines, stop())
+            server = stop()
+            if args.transport == "3.0" and not args.v3:
+                if ("PASS no transport fallback" not in lines or "CLEAN" not in lines or
+                        any(line.startswith(("ACTIVE ", "NAT ", "WRONG_SOURCE ")) for line in server)):
+                    raise RuntimeError("Unexpected transport fallback or incomplete cleanup")
+            else:
+                verify_protocol(server, args.v3 and args.transport != "v2" and not args.legacy_client)
+                verify(lines, server)
     print("PASS Windows dual-stack tunnel and clean shutdown")
 
 
@@ -95,6 +107,10 @@ if __name__ == "__main__":
     parser.add_argument("--ssh-port", type=int, default=22)
     parser.add_argument("--identity", type=Path)
     parser.add_argument("--known-hosts", type=Path)
+    parser.add_argument("--v3", action="store_true")
+    parser.add_argument("--transport", choices=["auto", "v2", "3.0"], default="auto")
+    parser.add_argument("--legacy-client", action="store_true")
+    parser.add_argument("--measure-stream", action="store_true")
     parser.add_argument("--interface", required=True, help="Linux interface on the private VirtualBox network")
     parser.add_argument("--guest-control", type=Path, required=True, help="Invoke-MigaGuest.ps1")
     parser.add_argument("--vm", required=True, help="Isolated Windows test VM")

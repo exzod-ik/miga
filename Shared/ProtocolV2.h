@@ -80,6 +80,8 @@ bool DecodeMessage(const Bytes& bytes, Message& message);
 Bytes EncodeProtocolOffer(const Message& reply, const Key& key, const std::vector<uint16_t>& revisions);
 bool OffersProtocol(const Message& reply, const Key& key, uint16_t revision);
 bool HasControlRequest(const Bytes& bytes, const Id& request);
+Bytes PrivateLogin(const Key& server, const Message& request);
+bool OpenPrivateLogin(const Key& server, const Key& secret, const Bytes& outer, Message& request);
 Bytes Seal(const Key& key, const Bytes& plaintext, size_t minimum = 384, size_t maximum = 768);
 bool Unseal(const Key& key, const uint8_t* data, size_t length, Bytes& plaintext);
 Bytes EncodeHello(const Hello& hello);
@@ -119,7 +121,7 @@ bool ValidateInner(const uint8_t* packet, size_t available, size_t& length, bool
 using Address6 = std::array<uint8_t, 16>;
 Address6 Virtual6(uint32_t address);
 bool ValidateIpv6(const uint8_t* packet, size_t available, size_t& length);
-bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Address6& to, bool source);
+bool Translate6(uint8_t* packet, size_t length, const Address6& from, const Address6& to, bool source, bool legacyTag = true);
 bool TranslateAddress(uint8_t* packet, size_t length, uint32_t oldAddress, uint32_t newAddress, bool source);
 void Put16(Bytes& bytes, uint16_t value);
 void Put32(Bytes& bytes, uint32_t value);

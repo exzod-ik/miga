@@ -14,7 +14,7 @@ session = "miga_client/src/ProtocolV2Session.cpp"
 store = server + "ClientStore.cpp"
 diagnostic_load = server + "DiagnosticLoadSocket.cpp"
 diagnostics = [diagnostic_load, server + "DiagnosticControl.cpp", server + "DiagnosticNetworkStats.cpp"]
-runtime = [server + "V2Server.cpp", server + "V2ServerAdmin.cpp", server + "V2ServerData.cpp", store, *diagnostics, server + "InterfaceIpCache.cpp", *shared,
+runtime = [server + "V2Server.cpp", server + "V3Admission.cpp", server + "V3Channel.cpp", "Shared/ProtocolV3.cpp", server + "V2ServerAdmin.cpp", server + "V2ServerData.cpp", store, *diagnostics, server + "InterfaceIpCache.cpp", *shared,
            "Shared/Logger.cpp", "Shared/LogFormat.cpp", "Shared/LogTime.cpp"]
 tests = {
     "server-protocol": ([server_tests + "ServerProtocolTests.cpp"], (), []),
@@ -23,6 +23,10 @@ tests = {
     "shared-review": (["Shared/tests/ProtocolV2ReviewTests.cpp", *shared], ("crypto",), []),
     "data-records": ([server_tests + "V2DataRecordsTests.cpp", *shared], ("crypto",), []),
     "runtime": ([server_tests + "V2ServerTests.cpp", *runtime], ("crypto", "sqlite", "tls"), []),
+    "v3-shared": (["Shared/tests/ProtocolV3Tests.cpp", "Shared/ProtocolV3.cpp", *shared], ("crypto",), []),
+    "v3-channel": ([server_tests + "V3ChannelTests.cpp", "miga_client/src/ProtocolV3Session.cpp", *runtime], ("crypto", "sqlite", "tls"), []),
+    "v3-benchmark": ([server_tests + "V3ServerBenchmark.cpp", "miga_client/src/ProtocolV3Session.cpp", *runtime], ("crypto", "sqlite", "tls"), []),
+    "v3-admission": ([server_tests + "V3AdmissionTests.cpp", *runtime], ("crypto", "sqlite", "tls"), []),
     "clock-admission": ([server_tests + "ClockAdmissionTests.cpp", session, *runtime],
                         ("crypto", "sqlite", "tls"), ["-Wl,--wrap=time"]),
     "protocol-negotiation": ([server_tests + "ProtocolNegotiationTests.cpp", session, *runtime],
@@ -57,6 +61,8 @@ if (openssl / "lib" / "libssl.a").exists():
 
 with tempfile.TemporaryDirectory(prefix="v2-objects-", dir=output) as scratch:
     for name, (sources, dependencies, flags) in tests.items():
+        if name == "v3-benchmark" and name not in requested:
+            continue
         if requested and name not in requested:
             continue
         binary = output / name
@@ -70,5 +76,6 @@ with tempfile.TemporaryDirectory(prefix="v2-objects-", dir=output) as scratch:
             objects.append(str(obj))
         command = common + objects + link + flags + ["-ldl", "-lm", "-o", str(binary)]
         subprocess.run(command, cwd=root, check=True)
-        subprocess.run([str(binary)], cwd=root, timeout=90, check=True)
+        arguments = [str(root / "Shared/tests/ProtocolV3Vectors.txt")] if name == "v3-shared" else []
+        subprocess.run([str(binary), *arguments], cwd=root, timeout=90, check=True)
 print("protocol_v2_linux_tests_passed")

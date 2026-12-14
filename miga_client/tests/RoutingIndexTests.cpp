@@ -142,6 +142,19 @@ int main() {
     Require(config.Load(path) && config.GetServers()[0].controlVersion == "2.0" &&
         config.GetServers()[1].controlVersion == "2.1", "explicit protocol versions load");
     const auto legacyTransport = config.GetServers()[0];
+    for (const auto& [limit, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"auto", "auto"}, {"3.0", "auto"}, {"2.1", "v2"}, {"2.0", "2.0"}}) {
+        {
+            std::ofstream file(path);
+            file << R"({"config_version":2,"max_protocol_version":")" << limit
+                 << R"(","servers":[{"protocol":"2.0","profile_id":"first","transport":"3.0"},{"protocol":"2.1","profile_id":"second"}]})";
+        }
+        Require(config.Load(path) && config.GetServers().size() == 2 &&
+            config.GetServers()[0].transportMode == expected && config.GetServers()[1].transportMode == expected,
+            "the global protocol limit must apply to both profiles");
+        Require(config.GetServers()[0].SameTransport(legacyTransport, true) == (expected == "auto"),
+            "a new effective ceiling invalidates reused sessions");
+    }
     { std::ofstream file(path); file << R"({"config_version":2,"servers":[{"protocol":"2.1","profile_id":"first"}]})"; }
     Require(config.Load(path) && !legacyTransport.SameTransport(config.GetServers()[0]), "protocol change replaces the transport");
     const auto original = config.GetServers()[0];
@@ -152,6 +165,8 @@ int main() {
         config.GetServers()[0].IsDomainRedirect("example.test") &&
         !original.SameTransport(config.GetServers()[0], true), "replacement credentials rebuild transport without changing routing identity");
     for (const auto* invalid : {
+        R"({"config_version":2,"max_protocol_version":"4.0","servers":[]})",
+        R"({"config_version":2,"max_protocol_version":2,"servers":[]})",
         R"({"config_version":2,"protocol":1,"servers":[]})",
         R"({"config_version":2,"servers":[{"protocol":"2.2","profile_id":"first"}]})",
         R"({"config_version":2,"servers":[{"protocol":2.1,"profile_id":"first"}]})",

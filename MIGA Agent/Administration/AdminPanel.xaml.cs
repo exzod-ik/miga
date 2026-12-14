@@ -538,11 +538,16 @@ public partial class AdminPanel : UserControl, IDisposable
         }
     }
 
+    internal void CloseDirectSessions()
+    {
+        foreach (var card in identityCards.Values)
+            if (card.DirectSession is not null) card.SetDirectSession(null);
+    }
+
     public void Dispose()
     {
         directSessionsDisposed = true;
-        foreach (var card in identityCards.Values)
-            if (card.DirectSession is not null) card.SetDirectSession(null);
+        CloseDirectSessions();
         foreach (var server in servers) server.DisconnectSsh();
         editorLock?.Dispose();
         editorLock = null;

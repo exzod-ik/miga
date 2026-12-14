@@ -27,11 +27,11 @@ struct ProtocolV2SessionTestAccess {
     }
 #endif
     static bool CheckBootstrap(ProtocolV2Session& client, SOCKET control, uint16_t port, const Id& id,
-                               bool expectResponse, bool expectAcceptance) {
+                               bool expectResponse, bool expectAcceptance, int timeoutMs = 500) {
         using Result = ProtocolV2Session::BootstrapResult;
         client.control_ = control;
         Bytes challenge;
-        const auto result = client.BootstrapAt(id, challenge, port, Clock::now() + std::chrono::milliseconds(500), true);
+        const auto result = client.BootstrapAt(id, challenge, port, Clock::now() + std::chrono::milliseconds(timeoutMs), true);
         if (expectAcceptance)
             return result == Result::Ready && challenge.size() == 32;
         return result == (expectResponse ? Result::Rejected : Result::Unavailable) && challenge.empty();
@@ -210,6 +210,8 @@ struct Responder {
     std::atomic<bool> offerUpgrade{false}, releasedLegacy{false};
     std::atomic<BootstrapReplies> bootstrapReplies{BootstrapReplies::None};
     Bytes bootstrapChallenge;
+    std::atomic<unsigned> protectedAttempts{0}, legacyAttempts{0};
+    std::atomic<bool> acceptPrivate{false};
     uint16_t lastBoundPort = 0;
     std::atomic<bool> stopping{false}, failed{false}, closed{false}, sawHello{false};
     std::thread thread;
@@ -271,7 +273,15 @@ struct Responder {
     }
     void HandleControl(const uint8_t* packet, size_t length, const sockaddr_in& peer, SOCKET input) {
         Bytes plaintext; Message request;
-        const bool admission = Unseal(envelope, packet, length, plaintext) && DecodeMessage(plaintext, request);
+        const bool opened = Unseal(envelope, packet, length, plaintext);
+        bool admission = opened && DecodeMessage(plaintext, request);
+        if (opened && !admission && OpenPrivateLogin(invitation.serverKey, privateKey, plaintext, request)) {
+            ++protectedAttempts;
+            if (!acceptPrivate.load()) return;
+            admission = true;
+        } else if (admission && request.operation == Operation::ServiceBootstrap) {
+            ++legacyAttempts;
+        }
         if (admission && request.operation == Operation::ServiceBootstrap && input != serviceControl) {
             const auto replies = bootstrapReplies.load();
             if (replies == BootstrapReplies::None) return;
@@ -830,6 +840,24 @@ void BusyRefusal() {
     closesocket(reservation);
 }
 
+void PrivateBootstrapCompatibility() {
+    for (const bool modern : {true, false}) {
+        Responder server;
+        server.acceptPrivate.store(modern);
+        server.bootstrapReplies.store(Responder::BootstrapReplies::StaleThenCurrent);
+        const auto data = BoundSocket();
+        {
+            ProtocolV2Session client(server.invitation, htonl(INADDR_LOOPBACK), data);
+            client.SetTransportOffer(0x0300, [](uint32_t) {});
+            Require(ProtocolV2SessionTestAccess::CheckBootstrap(client, BoundSocket(), server.invitation.portStart,
+                    Id{55}, true, true, 3000), "automatic bootstrap deadline");
+            Require(server.protectedAttempts.load() == (modern ? 1u : 2u) &&
+                    server.legacyAttempts.load() == (modern ? 0u : 1u), "unexpected legacy exposure");
+        }
+        closesocket(data);
+    }
+}
+
 void BootstrapReplyCorrelation() {
     using Replies = Responder::BootstrapReplies;
     Responder server;
@@ -868,6 +896,8 @@ int main(int argc, char** argv) {
         AdminDeliveryBeforeFirstSuccessfulSend();
         AdminRetransmissionStopsWhenSshTakesPriority();
         std::puts("Session admin: per-datagram route check suppressed retransmission after SSH took priority");
+        PrivateBootstrapCompatibility();
+        std::puts("Private bootstrap and legacy compatibility within three seconds passed");
         BootstrapReplyCorrelation();
         std::puts("Bootstrap: stale replies, rejection and current authenticated response passed");
 #ifdef _WIN32

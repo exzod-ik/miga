@@ -9,6 +9,9 @@
 #include "InterfaceIpCache.h"
 #include "Logger.h"
 #include "ProtocolV2.h"
+#include "ProtocolV3.h"
+#include "TcpHandover.h"
+#include <tuple>
 #include "ProtocolV2Packets.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -122,8 +125,22 @@ struct Bucket
 class V2Server::Impl
 {
   public:
+    struct Channel3
+    {
+        v3::Keys keys;
+        v3::Path path;
+        v3::ReplayWindow replay;
+        TcpHandover tcp;
+        std::atomic<uint32_t> output{0};
+        std::atomic<int64_t> until{0};
+        uint16_t capabilities = 0;
+        Id token{}, receipt{};
+        bool prepared = false, probed = false;
+        Bytes hello, helloReply, binding, preparedReply, probe, probeReply, commit, committed;
+    };
     struct Socket
     {
+        std::unique_ptr<Channel3> channel3;
         int fd = -1;
         uint16_t port = 0;
         uint32_t diagnosticIdentity = 0;
@@ -150,6 +167,9 @@ class V2Server::Impl
     struct Session
     {
         Id id{}, client{};
+        bool transport3 = false, countedLegacy = false;
+        std::optional<Id> recovery3;
+        Clock::time_point recoveryUntil3{};
         ControlVersion version = ControlVersion::V20;
         Key handshake{};
         std::shared_ptr<Socket> active, pending;
@@ -242,6 +262,104 @@ class V2Server::Impl
     DiagnosticControl diagnostics;
     uint16_t diagnosticFirewallPort = 0;
     InterfaceIpCache interfaceIp;
+    struct Endpoint3
+    {
+        uint32_t ip;
+        uint16_t port, listener;
+        bool operator==(const Endpoint3 &other) const
+        {
+            return ip == other.ip && port == other.port && listener == other.listener;
+        }
+        bool operator<(const Endpoint3 &other) const
+        {
+            return std::tie(ip, port, listener) < std::tie(other.ip, other.port, other.listener);
+        }
+    };
+    struct Allocation3
+    {
+        Id client{};
+        std::string username;
+        v3::Path path;
+        v3::Address peer;
+        uint16_t relay = 0;
+        Clock::time_point reservedUntil{}, expires{}, boundUntil{};
+        bool active = false, recovering = false;
+        Clock::time_point Deadline() const { return active ? expires : std::min(reservedUntil, expires); }
+    };
+    using Transaction3 = std::pair<Endpoint3, v3::Transaction>;
+    struct Cached3
+    {
+        Bytes input, output;
+        Key context{};
+        bool requiresAllocation = false;
+    };
+    bool enable3 = false;
+    Key boot3{};
+    Clock::time_point started3 = Clock::now();
+    std::string realm3;
+    struct EndpointHash
+    {
+        size_t operator()(const Endpoint3 &key) const noexcept
+        {
+            uint64_t value = (uint64_t(key.ip) << 32) | (uint64_t(key.port) << 16) | key.listener;
+            value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            return value ^ (value >> 27);
+        }
+    };
+    std::unordered_map<Endpoint3, Allocation3, EndpointHash> allocations3;
+    std::set<std::pair<Clock::time_point, Id>> recoveryExpiry3;
+    Bytes incoming3;
+    size_t occupiedSlots = 0;
+    std::map<Id, size_t> slotsByClient;
+    bool pendingChanged = true;
+
+    void AddSlot(const Id &id)
+    {
+        ++slotsByClient[id];
+        ++occupiedSlots;
+    }
+    void ReleaseSlot(const Id &id)
+    {
+        const auto it = slotsByClient.find(id);
+        if (it == slotsByClient.end()) throw std::logic_error("missing_session_slot");
+        if (!--it->second) slotsByClient.erase(it);
+        --occupiedSlots;
+    }
+    void RegisterLegacy(std::unique_ptr<Session> session)
+    {
+        auto [entry, inserted] = sessions.try_emplace(session->id, std::move(session));
+        if (!inserted) throw std::logic_error("duplicate_session");
+        AddSlot(entry->second->client);
+        entry->second->countedLegacy = true;
+        pendingChanged = true;
+    }
+    std::set<uint16_t> relays3;
+    std::map<Transaction3, Cached3> replies3;
+    std::multimap<Clock::time_point, Transaction3> replyExpiry3;
+    std::set<std::pair<Clock::time_point, Endpoint3>> expiry3;
+    Bucket challenges3;
+    bool ChannelInput3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size);
+    bool Hello3(Allocation3 &slot, int fd, const sockaddr_in &peer, const Bytes &input);
+    void Control3(const Endpoint3 &ep, Allocation3 &slot, Session &session, const std::shared_ptr<Socket> &socket,
+                  const Bytes &input, const Bytes &plain);
+    bool Seal3(Socket &socket, const uint8_t *data, size_t size, Bytes &wire);
+    bool Output3(Socket &socket, const uint8_t *data, size_t size, Bytes &wire);
+    void FromClient3(Socket &socket, Bytes &plain);
+    bool Resume3(Allocation3 &slot, Session &session, int fd, const sockaddr_in &peer, const Bytes &input);
+    void Erase3(const Endpoint3 &endpoint);
+    void ForgetCandidate3(Session &session);
+    void Disconnect3(const Id &session);
+    void Sync3(Allocation3 &slot);
+    void Activate3(const Endpoint3 &ep, Allocation3 &slot, Session &session);
+    void Start3();
+    bool Daily3(uint16_t port, uint64_t day) const;
+    bool InUse3(uint16_t port) const;
+    void Remove3(const Endpoint3 &endpoint);
+    void Revoke3(const Id &client);
+    void Expire3(Clock::time_point now);
+    bool Full(const ClientRecord &client, BusyReason &reason) const;
+    Bytes Admit3(const Endpoint3 &endpoint, const Bytes &wire, Clock::time_point now, uint64_t day);
+    bool Dispatch3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size);
     std::map<uint16_t, int> controls;
     std::set<uint16_t> ordinaryControls;
     std::set<ControlRange> controlFirewallRanges;
@@ -339,6 +457,7 @@ class V2Server::Impl
 
     ~Impl()
     {
+        sodium_memzero(boot3.data(), boot3.size());
         dataRunning = false;
         if (dataWorker.joinable())
             dataWorker.join();
@@ -527,7 +646,7 @@ class V2Server::Impl
         socket->enabled.store(false);
         while (socket->inFlight.load())
             std::this_thread::yield();
-        quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
+        if (!socket->channel3) quarantine.push_back({socket, Clock::now() + std::chrono::minutes(2)});
         socket.reset();
     }
     bool RestoreRetiredPort(uint16_t port)
@@ -559,6 +678,12 @@ class V2Server::Impl
     }
     void Close(Session &session)
     {
+        if (session.countedLegacy)
+        {
+            ReleaseSlot(session.client);
+            session.countedLegacy = false;
+            pendingChanged = true;
+        }
         if (session.diagnosticIdentity) diagnostics.Revoke(session.diagnosticIdentity);
         if (session.active && session.active->bound)
             dataSnapshotDirty = true;

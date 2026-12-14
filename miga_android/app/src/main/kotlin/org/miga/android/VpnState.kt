@@ -11,7 +11,7 @@ import org.miga.core.DnsCounters
 enum class Phase { IDLE, STOPPED, PREPARING, STARTING, RUNNING, PARTIAL, NO_RESPONSE, REPLIED, LEGACY_REPLY, NETWORK_LOST, WAITING, RETRYING, BUSY, STOPPING, UNAVAILABLE, REVOKED }
 
 data class ServerStatus(val state: ConnectionState, val stats: TunnelStats = TunnelStats(), val noResponse: Boolean = false,
-                        val refusalReason: Int = 0, val retryAfterMs: Int = 0)
+                        val refusalReason: Int = 0, val retryAfterMs: Int = 0, val transport: String = "")
 data class VpnStatus(val phase: Phase, val message: String, val stats: TunnelStats = TunnelStats(),
                      val servers: Map<String, ServerStatus> = emptyMap(), val unknownOwnerDrops: Long = 0,
                      val directState: ConnectionState? = null, val direct: DirectCounters = DirectCounters(),
@@ -39,6 +39,13 @@ object VpnState {
         val previous = current.servers[id]
         mutable.value = current.withServers(current.servers + (id to ServerStatus(state,
             if (state == ConnectionState.RUNNING) previous?.stats ?: TunnelStats() else TunnelStats())))
+    }
+
+    fun updateTransport(id: String, transport: String) {
+        val current = mutable.value
+        val previous = current.servers[id] ?: return
+        if (previous.transport != transport)
+            mutable.value = current.copy(servers = current.servers + (id to previous.copy(transport = transport)))
     }
 
     fun updateServerStats(id: String, stats: TunnelStats) {

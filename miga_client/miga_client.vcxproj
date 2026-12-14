@@ -214,12 +214,16 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClCompile Include="src\ProtocolProfiles.cpp" />
     <ClCompile Include="src\ProtocolCatalog.cpp" />
     <ClCompile Include="src\V2Transport.cpp" />
+    <ClCompile Include="src\V3Transport.cpp" />
+    <ClInclude Include="include\V3Transport.h" />
     <ClCompile Include="src\V2DirectAdmin.cpp" />
     <ClInclude Include="include\ClientProtocol.h" />
     <ClInclude Include="include\ProtocolCatalog.h" />
     <ClInclude Include="include\V2Transport.h" />
     <ClCompile Include="src\ProtocolV2Session.cpp" />
+    <ClCompile Include="src\ProtocolV3Session.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2.cpp" />
+    <ClCompile Include="..\Shared\ProtocolV3.cpp" />
     <ClCompile Include="..\Shared\DiagnosticLoad.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2Packets.cpp" />
     <ClCompile Include="src\MigaClient.cpp" />
@@ -232,7 +236,9 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClInclude Include="include\DiagnosticSession.h" />
     <ClInclude Include="include\ProtocolProfiles.h" />
     <ClInclude Include="include\ProtocolV2Session.h" />
+    <ClInclude Include="include\ProtocolV3Session.h" />
     <ClInclude Include="..\Shared\ProtocolV2.h" />
+    <ClInclude Include="..\Shared\ProtocolV3.h" />
     <ClInclude Include="..\Shared\ProtocolV2Packets.h" />
     <ClInclude Include="include\runtime\DirectIp.h" />
     <ClInclude Include="include\runtime\DnsClassifier.h" />

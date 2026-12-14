@@ -22,10 +22,10 @@ public partial class MainViewModel
 
     internal string ClientLogPath => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(_configService.ConfigFilePath))!, "session.log");
 
-    private sealed record OptionBases(int? Mss, string? Log, bool? Dns);
-    private sealed record PendingEdits(bool RulesChanged, string? Mss, string? Log, bool? Dns, OptionBases? Bases = null)
+    private sealed record OptionBases(int? Mss, string? Log, bool? Dns, string? Maximum);
+    private sealed record PendingEdits(bool RulesChanged, string? Mss, string? Log, bool? Dns, OptionBases? Bases = null, string? Maximum = null)
     {
-        public bool IsEmpty => !RulesChanged && Mss is null && Log is null && Dns is null;
+        public bool IsEmpty => !RulesChanged && Mss is null && Log is null && Dns is null && Maximum is null;
     }
 
     internal static string RuleProfileKey(ServerEntry entry) => !string.IsNullOrEmpty(entry.SharedId) ? "shared:" + entry.SharedId :
@@ -74,17 +74,21 @@ public partial class MainViewModel
         string? pendingMss = int.TryParse(mss, out int value) && value == active.TunnelMaxMss ? null : mss;
         string? pendingLog = log == active.LogLevel ? null : log;
         bool? pendingDns = dns == active.DnsResolverEnabled ? null : dns;
+        string? maximum = MaxProtocolVersion == active.MaxProtocolVersion ? null : MaxProtocolVersion;
         var bases = new OptionBases(
             pendingMss is null ? null : _pendingOptions?.Mss != null ? _pendingOptions.Bases?.Mss : active.TunnelMaxMss,
             pendingLog is null ? null : _pendingOptions?.Log != null ? _pendingOptions.Bases?.Log : active.LogLevel,
-            pendingDns is null ? null : _pendingOptions?.Dns != null ? _pendingOptions.Bases?.Dns : active.DnsResolverEnabled);
-        return new(rulesChanged, pendingMss, pendingLog, pendingDns, bases);
+            pendingDns is null ? null : _pendingOptions?.Dns != null ? _pendingOptions.Bases?.Dns : active.DnsResolverEnabled,
+            maximum is null ? null : _pendingOptions?.Maximum != null ? _pendingOptions.Bases?.Maximum : active.MaxProtocolVersion);
+        return new(rulesChanged, pendingMss, pendingLog, pendingDns, bases, maximum);
     }
 
     private IReadOnlyList<string> PendingOptionConflicts(PendingEdits edits)
     {
         if (_effectiveConfig is not { } active) return [];
         var conflicts = new List<string>();
+        if (edits.Maximum is { } maximum && edits.Bases?.Maximum != active.MaxProtocolVersion)
+            conflicts.Add(Describe("Версия протокола", active.MaxProtocolVersion, maximum, edits.Bases?.Maximum));
         if (edits.Mss is { } mss && edits.Bases?.Mss != active.TunnelMaxMss)
             conflicts.Add(Describe("TCP MSS", active.TunnelMaxMss.ToString(), mss, edits.Bases?.Mss?.ToString()));
         if (edits.Log is { } log && edits.Bases?.Log != active.LogLevel)
@@ -156,6 +160,11 @@ public partial class MainViewModel
             _ruleProfilesByKey.TryAdd(RuleProfileKey(entry), entry);
         }
         _savedLogLevel = config.LogLevel;
+        if (_savedMaxProtocolVersion != config.MaxProtocolVersion)
+        {
+            _savedMaxProtocolVersion = config.MaxProtocolVersion;
+            OnPropertyChanged(nameof(DirectAdminAllowed));
+        }
         _savedTunnelMaxMss = config.TunnelMaxMss.ToString();
         _savedDnsResolverEnabled = config.DnsResolverEnabled;
         _savedRoutingMode = config.RoutingMode;
@@ -189,6 +198,7 @@ public partial class MainViewModel
         try
         {
             AcceptActiveConfig(current);
+            MaxProtocolVersion = pending.Maximum ?? current.MaxProtocolVersion;
             TunnelMaxMss = pending.Mss ?? current.TunnelMaxMss.ToString();
             LogLevel = pending.Log ?? current.LogLevel;
             DnsResolverEnabled = pending.Dns ?? current.DnsResolverEnabled;

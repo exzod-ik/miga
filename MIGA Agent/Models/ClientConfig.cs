@@ -16,6 +16,9 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("log_level")]
         public string LogLevel { get; set; } = "none";
 
+        [JsonPropertyName("max_protocol_version")]
+        public string MaxProtocolVersion { get; set; } = "auto";
+
         [JsonPropertyName("tunnel_max_mss")]
         public int TunnelMaxMss { get; set; } = 1400;
 

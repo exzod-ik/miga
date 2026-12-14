@@ -129,10 +129,14 @@
     <ClInclude Include="include\DatagramLoop.h" />
     <ClCompile Include="src\ClientStore.cpp" />
     <ClInclude Include="src\V2ServerInternal.h" />
+    <ClInclude Include="src\TcpHandover.h" />
     <ClCompile Include="src\V2Server.cpp" />
+    <ClCompile Include="src\V3Admission.cpp" />
+    <ClCompile Include="src\V3Channel.cpp" />
     <ClCompile Include="src\V2ServerAdmin.cpp" />
     <ClCompile Include="src\V2ServerData.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2.cpp" />
+    <ClCompile Include="..\Shared\ProtocolV3.cpp" />
     <ClCompile Include="..\Shared\DiagnosticLoad.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2Packets.cpp" />
     <ClCompile Include="src\DiagnosticControl.cpp" />
@@ -145,6 +149,7 @@
     <ClInclude Include="include\V2DataRecords.h" />
     <ClInclude Include="ServerVersion.inc" />
     <ClInclude Include="..\Shared\ProtocolV2.h" />
+    <ClInclude Include="..\Shared\ProtocolV3.h" />
     <ClInclude Include="..\Shared\ProtocolV2Packets.h" />
     <ClInclude Include="..\dependencies\build-linux.py" />
     <ClInclude Include="..\dependencies\manifest.json" />

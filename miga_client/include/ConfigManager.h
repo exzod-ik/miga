@@ -38,6 +38,7 @@ struct ServerConfig {
     std::string credentialId;
     const miga::runtime::ProtocolProvider* provider = nullptr;
     std::optional<std::string> controlVersion;
+    std::string transportMode = "auto";
     uint16_t portStart = 10000;
     uint16_t portEnd = 15000;
 

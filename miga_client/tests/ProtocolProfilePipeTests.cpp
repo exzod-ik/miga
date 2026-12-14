@@ -47,6 +47,18 @@ void Send(HANDLE pipe, const std::string& request) {
     assert(WriteFile(pipe, request.data(), static_cast<DWORD>(request.size()), &written, nullptr));
     assert(written == request.size());
 }
+DWORD Receive(HANDLE pipe, char (&data)[512]) {
+    const auto deadline = GetTickCount64() + 2000;
+    DWORD available = 0;
+    while (available == 0 && GetTickCount64() < deadline) {
+        assert(PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr));
+        if (!available) Sleep(1);
+    }
+    DWORD count = 0;
+    assert(available && ReadFile(pipe, data, sizeof(data), &count, nullptr));
+    assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
+    return count;
+}
 void StopBounded(ProtocolProfiles& profiles) {
     const auto start = GetTickCount64();
     profiles.Stop();
@@ -64,7 +76,7 @@ int main() {
     std::atomic<int> boundAdminRequests{0};
     std::atomic<int> targetRequests{0};
     std::atomic<int> portTargetRequests{0};
-    profiles.Start([](const std::string&) { return ProtocolProfiles::ProfileStatus{"ready", {}, 0}; }, {}, [&](const std::string& profile, const std::string& action) {
+    profiles.Start([](const std::string&) { return ProtocolProfiles::ProfileStatus{"ready", {}, 0, "3.0", true, 2, true, "ready"}; }, {}, [&](const std::string& profile, const std::string& action) {
         assert(profile == std::string(32, '0'));
         if (action.empty()) return std::string("try_legacy");
         if (action == "try_legacy") {
@@ -96,20 +108,19 @@ int main() {
     for (int attempt = 0; attempt < 30; ++attempt) {
         HANDLE pipe = Connect();
         Send(pipe, "{\"operation\":\"status\",\"profile_id\":\"00000000000000000000000000000000\"}\n");
-        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
         char data[512]{};
-        DWORD count = 0;
-        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
-        assert(std::string(data, count) == "{\"login_action\":\"try_legacy\",\"ok\":true,\"state\":\"ready\"}\n");
+        const auto count = Receive(pipe, data);
+        const auto status = nlohmann::json::parse(data, data + count);
+        assert(status.at("login_action") == "try_legacy" && status.at("ok") == true && status.at("state") == "ready");
+        assert(status.at("protocol") == "3.0" && status.at("session_admin_ready") == true &&
+            status.at("generation") == 2 && status.at("ipv6") == true && status.at("stage") == "ready");
         CloseHandle(pipe);
     }
     for (const auto* id : {"00000000000000000000000000000000", "../wrong"}) {
         const auto pipe = Connect();
         Send(pipe, std::string("{\"operation\":\"try_legacy\",\"profile_id\":\"") + id + "\"}\n");
-        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
         char data[512]{};
-        DWORD count = 0;
-        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
+        const auto count = Receive(pipe, data);
         assert(std::string(data, count) == (std::string(id).size() == 32 ? "{\"ok\":true}\n" : "{\"ok\":false}\n"));
         CloseHandle(pipe);
     }
@@ -120,10 +131,8 @@ int main() {
         auto request = nlohmann::json{{"operation", "session_admin"}, {"profile_id", profile},
             {"operation_id", id}, {"command", {{"operation", "list"}}}};
         Send(pipe, request.dump() + "\n");
-        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
         char data[512]{};
-        DWORD count = 0;
-        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
+        const auto count = Receive(pipe, data);
         const auto reply = nlohmann::json::parse(data, data + count);
         if (id[1] == '1') {
             assert(reply.at("profile_id") == profile);
@@ -140,10 +149,8 @@ int main() {
             {"operation_id", "01000000000000000000000000000000"}, {"server_key_sha256", fingerprint},
             {"client_id", std::string(32, 'c')}, {"command", {{"operation", "capabilities"}}}};
         Send(pipe, request.dump() + "\n");
-        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
         char data[512]{};
-        DWORD count = 0;
-        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
+        const auto count = Receive(pipe, data);
         const auto reply = nlohmann::json::parse(data, data + count);
         if (fingerprint == std::string(64, 'b')) assert(reply.at("result").at("client_roles") == true);
         else assert(reply.at("error") == "invalid_request");
@@ -155,10 +162,8 @@ int main() {
         const auto request = nlohmann::json{{"operation", "control_entry_target"}, {"profile_id", profile},
                                             {"host", "vps.example"}};
         Send(pipe, request.dump() + "\n");
-        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
         char data[512]{};
-        DWORD count = 0;
-        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
+        const auto count = Receive(pipe, data);
         const auto reply = nlohmann::json::parse(data, data + count);
         if (profile.empty() || profile.size() == 32) {
             const auto expected = profile.empty() ? nlohmann::json::array({"192.0.2.20", "192.0.2.21"}) :
@@ -175,10 +180,8 @@ int main() {
         const auto request = nlohmann::json{{"operation", "control_ports_target"}, {"profile_id", credential},
             {"session_profile_id", std::string(32, 'a')}, {"host", "vps.example"}};
         Send(pipe, request.dump() + "\n");
-        assert(WaitForSingleObject(serverClosed, 2000) == WAIT_OBJECT_0);
         char data[512]{};
-        DWORD count = 0;
-        assert(ReadFile(pipe, data, sizeof(data), &count, nullptr));
+        const auto count = Receive(pipe, data);
         assert(nlohmann::json::parse(data, data + count).at("ok") == (credential[0] == 'b'));
         CloseHandle(pipe);
     }

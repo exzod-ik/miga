@@ -150,6 +150,10 @@ bool ConfigManager::ParseServer(const json& serverJson, ServerConfig& server) {
     const auto protocol = serverJson.find("protocol");
     if (serverJson.contains("encryption") || serverJson.contains("server_ports") || protocol == serverJson.end())
         return false;
+    if (const auto mode = serverJson.find("transport"); mode != serverJson.end()) {
+        if (!mode->is_string() || (*mode != "auto" && *mode != "v2" && *mode != "3.0")) return false;
+        server.transportMode = mode->get<std::string>();
+    }
     server.provider = miga::runtime::protocols.Find(*protocol);
     if (!server.provider) {
         m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid reason=unsupported_protocol");
@@ -245,6 +249,17 @@ bool ConfigManager::Load(const string& configPath) {
             return false;
         }
 
+        const auto maximum = config.find("max_protocol_version");
+        std::string transport;
+        if (maximum != config.end()) {
+            if (*maximum == "auto" || *maximum == "3.0") transport = "auto";
+            else if (*maximum == "2.1") transport = "v2";
+            else if (*maximum == "2.0") transport = "2.0";
+            else {
+                m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid field=max_protocol_version");
+                return false;
+            }
+        }
         vector<ServerConfig> newServers;
         newServers.reserve(config["servers"].size());
 
@@ -259,6 +274,7 @@ bool ConfigManager::Load(const string& configPath) {
             ServerConfig server;
             if (!ParseServer(serverJson, server))
                 return false;
+            if (!transport.empty()) server.transportMode = transport;
             invitationsPending = invitationsPending || serverJson.value("requires_invitation", false);
             newServers.push_back(move(server));
         }
@@ -341,7 +357,8 @@ void IPRule::Normalize() {
 }
 
 bool ServerConfig::SameTransport(const ServerConfig& other, bool negotiatedVersionMatches) const {
-    return provider == other.provider && profileId == other.profileId && credentialId == other.credentialId &&
+    return provider == other.provider && transportMode == other.transportMode &&
+        profileId == other.profileId && credentialId == other.credentialId &&
         serverIP == other.serverIP && portStart == other.portStart &&
         portEnd == other.portEnd && (negotiatedVersionMatches || controlVersion == other.controlVersion);
 }

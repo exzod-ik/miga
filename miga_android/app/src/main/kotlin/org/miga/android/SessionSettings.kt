@@ -62,6 +62,7 @@ class ServerSession(
     val invitation: String,
     val loginKey: String = "",
     val protocol: String? = null,
+    val transport: String = "auto",
 )
 
 object PendingSession {
@@ -89,13 +90,13 @@ object SessionValidator {
         return Triple(octets.joinToString(".") { it.toInt().toString() }, start, end)
     }
 
-    fun server(profile: ServerProfile, secret: InvitationSecret): ServerSession {
+    fun server(profile: ServerProfile, secret: InvitationSecret, transport: String = "auto"): ServerSession {
         require(!profile.requiresInvitation) { "Введите новое приглашение MIGA для сервера ${profile.name}" }
         val (address, first, last) = endpoint(profile.address, profile.firstPort.toString(), profile.lastPort.toString())
         val invitation = parseServerQr(secret.invitation)
         require(invitation.address == address && invitation.firstPort == first && invitation.lastPort == last) { "Invitation endpoint mismatch" }
         val ip = address.split('.').fold(0) { result, part -> (result shl 8) or part.toInt() }
-        return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation), invitation.protocol)
+        return ServerSession(address, ip, first, last, secret.invitation, loginKey(profile.id, invitation), invitation.protocol, transport)
     }
 }
 
@@ -105,6 +106,6 @@ internal fun sameSimpleModeTransport(previous: SessionSettings, next: SessionSet
     val old = previous.profiles.entries.singleOrNull() ?: return false
     val replacement = next.profiles.entries.singleOrNull() ?: return false
     return old.key == replacement.key && old.value.loginKey == replacement.value.loginKey &&
-        old.value.invitation == replacement.value.invitation && old.value.serverIp == replacement.value.serverIp &&
+        old.value.transport == replacement.value.transport && old.value.invitation == replacement.value.invitation && old.value.serverIp == replacement.value.serverIp &&
         old.value.firstPort == replacement.value.firstPort && old.value.lastPort == replacement.value.lastPort
 }

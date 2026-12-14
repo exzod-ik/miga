@@ -1,4 +1,5 @@
 #include "V2Transport.h"
+#include "V3Transport.h"
 #include "ProtocolProfiles.h"
 #include "ProtocolV2Packets.h"
 #include "ProtocolPortUpdate.h"
@@ -33,6 +34,12 @@ bool Parse(const std::string& text, runtime::ProfileInfo& result, std::string* c
 std::shared_ptr<runtime::ClientSession> Create(const ServerConfig& rules, uint32_t destination, uintptr_t reservation) {
     miga::v2::Invitation invitation;
     if (!ProtocolProfiles::Load(rules.credentialId, invitation)) return {};
+    const bool remembered = ProtocolProfiles::HasNegotiatedV3(rules.credentialId, invitation);
+    if (rules.transportMode == "3.0" || (rules.transportMode == "auto" && remembered))
+        return std::make_shared<v3::Transport>(invitation, destination, reservation, rules.credentialId, nullptr);
+    const bool limitToV20 = rules.transportMode == "2.0";
+    if ((limitToV20 || rules.transportMode == "v2") && remembered)
+        ProtocolProfiles::RememberNegotiatedV3(rules.credentialId, invitation, false);
     using Session = miga::v2::ProtocolV2Session;
     const bool knownV21 = rules.controlVersion == "2.1" ||
         ProtocolProfiles::HasNegotiatedV21(rules.credentialId, invitation);
@@ -42,7 +49,8 @@ std::shared_ptr<runtime::ClientSession> Create(const ServerConfig& rules, uint32
         confirmation == Session::LoginConfirmation::None || confirmation == Session::LoginConfirmation::LegacyUtc);
     const auto loginMode = legacy ? Session::LoginMode::LegacyUtc : Session::LoginMode::Challenge;
     auto session = std::make_shared<V2Transport>(invitation, destination, reservation, loginMode);
-    if (!rules.controlVersion && !knownV21) {
+    if (limitToV20) session->native.LimitToV20();
+    else if (!rules.controlVersion && !knownV21) {
         session->native.ConfigureLoginConfirmation(confirmation,
             [profile = rules.credentialId, serverKey = invitation.serverKey, clientId = invitation.clientId](auto mode) {
                 miga::v2::Invitation identity;
@@ -51,6 +59,8 @@ std::shared_ptr<runtime::ClientSession> Create(const ServerConfig& rules, uint32
                 return ProtocolProfiles::SaveLoginConfirmation(profile, identity, mode);
             });
     }
+    if (rules.transportMode == "auto")
+        return std::make_shared<v3::Transport>(invitation, destination, reservation, rules.credentialId, session);
     return session;
 }
 }
@@ -67,7 +77,8 @@ runtime::SessionStatus V2Transport::Details() const {
     return {native.Status(), refusal.present ? std::string(BusyReasonName(refusal.reason)) : std::string(),
         refusal.present ? refusal.nextRetryMs : 0,
         snapshot ? (snapshot->version == ControlVersion::V21 ? "2.1" : "2.0") : "",
-        snapshot && native.HasReadySessionAdmin(*snapshot)};
+        snapshot && native.HasReadySessionAdmin(*snapshot), snapshot ? snapshot->wireGeneration : 0,
+        snapshot && snapshot->ipv6Supported};
 }
 
 runtime::DiagnosticAccess V2Transport::OpenDiagnostics() {

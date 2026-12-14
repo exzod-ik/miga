@@ -23,6 +23,22 @@ class Statement
         sqlite3_finalize(value);
     }
 };
+class Lookup
+{
+  public:
+    sqlite3_stmt *value;
+    Lookup(sqlite3 *db, sqlite3_stmt *&cached, const char *sql) : value(cached)
+    {
+        if (!value && sqlite3_prepare_v2(db, sql, -1, &value, nullptr) == SQLITE_OK)
+            cached = value;
+    }
+    ~Lookup()
+    {
+        if (!value) return;
+        sqlite3_reset(value);
+        sqlite3_clear_bindings(value);
+    }
+};
 class Transaction
 {
   public:
@@ -124,6 +140,8 @@ std::optional<ClientRole> ParseClientRole(std::string_view value)
 
 ClientStore::~ClientStore()
 {
+    sqlite3_finalize(getClient_);
+    sqlite3_finalize(revoked_);
     if (db_)
         sqlite3_close(db_);
 }
@@ -416,14 +434,16 @@ AdminMutationClaim ClientStore::ClaimAdminMutation(const ClientId *initiator, co
 
 bool ClientStore::Get(const ClientId &id, ClientRecord &record)
 {
-    Statement query(db_, "SELECT id,secret,name,max_connections,revoked,role,revision,name_revision,limit_revision,"
-                         "role_revision FROM clients WHERE id=?");
+    std::lock_guard lock(lookupMutex_);
+    Lookup query(db_, getClient_, "SELECT id,secret,name,max_connections,revoked,role,revision,name_revision,limit_revision,"
+                                  "role_revision FROM clients WHERE id=?");
     return query.value && Bind(query.value, 1, id) && sqlite3_step(query.value) == SQLITE_ROW &&
            ReadClient(query.value, record);
 }
 bool ClientStore::IsRevoked(const ClientId &id, bool &revoked)
 {
-    Statement query(db_, "SELECT revoked FROM clients WHERE id=?");
+    std::lock_guard lock(lookupMutex_);
+    Lookup query(db_, revoked_, "SELECT revoked FROM clients WHERE id=?");
     if (!query.value || !Bind(query.value, 1, id))
         return false;
     const int status = sqlite3_step(query.value);

@@ -16,7 +16,7 @@ class SettingsMigrationTest {
     private val domainRule = "66666666-6666-4666-8666-666666666666"
 
     private fun document(version: Int, duplicateProfile: Boolean = false, missingRuleProfile: Boolean = false,
-                         repeatedRules: Boolean = false): String {
+                         repeatedRules: Boolean = false, missingEnabled: Boolean = false): String {
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { out ->
             out.writeInt(version)
@@ -30,6 +30,9 @@ class SettingsMigrationTest {
                     out.writeInt(3000)
                     out.writeUTF(secret)
                     if (version >= 6) out.writeBoolean(false)
+                    if (version >= 7 && !missingEnabled) out.writeBoolean(true)
+                    if (version >= 8) out.writeBoolean(false)
+                    if (version == 10) out.writeUTF(if (index == 0) "auto" else "v2")
                 }
             out.writeBoolean(true)
             out.writeUTF(first)
@@ -68,6 +71,7 @@ class SettingsMigrationTest {
                     out.writeUTF("*.Example.ORG.")
                 }
             }
+            if (version >= 9) RuleLibrary().write(out)
         }
         return Base64.getEncoder().encodeToString(bytes.toByteArray())
     }
@@ -109,11 +113,26 @@ class SettingsMigrationTest {
         override suspend fun delete(ref: String) { deleted.add(ref); values.remove(ref) }
     }
 
+    @Test fun protocolLimitMigratesAndPersistsWithoutChangingProfiles() = runBlocking {
+        val store = Store(document(10))
+        val secrets = Secrets()
+        val repository = SettingsRepository(store, secrets) { false }
+        val saved = repository.load()
+        assertEquals(ProtocolLimit.V21, saved.protocolLimit)
+        for (limit in ProtocolLimit.entries) {
+            repository.setProtocolLimit(limit)
+            val reopened = SettingsRepository(store, secrets) { false }.load()
+            assertEquals(saved.copy(protocolLimit = limit), reopened)
+        }
+        assertTrue(secrets.reads.isEmpty())
+    }
+
     @Test fun schemaSixOpensInSplitModeWithWorkingProfilesAndAllRules() = runBlocking {
         val store = Store(document(6))
         val saved = SettingsRepository(store, Secrets()) { false }.load()
-        assertEquals(9, saved.schemaVersion)
+        assertEquals(11, saved.schemaVersion)
         assertTrue(saved.profiles.all { it.enabled })
+        assertEquals(ProtocolLimit.Automatic, saved.protocolLimit)
         assertEquals(CaptureMode.PUBLIC_IPV4_RULES, saved.captureMode)
         assertFalse(saved.full.strict)
         assertNull(saved.full.profileId)
@@ -130,7 +149,7 @@ class SettingsMigrationTest {
             val secrets = Secrets()
             val repository = SettingsRepository(store, secrets) { false }
             val saved = repository.load()
-            assertEquals(9, saved.schemaVersion)
+            assertEquals(11, saved.schemaVersion)
             assertEquals(listOf(first, second), saved.profiles.map { it.id })
             assertEquals(listOf("First", "Second"), saved.profiles.map { it.name })
             assertEquals(first, saved.activeProfileId)
@@ -201,7 +220,7 @@ class SettingsMigrationTest {
 
     @Test fun malformedLegacySettingsAreNeverOverwritten() = runBlocking<Unit> {
         val valid = Base64.getDecoder().decode(document(4))
-        val invalid = listOf("!not base64!", document(7), document(4, duplicateProfile = true),
+        val invalid = listOf("!not base64!", document(7, missingEnabled = true), document(12), document(4, duplicateProfile = true),
             document(4, missingRuleProfile = true),
             Base64.getEncoder().encodeToString(valid.copyOf(valid.size - 1)),
             Base64.getEncoder().encodeToString(valid + byteArrayOf(0)))

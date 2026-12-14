@@ -33,7 +33,15 @@ internal static class ConfigMigrationTests
             var versions = await service.LoadAsync();
             var expectedVersions = new[] { ServerProtocol.V20, ServerProtocol.V21, ServerProtocol.Auto };
             Check(versions.Servers.Select(entry => entry.Protocol).SequenceEqual(expectedVersions), "protocol selection was not read");
-            await service.SaveAsync(versions);
+            Check(versions.MaxProtocolVersion == "auto", "old profiles must negotiate automatically");
+            await File.WriteAllTextAsync(path, """{"config_version":2,"servers":[{"protocol":2,"profile_id":"first","server_ip":"192.0.2.1","transport":"v2"}]}""");
+            Check((await service.LoadAsync()).MaxProtocolVersion == "2.1", "legacy v2 limit not migrated");
+            foreach (string maximum in new[] { "2.0", "2.1", "3.0", "auto" })
+            {
+                versions.MaxProtocolVersion = maximum;
+                await service.SaveAsync(versions);
+                Check((await service.LoadAsync()).MaxProtocolVersion == maximum, "global protocol limit was lost on save");
+            }
             Check((await service.LoadAsync()).Servers.Select(entry => entry.Protocol).SequenceEqual(expectedVersions),
                 "protocol selection was lost on save");
             await File.WriteAllTextAsync(path, """{"protocol":2,"dns_resolver_enabled":false,"servers":[]}""");

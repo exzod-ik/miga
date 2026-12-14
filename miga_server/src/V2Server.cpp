@@ -1,4 +1,5 @@
 #include "V2ServerInternal.h"
+#include "DatagramLoop.h"
 
 namespace miga::v2
 {
@@ -767,6 +768,10 @@ bool V2Server::Impl::Initialize(const std::string &path)
             listenAddress = reinterpret_cast<const sockaddr_in *>(resolved->ai_addr)->sin_addr.s_addr;
             freeaddrinfo(resolved);
         }
+        if (settings.value("enable_transport_3", true)) {
+            realm3 = settings.value("turn_realm", host);
+            Start3();
+        }
         interface = settings.at("interface").get<std::string>();
         cidr = settings.at("virtual_subnet").get<std::string>();
         maxSessions = settings.value("max_sessions", 64u);
@@ -1078,7 +1083,7 @@ void V2Server::Impl::CloseUnusedControls(const std::set<uint16_t> &required)
 {
     for (auto it = controls.begin(); it != controls.end();)
     {
-        if (required.count(it->first) == 0)
+        if (required.count(it->first) == 0 && !InUse3(it->first))
         {
             if (firewall && !Allow(it->first, false))
             {
@@ -1461,6 +1466,23 @@ void V2Server::Impl::Maintain()
     pingPortCarriesControl = ordinaryControls.count(portStart) != 0;
     ordinaryControls.insert(portStart);
     auto required = ordinaryControls;
+    std::map<Id, bool> revoked;
+    if (enable3)
+    {
+        Expire3(now);
+        const auto day = utc / 86400;
+        if (day) required.insert(DailyPort(schedule, day - 1, portStart, portEnd));
+        required.insert(DailyPort(schedule, day + 1, portStart, portEnd));
+        std::set<Id> owners;
+        for (const auto &entry : allocations3) owners.insert(entry.second.client);
+        for (const auto &id : owners)
+        {
+            bool revoked3 = false;
+            if (!store.IsRevoked(id, revoked3)) continue;
+            revoked.emplace(id, revoked3);
+            if (revoked3) Revoke3(id);
+        }
+    }
     if (controlChange)
     {
         const auto trial = ScheduledControls(controlChange->range, utc, serviceTime);
@@ -1474,9 +1496,8 @@ void V2Server::Impl::Maintain()
     CloseUnusedControls(required);
     PruneControlRangeDrops();
     ExpireProbes(Clock::now());
-    std::map<Id, bool> revoked;
     for (const auto &session : sessions)
-        if (revoked.count(session.second->client) == 0)
+        if (!session.second->transport3 && revoked.count(session.second->client) == 0)
         {
             bool value = false;
             if (store.IsRevoked(session.second->client, value))
@@ -1485,6 +1506,7 @@ void V2Server::Impl::Maintain()
     for (auto it = sessions.begin(); it != sessions.end();)
     {
         auto &session = *it->second;
+        if (session.transport3) { ++it; continue; }
         for (auto cached = session.replies.begin(); cached != session.replies.end();)
         {
             if (cached->second.until != Clock::time_point{} && now >= cached->second.until)
@@ -1499,7 +1521,10 @@ void V2Server::Impl::Maintain()
                 session.activity = std::max(session.activity, Clock::time_point(Clock::duration(ticks)));
         }
         if (session.pending && now - session.pending->created >= std::chrono::seconds(30))
+        {
             Retire(session.pending);
+            pendingChanged = true;
+        }
         if ((!session.active && !session.pending) || now - session.activity >= std::chrono::minutes(5) ||
             (revoked.count(session.client) != 0 && revoked[session.client]))
         {
@@ -1647,7 +1672,7 @@ void V2Server::Impl::Publish()
         const auto &session = *entry.second;
         if (!session.active || !session.active->bound)
             continue;
-        snapshot->sockets.push_back(session.active);
+        if (!session.transport3) snapshot->sockets.push_back(session.active);
         for (const auto &address : session.addresses)
             snapshot->routes.emplace(address.second, DataRoute{session.active, session.active->peer.sin_addr.s_addr});
     }
@@ -1746,25 +1771,8 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
         return;
     }
     const auto limitReached = [&](BusyReason &reason) {
-        size_t count = 0, occupied = 0;
-        for (const auto &session : sessions)
-            if (session.second->active || session.second->pending)
-            {
-                ++occupied;
-                if (session.second->client == hello.client)
-                    ++count;
-            }
-        if (client.maxConnections && count >= client.maxConnections)
-        {
-            reason = BusyReason::InvitationLimit;
-            return true;
-        }
-        if (occupied >= maxSessions)
-        {
-            reason = BusyReason::ServerLimit;
-            return true;
-        }
-        return false;
+        if (enable3) Expire3(now);
+        return Full(client, reason);
     };
     auto refused = busyReplies.find({hello.client, message.request});
     if (refused != busyReplies.end() && refused->second.until <= now)
@@ -1868,6 +1876,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     auto supported = uint32_t(portStart) + 2 <= portEnd
         ? std::vector<uint16_t>{Revision20, Revision21} : std::vector<uint16_t>{Revision20};
     if (ipv6) supported.push_back(Revision22);
+    if (enable3) supported.push_back(v3::Revision);
     response.extension = EncodeProtocolOffer(response, session->pending->keys.controlS2C, supported);
     Bytes output = Seal(envelope, EncodeMessage(response));
     if (output.empty() || firstReplies.size() >= static_cast<size_t>(maxSessions) * 1024)
@@ -1877,7 +1886,7 @@ void V2Server::Impl::HelloRequest(int fd, const sockaddr_in &peer, const Message
     }
     firstReplies.emplace(std::make_pair(hello.client, message.request),
                          FirstReply{fingerprint, output, peer, now + std::chrono::minutes(10), bootstrapPort, 0});
-    sessions.emplace(session->id, std::move(session));
+    RegisterLegacy(std::move(session));
     busyReplies.erase({hello.client, message.request});
     Send(fd, peer, output);
 }
@@ -1943,7 +1952,7 @@ void V2Server::Impl::Control(int fd, const sockaddr_in &peer, const uint8_t *dat
     if (sessionControlPort && TrySessionControl(fd, peer, outer))
         return;
     Message message;
-    const bool decoded = DecodeMessage(outer, message);
+    const bool decoded = DecodeMessage(outer, message) || OpenPrivateLogin(publicKey, privateKey, outer, message);
     if (decoded && (message.operation == Operation::Bootstrap || message.operation == Operation::ServiceBootstrap) &&
         length >= 384)
     {
@@ -1969,6 +1978,7 @@ bool V2Server::Impl::TrySessionControl(int fd, const sockaddr_in &peer, const By
     if (found == sessions.end())
         return false;
     auto &session = *found->second;
+    if (session.transport3) return false;
     Message message;
     uint64_t counter = 0;
     Id verified{};
@@ -2036,6 +2046,7 @@ bool V2Server::Impl::TrySessionControl(int fd, const sockaddr_in &peer, const By
         Retire(session.active);
         session.active = session.pending;
         session.pending.reset();
+        pendingChanged = true;
         if (!session.diagnosticIdentity && !session.addresses.empty()) session.diagnosticIdentity = session.addresses.begin()->second;
         session.active->diagnosticIdentity = session.diagnosticIdentity;
         ++session.generation;
@@ -2081,6 +2092,7 @@ bool V2Server::Impl::TrySessionControl(int fd, const sockaddr_in &peer, const By
         if (session.pending)
             return true;
         session.pending = Reserve();
+        pendingChanged = true;
         if (!session.pending)
             break;
         OpenReply parameters;
@@ -2240,7 +2252,7 @@ bool V2Server::Impl::ActiveAdminSocket(const Socket &socket) const
 {
     const auto active = sessions.find(socket.adminSession);
     return active != sessions.end() && active->second->active.get() == &socket &&
-           active->second->generation == socket.adminGeneration && active->second->version == ControlVersion::V21 &&
+           active->second->generation == socket.adminGeneration && (active->second->version == ControlVersion::V21 || active->second->transport3) &&
            socket.bound && socket.enabled.load();
 }
 
@@ -2399,6 +2411,15 @@ void V2Server::Impl::ReplySessionAdmin(Socket &socket, AdminRecord record, const
     auto payload = result.dump(-1, ' ', false, Json::error_handler_t::replace);
     if (payload.size() > replyBudget - AdminDatagramOverhead)
         payload = R"({"error":"response_too_large"})";
+    if (socket.channel3)
+    {
+        Bytes data{uint8_t(v3::Type::AdminReply)}, wire;
+        data.insert(data.end(), record.operation.begin(), record.operation.end());
+        Put16(data, uint16_t(payload.size()));
+        data.insert(data.end(), payload.begin(), payload.end());
+        Output3(socket, data.data(), data.size(), wire);
+        return;
+    }
     record.requestSequence = record.sequence;
     record.payload.assign(payload.begin(), payload.end());
     Bytes datagram;
@@ -2755,7 +2776,7 @@ Json V2Server::Impl::SessionsCommand(const Json &command, const std::string &ope
             const auto id = Base64(session.id.data(), session.id.size());
             rows.push_back({{"id", id}, {"client_id", Base64(session.client.data(), session.client.size())},
                             {"state", session.active ? "active" : "pending"},
-                            {"protocol", session.version == ControlVersion::V21 ? "2.1" : "2.0"}});
+                            {"protocol", session.transport3 ? "3.0" : session.version == ControlVersion::V21 ? "2.1" : "2.0"}});
             if (Json{{"sessions", rows}, {"next", id}}.dump().size() > maximumPayload || rows.size() > ClientPageSize)
             {
                 if (last.empty()) return Json{{"error", "response_too_large"}};
@@ -2776,8 +2797,12 @@ Json V2Server::Impl::SessionsCommand(const Json &command, const std::string &ope
         return Json{{"error", "session_not_found"}};
     if (initiator && target->second->client == *initiator)
         return Json{{"error", "permission_denied"}};
-    Close(*target->second);
-    sessions.erase(target);
+    if (target->second->transport3) Disconnect3(id);
+    else
+    {
+        Close(*target->second);
+        sessions.erase(target);
+    }
     Publish();
     return Json{{"ok", true}};
 }
@@ -3002,6 +3027,7 @@ Json V2Server::Impl::DispatchAdminCommand(const Json &command, const ClientId *i
             return Json{{"error", "client_revoke_failed"}};
     }
     OnControlOwner([&] {
+        Revoke3(id);
         for (auto it = sessions.begin(); it != sessions.end();)
         {
             if (it->second->client == id)
@@ -3092,22 +3118,30 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
     dataRunning = true;
     dataWorker = std::thread([this] { DataLoop(); });
     std::array<uint8_t, 65536> buffer{};
+    server::DatagramBatch incoming;
+    std::vector<pollfd> descriptors;
+    std::vector<std::shared_ptr<Socket>> pending;
+    pendingChanged = true;
+    incoming3.reserve(v3::MaxInner);
     while (running.load(std::memory_order_relaxed))
     {
-        std::vector<pollfd> descriptors;
+        descriptors.clear();
         descriptors.push_back({adminPending.size() < 32 ? admin : -1, POLLIN, 0});
-        std::vector<std::shared_ptr<Socket>> pending;
         for (const auto &entry : controls)
             descriptors.push_back({entry.second, POLLIN, 0});
         const size_t controlEnd = descriptors.size();
         const auto pingListener = controls.find(portStart);
         const int pingFd = pingListener != controls.end() ? pingListener->second : -1;
-        for (const auto &entry : sessions)
-            if (entry.second->pending)
-            {
-                pending.push_back(entry.second->pending);
-                descriptors.push_back({entry.second->pending->fd, POLLIN, 0});
-            }
+        if (pendingChanged)
+        {
+            pending.clear();
+            for (const auto &entry : sessions)
+                if (!entry.second->transport3 && entry.second->pending)
+                    pending.push_back(entry.second->pending);
+            pendingChanged = false;
+        }
+        for (const auto &socket : pending)
+            descriptors.push_back({socket->fd, POLLIN, 0});
         const size_t udpEnd = descriptors.size();
         descriptors.push_back({adminWake, POLLIN, 0});
         for (const auto &entry : adminPending)
@@ -3119,6 +3153,26 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
             {
                 if (!(descriptors[i].revents & POLLIN))
                     continue;
+                if (i < controlEnd)
+                {
+                    const int fd = descriptors[i].fd;
+                    const int count = incoming.Read(fd);
+                    for (int n = 0; n < count; ++n)
+                    {
+                        if (!incoming.Complete(n)) continue;
+                        controlReadyDelayMs = std::max(controlReadyDelayMs, static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyAt).count()));
+                        const auto &peer = incoming.Peer(n);
+                        auto *data = incoming.Data(n);
+                        const size_t size = incoming.Size(n);
+                        if (enable3 && Dispatch3(fd, peer, data, size)) continue;
+                        if (HandleControlEntry(fd, peer, data, size)) continue;
+                        if ((ordinaryControls.empty() || ordinaryControls.count(AdmissionPort(fd))) &&
+                            (fd != pingFd || !HandleProbe(fd, peer, data, size)))
+                            Control(fd, peer, data, size);
+                    }
+                    continue;
+                }
                 for (size_t batch = 0; batch < 16; ++batch)
                 {
                     sockaddr_in peer{};
@@ -3129,24 +3183,11 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                         break;
                     controlReadyDelayMs = std::max(controlReadyDelayMs, static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyAt).count()));
-                    if (i < controlEnd)
-                    {
-                        const int fd = descriptors[i].fd;
-                        const auto size = static_cast<size_t>(length);
-                        if (HandleControlEntry(fd, peer, buffer.data(), size))
-                            continue;
-                        if ((ordinaryControls.empty() || ordinaryControls.count(AdmissionPort(fd))) &&
-                            (fd != pingFd || !HandleProbe(fd, peer, buffer.data(), size)))
-                            Control(fd, peer, buffer.data(), static_cast<size_t>(length));
-                    }
-                    else
-                    {
-                        Bytes outer;
-                        if (Unseal(envelope, buffer.data(), static_cast<size_t>(length), outer))
-                            TrySessionControl(descriptors[i].fd, peer, outer, pending[i - controlEnd].get());
-                        if (pending[i - controlEnd]->bound)
-                            break;
-                    }
+                    Bytes outer;
+                    if (Unseal(envelope, buffer.data(), static_cast<size_t>(length), outer))
+                        TrySessionControl(descriptors[i].fd, peer, outer, pending[i - controlEnd].get());
+                    if (pending[i - controlEnd]->bound)
+                        break;
                 }
             }
         }
