@@ -39,6 +39,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\NetworkRuntime.h" />
+    <ClInclude Include="include\runtime\DirectIp.h" />
     <ClInclude Include="include\runtime\DnsClassifier.h" />
     <ClInclude Include="include\runtime\SyntheticDnsStore.h" />
     <ClInclude Include="include\runtime\SyntheticDnsResolver.h" />

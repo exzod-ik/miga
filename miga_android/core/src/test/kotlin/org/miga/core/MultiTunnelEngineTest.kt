@@ -85,6 +85,115 @@ class MultiTunnelEngineTest {
     private fun server(id: String, generation: Long, transport: Transport, ip: Int, port: Int) =
         ServerTransport(id, generation, transport, TestCodec(port), ip)
 
+    private fun echo(v6: Boolean): ByteArray {
+        val header = if (v6) 40 else 20
+        val bytes = ByteArray(header + 13)
+        if (v6) {
+            bytes[0] = 0x60
+            bytes[5] = 13
+            bytes[6] = 58
+            bytes[7] = 32
+            java.net.InetAddress.getByName("fd53:4d49:4741:1::2").address.copyInto(bytes, 8)
+            java.net.InetAddress.getByName("2001:db8::1").address.copyInto(bytes, 24)
+            bytes[40] = 128.toByte()
+        } else {
+            bytes[0] = 0x45
+            bytes[2] = 0
+            bytes[3] = bytes.size.toByte()
+            bytes[8] = 32
+            bytes[9] = 1
+            byteArrayOf(10, -2, 83, 2, 8, 8, 4, 4).copyInto(bytes, 12)
+            bytes[20] = 8
+            Checksum.writeIpv4(bytes, 20)
+        }
+        Ipv4Packet.put16(bytes, header + 4, 1234)
+        Ipv4Packet.put16(bytes, header + 6, 7)
+        bytes[bytes.lastIndex] = 42
+        Ipv4Packet.put16(bytes, header + 2, Checksum.echo(bytes, header, v6))
+        return bytes
+    }
+
+    @Test fun directEchoSkipsOwnersAndServersInBothModes() {
+        for (full in listOf(null, "server")) {
+            val device = Device()
+            val transport = Transport()
+            val lookups = AtomicInteger()
+            val engine = MultiTunnelEngine(device, { lookups.incrementAndGet(); 123 }, mapOf(123 to "server"),
+                "server", { 0L }, { _, _, _ -> }, { _, _ -> }, fullProfileId = full, exchangeEcho = { request ->
+                    request.message.copyOf().also {
+                        it[0] = if (request.ipv6) 129.toByte() else 0
+                        Ipv4Packet.put16(it, 4, 777)
+                    }
+                })
+            engine.use {
+                engine.start()
+                engine.attach(server("server", 1, transport, 1, 6000))
+                for (v6 in listOf(false, true)) {
+                    val original = echo(v6)
+                    device.input.add(original)
+                    val reply = requireNotNull(device.output.poll(2, TimeUnit.SECONDS))
+                    val header = if (v6) 40 else 20
+                    val source = if (v6) 8 else 12
+                    val target = if (v6) 24 else 16
+                    assertTrue(IpAddress.read(reply, source, v6) == IpAddress.read(original, target, v6))
+                    assertTrue(IpAddress.read(reply, target, v6) == IpAddress.read(original, source, v6))
+                    assertTrue(Ipv4Packet.u8(reply, header) == (if (v6) 129 else 0))
+                    assertTrue(Ipv4Packet.u16(reply, header + 4) == 1234)
+                    assertTrue(Ipv4Packet.u16(reply, header + 6) == 7 && reply.last().toInt() == 42)
+                    assertTrue(Checksum.echo(reply, header, v6) == 0)
+                    assertTrue(v6 || Checksum.valid(reply, 0, 20))
+                }
+                assertTrue(lookups.get() == 0 && transport.output.isEmpty())
+            }
+        }
+    }
+
+    @Test fun unsupportedProtocolSkipsRulesAndStopCancelsEcho() {
+        val device = Device()
+        val started = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val engine = MultiTunnelEngine(device, { error("Unexpected UID lookup") }, emptyMap(), "",
+            { 0L }, { _, _, _ -> }, { _, _ -> }, exchangeEcho = {
+                started.countDown()
+                try { CountDownLatch(1).await(5, TimeUnit.SECONDS) } finally { stopped.countDown() }
+                null
+            })
+        engine.use {
+            engine.start()
+            val generic = echo(false)
+            generic[9] = 47
+            Checksum.writeIpv4(generic, 20)
+            device.input.add(generic)
+            device.input.add(echo(false))
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            assertTrue(engine.directCounters.unavailable == 1L)
+            assertTrue(engine.inputDrops.malformed == 0L)
+        }
+        assertTrue(stopped.count == 0L && device.output.isEmpty())
+    }
+
+    @Test fun echoRejectsInvalidPacketsAndUnrelatedReplies() {
+        for (v6 in listOf(false, true)) {
+            val packet = echo(v6)
+            val request = requireNotNull(DirectEcho.parse(packet))
+            val reply = request.message.copyOf()
+            assertTrue(request.restore(reply) == null)
+            reply[0] = if (v6) 129.toByte() else 0
+            reply[7] = 9
+            assertTrue(request.restore(reply) == null)
+            reply[7] = 7
+            reply[8] = 1
+            assertTrue(request.restore(reply) == null)
+            packet[packet.lastIndex] = 0
+            assertTrue(DirectEcho.parse(packet) == null)
+            assertTrue(DirectEcho.parse(packet.copyOf(25)) == null)
+        }
+        val fragmented = echo(false)
+        fragmented[6] = 32
+        Checksum.writeIpv4(fragmented, 20)
+        assertTrue(DirectEcho.parse(fragmented) == null)
+    }
+
     @Test fun dualStackTcpUdpRespectAssignmentsIntervalsAndDirect() {
         fun packet6(last: Int, protocol: Int, port: Int, reply: Boolean = false): ByteArray {
             val bytes = ByteArray(if (protocol == 17) 48 else 60)

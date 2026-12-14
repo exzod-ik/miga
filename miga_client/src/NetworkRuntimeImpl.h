@@ -4,6 +4,7 @@
 #include "DiagnosticSession.h"
 #include "ProtocolProfiles.h"
 #include "ProtocolV2Packets.h"
+#include "runtime/DirectIp.h"
 #include "runtime/FlowTable.h"
 #include "runtime/DnsClassifier.h"
 #include "runtime/SyntheticDnsResolver.h"
@@ -98,6 +99,7 @@ struct NetworkRuntime::Impl {
     int restartLogLevel = LOGGER_LEVEL_WARNING;
     DnsClassifier dns;
     SyntheticDnsResolver syntheticDns;
+    DirectIp directIp;
     std::unordered_map<size_t, TunnelRouteCache::Route> routes, routeCache;
     std::unordered_map<FlowKey, Waiting, FlowKeyHash> waiting;
     std::unordered_multimap<uint32_t, FlowKey> waitingPorts;

@@ -699,14 +699,18 @@ void NetworkRuntime::Impl::Request(const FlowKey& key) {
         }
         const auto now = Clock::now();
         const bool synthetic = SyntheticDnsResolver::Contains(*current, packet.view.tuple.remoteIp);
-        auto owner = directory.Find(packet.view.tuple, packet.address.Timestamp, packet.view.syn, now);
+        const bool directOnly = DirectIp::Other(packet.view.tuple.protocol);
+        auto owner = directOnly ? OwnerRecord{} : directory.Find(packet.view.tuple, packet.address.Timestamp, packet.view.syn, now);
         RouteDecision decision;
         decision.request = request; decision.configVersion = current->version;
         decision.owner = owner;
         std::vector<DnsClassifier::Output> dnsOutput;
         std::string processName;
         bool dnsQuery = false;
-        if (synthetic) {
+        if (directOnly) {
+            decision.ownerIndependent = true;
+            syntheticDns.Route(packet, *current, {}, buffers, now, decision, dnsOutput, size_t{0});
+        } else if (synthetic) {
             if (owner) {
                 const auto& process = owner->owner->process;
                 processName = process->Name();
@@ -798,6 +802,19 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
     if (SyntheticAddress(first.view.tuple.remoteIp) &&
         decision.route.kind == FlowRoute::Kind::Unavailable) {
         while (!group.packets.empty()) {Take(group); Drop(decision.reason);}
+        RemoveWaiting(key);
+        return;
+    }
+    if (DirectIp::Other(key.proto)) {
+        while (!group.packets.empty()) {
+            auto packet = Take(group);
+            if (decision.route.kind != FlowRoute::Kind::Direct || !decision.route.translatedIp ||
+                !directIp.Translate(packet, decision.route.translatedIp, Clock::now())) {
+                Drop("synthetic_direct_unavailable");
+                continue;
+            }
+            reinject.SendDirect(network, packet.bytes->data(), packet.view.length, packet.address);
+        }
         RemoveWaiting(key);
         return;
     }
@@ -1168,6 +1185,18 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
 
 void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, Clock::time_point capturedAt) {
     ++captured;
+    if (size >= 20 && (bytes[0] >> 4) == 4 && DirectIp::Other(bytes[9])) {
+        if (address.Outbound && SyntheticAddress(Read32(bytes + 16))) {
+            PacketView view;
+            if (!config->dnsResolverEnabled) Drop("synthetic_dns_disabled");
+            else if (!DirectIp::Read(bytes, size, view)) Drop("synthetic_invalid_packet");
+            else Defer(bytes, size, address, view, {capturedAt, true});
+        } else {
+            if (!address.Outbound) directIp.Restore(bytes, size, address, Clock::now());
+            reinject.Send(network, bytes, size, &address, 1);
+        }
+        return;
+    }
     if (size >= 20 && (bytes[0] >> 4) == 4 && (Read16(bytes + 6) & 0x3fff) && (bytes[9] == 6 || bytes[9] == 17)) {
         const auto result = reassembler.Add(bytes, size, outerReassembled, {}, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("ipv4_fragment_invalid"); return;}
@@ -1433,7 +1462,7 @@ void NetworkRuntime::Impl::ApplyPrepared() {
     config = std::move(prepared->config);
     ApplyRoutes(*config, std::move(prepared->routes));
     if (routingChanged) {
-        flows.Clear();
+        flows.Clear(); directIp.Clear();
         waiting.clear(); waitingPorts.clear(); waitingDeadlines.Clear(); pendingPackets = pendingBytes = 0;
         readyWaiting.clear(); classificationRetries.clear();
         routeWaiting.clear(); routePendingServers.clear(); routePendingBytes = 0;
@@ -1632,9 +1661,7 @@ bool NetworkRuntime::Impl::Start() {
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
-    network = api.open("(ip and (tcp or (udp.SrcPort != 67 and udp.DstPort != 67 and udp.SrcPort != 68 and udp.DstPort != 68)))"
-        " or (ipv6 and (tcp or udp))",
-        WINDIVERT_LAYER_NETWORK, 0, 0);
+    network = api.open(DirectIp::Filter, WINDIVERT_LAYER_NETWORK, 0, 0);
     if (network == INVALID_HANDLE_VALUE) {Error("network_open_failed", GetLastError()); api.close(socket); socket = INVALID_HANDLE_VALUE; return false;}
     reinject.SetErrorHandler([this](DWORD code) {Error("reinject_send_failed", code);});
     tunnel.SetErrorHandler([this](DWORD code) {Error("tunnel_send_failed", code);});
@@ -1751,7 +1778,7 @@ void NetworkRuntime::Impl::Stop() {
     routeResumeAt = (Clock::time_point::max)();
     sessionWaiting.clear(); sessionWaitingBytes = 0; reassembler.Clear(); innerReassembler.Clear();
     dropSamples.clear();
-    flows.Clear(); directory.Clear(); dns.Clear(); routes.clear(); routeCache.clear(); routeWaiting.clear(); routePendingBytes = 0; prepared.reset(); config.reset();
+    flows.Clear(); directIp.Clear(); directory.Clear(); dns.Clear(); routes.clear(); routeCache.clear(); routeWaiting.clear(); routePendingBytes = 0; prepared.reset(); config.reset();
     preparingSessions.store({});
     syntheticDns.Stop();
     if (winsock) {WSACleanup(); winsock = false;}

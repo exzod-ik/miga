@@ -162,6 +162,83 @@
         const auto tunnelIp = dnsAddress(1001, 53001, 120);
         assert(directIp != tunnelIp);
 
+        const uint32_t local = 0xc0000201, real = 0xcb007180;
+        const auto other = [&](uint8_t protocol, uint32_t src, uint32_t dst, uint8_t type, uint16_t seq) {
+            Packet packet{};
+            packet.bytes = std::make_shared<std::vector<uint8_t>>(28);
+            auto* data = packet.bytes->data();
+            data[0] = 0x45; data[8] = 64; data[9] = protocol;
+            Write16(data + 2, 28); Write32(data + 12, src); Write32(data + 16, dst);
+            data[20] = type; Write16(data + 24, 1234); Write16(data + 26, seq);
+            packet.address.Outbound = src == local;
+            WinDivertHelperCalcChecksums(data, 28, &packet.address, 0);
+            return packet;
+        };
+        const auto captured = [](const Packet& packet) {
+            return WinDivertHelperEvalFilter(DirectIp::Filter, packet.bytes->data(),
+                static_cast<UINT>(packet.bytes->size()), &packet.address);
+        };
+        auto echo = other(1, local, tunnelIp, 8, 10);
+        assert(captured(echo) && !captured(other(1, local, real, 8, 10)));
+        before = submissions.size();
+        receive(echo);
+        assert(submissions.size() == before + 1 && submissions.back() == *other(1, local, real, 8, 10).bytes);
+        const auto reply = other(1, real, local, 0, 10);
+        assert(captured(reply));
+        auto unrelated = other(1, real, local, 0, 11);
+        receive(unrelated);
+        assert(submissions.back() == *unrelated.bytes);
+        auto damaged = other(1, real, local, 0, 10);
+        (*damaged.bytes)[22] ^= 1;
+        receive(damaged);
+        assert(submissions.back() == *damaged.bytes);
+        receive(reply);
+        assert(submissions.back() == *other(1, tunnelIp, local, 0, 10).bytes);
+        receive(reply);
+        assert(submissions.back() == *reply.bytes);
+        receive(other(1, local, tunnelIp, 8, 12));
+        const auto expiredHop = [&](const std::vector<uint8_t>& original) {
+            auto error = other(1, 0xcb007110, local, 11, 0);
+            auto& data = *error.bytes;
+            data.insert(data.end(), original.begin(), original.end());
+            Write16(data.data() + 2, static_cast<uint16_t>(data.size()));
+            assert(WinDivertHelperCalcChecksums(data.data(), static_cast<UINT>(data.size()), nullptr, 0));
+            return error;
+        };
+        receive(expiredHop(submissions.back()));
+        assert(submissions.back() == *expiredHop(*other(1, local, tunnelIp, 8, 12).bytes).bytes);
+        auto generic = other(47, local, tunnelIp, 0, 0);
+        assert(captured(generic));
+        receive(generic);
+        assert(submissions.back() == *other(47, local, real, 0, 0).bytes);
+        receive(other(47, real, local, 0, 0));
+        assert(submissions.back() == *other(47, tunnelIp, local, 0, 0).bytes);
+        before = submissions.size();
+        receive(other(1, local, 0xc613fffe, 8, 13));
+        assert(submissions.size() == before);
+
+        auto pendingDns = dns(BuildSyntheticDnsQuery("pending.example", 1, 1007),
+            {17, local, 53001, resolver, 53}, true);
+        receive(pendingDns);
+        assert(submissions.size() == before + 3);
+        const auto pendingDirect = submissions[before + 1];
+        fromServer(answer(unwrap(submissions[before], 1), shared), 1);
+        const auto pendingIp = dnsAddress(1007, 53001);
+        receive(other(1, local, pendingIp, 8, 14));
+        assert(submissions.size() == before + 4);
+        receive(answer(pendingDirect, real));
+        assert(submissions.size() == before + 5 && submissions.back() == *other(1, local, real, 8, 14).bytes);
+        receive(other(1, local, tunnelIp, 8, 15));
+        receive(other(1, real, local, 0, 15));
+        assert(submissions.back() == *other(1, tunnelIp, local, 0, 15).bytes);
+        receive(other(1, real, local, 0, 14));
+        assert(submissions.back() == *other(1, pendingIp, local, 0, 14).bytes);
+        before = submissions.size();
+        receive(other(47, local, pendingIp, 0, 0));
+        assert(submissions.size() == before);
+        receive(other(47, real, local, 0, 0));
+        assert(submissions.back() == *other(47, tunnelIp, local, 0, 0).bytes);
+
         auto tunnel = MakePacket(true, 53201);
         Write32(tunnel.bytes->data() + 16, tunnelIp);
         readPacket(tunnel);
@@ -246,6 +323,7 @@
         readPacket(missingFlow);
         observe(missingFlow, 111, "unrelated.exe");
         receive(missingFlow);
+        receive(other(1, local, missingIp, 8, 16));
         assert(submissions.size() == before + 4);
 
         const auto timeout = BuildSyntheticDnsQuery("timeout.example", 1, 1005);
@@ -278,6 +356,8 @@
         full->dnsResolverEnabled = false;
         runtime->config = full;
         runtime->published.store(full);
+        receive(echo);
+        assert(submissions.size() == before);
         receive(dns(BuildSyntheticDnsQuery(tunnelName, 1, 1003), {17, 0xc0000201, 53000, resolver, 53}, true));
         assert(submissions.size() == before + 1);
         const auto fullQuery = unwrap(submissions.back(), 2);

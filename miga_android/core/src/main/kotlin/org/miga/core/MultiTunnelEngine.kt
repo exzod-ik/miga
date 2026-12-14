@@ -3,6 +3,10 @@ package org.miga.core
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -50,6 +54,7 @@ class MultiTunnelEngine(
     private val auxiliaryDnsTcp: ((DnsRouting.TcpQuery) -> Unit)? = null,
     private val fullProfileId: String? = null,
     private val packetClockNanos: () -> Long = System::nanoTime,
+    private val exchangeEcho: ((DirectEcho) -> ByteArray?)? = null,
 ) : Closeable {
     init { require(queueCapacity > 0 && maxFlows > 0 && flowTtlMillis > 0) }
 
@@ -57,6 +62,7 @@ class MultiTunnelEngine(
         data class Out(val bytes: ByteArray, val receivedAtNanos: Long) : Event
         data class In(val id: String, val generation: Long, val datagram: ReceivedDatagram, val receivedAtNanos: Long) : Event
         data class DirectIn(val generation: Long, val bytes: ByteArray) : Event
+        data class EchoIn(val bytes: ByteArray) : Event
     }
     private data class Active(val server: ServerTransport, val reader: Thread)
     private data class DirectActive(val stack: DirectPacketStack, val generation: Long)
@@ -80,6 +86,9 @@ class MultiTunnelEngine(
     private val auxiliaryPorts = HashMap<Int, AuxiliaryPort>()
     private val retiredAuxiliaryPorts = LinkedHashMap<Int, Long>()
     private val queue = ArrayBlockingQueue<Event>(queueCapacity)
+    private val echoWorkers = ThreadPoolExecutor(0, 8, 10, TimeUnit.SECONDS, SynchronousQueue()) {
+        task -> Thread(task, "miga-direct-echo")
+    }
     private val running = AtomicBoolean(false)
     private val queueDrops = AtomicLong()
     private val decodedAt = LongArray(1)
@@ -251,14 +260,58 @@ class MultiTunnelEngine(
                 is Event.Out -> outgoing(event)
                 is Event.In -> incoming(event)
                 is Event.DirectIn -> incomingDirect(event)
+                is Event.EchoIn -> {
+                    try { device.write(event.bytes) } catch (_: Exception) { onFatal(); return }
+                    synchronized(lock) { directCounts = directCounts.copy(received = directCounts.received + 1) }
+                }
             }
+        }
+    }
+
+    private fun directOther(bytes: ByteArray) {
+        if (bytes.size >= 20) {
+            val version = Ipv4Packet.u8(bytes, 0) ushr 4
+            val protocol = Ipv4Packet.u8(bytes, if (version == 6) 6 else 9)
+            val unsupported = when (version) {
+                4 -> protocol != 1 && Ipv4Packet.u16(bytes, 2) == bytes.size
+                6 -> protocol != 58 && Ipv4Packet.u16(bytes, 4) == bytes.size - 40
+                else -> false
+            }
+            if (unsupported && protocol != 6 && protocol != 17) {
+                synchronized(lock) { directCounts = directCounts.copy(unavailable = directCounts.unavailable + 1) }
+                return
+            }
+        }
+        val echo = DirectEcho.parse(bytes)
+        if (echo == null) { malformedOutgoing.incrementAndGet(); return }
+        val exchange = exchangeEcho
+        if (exchange == null) {
+            synchronized(lock) { directCounts = directCounts.copy(unavailable = directCounts.unavailable + 1) }
+            return
+        }
+        try {
+            echoWorkers.execute {
+                if (!running.get()) return@execute
+                val response = try { exchange(echo) } catch (_: Exception) { null }
+                if (!running.get()) return@execute
+                if (response == null) {
+                    synchronized(lock) { directCounts = directCounts.copy(unavailable = directCounts.unavailable + 1) }
+                    return@execute
+                }
+                val reply = echo.restore(response)
+                if (reply == null) rejectDirectReply()
+                else if (!queue.offer(Event.EchoIn(reply))) queueDrops.incrementAndGet()
+            }
+            synchronized(lock) { directCounts = directCounts.copy(sent = directCounts.sent + 1) }
+        } catch (_: RejectedExecutionException) {
+            synchronized(lock) { directCounts = directCounts.copy(queueDrops = directCounts.queueDrops + 1) }
         }
     }
 
     private fun outgoing(event: Event.Out) {
         val bytes = event.bytes
         if (bytes.size > TunnelPacketLimits.MAX_INNER_PACKET) { oversizedOutgoing.incrementAndGet(); return }
-        val packet = Ipv4Packet.parseOwned(bytes) ?: run { malformedOutgoing.incrementAndGet(); return }
+        val packet = Ipv4Packet.parseOwned(bytes) ?: return directOther(bytes)
         val key = FlowKey.from(packet)
         val now = clock.elapsedMillis()
         if (fullProfileId != null && !PublicRoutes.isPublic(key.destination)) return
@@ -599,7 +652,9 @@ class MultiTunnelEngine(
             dnsRouting?.clear()
             servers to stack
         }
+        echoWorkers.shutdownNow()
         val errors = mutableListOf<Throwable>()
+        runCatching { check(echoWorkers.awaitTermination(1_000, TimeUnit.MILLISECONDS)) }.onFailure(errors::add)
         old.forEach { runCatching { it.server.transport.close() }.onFailure(errors::add) }
         runCatching { oldDirect?.stack?.close() }.onFailure(errors::add)
         runCatching { device.close() }.onFailure(errors::add)
