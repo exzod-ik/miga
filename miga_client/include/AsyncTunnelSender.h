@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <span>
+#include "PacketStages.h"
 
 class AsyncTunnelSender {
 public:
@@ -22,6 +23,7 @@ public:
     struct Timing {
         Clock::time_point received;
         bool waitedForRoute;
+        PacketStages stages{};
     };
     using Submission = std::function<void(std::span<const Timing>, Clock::time_point)>;
     AsyncTunnelSender();

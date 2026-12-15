@@ -45,6 +45,7 @@ struct NetworkRuntime::Impl {
     struct Waiting {
         std::deque<Packet> packets;
         uint64_t request = 0;
+        size_t candidate = 0, synCount = 0;
         bool outstanding = false;
         uint64_t readyGeneration = 0;
         bool readyQueued = false;
@@ -70,9 +71,10 @@ struct NetworkRuntime::Impl {
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE network = INVALID_HANDLE_VALUE, socket = INVALID_HANDLE_VALUE;
     std::thread networkThread, socketThread, classifierThread, windowsThread, maintenanceThread;
-    Mailbox<std::function<void()>, 2048> networkCommands;
-    Mailbox<std::function<void()>, 1024> classifierCommands;
-    Mailbox<std::function<void()>, 128> windowsCommands, socketCommands;
+    const std::function<bool()> measureDelay = [this] {return logger->isEnabled(LOGGER_LEVEL_WARNING);};
+    Mailbox<std::function<void()>, 2048> networkCommands{measureDelay};
+    Mailbox<std::function<void()>, 1024> classifierCommands{measureDelay};
+    Mailbox<std::function<void()>, 128> windowsCommands{measureDelay}, socketCommands{measureDelay};
     SocketDirectory directory;
     FlowTable flows{directory};
     ProcessIdentityCache processes;
@@ -80,6 +82,7 @@ struct NetworkRuntime::Impl {
     struct PacketDelays {
         uint64_t samples = 0, over50 = 0, maxMicros = 0;
         uint64_t waited = 0, waitedOver100 = 0, waitedMaxMicros = 0;
+        PacketStages knownPeak, waitedPeak;
         void Record(std::span<const AsyncTunnelSender::Timing> packets, Clock::time_point submitted);
     } outboundDelay, inboundDelay;
     AsyncTunnelSender reinject, tunnel;
@@ -120,7 +123,7 @@ struct NetworkRuntime::Impl {
     DWORD ownPid = GetCurrentProcessId();
     std::atomic<uint64_t> captured{0}, sentTunnel{0}, deferred{0}, dropped{0};
     struct DropSample {uint64_t count = 0; std::chrono::system_clock::time_point first;};
-    std::unordered_map<std::string_view, DropSample> dropSamples;
+    std::unordered_map<std::string, DropSample> dropSamples;
     uint64_t dnsObservationsLost = 0;
     Clock::time_point lastSummary = Clock::now();
     Impl(ConfigManager* source, Logger* output);
@@ -134,7 +137,7 @@ struct NetworkRuntime::Impl {
     void Halt();
     void SeedSockets();
     void ConfigureProbes();
-    void Drop(const char* reason);
+    void Drop(const char* reason, const char* detail = nullptr);
     static uint64_t BootstrapDnsKey(const SocketTuple& tuple);
     static std::optional<uint32_t> BootstrapHosts(std::string_view contents, std::string_view name);
     std::vector<uint32_t> ResolveBootstrapIpv4(std::string_view name);
@@ -172,7 +175,8 @@ struct NetworkRuntime::Impl {
     void RemoveWaiting(const FlowKey& key);
     Packet Take(Waiting& group);
     void Classified(const FlowKey& key, const RouteDecision& decision, bool dnsQuery,
-        std::vector<DnsClassifier::Output> output, const std::string& processName);
+        std::vector<DnsClassifier::Output> output, const std::string& processName,
+        Clock::time_point started = {}, Clock::time_point finished = {});
     void ScheduleReady(const FlowKey& key, Waiting& group);
     void DrainReady();
     void Defer(const uint8_t* bytes, size_t size, const WINDIVERT_ADDRESS& address, const PacketView& view,

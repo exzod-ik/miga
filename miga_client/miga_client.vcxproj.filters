@@ -67,6 +67,7 @@
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
     <ClInclude Include="include\AsyncTunnelSender.h" />
+    <ClInclude Include="include\PacketStages.h" />
     <ClInclude Include="include\PacketBufferPool.h" />
     <ClInclude Include="include\DeadlineIndex.h" />
     <ClInclude Include="include\TunnelDatagram.h" />

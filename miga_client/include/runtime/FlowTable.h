@@ -12,6 +12,7 @@ public:
         uint64_t generation = 0;
         OwnerRecord owner;
         const char* reason = "new_flow";
+        const char* detail = nullptr;
     };
     explicit FlowTable(SocketDirectory& sockets);
     struct Probe { FlowKey key; uint64_t id; Clock::time_point activity; OwnerRecord owner; uint64_t version; };
@@ -19,7 +20,7 @@ public:
     void SetProbeHandler(ProbeHandler handler);
     void Seed(const SocketTuple& tuple, int64_t timestamp, Clock::time_point now);
     Decision Lookup(const PacketView& packet, int64_t timestamp, Clock::time_point now);
-    bool Commit(const PacketView& packet, int64_t timestamp, const RouteDecision& decision, Clock::time_point now);
+    bool Commit(const PacketView& packet, int64_t timestamp, const RouteDecision& decision, Clock::time_point now, const char** failure = nullptr);
     Decision Expire(const PacketView& packet, int64_t timestamp, Clock::time_point now);
     std::optional<uint32_t> Inbound(const PacketView& packet, int64_t timestamp, size_t server,
         Clock::time_point now, bool reverse = false);

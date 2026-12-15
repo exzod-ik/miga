@@ -178,11 +178,19 @@ void NetworkRuntime::Impl::PacketDelays::Record(std::span<const AsyncTunnelSende
         if (packet.waitedForRoute) {
             ++waited;
             if (elapsed > std::chrono::milliseconds(100)) ++waitedOver100;
-            waitedMaxMicros = (std::max)(waitedMaxMicros, micros);
+            if (micros > waitedMaxMicros) {
+                waitedMaxMicros = micros;
+                waitedPeak = packet.stages;
+                waitedPeak.Switch(PacketStages::Count, submitted);
+            }
         } else {
             ++samples;
             if (elapsed > std::chrono::milliseconds(50)) ++over50;
-            maxMicros = (std::max)(maxMicros, micros);
+            if (micros > maxMicros) {
+                maxMicros = micros;
+                knownPeak = packet.stages;
+                knownPeak.Switch(PacketStages::Count, submitted);
+            }
         }
     }
 }
@@ -281,9 +289,10 @@ void NetworkRuntime::Impl::ConfigureProbes() {
     });
 }
 
-void NetworkRuntime::Impl::Drop(const char* reason) {
+void NetworkRuntime::Impl::Drop(const char* reason, const char* detail) {
+    if (!logger->isEnabled(LOGGER_LEVEL_WARNING)) return;
     ++dropped;
-    auto& sample = dropSamples[reason];
+    auto& sample = dropSamples[detail ? std::string(reason) + " detail=" + detail : std::string(reason)];
     if (!sample.count++) sample.first = std::chrono::system_clock::now();
     logger->recordWarning(NetworkWarning::RoutingDrop);
     logger->logLazy(LOGGER_LEVEL_DEBUG, [&] {return std::string("routing_drop reason=") + reason;});
@@ -614,13 +623,28 @@ void NetworkRuntime::Impl::Summary() {
     const auto logDelay = [&](const char* direction, PacketDelays& counters) {
         if (!counters.samples && !counters.waited) return;
         logger->logLazy(counters.over50 || counters.waitedOver100 ? LOGGER_LEVEL_WARNING : LOGGER_LEVEL_INFO, [&] {
+            const auto breakdown = [](const char* prefix, const PacketStages& peak, uint64_t total) {
+                std::string result;
+                if (!total) return result;
+                static constexpr const char* names[] = {"flow_queue", "owner_wait", "classifier_queue",
+                    "classification", "dns_wait", "interface_route_wait", "session_wait", "send_wait"};
+                static_assert(std::size(names) == PacketStages::Count);
+                for (size_t i = 0; i < peak.us.size(); ++i) {
+                    if (!peak.us[i]) continue;
+                    result += std::string(" ") + prefix + names[i] + "_us=" + std::to_string(peak.us[i]);
+                    total -= (std::min)(total, uint64_t(peak.us[i]));
+                }
+                return result + " " + prefix + "other_us=" + std::to_string(total);
+            };
             return std::string("tunnel_packet_delay direction=") + direction +
                 " submitted=" + std::to_string(counters.samples) +
                 " max_us=" + std::to_string(counters.maxMicros) +
                 " over_50ms=" + std::to_string(counters.over50) +
                 " waited_for_classification=" + std::to_string(counters.waited) +
                 " waited_max_us=" + std::to_string(counters.waitedMaxMicros) +
-                " waited_over_100ms=" + std::to_string(counters.waitedOver100);
+                " waited_over_100ms=" + std::to_string(counters.waitedOver100) +
+                breakdown("peak_", counters.knownPeak, counters.maxMicros) +
+                breakdown("waited_peak_", counters.waitedPeak, counters.waitedMaxMicros);
         });
         counters = {};
     };
@@ -724,7 +748,21 @@ void NetworkRuntime::Impl::Request(const FlowKey& key) {
     auto found = waiting.find(key);
     if (prepared || found == waiting.end() || found->second.outstanding || found->second.retryQueued || found->second.packets.empty()) return;
     auto& group = found->second;
-    const auto packet = group.packets.front();
+    const auto& head = group.packets.front();
+    group.candidate = 0;
+    if (key.proto == 6 && !head.view.syn && group.synCount &&
+        flows.Lookup(head.view, head.address.Timestamp, Clock::now()).action == FlowTable::Action::Wait) {
+        for (size_t i = 1; i < group.packets.size(); ++i) {
+            const auto& next = group.packets[i];
+            if (next.address.Timestamp < group.packets[i - 1].address.Timestamp) break;
+            if (next.view.syn && next.address.Timestamp == group.packets[i - 1].address.Timestamp) break;
+            if (next.view.syn) {group.candidate = i; break;}
+        }
+    }
+    auto& candidate = group.packets[group.candidate];
+    if (logger->isEnabled(LOGGER_LEVEL_WARNING))
+        candidate.stages.Switch(PacketStages::ClassifierQueue, Clock::now());
+    const auto packet = candidate;
     auto current = config;
     const auto request = ++nextRequest;
     if (!classifierCommands.TryPush([this, packet, current, request, key] {
@@ -794,8 +832,9 @@ void NetworkRuntime::Impl::Request(const FlowKey& key) {
         if (processName.empty() && owner && logger->isEnabled(LOGGER_LEVEL_DEBUG))
             processName = owner->owner->process->Name();
         networkCommands.Push([this, key, decision, dnsQuery, dnsOutput = std::move(dnsOutput),
-            processName = std::move(processName)]() mutable {
-            Classified(key, decision, dnsQuery, std::move(dnsOutput), processName);
+            processName = std::move(processName), now,
+            finished = logger->isEnabled(LOGGER_LEVEL_WARNING) ? Clock::now() : Clock::time_point{}]() mutable {
+            Classified(key, decision, dnsQuery, std::move(dnsOutput), processName, now, finished);
         });
     })) {group.retryQueued = true; classificationRetries.push_back(key); return;}
     group.outstanding = true; group.request = request;
@@ -812,25 +851,39 @@ void NetworkRuntime::Impl::RemoveWaiting(const FlowKey& key) {
 
 Packet NetworkRuntime::Impl::Take(Waiting& group) {
     Packet packet = std::move(group.packets.front()); group.packets.pop_front();
+    if (packet.view.syn) --group.synCount;
     --pendingPackets; pendingBytes -= packet.bytes->size(); return packet;
 }
 
 void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& decision, bool dnsQuery,
-    std::vector<DnsClassifier::Output> output, const std::string& processName) {
+    std::vector<DnsClassifier::Output> output, const std::string& processName,
+    Clock::time_point started, Clock::time_point finished) {
     auto found = waiting.find(key);
     if (found == waiting.end() || found->second.request != decision.request) return;
     auto& group = found->second; group.outstanding = false;
     if (prepared) return;
     if (decision.configVersion != config->version) {Request(key); return;}
-    const auto& first = group.packets.front();
+    auto& first = group.packets[group.candidate];
+    first.failure = nullptr;
+    const bool measure = logger->isEnabled(LOGGER_LEVEL_WARNING);
+    if (measure && finished != Clock::time_point{}) {
+        first.stages.Switch(PacketStages::Classification, started);
+        first.stages.Switch(PacketStages::ClassifierQueue, finished);
+        first.stages.Switch(PacketStages::FlowQueue, Clock::now());
+    }
     if (!decision.ownerIndependent) {
         const auto latest = directory.Find(first.view.tuple, first.address.Timestamp, first.view.syn, Clock::now());
         if (!decision.owner || !latest || latest->owner != decision.owner->owner) {
+            if (measure) {
+                first.failure = latest ? "owner_changed" : "owner_missing";
+                first.stages.Switch(PacketStages::Owner, Clock::now());
+            }
             if (latest) Request(key);
             return;
         }
     }
     if (decision.resolutionPending) {
+        if (measure) first.stages.Switch(PacketStages::Dns, Clock::now());
         for (auto& item : output) Send(item.packet, item.route, true);
         return;
     }
@@ -859,10 +912,25 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
     }
     if (dnsQuery) {
         decision.owner->activity->Touch(Millis(Clock::now()));
-        Take(group);
-        for (auto& item : output) Send(item.packet, item.route, true);
+        auto query = Take(group);
+        for (auto& item : output) {
+            if (measure) {
+                item.packet.stages = query.stages;
+                item.packet.stages.Switch(PacketStages::Count, Clock::now());
+            }
+            Send(item.packet, item.route, true);
+        }
     } else {
-        if (!flows.Commit(first.view, first.address.Timestamp, decision, Clock::now())) return;
+        if (!flows.Commit(first.view, first.address.Timestamp, decision, Clock::now(),
+            measure ? &first.failure : nullptr)) {
+            if (measure) first.stages.Switch(PacketStages::FlowQueue, Clock::now());
+            return;
+        }
+        while (group.candidate) {
+            Take(group);
+            --group.candidate;
+            Drop("older_flow_generation", "superseded_by_syn");
+        }
         group.readyGeneration = flows.Lookup(first.view, first.address.Timestamp, Clock::now()).generation;
         logger->logLazy(LOGGER_LEVEL_DEBUG, [&] {
             auto description = "route_created" + Describe(first.view, first.address) +
@@ -896,7 +964,9 @@ void NetworkRuntime::Impl::DrainReady() {
             const auto& packet = group.packets.front();
             auto result = flows.Lookup(packet.view, packet.address.Timestamp, Clock::now());
             if (result.action != FlowTable::Action::Send) {group.readyGeneration = 0; Request(key); break;}
-            auto ready = Take(group); Send(ready, result.route, false);
+            auto ready = Take(group);
+            if (logger->isEnabled(LOGGER_LEVEL_WARNING)) ready.stages.Switch(PacketStages::Count, Clock::now());
+            Send(ready, result.route, false);
         }
         if (group.packets.empty()) RemoveWaiting(key);
         else {
@@ -913,10 +983,19 @@ void NetworkRuntime::Impl::Defer(const uint8_t* bytes, size_t size, const WINDIV
     auto [position, created] = waiting.try_emplace(key);
     auto& group = position->second;
     group.packets.push_back({buffers.Copy(bytes, size), address, view, Clock::now(), timing.received, timing.waitedForRoute});
+    if (logger->isEnabled(LOGGER_LEVEL_WARNING))
+        group.packets.back().stages.Switch(PacketStages::FlowQueue, group.packets.back().received);
+    if (view.syn) ++group.synCount;
     ++pendingPackets; pendingBytes += size; ++deferred;
     if (created) {
         waitingPorts.emplace(PortKey(view.tuple), key);
         waitingDeadlines.Set(key, group.packets.front().received + std::chrono::seconds(5));
+    }
+    const auto& head = group.packets.front();
+    if (view.syn && group.synCount == 1 && group.outstanding && !head.view.syn &&
+        flows.Lookup(head.view, head.address.Timestamp, Clock::now()).action == FlowTable::Action::Wait) {
+        group.request = ++nextRequest;
+        group.outstanding = false;
     }
     if (group.readyGeneration) ScheduleReady(key, group); else Request(key);
 }
@@ -950,6 +1029,8 @@ void NetworkRuntime::Impl::ExpireWaiting() {
                 diagnostics.TracksPort(packet.view.tuple) && diagnostics.RejectFallback(packet.view.tuple, result.route))) {
                 logger->recordWarning(NetworkWarning::PendingPidFallback);
                 Send(packet, result.route, false);
+            } else if (std::string_view(result.reason) == "tcp_generation_unresolved") {
+                Drop(result.reason, packet.failure ? packet.failure : result.detail);
             } else Drop(result.reason);
         }
         if (group.packets.empty()) RemoveWaiting(key);
@@ -969,7 +1050,10 @@ void NetworkRuntime::Impl::ResumeRoutes() {
         }
         routePendingBytes -= item.packet.bytes->size();
         if (!--routePendingServers[item.route.serverId]) routePendingServers.erase(item.route.serverId);
-        if (valid) Send(item.packet, item.route, item.dirty, true); else Drop("interface_route_unavailable");
+        if (valid) {
+            if (logger->isEnabled(LOGGER_LEVEL_WARNING)) item.packet.stages.Switch(PacketStages::Count, Clock::now());
+            Send(item.packet, item.route, item.dirty, true);
+        } else Drop("interface_route_unavailable");
     }
     routeResumeAt = routeWaiting.empty() ? (Clock::time_point::max)() : routeWaiting.front().expires;
 }
@@ -982,8 +1066,10 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     if (route.kind == FlowRoute::Kind::Direct) {
         if (route.translatedIp) TranslateDirect(bytes, packet.view, address, route.translatedIp, false, dirty);
         else if (dirty) WinDivertHelperCalcChecksums(bytes, static_cast<UINT>(packet.view.length), &address, 0);
-        const AsyncTunnelSender::Timing timing{packet.captured, packet.waitedForRoute};
-        reinject.SendDirect(network, bytes, packet.view.length, address, packet.fromTunnel ? &timing : nullptr);
+        AsyncTunnelSender::Timing timing{packet.captured, packet.waitedForRoute, packet.stages};
+        const bool measure = packet.fromTunnel && logger->isEnabled(LOGGER_LEVEL_WARNING);
+        if (measure) timing.stages.Switch(PacketStages::Sender, Clock::now());
+        reinject.SendDirect(network, bytes, packet.view.length, address, measure ? &timing : nullptr);
         return;
     }
     const auto* server = config->ById(route.serverId);
@@ -995,6 +1081,8 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
             Drop("interface_route_queue_full"); return;
         }
         routeWaiting.push_back({packet, route, dirty, Clock::now() + std::chrono::seconds(5)});
+        if (logger->isEnabled(LOGGER_LEVEL_WARNING))
+            routeWaiting.back().packet.stages.Switch(PacketStages::Interface, routeWaiting.back().expires - std::chrono::seconds(5));
         routeResumeAt = (std::min)(routeResumeAt, routeWaiting.back().expires);
         routePendingBytes += packet.bytes->size(); ++routePendingServers[route.serverId];
         QueueRouteRefresh(); return;
@@ -1002,7 +1090,7 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     if (packet.view.length > 65535) {Drop("tunnel_packet_too_large"); return;}
     auto work = packet.bytes.use_count() == 1 ? packet.bytes : buffers.Copy(bytes, packet.view.length);
     Transmit(work->data(), packet.view, address, route, dirty, *server, ready->second,
-        {packet.captured, packet.waitedForRoute});
+        {packet.captured, packet.waitedForRoute, packet.stages});
 }
 
 void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const WINDIVERT_ADDRESS& address, const FlowRoute& route,
@@ -1041,7 +1129,9 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         return values;
     }();
     auto sendBatch = [&](const uint8_t* data, size_t bytes, size_t count, bool last) {
-        const auto* sample = last && timing.received != Clock::time_point{} ? &timing : nullptr;
+        const auto* sample = last && timing.received != Clock::time_point{} && logger->isEnabled(LOGGER_LEVEL_WARNING)
+            ? &timing : nullptr;
+        if (sample) timing.stages.Switch(PacketStages::Sender, Clock::now());
         if (options.session) {
             diagnostics.Submitted(options.session);
             return tunnel.SendObserved(network, data, bytes, addresses.data(), count,
@@ -1069,6 +1159,11 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
         sessionWaiting.push_back({{buffers.Copy(work, view.length), address, view, Clock::now(),
             timing.received, timing.waitedForRoute}, route, dirty});
+        if (logger->isEnabled(LOGGER_LEVEL_WARNING)) {
+            auto& queued = sessionWaiting.back().packet;
+            queued.stages = timing.stages;
+            queued.stages.Switch(PacketStages::Session, queued.received);
+        }
         sessionWaitingBytes += view.length;
         return;
     }
@@ -1091,6 +1186,7 @@ void NetworkRuntime::Impl::DrainSessions() {
               server->transport->session->HasAddress(tuple.localIp))) {
             sessionWaitingBytes += pending.packet.view.length; sessionWaiting.push_back(std::move(pending)); continue;
         }
+        if (logger->isEnabled(LOGGER_LEVEL_WARNING)) pending.packet.stages.Switch(PacketStages::Count, now);
         Send(pending.packet, pending.route, pending.dirty);
     }
 }
@@ -1211,15 +1307,17 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRES
         return;
     }
     WinDivertHelperCalcChecksums(inner, static_cast<UINT>(decoded.length), &address, 0);
-    const AsyncTunnelSender::Timing timing{capturedAt, false};
+    AsyncTunnelSender::Timing timing{capturedAt, false};
+    const auto* sample = logger->isEnabled(LOGGER_LEVEL_WARNING) ? &timing : nullptr;
+    if (sample) timing.stages.Switch(PacketStages::Sender, Clock::now());
     miga::diagnostics::Probe loadProbe;
     if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(decoded.IncomingTuple()) &&
         diagnostics.load.enabled.load(std::memory_order_relaxed) && miga::diagnostics::ReadProbePacket(inner, decoded.length, loadProbe)) {
         diagnostics.load.Record(miga::diagnostics::LoadCounters::ClientReceived, loadProbe);
         reinject.SendObserved(network, inner, decoded.length, &address, 1, [this, loadProbe](bool success) {
             diagnostics.load.Record(miga::diagnostics::LoadCounters::Reinject, loadProbe, success);
-        }, &timing, true);
-    } else reinject.Send(network, inner, decoded.length, &address, 1, &timing, true);
+        }, sample, true);
+    } else reinject.Send(network, inner, decoded.length, &address, 1, sample, true);
 }
 
 void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, Clock::time_point capturedAt) {
@@ -1337,10 +1435,20 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
             const auto handled = syntheticDns.Query(packet, *current, buffers, now, output,
                 server ? server->transport->id : 0);
             if (handled && output.empty()) return;
-            networkCommands.Push([this, packet, current, handled, output = std::move(output)] {
+            networkCommands.Push([this, packet, current, handled, output = std::move(output), now,
+                finished = logger->isEnabled(LOGGER_LEVEL_WARNING) ? Clock::now() : Clock::time_point{}]() mutable {
                 if (prepared || config != current) return;
                 if (!handled) Outbound(packet.bytes->data(), packet.address, packet.view, false, packet.captured, packet.waitedForRoute);
-                else for (const auto& item : output) Send(item.packet, item.route, true);
+                else for (auto& item : output) {
+                    if (finished != Clock::time_point{} && item.packet.captured != Clock::time_point{} &&
+                        logger->isEnabled(LOGGER_LEVEL_WARNING)) {
+                        item.packet.stages.Switch(PacketStages::ClassifierQueue, packet.received);
+                        item.packet.stages.Switch(PacketStages::Classification, now);
+                        item.packet.stages.Switch(PacketStages::ClassifierQueue, finished);
+                        item.packet.stages.Switch(PacketStages::Count, Clock::now());
+                    }
+                    Send(item.packet, item.route, true);
+                }
             });
         })) Drop("synthetic_dns_queue_full");
         return;

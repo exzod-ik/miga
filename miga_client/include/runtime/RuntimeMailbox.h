@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <functional>
 #include <array>
 #include <mutex>
 #include <condition_variable>
@@ -15,7 +16,7 @@ template<class T, size_t Capacity>
 class Mailbox {
 public:
     struct Delay {uint64_t count = 0, maxMs = 0; size_t maxDepth = 0;};
-    Mailbox() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    explicit Mailbox(std::function<bool()> measure = {}) : measure_(std::move(measure)), event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
     ~Mailbox() { Close(); if (event_) CloseHandle(event_); }
     Mailbox(const Mailbox&) = delete;
     Mailbox& operator=(const Mailbox&) = delete;
@@ -36,8 +37,9 @@ public:
     bool Pop(T& value) {
         std::unique_lock lock(mutex_);
         if (closed_ || !count_) return false;
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - items_[head_]->enqueued).count();
+        const auto enqueued = items_[head_]->enqueued;
+        const auto elapsed = enqueued != std::chrono::steady_clock::time_point{} && Measure()
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued).count() : 0;
         if (elapsed >= 100) {
             ++delay_.count; delay_.maxMs = (std::max)(delay_.maxMs, static_cast<uint64_t>(elapsed));
             delay_.maxDepth = (std::max)(delay_.maxDepth, count_);
@@ -64,8 +66,10 @@ public:
         if (event_) ResetEvent(event_);
     }
 private:
+    std::function<bool()> measure_;
+    bool Measure() const {return !measure_ || measure_();}
     void Put(T value) {
-        items_[(head_ + count_) % Capacity].emplace(Item{std::move(value), std::chrono::steady_clock::now()});
+        items_[(head_ + count_) % Capacity].emplace(Item{std::move(value), Measure() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}});
         ++count_;
         SetEvent(event_);
     }

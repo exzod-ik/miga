@@ -1236,10 +1236,63 @@ struct NetworkRuntimeTests {
         submissions.resize(before);
     }
 
+    static void TcpQueueTest(Logger& logger, ConfigManager& source, bool inFlight, bool timeout) {
+        auto runtime = Fixture(logger, source);
+        auto syn = MakePacket(true);
+        if (timeout) {
+            Receive(*runtime, syn);
+            Pump(*runtime);
+            auto& pending = runtime->waiting.at(FlowKey::From(syn.view.tuple)).packets.front();
+            Check(pending.stages.stage == PacketStages::Owner, "owner wait starts after a missing socket");
+            pending.captured -= std::chrono::milliseconds(120);
+            pending.stages.since -= std::chrono::milliseconds(120);
+        }
+        runtime->directory.Observe(syn.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(100, "chrome.exe"), 10, 100}), Clock::now());
+        if (timeout) runtime->RetryPort(PortKey(syn.view.tuple));
+        else Receive(*runtime, syn);
+        Pump(*runtime);
+        if (timeout) Check(runtime->outboundDelay.waitedOver100 == 1 &&
+            runtime->outboundDelay.waitedPeak.us[PacketStages::Owner] >= 120'000, "owner delay survives reclassification");
+        const auto before = submissions.size();
+        runtime->directory.Observe(syn.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(200, "unrelated.exe"), 30, 235}), Clock::now());
+        auto ack = MakePacket(true);
+        (*ack.bytes)[33] = 16;
+        ack.address.Timestamp = 250;
+        Receive(*runtime, ack);
+        if (!inFlight) Pump(*runtime);
+        Check(runtime->pendingPackets == 1 && submissions.size() == before, "ambiguous ACK must wait");
+        if (timeout) {
+            const auto key = FlowKey::From(syn.view.tuple);
+            runtime->waiting.at(key).packets.front().received -= std::chrono::seconds(6);
+            runtime->waitingDeadlines.Set(key, Clock::now());
+            runtime->ExpireWaiting();
+            Check(runtime->pendingPackets == 0 && submissions.size() == before &&
+                runtime->dropSamples.contains("tcp_generation_unresolved detail=new_owner_without_syn"),
+                "missing SYN must expire with the owner mismatch reason");
+            runtime->lastSummary = Clock::now() - std::chrono::seconds(6);
+            runtime->Summary();
+            return;
+        }
+        auto next = MakePacket(true, 5000, 443, 124);
+        next.address.Timestamp = 260;
+        Receive(*runtime, next);
+        Pump(*runtime);
+        Check(runtime->dropSamples.contains("older_flow_generation detail=superseded_by_syn") &&
+            runtime->pendingBytes == 0 && runtime->waiting.empty(), "only the stale ACK is discarded");
+        Check(runtime->pendingPackets == 0 && submissions.size() == before + 1 &&
+            submissions.back().size() == 40 && Read32(submissions.back().data() + 24) == 124,
+            "new SYN blocked behind ambiguous ACK");
+    }
     static void PacketDelayTests() {
         Logger logger;
-        logger.setLevel(LOGGER_LEVEL_NONE);
+        logger.enable(LOGGER_LEVEL_WARNING, false);
         ConfigManager source(&logger);
+        const auto original = submissions.size();
+        TcpQueueTest(logger, source, false, true);
+        TcpQueueTest(logger, source, false, false);
+        TcpQueueTest(logger, source, true, false);
         auto runtime = Fixture(logger, source);
         runtime->config->fullRoutingServerId = 1;
         const auto packet = MakePacket(false);
@@ -1248,6 +1301,14 @@ struct NetworkRuntimeTests {
             runtime->PacketReceived(copy.data(), copy.size(), packet.address, observed);
         };
 
+        for (auto level : {LOGGER_LEVEL_NONE, LOGGER_LEVEL_ERROR}) {
+            logger.setLevel(level);
+            send(Clock::now() - std::chrono::milliseconds(150));
+            runtime->Drop("test");
+            Check(!runtime->outboundDelay.samples && runtime->dropSamples.empty() && !runtime->dropped.load(),
+                "silent levels skip delay and drop samples");
+        }
+        logger.setLevel(LOGGER_LEVEL_WARNING);
         const auto before = submissions.size();
         send(Clock::now());
         Check(runtime->outboundDelay.samples == 1 && submissions.size() == before + 1,
@@ -1262,7 +1323,8 @@ struct NetworkRuntimeTests {
         std::this_thread::sleep_until(captured + std::chrono::milliseconds(65));
         Check(runtime->tunnel.EndBatch(), "release the delayed burst");
         Check(runtime->outboundDelay.samples == burst + 1 &&
-            runtime->outboundDelay.over50 == firstOver50 + burst && runtime->outboundDelay.maxMicros >= 65'000,
+            runtime->outboundDelay.over50 == firstOver50 + burst && runtime->outboundDelay.maxMicros >= 65'000 &&
+            runtime->outboundDelay.knownPeak.us[PacketStages::Sender] >= 50'000,
             "the outbound delay includes the send queue for each packet of the burst");
 
         const auto routes = runtime->routes;
@@ -1270,8 +1332,10 @@ struct NetworkRuntimeTests {
         send(Clock::now() - std::chrono::milliseconds(80));
         Check(runtime->routeWaiting.size() == 1 && runtime->outboundDelay.samples == burst + 1,
             "waiting for the selected interface does not submit the packet");
+        runtime->routeWaiting.front().packet.stages.since -= std::chrono::milliseconds(30);
         runtime->routes = routes;
         runtime->ResumeRoutes();
+        Check(runtime->outboundDelay.knownPeak.us[PacketStages::Interface] >= 30'000, "interface delay attributed to peak");
         Check(runtime->outboundDelay.samples == burst + 2 && runtime->outboundDelay.over50 == firstOver50 + burst + 1,
             "the timestamp survives the interface queue");
 
@@ -1339,7 +1403,9 @@ struct NetworkRuntimeTests {
         limits.Record(timing, end);
         Check(limits.samples == 2 && limits.over50 == 1 && limits.waited == 1 && limits.waitedOver100 == 1,
             "the 50 ms boundary is strict and classification waits are separate");
-        submissions.resize(before);
+        runtime->lastSummary = Clock::now() - std::chrono::seconds(6);
+        runtime->Summary();
+        submissions.resize(original);
         std::cout << "Windows packet latency: single submission, delayed burst, route queue, reinjection and strict thresholds passed\n";
     }
 

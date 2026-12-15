@@ -46,34 +46,38 @@ FlowTable::Decision FlowTable::Lookup(const PacketView& packet, int64_t timestam
     return {Action::Classify, {}, flow.id, {}, "route_needs_owner"};
 }
 
-bool FlowTable::Commit(const PacketView& packet, int64_t timestamp, const RouteDecision& decision, Clock::time_point now) {
+bool FlowTable::Commit(const PacketView& packet, int64_t timestamp, const RouteDecision& decision, Clock::time_point now, const char** failure) {
+    const auto reject = [failure](const char* detail) {
+        if (failure) *failure = detail;
+        return false;
+    };
     const auto key = FlowKey::From(packet.tuple);
     auto existing = flows_.find(key);
-    if (existing == flows_.end() && flows_.size() >= 65536) return false;
+    if (existing == flows_.end() && flows_.size() >= 65536) return reject("capacity");
     const auto revision = decision.ownerIndependent ? 0 : sockets_.Version(packet.tuple);
     if (!decision.ownerIndependent && decision.owner) {
-        if (!decision.owner->Eligible(packet.tuple, timestamp, packet.syn, Millis(now))) return false;
+        if (!decision.owner->Eligible(packet.tuple, timestamp, packet.syn, Millis(now))) return reject("owner_ineligible");
         auto latest = sockets_.Find(packet.tuple, timestamp, packet.syn, now);
-        if (!latest || latest->owner != decision.owner->owner) return false;
+        if (!latest || latest->owner != decision.owner->owner) return reject("owner_changed");
     }
     if (existing != flows_.end()) {
         auto& old = existing->second;
-        if (timestamp < old.first) return false;
+        if (timestamp < old.first) return reject("older_timestamp");
         if (!decision.ownerIndependent && packet.tuple.protocol == 6 && old.owner && decision.owner &&
-            old.owner->owner != decision.owner->owner && !packet.syn) return false;
+            old.owner->owner != decision.owner->owner && !packet.syn) return reject("new_owner_without_syn");
         if (!decision.ownerIndependent && packet.tuple.protocol == 6 && old.owner && decision.owner &&
             old.owner->owner == decision.owner->owner && packet.syn && old.syn &&
-            *old.syn != packet.tcp.sequence) return false;
+            *old.syn != packet.tcp.sequence) return reject("syn_sequence_changed");
     }
     const auto& route = decision.route;
     auto wire = key;
     if (route.translatedIp) wire.dstIp = route.translatedIp;
     auto reverse = reverse_.find({wire, route.serverId});
-    if (reverse != reverse_.end() && !(reverse->second == key)) return false;
+    if (reverse != reverse_.end() && !(reverse->second == key)) return reject("reverse_collision");
     if (!(wire == key)) {
         auto native = flows_.find(wire);
         if (native != flows_.end() && native->second.route.serverId == route.serverId &&
-            !native->second.route.translatedIp) return false;
+            !native->second.route.translatedIp) return reject("native_collision");
     }
     if (existing != flows_.end()) RemoveReverse(key, existing->second);
     Flow flow;
@@ -101,7 +105,7 @@ FlowTable::Decision FlowTable::Expire(const PacketView& packet, int64_t timestam
         const char* reason = "tcp_generation_unresolved";
         if (packet.tuple.protocol != 6) reason = found->second.route.kind == FlowRoute::Kind::Direct ?
             "known_translated_owner_unresolved" : "known_tunnel_owner_unresolved";
-        return {Action::Drop, {}, found->second.id, {}, reason};
+        return {Action::Drop, {}, found->second.id, {}, reason, decision.reason};
     }
     if (found == flows_.end() && !Commit(packet, timestamp, {}, now))
         return {Action::Drop, {}, 0, {}, flows_.size() >= 65536 ? "flow_capacity" : "flow_wire_collision"};

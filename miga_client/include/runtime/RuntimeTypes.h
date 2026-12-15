@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <windivert.h>
 #include "../PacketTypes.h"
+#include "../PacketStages.h"
 #include "../ProcessIdentityCache.h"
 #include "../DeadlineIndex.h"
 #include <algorithm>
@@ -37,6 +38,8 @@ struct Packet {
     Clock::time_point captured{};
     bool waitedForRoute = false;
     bool fromTunnel = false;
+    const char* failure = nullptr;
+    PacketStages stages{};
 };
 struct SocketActivity {
     std::atomic<int64_t> lastSeen{0};
