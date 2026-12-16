@@ -42,14 +42,206 @@ class RuleListsTest {
         assertEquals(duplicate, local.remove(original.id).store(duplicate).lists.single())
     }
 
-    @Test fun conflictsSkipOnlyIntersection() {
+    @Test fun appPickerKeepsHiddenRulesAndRestoresOrderAfterUndo() {
+        val labels = linkedMapOf("org.alpha" to "Чат", "org.work" to "Почта", "org.games" to "Игры")
+        val original = listOf("org.missing", "org.work")
+        val packages = labels.keys + original
+        val before = original.toSet()
+        assertEquals(listOf("org.work", "org.missing", "org.alpha", "org.games"),
+            appRuleRows(packages, labels, before, false, ""))
+        val found = appRuleRows(packages, labels, before, false, " ЧАТ ")
+        assertEquals(listOf("org.alpha"), found)
+        val added = changeApps(original, before, found, true)
+        assertEquals(3, added.size)
+        assertEquals(added, changeApps(original, added, found, true))
+        assertEquals(listOf("org.alpha", "org.work", "org.missing"), appRuleRows(packages, labels, added, true, ""))
+        val removed = changeApps(original, added, appRuleRows(packages, labels, added, true, "ORG.ALP"), false)
+        assertEquals(original, removed.toList())
+        val empty = changeApps(original, removed, removed, false)
+        assertTrue(appRuleRows(packages, labels, empty, true, "").isEmpty())
+        assertEquals(original, changeApps(original, empty, original.reversed(), true).toList())
+    }
+
+    @Test fun transferOnlyRemovesSavedValuesOfTheSelectedType() {
+        val source = list.copy(domains = list.apps + list.domains)
+        val target = RuleList(name = "Target", domains = list.apps)
+        val next = library.store(source).edit(target, mapOf((source.id to RouteTab.DOMAINS) to source.domains.toSet()))
+        assertEquals(listOf(list, target), next.lists)
+        assertEquals(library.assignments, next.assignments)
+    }
+
+    @Test fun priorityOverviewShowsEveryServerAndListWithoutSwitchingGroups() {
+        val three = one.copy(id = id(), name = "Germany", address = "3.3.3.3", secretRef = id())
+        val domains = (1..11).map { "d$it.example.org" }
+        val remote = RuleList(name = "Каталог", source = "https://example.org", remoteId = 1, version = 1, domains = domains)
+        val first = RuleList(name = "Видео", domains = domains.take(7))
+        val second = RuleList(name = "Музыка", domains = domains.drop(7))
+        val lib = RuleLibrary(listOf(remote, first, second)).bind(remote.id, one.id, true)
+            .bind(first.id, two.id, true).bind(second.id, three.id, true)
+        val plan = RoutePlan(SavedSettings(profiles = listOf(one, two, three), activeProfileId = one.id, library = lib))
+        val priority = PriorityTable(plan.priorities(remote.id, listOf(plan.intersections.last())))
+        assertEquals(domains.last(), priority.rows.first().entry.value)
+        assertEquals(11, priority.rows.size)
+        assertEquals(7, priority.rows.count { it.winner?.server?.id == two.id && it.winner.names == first.name })
+        assertEquals(4, priority.rows.count { it.winner?.server?.id == three.id && it.winner.names == second.name })
+        assertFalse(priority.editable)
+        assertTrue(priority.bulk.isEmpty())
+        val reset = mutableMapOf<String, String?>()
+        priority.chooseAll(null, reset)
+        assertTrue(reset.isEmpty())
+        assertEquals(listOf(RouteTab.DOMAINS), remote.visibleRuleTabs())
+        assertEquals(RouteTab.entries, first.visibleRuleTabs())
+        val byValue = plan.intersections.groupBy { it.value }
+        assertTrue(sharedPriority(domains, byValue).isEmpty())
+        assertEquals(7, sharedPriority(first.domains, byValue.filterKeys { it in first.domains }).size)
+        assertTrue(sharedPriority(domains, byValue.filterKeys { it in first.domains }).isEmpty())
+    }
+
+    @Test fun priorityChangesAreScopedToCompatibleRulesAndCanBeUndone() {
+        val three = two.copy(id = id(), address = "3.3.3.3", secretRef = id())
+        val first = list.copy(source = "https://example.org", remoteId = 1, version = 1)
+        val second = first.copy(id = id(), name = "Second", remoteId = 2)
+        val extra = first.copy(id = id(), name = "Extra", remoteId = 3, domains = emptyList())
+        val appAndIp = RuleList(name = "Third", apps = first.apps, ips = first.ips, source = first.source, remoteId = 4, version = 1)
+        val lib = RuleLibrary(listOf(first, second, extra, appAndIp)).bind(first.id, one.id, true)
+            .bind(second.id, two.id, true).bind(extra.id, two.id, true).bind(appAndIp.id, three.id, true)
+        val initial = SavedSettings(profiles = listOf(one, two, three), activeProfileId = one.id, library = lib)
+        val table = PriorityTable(RoutePlan(initial).priorities(first.id))
+        val app = table.rows.single { it.entry.tab == RouteTab.APPS }
+        assertEquals(3, app.options.size)
+        assertEquals(3, app.options.map { it.server.name }.distinct().size)
+        assertTrue(app.options.single { it.server.id == two.id }.names.contains("Extra"))
+        val server = table.bulk.keys.single { it.id == three.id }
+        assertEquals(2, table.bulk.getValue(server))
+        val changes = mutableMapOf<String, String?>()
+        table.chooseAll(server, changes)
+        assertEquals(2, changes.size)
+        val domain = table.rows.single { it.entry.tab == RouteTab.DOMAINS }
+        assertNull(domain.current(changes))
+        domain.choose(domain.options.single { it.server.id == one.id }.server, changes)
+        app.choose(app.options.single { it.server.id == two.id }.server, changes)
+        assertEquals(two.id, app.current(changes)?.server?.id)
+        val committed = initial.copy(library = lib.applyPriorities(changes))
+        val plan = RoutePlan(SettingsCodec.decode(SettingsCodec.encode(committed)))
+        assertTrue(plan.conflicts.isEmpty())
+        assertEquals(two.id, plan.apps.values.single())
+        assertEquals(three.id, plan.ips.single().profileId)
+        assertEquals(one.id, plan.domains.single().profileId)
+        val reopened = PriorityTable(plan.priorities(first.id))
+        val row = reopened.rows.first { it.entry.tab == RouteTab.APPS }
+        changes.clear()
+        row.choose(row.options.single { it.server.id == one.id }.server, changes)
+        row.choose(row.winner!!.server, changes)
+        assertTrue(changes.isEmpty())
+        row.choose(null, changes)
+        assertNull(row.current(changes))
+        val partial = committed.copy(library = committed.library.applyPriorities(changes))
+        assertEquals(1, RoutePlan(partial).conflicts.size)
+        assertEquals(2, partial.library.choices.size)
+        reopened.chooseAll(null, changes)
+        val reset = committed.copy(library = committed.library.applyPriorities(changes))
+        assertEquals(3, RoutePlan(SettingsCodec.decode(SettingsCodec.encode(reset))).conflicts.size)
+        assertTrue(reset.library.choices.isEmpty())
+        assertEquals(3, committed.library.choices.size)
+        table.chooseAll(null, changes)
+        assertTrue(changes.isEmpty())
+    }
+
+    @Test fun unassignedCheckPersistsWithoutCreatingRoutes() {
+        val pending = library.bind(list.id, null, true)
+        val original = SavedSettings(profiles = listOf(one, two), activeProfileId = one.id, library = pending)
+        val reopened = SettingsCodec.decode(SettingsCodec.encode(original))
+        assertEquals(setOf(list.id), reopened.library.enableWhenAssigned)
+        assertTrue(RoutePlan(reopened).apps.isEmpty())
+        assertTrue(pending.bind(list.id, null, false).enableWhenAssigned.isEmpty())
+        assertTrue(pending.remove(list.id).enableWhenAssigned.isEmpty())
+        val assigned = pending.bind(list.id, two.id, list.id in pending.enableWhenAssigned)
+        assertTrue(assigned.enableWhenAssigned.isEmpty())
+        assertEquals(two.id, RoutePlan(reopened.copy(library = assigned)).apps[list.apps.single()])
+    }
+
+    @Test fun conflictsBlockUntilResolved() {
         val plan = RoutePlan(saved)
         assertEquals(3, plan.conflicts.size)
         assertEquals(mapOf("org.example.work" to one.id), plan.apps)
         assertEquals(listOf("9.9.9.1-9.9.9.3", "9.9.9.7-9.9.9.10"), plan.ips.map { it.expression })
         val domains = DomainRuleSet(plan.domains.map { DomainRule(it.id, it.profileId, it.pattern) }, skipConflicts = true)
-        assertNull(domains.profileFor("chat.example.org"))
+        assertTrue(plan.intersections.all { it.winner == null })
         assertEquals(one.id, domains.profileFor("mail.example.org"))
+    }
+
+    @Test fun applyOffersOnlyUnresolvedSplitRulesAndRestoresApplyAfterLastChoice() {
+        val draft = saved.unified()
+        val conflicts = draft.blockingConflicts()
+        assertEquals(3, conflicts.size)
+        assertNull(RulePriorities(conflicts).catalogList)
+        assertTrue(draft.copy(full = FullPreferences(true, one.id)).blockingConflicts().isEmpty())
+        val first = conflicts.first()
+        val partial = draft.copy(library = draft.library.applyPriorities(mapOf(first.key to list.id)))
+        val remaining = partial.blockingConflicts()
+        assertEquals(conflicts.drop(1).map { it.key }, remaining.map { it.key })
+        val final = partial.copy(library = partial.library.applyPriorities(remaining.associate { it.key to list.id }))
+        assertTrue(final.blockingConflicts().isEmpty())
+        val reset = final.copy(library = final.library.applyPriorities(mapOf(first.key to null)))
+        assertEquals(first.key, reset.blockingConflicts().single().key)
+        assertTrue(draft.library.choices.isEmpty())
+    }
+
+    @Test fun convertFromPrioritiesKeepsTheSelectedListAndTabAndWarnsAboutConflicts() {
+        val remote = list.copy(source = "https://example.org", remoteId = 9, version = 3)
+        val original = saved.unified()
+        val draft = original.copy(library = original.library.store(remote))
+        val plan = RoutePlan(draft)
+        val domain = plan.intersections.single { it.tab == RouteTab.DOMAINS }
+        val rows = plan.priorities(remote.id, listOf(domain))
+        assertNull(RulePriorities(rows).catalogList)
+        assertNull(RulePriorities(rows, domain.winner!!.list).catalogList)
+        assertNull(RulePriorities(rows, remote.copy(id = id())).catalogList)
+        val request = RulePriorities(rows, remote)
+        assertEquals(RouteTab.DOMAINS, request.affectedTab)
+        val local = requireNotNull(request.catalogList).asLocal()
+        assertEquals(list, local)
+        val converted = draft.copy(library = draft.library.store(local))
+        assertEquals(original.library, converted.library)
+        assertTrue(draft.blockingConflicts().isEmpty())
+        assertEquals(3, converted.blockingConflicts().size)
+        assertEquals(3, plan.changesTo(RoutePlan(converted)).lines().count { it.endsWith("→ Конфликт") })
+    }
+
+    @Test fun unifiedRulesResolveBySourceAndScopedChoice() {
+        val combined = saved.unified()
+        val own = combined.library.lists.last()
+        val remote = list.copy(source = "https://example.org", remoteId = 1, version = 1)
+        val automatic = RoutePlan(combined.copy(library = combined.library.store(remote)))
+        assertEquals(3, automatic.intersections.size)
+        assertTrue(automatic.intersections.all { it.winner?.list == own })
+        assertTrue(automatic.conflicts.isEmpty())
+        val keys = RoutePlan(combined).intersections.associate { it.key to list.id }
+        val decided = combined.copy(library = combined.library.copy(choices = keys))
+        val plan = RoutePlan(SettingsCodec.decode(SettingsCodec.encode(decided)))
+        assertTrue(plan.conflicts.isEmpty())
+        assertEquals(two.id, plan.apps["org.example.calls"])
+        val domains = DomainRuleSet(plan.domains.map { DomainRule(it.id, it.profileId, it.pattern) }, true)
+        assertEquals(two.id, domains.profileFor("chat.example.org"))
+        assertEquals(one.id, domains.profileFor("mail.example.org"))
+        assertEquals(listOf(one.id, two.id, one.id), plan.ips.map { it.profileId })
+        assertEquals(one.id, RoutePlan(decided.copy(library = decided.library.bind(list.id, two.id, false))).apps["org.example.calls"])
+        assertEquals(decided, decided.unified())
+    }
+
+    @Test fun migrateAllCategoriesTogetherAndKeepDisabledServerOff() {
+        val original = SavedSettings(profiles = listOf(one.copy(enabled = false), two),
+            assignments = (1..1000).associate { "org.example.app$it" to one.id },
+            domainRules = (1..1000).map { SavedDomainRule(id(), one.id, "host$it.example.org") },
+            ipv4Rules = listOf(SavedIpv4Rule(id(), one.id, "9.9.9.9")))
+        val migrated = original.unified()
+        val list = migrated.library.lists.single()
+        assertEquals(2001, list.count)
+        assertEquals(true, migrated.library.assignments[one.id]?.get(list.id))
+        assertTrue(RoutePlan(migrated).apps.isEmpty())
+        assertEquals(migrated, SettingsCodec.decode(SettingsCodec.encode(migrated)))
+        assertEquals(1000, RoutePlan(migrated.copy(profiles = listOf(one, two))).apps.size)
+        assertEquals(2001, migrated.exportablePackage(ThemeChoice.SYSTEM).selectableRules().size)
     }
 
     @Test fun roundTripAndActivation() {
@@ -113,7 +305,7 @@ class RuleListsTest {
     @Test fun allRulesConflictingLeaveNoAppRoute() {
         val onlyApps = saved.copy(assignments = mapOf("org.example.calls" to one.id), ipv4Rules = emptyList(),
             domainRules = emptyList(), library = library.copy(lists = listOf(list.copy(domains = emptyList(), ips = emptyList()))))
-        assertTrue(RoutePlan(onlyApps).noRouteAfterConflicts(true))
+        assertTrue(RoutePlan(onlyApps).conflicts.isNotEmpty())
         assertTrue(onlyApps.hasRoutingRules(true))
     }
 

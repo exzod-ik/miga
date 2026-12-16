@@ -53,7 +53,7 @@ internal static class PendingOptionTests
         var saved = await store.LoadAsync();
         Check(saved.FullRoutingProfileId == id && saved.PrimaryProfileId == id && saved.Servers.Single().ProfileId == id &&
             saved.Servers.Single().CredentialId == new string('c', 32) &&
-            saved.Servers.Single().RedirectDomains.SequenceEqual(["rule.example"]) && tab.ProfileId == id &&
+            saved.RuleLists.Single().Domains.SequenceEqual(["rule.example"]) && tab.ProfileId == id &&
             !model.HasUnsavedChanges && runtime.Starts == 0 && runtime.Stops == 0 &&
             access.Removed.SequenceEqual([new string('b', 32), id]) &&
             await model.ReadExchangeAccessAsync(id) == invitation, "replacement lost rules, selection, access or agent state");
@@ -100,7 +100,7 @@ internal static class PendingOptionTests
         var saved = after.Config.Servers.Single();
         Check(saved.ProfileId == id && saved.CredentialId == credential && saved.ControlPorts.Start == 42000 &&
             saved.ControlPorts.End == 42009 && saved.ConnectionName != tab.ConnectionName &&
-            saved.RedirectDomains.SequenceEqual(["rule.example"]) && after.Config.TunnelMaxMss == previous.Config.TunnelMaxMss &&
+            after.Config.RuleLists.Single().Domains.SequenceEqual(["rule.example"]) && after.Config.TunnelMaxMss == previous.Config.TunnelMaxMss &&
             tab.ControlPortsStart == 42000 && tab.ControlPortsEnd == 42009 && model.HasUnsavedChanges &&
             tab.RedirectDomains.Any(rule => rule.Value == "local-draft.example") && model.TunnelMaxMss == "1300" &&
             model.SelectedServer == other && await model.ReadExchangeAccessAsync(otherId) == otherInvitation && runtime.Applied == reloads,
@@ -148,17 +148,18 @@ internal static class PendingOptionTests
         var reconciled = await store.LoadAsync();
         Check(reconciled.Servers.Single().ControlPorts.Start == 43000 && reconciled.Servers.Single().ControlPorts.End == 43009 &&
             reconciled.LogLevel == "warning" && reopened.LogLevel == "warning" && reopened.TunnelMaxMss == "1300" &&
-            reconciled.TunnelMaxMss == previous.Config.TunnelMaxMss && reconciled.Servers.Single().RedirectDomains.SequenceEqual(["rule.example"]) &&
+            reconciled.TunnelMaxMss == previous.Config.TunnelMaxMss && reconciled.RuleLists.Single().Domains.SequenceEqual(["rule.example"]) &&
             restored.ControlPortsStart == 44000 && reopened.HasUnsavedChanges && access.ActivePorts == (43000, 43009),
             "import did not repair the persisted baseline and keep the next range and rules staged");
 
         runtime.AfterReload = access.ActivateAsync;
         Check(await reopened.SaveAndApplyConfigurationAsync(), "subsequent .miga-ports import did not apply after recovery");
-        var next = (await store.LoadAsync()).Servers.Single();
+        var applied = await store.LoadAsync();
+        var next = applied.Servers.Single();
         var stored = ProtocolInvitation.Parse(await reopened.ReadExchangeAccessAsync(id));
         Check(next.ProfileId == id && next.CredentialId != credential && next.ControlPorts.Start == 44000 &&
             next.ControlPorts.End == 44009 && stored.FirstPort == 44000 && stored.LastPort == 44009 &&
-            access.ActivePorts == (44000, 44009) && next.RedirectDomains.Contains("reopened-draft.example") && !reopened.HasUnsavedChanges,
+            access.ActivePorts == (44000, 44009) && applied.RuleLists.Any(l => l.Domains.Contains("reopened-draft.example")) && !reopened.HasUnsavedChanges,
             "ordinary import did not reload the new ports with the same logical ID and saved draft");
         Console.WriteLine("Online port update: credential binding, write failures, replay, reopen before config commit, conflict and next import passed");
 
@@ -383,7 +384,7 @@ internal static class PendingOptionTests
         decisions.CloseDecision = UnsavedChangesDecision.Save;
         Check(await model.ConfirmClosingAsync(), "explicit save did not allow closing");
         var saved = await store.LoadAsync();
-        Check(saved.LogLevel == "warning" && saved.Servers[0].RedirectProcesses.SequenceEqual(["keep.exe"]) &&
+        Check(saved.LogLevel == "warning" && saved.RuleLists.Single().Apps.SequenceEqual(["keep.exe"]) &&
             !File.Exists(formerDraft) && runtime.Applied == 0, "explicit save missed edits, wrote a sidecar, or reloaded the service");
 
         var stopped = new Runtime(store, ServiceControllerStatus.Stopped);

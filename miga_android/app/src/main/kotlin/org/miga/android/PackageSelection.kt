@@ -1,5 +1,7 @@
 package org.miga.android
 
+import org.miga.core.Ipv4Interval
+
 internal data class ExchangeRule(val server: String, val type: RouteTab, val value: String)
 
 internal data class PackageSelection(
@@ -37,9 +39,13 @@ internal fun SavedSettings.exportablePackage(theme: ThemeChoice): UserPackage {
     val apps = assignments.entries.groupBy({ it.value }, { it.key })
     val domains = domainRules.groupBy({ it.profileId }, { it.pattern })
     val ips = ipv4Rules.groupBy({ it.profileId }, { it.expression })
+    val local = library.lists.filter { it.source.isEmpty() }
     val rows = profiles.map { profile ->
+        val own = local.filter { it.id in library.assignments[profile.id].orEmpty() }
         SharedServer(profile.id, profile.name, profile.address, profile.firstPort, profile.lastPort,
-            apps[profile.id].orEmpty().sorted(), ips[profile.id].orEmpty(), domains[profile.id].orEmpty(), null)
+            (apps[profile.id].orEmpty() + own.flatMap { it.apps }).distinct().sorted(),
+            (ips[profile.id].orEmpty() + own.flatMap { it.ips }).distinctBy(Ipv4Interval::parse),
+            (domains[profile.id].orEmpty() + own.flatMap { it.domains }).distinct(), null)
     }
     val primary = primaryVpnProfile?.id ?: full.profileId ?: activeProfileId
     val mode = primary?.takeIf { id -> rows.any { it.id == id } }?.let { SharedRouting(it, !full.enabled) }

@@ -31,6 +31,8 @@ internal static class ThemePreference
     private const string BrandBrushKey = "MigaBrandBrush";
     private static readonly SolidColorBrush LightBrandBrush = new(Color.FromRgb(0x16, 0x74, 0xC5));
     private static readonly SolidColorBrush LightNavigationSelectionBrush = new(Color.FromRgb(0xAD, 0xD4, 0xF3));
+    private static readonly SolidColorBrush LightRuleConflictBrush = new(Color.FromRgb(0xC4, 0x12, 0x1C));
+    private static readonly SolidColorBrush DarkRuleConflictBrush = new(Color.FromRgb(0xFF, 0x56, 0x56));
     private static bool useDarkFrame;
     internal static string Selected { get; private set; } = "System";
 
@@ -38,6 +40,8 @@ internal static class ThemePreference
     {
         LightBrandBrush.Freeze();
         LightNavigationSelectionBrush.Freeze();
+        LightRuleConflictBrush.Freeze();
+        DarkRuleConflictBrush.Freeze();
         EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent,
             new RoutedEventHandler((sender, _) => ApplyWindowFrame((Window)sender)));
     }
@@ -77,6 +81,8 @@ internal static class ThemePreference
         else if (!light && lightBrandApplied)
             application.Resources.Remove(BrandBrushKey);
         application.Resources["MigaNavigationSelectionBrush"] = light ? LightNavigationSelectionBrush : application.Resources[BrandBrushKey];
+        application.Resources["MigaRuleConflictBrush"] = SystemParameters.HighContrast
+            ? application.Resources["SystemFillColorCriticalBrush"] : light ? LightRuleConflictBrush : DarkRuleConflictBrush;
         application.Resources["MigaNavigationSelectionTextBrush"] = application.Resources[light
             ? "TextFillColorPrimaryBrush" : "TextOnAccentFillColorSelectedTextBrush"];
         Selected = selected;

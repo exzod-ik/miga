@@ -6,6 +6,9 @@ public sealed record RuleList(
     string Id, string Name, string[] Apps, string[] Domains, string[] Ips,
     string? Source = null, long RemoteId = 0, long Version = 0)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableWhenAssigned { get; init; }
+
     [JsonIgnore]
     public int Count => Apps.Length + Domains.Length + Ips.Length;
 }

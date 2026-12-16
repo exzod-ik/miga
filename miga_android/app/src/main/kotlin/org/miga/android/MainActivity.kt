@@ -109,9 +109,11 @@ class MainActivity : ComponentActivity() {
 
     private fun catalog(): List<Pair<String, String>> {
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(launcher, 0)
-            .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
-            .distinctBy { it.first }.sortedBy { it.second.lowercase() }
+        val installed = packageManager.getInstalledApplications(0)
+        val launchable = packageManager.queryIntentActivities(launcher, 0).mapTo(hashSetOf()) { it.activityInfo.packageName }
+        return installed.filter { RuleList.validPackage(it.packageName) }
+            .map { it.packageName to it.loadLabel(packageManager).toString().ifBlank { it.packageName } }
+            .sortedWith(compareBy({ it.first !in launchable }, { it.second.lowercase() }, { it.first }))
     }
 
     private suspend fun prepareSnapshot(source: SavedSettings, committed: Boolean = false): SessionSettings {
@@ -149,8 +151,8 @@ class MainActivity : ComponentActivity() {
         }
         if (live.full == next.full && live.sameRoutes(next) &&
             live.routeProfiles.map { it.copy(name = "") } == next.routeProfiles.map { it.copy(name = "") }) return null
-        if (next.enabledVpnProfiles.isEmpty() || !next.full.enabled &&
-            RoutePlan(next).noRouteAfterConflicts(DirectSupport.available(this))) {
+        require(next.full.enabled || RoutePlan(next).conflicts.isEmpty()) { "Разрешите конфликты в списках правил" }
+        if (next.enabledVpnProfiles.isEmpty()) {
             stopRequested()
             val stopped = kotlinx.coroutines.withTimeoutOrNull(15000) { VpnState.status.first { !editsLocked(it.phase) } }
             check(stopped?.phase == Phase.STOPPED) { "Остановка VPN не подтверждена." }

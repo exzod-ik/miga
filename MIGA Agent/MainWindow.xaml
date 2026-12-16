@@ -310,10 +310,18 @@
                         </TextBlock>
                         <StackPanel Margin="0,8,0,0">
                             <Button x:Name="ApplyChangesButton" Width="144" MinHeight="30" Padding="4,2"
-                                    Margin="0" HorizontalAlignment="Center" Command="{Binding ApplyConfigurationCommand}">
+                                    Margin="0" HorizontalAlignment="Center">
                                 <Button.Style>
                                     <Style TargetType="Button" BasedOn="{StaticResource ShellActionStyle}">
+                                        <Setter Property="Command" Value="{Binding ApplyConfigurationCommand}"/>
+                                        <Setter Property="Content" Value="Применить изменения"/>
                                         <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasBlockingRuleConflicts}" Value="True">
+                                                <Setter Property="Command" Value="{Binding ResolveConflictsCommand, ElementName=RoutesPanel}"/>
+                                                <Setter Property="Content" Value="Разрешить конфликты"/>
+                                                <Setter Property="IsEnabled" Value="{Binding CanInteractWithConfiguration}"/>
+                                                <Setter Property="ToolTip" Value="Выберите сервер для спорных правил, затем примените изменения."/>
+                                            </DataTrigger>
                                             <Trigger Property="IsEnabled" Value="True">
                                                 <Setter Property="Background" Value="{DynamicResource MigaBrandBrush}"/>
                                                 <Setter Property="Foreground" Value="{DynamicResource TextOnAccentFillColorSelectedTextBrush}"/>
@@ -324,7 +332,11 @@
                                         </Style.Triggers>
                                     </Style>
                                 </Button.Style>
-                                <TextBlock Text="Применить изменения" TextWrapping="Wrap" TextAlignment="Center"/>
+                                <Button.ContentTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center"/>
+                                    </DataTemplate>
+                                </Button.ContentTemplate>
                             </Button>
                             <ScrollViewer MaxHeight="90" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                 <TextBlock x:Name="ApplyPreparedErrorText" Text="{Binding ApplyPreparedError}" Foreground="{DynamicResource SystemFillColorCriticalBrush}"

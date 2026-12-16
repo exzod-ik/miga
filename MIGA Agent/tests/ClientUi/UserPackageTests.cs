@@ -134,7 +134,7 @@ internal static class UserPackageTests
         Assert(await model.StageExchangeAsync(context, planned) && (await service.LoadAsync()).TunnelMaxMss == local.TunnelMaxMss &&
             await model.SaveAndApplyConfigurationAsync(), "selected changes were not staged and then saved");
         var saved = await service.LoadAsync();
-        Assert(saved.TunnelMaxMss == 1280 && saved.Servers[0].RedirectDomains.SequenceEqual(["first.example"]),
+        Assert(saved.TunnelMaxMss == 1280 && saved.RuleLists.SelectMany(list => list.Domains).SequenceEqual(["first.example"]),
             "preview was saved outside of the main configuration");
 
         var page = new ConfigurationExchangePage { DataContext = model };
@@ -239,12 +239,9 @@ internal static class UserPackageTests
             shell.ShowInTaskbar = false;
             shell.Show();
             var editor = (RoutingEditor)shell.FindName("RoutesPanel");
-            var routes = (RadioButton)editor.FindName("RoutesTab");
-            routes.IsChecked = true;
-            routes.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             shell.UpdateLayout();
             Program.VisualDescendants((StackPanel)editor.FindName("ListRows")).OfType<Button>()
-                .First(b => Equals(b.Content, "Открыть")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                .First(b => Equals(b.Content, "Редактировать")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             var transfer = (Button)editor.FindName("PickButton");
             foreach (var tabName in new[] { "DomainTab", "AddressTab" })
             {
@@ -253,7 +250,7 @@ internal static class UserPackageTests
                 double arrangedWidth = transfer.ActualWidth;
                 transfer.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 double neededWidth = transfer.DesiredSize.Width - transfer.Margin.Left - transfer.Margin.Right;
-                Assert(Equals(transfer.Content, "Перенести с другого сервера…") && arrangedWidth > 0 &&
+                Assert(Equals(transfer.Content, "Перенести из списка…") && arrangedWidth > 0 &&
                     neededWidth <= arrangedWidth + 1, $"Transfer button on {tabName} needs {neededWidth} and has {arrangedWidth}");
             }
             Assert(applyPanel.Visibility == Visibility.Visible && apply.IsEnabled, "pending changes did not enable Apply");
@@ -505,17 +502,19 @@ internal static class UserPackageTests
                 if (failure != null) throw failure;
                 if (!replace)
                 {
-                    Assert(plan == null && (await config.LoadAsync()).Servers[0].RedirectDomains.SequenceEqual(first.RedirectDomains),
+                    var disk = await config.LoadAsync();
+                    Assert(plan == null && RulePlan.Create(disk).Routes[0].RedirectDomains.SequenceEqual(first.RedirectDomains),
                         "cancel after preview changed local configuration");
                     plan = await UserPackageExchange.PlanAsync(context.Current, package, false, true, read, [0, 0]);
                 }
                 var target = plan!.Config.Servers[0];
+                var routes = RulePlan.Create(plan.Config).Routes;
                 Assert(plan.Access.Count == 0 && target.ProfileId == first.ProfileId && target.ConnectionName == first.ConnectionName &&
                     target.ServerIp == first.ServerIp && target.ControlPorts.Start == first.ControlPorts.Start &&
-                    target.RedirectIps.Count(rule => rule == "9.9.9.0-9.9.9.255") == 1 &&
-                    target.RedirectDomains.Contains("*.example.org") && target.RedirectDomains.Contains("two.example.org") &&
-                    target.RedirectDomains.Contains("local.test") == !replace && target.RedirectProcesses.SequenceEqual(first.RedirectProcesses) &&
-                    plan.Config.Servers[1].RedirectIps.SequenceEqual(outside.RedirectIps) && plan.Config.PrimaryProfileId == first.ProfileId,
+                    routes[0].RedirectIps.Count(rule => rule == "9.9.9.0-9.9.9.255") == 1 &&
+                    routes[0].RedirectDomains.Contains("*.example.org") && routes[0].RedirectDomains.Contains("two.example.org") &&
+                    routes[0].RedirectDomains.Contains("local.test") == !replace && routes[0].RedirectProcesses.SequenceEqual(first.RedirectProcesses) &&
+                    routes[1].RedirectIps.SequenceEqual(outside.RedirectIps) && plan.Config.PrimaryProfileId == first.ProfileId,
                     "2-to-1 union, local credential preservation, routing or out-of-scope profile");
                 Assert(await model.StageExchangeAsync(context, plan) && profiles.ImportCount == 0, "2-to-1 import rewrote a credential");
                 var current = await model.ReadExchangeAsync();
@@ -706,15 +705,20 @@ internal static class UserPackageTests
             "first invitation did not save the real profile as the first full route");
         Assert(!await model.SetHomeSplitAsync(true) && !model.CanToggleHomeSplit, "split mode was offered without rules");
         var server = model.HomePrimary!;
-        Assert(model.AssignRoutingRules(RedirectKind.Process, server, [], "old.exe", (_, _) => true, out _) &&
-            model.HomeSplitEnabled && model.CanToggleHomeSplit, "adding the first rule did not offer split mode");
+        var local = new RuleList(Guid.NewGuid().ToString(), "Test", ["old.exe"], [], []);
+        model.RuleLists.Add(local);
+        server.RuleBinding.Lists[local.Id] = true;
+        model.ListsChanged();
+        Assert(model.HomeSplitEnabled && model.CanToggleHomeSplit, "adding the first rule did not offer split mode");
         Assert((await config.LoadAsync()).RoutingMode == "full" && await model.SaveAndApplyConfigurationAsync(),
             "the new mode was saved without Apply");
         var split = await config.LoadAsync();
-        Assert(split.RoutingMode == "split" && split.Servers.Single().RedirectProcesses.SequenceEqual(["old.exe"]),
+        Assert(split.RoutingMode == "split" && RulePlan.Create(split).Routes.Single().RedirectProcesses.SequenceEqual(["old.exe"]),
             "Apply did not save the first rule and the selected mode");
-        Assert(model.DeleteServerRoutingRules(RedirectKind.Process, server, server.RedirectProcesses.ToArray()) == 1 &&
-            !model.HomeSplitEnabled && !model.CanToggleHomeSplit && (await config.LoadAsync()).RoutingMode == "split",
+        model.RuleLists.Remove(local);
+        server.RuleBinding.Lists.Remove(local.Id);
+        model.ListsChanged();
+        Assert(!model.HomeSplitEnabled && !model.CanToggleHomeSplit && (await config.LoadAsync()).RoutingMode == "split",
             "removing the last rule did not stage disabling split mode");
         Assert(await model.SaveAndApplyConfigurationAsync() && (await config.LoadAsync()).RoutingMode == "full",
             "Apply did not save full routing after removing the last rule");
@@ -728,8 +732,10 @@ internal static class UserPackageTests
             prompts.Count == beforeImport && !model.HomeSplitEnabled, "imported routing mode was overridden by the first-rule prompt");
 
         var stagedServer = model.HomePrimary!;
-        Assert(model.DeleteServerRoutingRules(RedirectKind.Domain, stagedServer, stagedServer.RedirectDomains.ToArray()) == 1,
-            "could not restore the empty rule list");
+        var staged = model.RuleLists.Single();
+        Assert(staged.Domains.SequenceEqual(["first.example"]) && stagedServer.RuleBinding.Lists.Remove(staged.Id) &&
+            model.RuleLists.Remove(staged), "could not restore the empty rule list");
+        model.ListsChanged();
         context = await model.ReadExchangeAsync();
         var routesOnly = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(context.Current))!;
         routesOnly.Servers[0].RedirectDomains.Add("first.example");

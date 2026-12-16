@@ -64,6 +64,7 @@ public partial class MainViewModel
             var selectedUnconfiguredTab = unconfiguredTabs.FirstOrDefault(tab => tab == SelectedServer);
             foreach (var access in preview.Access)
                 _pendingInvitations[access.Target.ProfileId!] = access.Invitation;
+            RulePlan.Migrate(preview.Config);
             ShowClientConfig(preview.Config, context.Disk.Config, offerSplit: !preview.IncludesRoutingMode);
             if (unconfiguredTabs.Length > 0 && Servers.Count == 1 && !Servers[0].CanShareProfile)
             {

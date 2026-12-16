@@ -2,9 +2,11 @@ package org.miga.android
 
 import android.content.Context
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
@@ -16,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -50,221 +53,213 @@ internal fun RulesSource(locked: Boolean, changed: () -> Unit) {
 }
 
 @Composable
+internal fun ServerChoice(profiles: List<ServerProfile>, value: String?, filter: Boolean, enabled: Boolean, choose: (String?) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    val options = buildList<Pair<String?, String>> {
+        if (filter) add(null to "Все серверы")
+        add((if (filter) "" else null) to if (filter) "Без сервера" else "Не назначен")
+        profiles.forEach { add(it.id to (it.name + if (it.enabled) "" else " · выключен")) }
+    }
+    Box {
+        OutlinedButton({ menu = true }, enabled = enabled) {
+            Text((options.find { it.first == value }?.second ?: "Выберите сервер") + " ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        DropdownMenu(menu, { menu = false }) {
+            options.forEach { (id, name) -> DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; choose(id) }) }
+        }
+    }
+}
+
+private class RuleAction(val message: String, val label: String, val run: () -> Unit)
+private class ListEdit(val list: RuleList, val tab: RouteTab? = null)
+internal val caution: Color @Composable get() =
+    if (MaterialTheme.colorScheme.surface.luminance() < .5f) Color(0xFFFCE100) else Color(0xFF9D5D00)
+
+@Composable
+internal fun ListActivation(profiles: List<ServerProfile>, server: String?, active: Boolean, enabled: Boolean,
+    label: String, assign: (String?) -> Unit, toggle: (Boolean) -> Unit) {
+    val pending = active && server == null
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { ServerChoice(profiles, server, false, enabled, assign) }
+        Row(Modifier.toggleable(active, enabled = enabled, role = Role.Checkbox, onValueChange = toggle).heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(active, null, Modifier.padding(horizontal = 10.dp), enabled = enabled,
+                colors = if (pending) CheckboxDefaults.colors(checkedColor = MaterialTheme.colorScheme.outline,
+                    checkmarkColor = MaterialTheme.colorScheme.surface) else CheckboxDefaults.colors())
+            Text(label, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    if (pending) Text("Список не действует, пока не выбран сервер.", style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
 internal fun RuleListsScreen(saved: SavedSettings, model: MigaViewModel, locked: Boolean, direct: Boolean,
-    routes: Boolean, page: (Boolean) -> Unit, selected: String?, choose: (String) -> Unit,
-    manual: (String) -> Unit, add: () -> Unit) {
+    catalog: AppCatalogState, selected: String?, choose: (String?) -> Unit, add: () -> Unit) {
     val lib = saved.library
     val profiles = saved.routeProfiles
-    val target = profiles.find { it.id == selected } ?: saved.primaryVpnProfile ?: profiles.firstOrNull()
-    var filter by rememberSaveable { mutableStateOf("") }
-    var edit by remember { mutableStateOf<RuleList?>(null) }
+    val filter = selected?.takeIf { id -> id.isEmpty() || profiles.any { it.id == id } }
+    val initial = filter?.takeIf(String::isNotEmpty)
+    var search by rememberSaveable { mutableStateOf("") }
+    var edit by remember { mutableStateOf<ListEdit?>(null) }
+    var rename by remember { mutableStateOf<RuleList?>(null) }
     var browse by remember { mutableStateOf(false) }
     var updating by remember { mutableStateOf<RuleList?>(null) }
-    var assign by remember(target?.id) { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<RuleAction?>(null) }
-    var menu by remember { mutableStateOf(false) }
+    var resolving by remember { mutableStateOf<RulePriorities?>(null) }
     val plan = remember(saved) { RoutePlan(saved) }
-    val all = remember(saved) { lib.lists + profiles.map(saved::manual) }
-    val available = remember(lib, target) { target?.let { lib.availableFor(it.id) }.orEmpty() }
-    val assigned = target?.let { lib.assignments[it.id] }.orEmpty()
-    val entries = if (!routes) lib.lists.filter { it.name.contains(filter, true) }
-        else if (target == null) emptyList() else listOf(saved.manual(target)) + lib.lists.filter { it.id in assigned }
-
-    fun activate(server: ServerProfile, ids: Set<String>) {
-        val transfers = lib.transfersTo(server, saved.profiles, ids)
-        fun apply() {
-            model.changeLists { it.activate(server.id, ids, transfers) }
-            assign = false
-        }
-        if (transfers.isEmpty()) apply()
-        else {
-            val details = lib.lists.filter { it.id in transfers }.joinToString("\n") {
-                "«" + it.name + "» · " + transfers.getValue(it.id).name
-            }
-            confirm = RuleAction("Перенести активность на сервер «" + server.name + "»?\n\n" + details +
-                "\n\nНа прежних серверах эти списки останутся выключенными.", "Перенести", ::apply)
+    fun offerConversion(list: RuleList, tab: RouteTab? = null) {
+        val local = list.asLocal()
+        val after = RoutePlan(saved.copy(library = lib.store(local)))
+        confirm = RuleAction("Сделать «${list.name}» локальным и открыть редактор? " +
+            "Обновления из каталога прекратятся. Сервер и состояние списка сохранятся." +
+            plan.changesTo(after), "Сделать локальным") {
+            model.changeLists(onSuccess = {
+                resolving = null
+                edit = ListEdit(local, tab ?: list.visibleRuleTabs().firstOrNull())
+            }) { it.store(local) }
         }
     }
-    fun delete(list: RuleList) {
-        val note = if (list.source.isEmpty()) "" else " Публикация в каталоге сохранится."
-        confirm = RuleAction("Удалить список «" + list.name + "» с устройства и снять его со всех серверов?" + note, "Удалить") {
-            model.changeLists { it.remove(list.id) }
-            edit = null
+    val entries = lib.lists.filter { list ->
+        list.name.contains(search, true) && when (filter) {
+            null -> true
+            "" -> lib.assignments.values.none { list.id in it }
+            else -> list.id in lib.assignments[filter].orEmpty()
         }
     }
-    PrimaryTabRow(selectedTabIndex = if (routes) 1 else 0) {
-        Tab(!routes, { page(false) }, text = { Text("Списки правил") })
-        Tab(routes, { page(true) }, text = { Text("Маршруты") })
+    val errors = plan.intersections.filter { it.winner == null }
+    OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text("Поиск по спискам") }, singleLine = true)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        ServerChoice(profiles, filter, true, true, choose)
+        Button({ edit = ListEdit(RuleList()) }, enabled = !locked) { Text("＋ Создать") }
+        TextButton({ updating = null; browse = true }, enabled = !locked) { Text("Из каталога…") }
     }
-    val libraryScroll = rememberLazyListState()
-    val routesScroll = rememberLazyListState()
-    LazyColumn(state = if (routes) routesScroll else libraryScroll, verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
-        item {
-            if (!routes) {
-                OutlinedTextField(filter, { filter = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Поиск по спискам") })
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button({ edit = RuleList() }, enabled = !locked) { Text("＋ Создать") }
-                    TextButton({ updating = null; browse = true }, enabled = !locked) { Text("Из каталога…") }
-                }
-                if (entries.isEmpty()) Text(if (lib.lists.isEmpty()) "Создайте список или импортируйте его из каталога."
-                    else "Списки не найдены.")
-            } else if (target == null) {
-                Text("Добавьте сервер, чтобы назначить списки.")
-                Button(add, enabled = !locked) { Text("Добавить подключение") }
-            } else {
-                Text("Сервер", style = MaterialTheme.typography.labelMedium)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(Modifier.weight(1f)) {
-                        OutlinedButton({ menu = true }, Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 12.dp)) {
-                            Text(target.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(" ▾")
-                        }
-                        DropdownMenu(menu, { menu = false }) {
-                            profiles.forEach { p -> DropdownMenuItem(text = { Text(p.name) }, onClick = { choose(p.id); menu = false }) }
-                        }
-                    }
-                    Button({ assign = true }, enabled = !locked && available.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 12.dp)) { Text("＋ Добавить список…") }
-                }
-                val hint = when {
-                    lib.lists.isEmpty() -> "На вкладке «Списки правил» создайте список или импортируйте его из каталога."
-                    assigned.isEmpty() -> "Нажмите «Добавить список», чтобы выбрать списки для этого сервера."
-                    false in assigned.values || target.id in lib.muted -> "Чтобы включить список, отметьте «Активен» и нажмите «Применить изменения»."
-                    available.isEmpty() -> "Все списки уже добавлены к этому серверу."
-                    else -> ""
-                }
-                if (hint.isNotEmpty()) Text(hint, style = MaterialTheme.typography.bodySmall)
-                if (!target.enabled) Text("Сервер выключен")
-                if (saved.full.enabled) Text("Правила действуют в раздельном режиме")
-                if (!direct) Text("В этой сборке доступны только правила приложений")
-                if (plan.conflicts.isNotEmpty()) {
-                    Text("Конфликт маршрутов. Без других совпадений трафик пойдёт напрямую.", color = MaterialTheme.colorScheme.error)
-                    TextButton({ confirm = RuleAction(plan.conflicts.joinToString("\n"), "Закрыть") }) { Text("Показать конфликты") }
-                }
-            }
-        }
+    if (errors.isNotEmpty()) TextButton({ resolving = RulePriorities(errors) }, enabled = !locked) {
+        Text("⊗ Конфликт маршрутов · ${errors.size} · Разрешить", color = MaterialTheme.colorScheme.error)
+    }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (profiles.isEmpty()) item { TextButton(add, enabled = !locked) { Text("Добавить подключение") } }
+        if (saved.full.enabled) item { Text("Правила действуют в раздельном режиме") }
+        if (!direct) item { Text("В этой сборке доступны только правила приложений") }
+        if (entries.isEmpty()) item { Text(if (lib.lists.isEmpty()) "Создайте список или импортируйте из каталога" else "Списки не найдены") }
         items(entries, key = { it.id }) { list ->
-            val server = target?.takeIf { routes }
-            val isManual = list.id == server?.id
-            val other = profiles.find { it.enabled && it != server && lib.assignments[it.id]?.get(list.id) == true }
-            VariantPanel {
-                Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp)) {
-                    Text(list.name, style = MaterialTheme.typography.titleMedium)
-                    Text("Правил · " + list.count + if (list.source.isEmpty()) "" else " · Из каталога · v" + list.version,
-                        style = MaterialTheme.typography.bodyMedium)
-                    if (!routes) {
-                        val warning = remember(all, list) {
-                            all.firstNotNullOfOrNull { peer ->
-                                if (peer.id == list.id) null else list.overlap(peer)?.let { "⚠ Пересечение с «" + peer.name + "» · " + it }
-                            }
-                        }
-                        if (warning != null) Text(warning, style = MaterialTheme.typography.bodySmall)
-                    } else if (other != null) Text("Активен на «" + other.name + "»")
+            val owners = saved.profiles.filter { list.id in lib.assignments[it.id].orEmpty() }
+            val owner = owners.firstOrNull { it.enabled && lib.assignments[it.id]?.get(list.id) == true } ?: owners.firstOrNull()
+            val active = lib.assignments[owner?.id]?.get(list.id) ?: (list.id in lib.enableWhenAssigned)
+            var menu by remember { mutableStateOf(false) }
+            fun bind(server: String?, on: Boolean) {
+                fun commit() {
+                    model.changeLists { it.bind(list.id, server, on) }
+                    if (filter != null && filter != server.orEmpty()) choose(null)
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ if (isManual) manual(list.id) else edit = list }, enabled = !locked) { Text("Открыть") }
-                    if (!routes && list.source.isNotEmpty()) TextButton({ updating = list; browse = true }, enabled = !locked) { Text("Обновить") }
-                    Spacer(Modifier.weight(1f))
-                    if (server != null) {
-                        val active = if (isManual) server.id !in lib.muted else assigned[list.id] == true
-                        Row(Modifier.heightIn(min = 48.dp).toggleable(active, enabled = !locked, role = Role.Checkbox) { checked ->
-                            when {
-                                isManual -> model.changeLists { it.copy(muted = if (checked) it.muted - server.id else it.muted + server.id) }
-                                checked -> activate(server, setOf(list.id))
-                                else -> model.changeLists { it.assign(server.id, list.id, false) }
+                if (owners.size > 1) confirm = RuleAction("Старые назначения: " + owners.joinToString { it.name } +
+                    ". Заменить их выбранным назначением?", "Заменить", ::commit)
+                else commit()
+            }
+            val issues = plan.intersections.filter { it.affects(list.id) }
+            val local = list.source.isEmpty()
+            VariantPanel {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(list.name, style = MaterialTheme.typography.titleMedium)
+                            Text((if (local) "Локальный" else "Из каталога · v${list.version}") + " · Правил: ${list.count}",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        Box {
+                            IconButton({ menu = true }, enabled = !locked) {
+                                Icon(painterResource(R.drawable.ic_more_vert), "Действия списка ${list.name}")
                             }
-                        }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(active, null, enabled = !locked)
-                            Text("Активен", Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge)
+                            DropdownMenu(menu, { menu = false }) {
+                                if (local) {
+                                    DropdownMenuItem({ Text("Переименовать") }, { menu = false; rename = list })
+                                } else {
+                                    DropdownMenuItem({ Text("Обновить") }, { menu = false; updating = list; browse = true })
+                                    DropdownMenuItem({ Text("Сделать локальным") }, {
+                                        menu = false
+                                        offerConversion(list)
+                                    })
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem({ Text("Удалить с устройства") }, {
+                                    menu = false
+                                    confirm = RuleAction("Удалить «${list.name}» с устройства вместе с назначением?", "Удалить") {
+                                        model.changeLists { it.remove(list.id) }
+                                    }
+                                }, leadingIcon = { Icon(painterResource(R.drawable.ic_trash), null) })
+                            }
                         }
                     }
-                    if (!isManual) {
-                        val label = if (server == null) "Удалить список «" + list.name + "» с устройства"
-                            else "Убрать список «" + list.name + "» с сервера"
-                        IconButton({
-                            if (server == null) delete(list)
-                            else confirm = RuleAction(label + " «" + server.name + "»? Список останется на устройстве.", "Убрать") {
-                                model.changeLists { it.assign(server.id, list.id, null) }
-                            }
-                        }, enabled = !locked) { Icon(painterResource(R.drawable.ic_trash), label) }
+                    if (owners.size > 1) Text("Несколько назначений: " + owners.joinToString { it.name } + ". Выберите один сервер.", color = caution)
+                    for ((error, group) in issues.groupBy { it.winner == null }) {
+                        TextButton({ resolving = RulePriorities(plan.priorities(list.id, group), list) }, enabled = !locked) {
+                            Text((if (error) "⊗ " else "⚠ ") + group.first().message + (if (group.size > 1) " и ещё ${group.size - 1}" else "") +
+                                (if (error) " · Разрешить" else ""),
+                                textDecoration = if (error) null else TextDecoration.Underline,
+                                color = if (error) MaterialTheme.colorScheme.error else caution)
+                        }
                     }
+                    ListActivation(if (owner?.hiddenFromRoutes == true) profiles + owner else profiles, owner?.id, active,
+                        !locked, if (active && owner != null) "Включён" else "Включить",
+                        { bind(it, active) }, { bind(owner?.id, it) })
+                    TextButton({ edit = ListEdit(list) }, enabled = !locked) { Text(if (local) "Редактировать" else "Просмотр") }
                 }
             }
         }
     }
-    if (assign && target != null) AddRuleLists(target, available, { assign = false }) { activate(target, it) }
-    fun store(list: RuleList, importKey: String? = null) {
-        model.changeLists(list, importKey) { it.store(list) }
-        edit = null
+    rename?.let { list ->
+        var name by remember(list.id) { mutableStateOf(list.name) }
+        val duplicate = lib.lists.any { it.id != list.id && it.name.equals(name.trim(), true) }
+        AlertDialog(onDismissRequest = { rename = null }, title = { Text("Переименовать список") },
+            text = {
+                OutlinedTextField(name, { name = it.take(100) }, singleLine = true, label = { Text("Название") },
+                    isError = duplicate, supportingText = { if (duplicate) Text("Такое название уже занято") })
+            },
+            confirmButton = {
+                TextButton({
+                    val newName = name.trim()
+                    model.changeLists { it.store(list.copy(name = newName)) }
+                    rename = null
+                    search = ""
+                }, enabled = !locked && !duplicate && name.isNotBlank() && name.trim() != list.name) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton({ rename = null }) { Text("Отмена") } })
+    }
+    if (browse) CatalogDialog(lib, updating, profiles, initial, { browse = false }, { list, key ->
+        model.changeLists(list, key) { it.store(list.copy(name = it.uniqueName(list.name, list.id))) }
+        browse = false
+    }) { items, server, active ->
+        model.importLists(items, server, active)
+        if (filter != server.orEmpty()) choose(null)
+        search = ""
         browse = false
     }
-    edit?.let { list ->
-        EditRules(list, { edit = null }, { store(it) }, if (list !in lib.lists) null else ({ delete(list) }))
-    }
-    if (browse) CatalogDialog(lib, updating, { browse = false }, ::store)
-    confirm?.let { request ->
-        AlertDialog(onDismissRequest = { confirm = null }, text = { Text(request.message, Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton({ request.run?.invoke(); confirm = null }, enabled = !locked || request.run == null) { Text(request.label) } },
-            dismissButton = { if (request.run != null) TextButton({ confirm = null }) { Text("Отмена") } })
-    }
-}
-
-private class RuleAction(val message: String, val label: String, val run: (() -> Unit)? = null)
-
-@Composable
-private fun AddRuleLists(target: ServerProfile, available: List<RuleList>, dismiss: () -> Unit, add: (Set<String>) -> Unit) {
-    var selected by remember(available) { mutableStateOf(emptySet<String>()) }
-    AlertDialog(onDismissRequest = dismiss, title = { Text("Добавить списки правил") },
-        text = {
-            LazyColumn {
-                item {
-                    Text("Выберите списки для сервера «" + target.name + "»")
-                    Text(if (target.enabled) "Списки станут активными после нажатия «Применить изменения»."
-                        else "Списки будут отмечены как активные. Сервер останется выключенным.",
-                        Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+    edit?.let { request ->
+        val list = request.list
+        key(list.id, list.source) {
+            ListEditor(list, lib, profiles, initial, catalog, plan, request.tab,
+                { resolving = RulePriorities(plan.priorities(list.id, it), list) }, { edit = null }) { updated, server, active, transfers ->
+                model.changeLists { current ->
+                    val next = current.edit(updated, transfers)
+                    if (list in lib.lists) next else next.bind(updated.id, server, active)
                 }
-                items(available, key = { it.id }) { list ->
-                    val checked = list.id in selected
-                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, role = Role.Checkbox) {
-                        selected = if (it) selected + list.id else selected - list.id
-                    }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked, null)
-                        Column(Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp)) {
-                            Text(list.name, style = MaterialTheme.typography.titleSmall)
-                            Text("Правил · " + list.count, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
+                if (list !in lib.lists && filter != server.orEmpty()) choose(null)
+                search = ""
+                edit = null
             }
-        },
-        confirmButton = { Button({ add(selected) }, enabled = selected.isNotEmpty()) {
-            Text(if (selected.isEmpty()) "Добавить" else "Добавить (" + selected.size + ")")
-        } },
-        dismissButton = { TextButton(dismiss) { Text("Отмена") } })
-}
-
-@Composable
-private fun EditRules(list: RuleList, dismiss: () -> Unit, save: (RuleList) -> Unit, remove: (() -> Unit)?) {
-    var name by rememberSaveable { mutableStateOf(list.name) }
-    val fields = remember { mutableStateListOf(list.apps.joinToString("\n"), list.domains.joinToString("\n"), list.ips.joinToString("\n")) }
-    var tab by remember { mutableIntStateOf(0) }
-    var error by remember { mutableStateOf("") }
-    val titles = listOf("Приложения", "Домены", "IP")
-    AlertDialog(onDismissRequest = dismiss, title = { Text(if (remove == null) "Создать список" else "Изменить список") },
-        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            OutlinedTextField(name, { name = it }, label = { Text("Название") }, singleLine = true)
-            PrimaryTabRow(tab) {
-                titles.forEachIndexed { i, label -> Tab(i == tab, { tab = i }, text = { Text(label) }) }
-            }
-            OutlinedTextField(fields[tab], { fields[tab] = it }, minLines = 4, maxLines = 8, label = {
-                Text(if (tab == 0) "Пакеты Android" else titles[tab])
-            }, supportingText = { Text("По одному правилу в строке") })
-            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-            remove?.let { TextButton(it) { Text("Удалить список…") } }
-        } }, confirmButton = { TextButton({
-            fun lines(i: Int) = fields[i].lines().map(String::trim).filter(String::isNotEmpty)
-            try { save(list.copy(name = name, apps = lines(0), domains = lines(1), ips = lines(2)).normalized()) }
-            catch (ex: IllegalArgumentException) { error = ex.message ?: "Проверьте правила" }
-        }) { Text("Готово") } }, dismissButton = { TextButton(dismiss) { Text("Отмена") } })
+        }
+    }
+    resolving?.let { request ->
+        val source = request.catalogList
+        RulePriorityDialog(request.rows, catalog, locked, { resolving = null },
+            makeLocal = if (source == null) null else ({ offerConversion(source, request.affectedTab) })) { choices ->
+            model.changeLists { it.applyPriorities(choices) }
+            resolving = null
+        }
+    }
+    confirm?.let { action ->
+        AlertDialog(onDismissRequest = { confirm = null }, text = { Text(action.message, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton({ action.run(); confirm = null }, enabled = !locked) { Text(action.label) } },
+            dismissButton = { TextButton({ confirm = null }) { Text("Отмена") } })
+    }
 }

@@ -92,6 +92,13 @@ internal static class Program
                     app.Shutdown();
                     return;
                 }
+                if (args is ["--routing-layout"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-routing-layout-");
+                    await CheckShellVisualAsync(directory.FullName, rulesOnly: true);
+                    app.Shutdown();
+                    return;
+                }
                 if (args is ["--routing-editor"])
                 {
                     directory = Directory.CreateTempSubdirectory("miga-routing-editor-");
@@ -248,7 +255,7 @@ internal static class Program
             throw new Exception("configured tab did not save");
         var reopened = new MainViewModel(local, config, dialogs);
         await reopened.Initialization;
-        if (reopened.Servers.Single().RedirectProcesses.Single().Value != "demo.exe")
+        if (reopened.RuleLists.Single().Apps.Single() != "demo.exe")
             throw new Exception("rule was not recovered after reopening");
 
         var first = reopened.Servers.Single();
@@ -258,21 +265,21 @@ internal static class Program
         second.ProfileId = "second-profile";
         second.ServerIp = "second.test";
         second.RedirectProcesses.Add(new("demo.exe"));
-        if (!first.RedirectProcesses.Single().IsConflicting || !second.RedirectProcesses.Single().IsConflicting ||
-            !await reopened.ConfirmClosingAsync() || messages.ConflictConfirmations != 1)
+        if (reopened.PlanLists().Warnings.Count != 1 || await reopened.ConfirmClosingAsync() ||
+            messages.ConflictConfirmations != 0)
             throw new Exception("same-name active tabs did not report their overlapping rules");
         second.Enabled = false;
         if (!reopened.HasUnsavedChanges || second.CanUseForFullRouting ||
             !second.TabTitle.EndsWith(" · отключён") ||
-            first.RedirectProcesses.Single().IsConflicting || second.RedirectProcesses.Single().IsConflicting ||
-            !await reopened.ConfirmClosingAsync() || messages.ConflictConfirmations != 1)
+            reopened.PlanLists().Warnings.Count != 0 ||
+            !await reopened.ConfirmClosingAsync() || messages.ConflictConfirmations != 0)
             throw new Exception("disabled tab did not update validation, title or dirty state");
         var restored = new MainViewModel(local, config, dialogs);
         await restored.Initialization;
         second = restored.Servers[1];
         var diskAfterClosing = await config.LoadAsync();
-        if (second.Enabled || second.RedirectProcesses.Single().Value != "demo.exe" || restored.HasUnsavedChanges ||
-            restored.NeedsCloseConfirmation || diskAfterClosing.Servers[1].Enabled || !diskAfterClosing.Servers[1].RedirectProcesses.SequenceEqual(["demo.exe"]))
+        if (second.Enabled || restored.RuleLists[1].Apps.Single() != "demo.exe" || restored.HasUnsavedChanges ||
+            restored.NeedsCloseConfirmation || diskAfterClosing.Servers[1].Enabled || !diskAfterClosing.RuleLists[1].Apps.SequenceEqual(["demo.exe"]))
             throw new Exception("save on close did not commit disabled profile metadata and rules together");
         restored.RoutingMode = "full";
         restored.FullRoutingServer = second;
@@ -287,7 +294,7 @@ internal static class Program
             throw new Exception("split routing did not save with all tabs disabled");
         second.Enabled = true;
         restored.Servers[0].Enabled = true;
-        if (!second.RedirectProcesses.Single().IsConflicting)
+        if (restored.PlanLists().Warnings.Count != 1)
             throw new Exception("reenabling tabs did not restore conflict warnings");
 
         var start = model.StartLocalServiceCommand.ExecuteAsync(null);
@@ -357,26 +364,27 @@ internal static class Program
         first.ConnectionName = "Server";
         first.ProfileId = "first";
         first.ServerIp = "first.test";
-        first.RedirectProcesses.Add(new("Existing.EXE"));
-        first.RedirectIps.Add(new("192.0.2.0-192.0.2.255"));
-        first.RedirectDomains.Add(new("example.org"));
+
         model.AddServerCommand.Execute(null);
         var second = model.SelectedServer!;
         second.ConnectionName = first.ConnectionName;
         second.ProfileId = "second";
         second.ServerIp = "second.test";
-        second.RedirectProcesses.Add(new("existing.exe"));
+
         model.TunnelMaxMss = "1300";
         model.DnsResolverEnabled = false;
         await model.ApplyConfigurationCommand.ExecuteAsync(null);
 
+        first.RedirectProcesses.Add(new("Existing.EXE"));
+        first.RedirectIps.Add(new("192.0.2.0-192.0.2.255"));
+        first.RedirectDomains.Add(new("example.org"));
         var before = await File.ReadAllTextAsync(config.ConfigFilePath);
         bool Confirm(string destination, IReadOnlyList<string> rules) =>
             destination.Contains("second.test") && rules.Count == 1 && rules[0].Contains("first.test");
 
         if (model.AssignRoutingRules(RedirectKind.Process, second, ["existing.exe"],
                 "BROWSER.EXE\r\nbrowser.exe\nbad/path.exe", (_, _) => false, out _) ||
-            model.HasUnsavedChanges || first.RedirectProcesses.Count != 1 || second.RedirectProcesses.Count != 1 ||
+            !model.HasUnsavedChanges || first.RedirectProcesses.Count != 1 || second.RedirectProcesses.Count != 0 ||
             await File.ReadAllTextAsync(config.ConfigFilePath) != before)
             throw new Exception("cancelling transfer changed the draft or saved configuration");
 
@@ -446,10 +454,10 @@ internal static class Program
         await reopened.Initialization;
         var saved = reopened.Servers[1];
         if (reopened.HasUnsavedChanges || reopened.TunnelMaxMss != "1300" || reopened.DnsResolverEnabled ||
-            reopened.Servers[0].RedirectDomains.Single().Value != "example.org" ||
-            saved.RedirectProcesses.Count != 2 || saved.RedirectIps.Count != 3 || saved.RedirectDomains.Count != 1 ||
-            saved.RedirectIps.Any(rule => rule.Value == "192.0.2.0-192.0.2.255") ||
-            !saved.RedirectIps.Any(rule => rule.Value == "192.0.2.128-192.0.2.255") ||
+            reopened.RuleLists[0].Domains.Single() != "example.org" ||
+            reopened.RuleLists[1].Apps.Length != 2 || reopened.RuleLists[1].Ips.Length != 3 || reopened.RuleLists[1].Domains.Length != 1 ||
+            reopened.RuleLists[1].Ips.Any(rule => rule == "192.0.2.0-192.0.2.255") ||
+            !reopened.RuleLists[1].Ips.Any(rule => rule == "192.0.2.128-192.0.2.255") ||
             messages.Errors.Count != 0)
             throw new Exception("reopening lost routing assignments or unrelated settings");
 
@@ -462,14 +470,11 @@ internal static class Program
     }
 
 
-    private static void OpenManualRules(RoutingEditor editor)
+    private static void OpenLocalRules(RoutingEditor editor)
     {
-        var routes = (RadioButton)editor.FindName("RoutesTab");
-        routes.IsChecked = true;
-        routes.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         editor.UpdateLayout();
         VisualDescendants((StackPanel)editor.FindName("ListRows")).OfType<Button>()
-            .First(button => Equals(button.Content, "Открыть")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            .First(button => Equals(button.Content, "Редактировать")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         editor.UpdateLayout();
     }
 
@@ -625,7 +630,7 @@ internal static class Program
             ((RadioButton)main.FindName("NavRoutes")).RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
             main.UpdateLayout();
             var router = (RoutingEditor)main.FindName("RoutesPanel");
-            OpenManualRules(router);
+            OpenLocalRules(router);
             var entry = (Button)router.FindName("PickButton");
             var menu = ((Button)router.FindName("ListMenuButton")).ContextMenu;
             ((MenuItem)menu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
@@ -648,7 +653,7 @@ internal static class Program
                 var tab = (RadioButton)router.FindName(tabName);
                 tab.IsChecked = true;
                 tab.RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
-                string destination = ((ServerTabViewModel)serverBox.SelectedItem).ServerIp;
+                string destination = ((RuleList)serverBox.SelectedItem).Name;
                 bool checkedDialog = false;
                 Exception? error = null;
                 _ = main.Dispatcher.BeginInvoke(new Action(() =>
@@ -824,7 +829,7 @@ internal static class Program
         await model.ApplyConfigurationCommand.ExecuteAsync(null);
         var saved = await config.LoadAsync();
         if (saved.PrimaryProfileId != second.ProfileId || saved.RoutingMode != "split" ||
-            saved.Servers.Count(server => server.Enabled && server.RedirectProcesses.Count == 1) != 2 ||
+            saved.Servers.Count(server => server.Enabled && server.Binding.Lists.ContainsValue(true)) != 2 ||
             saved.FullRoutingProfileId != "")
             throw new Exception("saving a primary profile changed split assignments");
 
@@ -964,7 +969,8 @@ internal static class Program
         var config = new ClientConfigService(Path.Combine(directory, "theme-config.json"));
         await config.SaveAsync(new ClientConfig
         {
-            Servers = [new ServerEntry { ProfileId = "theme-test", ServerIp = "theme.example.org", ConnectionName = "Тестовый профиль" }]
+            Servers = [new ServerEntry { ProfileId = "theme-test", ServerIp = "theme.example.org", ConnectionName = "Тестовый профиль",
+                RedirectDomains = ["theme.example.org"] }]
         });
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
         var model = new MainViewModel(new DelayedService(), config, dialogs);
@@ -993,7 +999,7 @@ internal static class Program
                 "SolidBackgroundFillColorTertiaryBrush", "CardBackgroundFillColorDefaultBrush",
                 "ControlFillColorDefaultBrush", "ControlStrokeColorDefaultBrush", "CardStrokeColorDefaultBrush",
                 "ControlStrongStrokeColorDefaultBrush", "DividerStrokeColorDefaultBrush", "FocusStrokeColorOuterBrush",
-                "TextFillColorPrimaryBrush", "TextFillColorSecondaryBrush"
+                "TextFillColorPrimaryBrush", "TextFillColorSecondaryBrush", "SystemFillColorCautionBrush", "SystemFillColorCriticalBrush"
             };
 
             foreach (var theme in new[] { "Light", "Dark", "System" })
@@ -1055,7 +1061,7 @@ internal static class Program
             routes.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await window.Dispatcher.InvokeAsync(window.UpdateLayout, System.Windows.Threading.DispatcherPriority.Render);
             var editor = (RoutingEditor)window.FindName("RoutesPanel");
-            OpenManualRules(editor);
+            OpenLocalRules(editor);
             var applications = (RadioButton)editor.FindName("ApplicationTab");
             var domains = (RadioButton)editor.FindName("DomainTab");
             domains.IsChecked = true;
@@ -1076,16 +1082,30 @@ internal static class Program
     [DllImport("dwmapi.dll", ExactSpelling = true)]
     private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
 
-    private static async Task CheckShellVisualAsync(string directory)
+    private static async Task CheckShellVisualAsync(string directory, bool rulesOnly = false)
     {
         string? output = Environment.GetEnvironmentVariable("MIGA_HOME_SNAPSHOT_PATH");
         if (string.IsNullOrWhiteSpace(output)) return;
         var config = new ClientConfigService(Path.Combine(directory, "visual.json"));
         var first = new MIGA_Agent.Models.ServerEntry { ProfileId = new string('a', 32), ServerIp = "8.8.8.8", ConnectionName = "Стокгольм" };
         var second = new MIGA_Agent.Models.ServerEntry { ProfileId = new string('b', 32), ServerIp = "8.8.4.4", ConnectionName = "Хельсинки" };
+        var lists = new List<RuleList>();
+        if (rulesOnly)
+        {
+            first.ConnectionName = "USA 2";
+            second.ConnectionName = "Finland";
+            first.RedirectDomains = Enumerable.Range(1, 21).Select(i => $"site{i}.example").ToList();
+            second.RedirectProcesses = Enumerable.Range(1, 36).Select(i => $"client{i}.exe").ToList();
+            lists.Add(new(Guid.NewGuid().ToString(), "YouTube - domains", [],
+                Enumerable.Range(1, 11).Select(i => $"video{i}.example").ToArray(), [], "https://example.org", 1, 1)
+                { EnableWhenAssigned = true });
+            lists.Add(new(Guid.NewGuid().ToString(), "Codex - apps",
+                Enumerable.Range(1, 20).Select(i => $"editor{i}.exe").ToArray(), [], [], "https://example.org", 2, 1));
+        }
         await config.SaveAsync(new MIGA_Agent.Models.ClientConfig
         {
-            RoutingMode = "full", FullRoutingProfileId = first.ProfileId,
+            RoutingMode = rulesOnly ? "split" : "full", FullRoutingProfileId = rulesOnly ? "" : first.ProfileId,
+            RuleLists = lists,
             Servers = [first, second, new() { ServerIp = "9.9.9.9", ConnectionName = "Хельсинки · только настройки", Enabled = false, RequiresInvitation = true }]
         });
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
@@ -1117,6 +1137,21 @@ internal static class Program
             string At(string name) => Path.Combine(Path.GetDirectoryName(output)!, name);
             void Click(string name) => ((System.Windows.Controls.Primitives.ButtonBase)window.FindName(name))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (rulesOnly)
+            {
+                Click("NavRoutes");
+                foreach (var theme in new[] { "Dark", "Light" })
+                {
+                    ThemePreference.Apply(Application.Current, theme);
+                    foreach (var width in new[] { 1000d, window.MinWidth })
+                    {
+                        window.Width = width;
+                        await window.Dispatcher.InvokeAsync(window.UpdateLayout, DispatcherPriority.ApplicationIdle);
+                        Capture(At($"rules-{theme}-{width}.png"));
+                    }
+                }
+                return;
+            }
             Capture(output);
 
             Click("NavShare");

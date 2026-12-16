@@ -195,7 +195,7 @@ internal static class HomeRoutingTests
             Check(await apply, "the running service did not accept full routing");
             var full = await storage.LoadAsync();
             Check(toggle.IsChecked == false && full.RoutingMode == "full" && full.FullRoutingProfileId == second.ProfileId &&
-                full.Servers[0].RedirectIps.SequenceEqual(first.RedirectIps) && full.Servers[1].RedirectProcesses.SequenceEqual(second.RedirectProcesses),
+                full.RuleLists[0].Ips.SequenceEqual(first.RedirectIps) && full.RuleLists[1].Apps.SequenceEqual(second.RedirectProcesses, StringComparer.OrdinalIgnoreCase),
                 "full mode did not route through the selected profile or overwrote rules");
             Capture(window, "home-full.png");
 
@@ -213,7 +213,7 @@ internal static class HomeRoutingTests
             var reopened = new MainViewModel(service, storage, dialogs, new Profiles());
             await reopened.Initialization;
             Check(toggle.IsChecked == true && !reopened.IsFullRouting && split.FullRoutingProfileId == "" &&
-                reopened.HomePrimary?.ProfileId == second.ProfileId && split.Servers[0].RedirectDomains.SequenceEqual(first.RedirectDomains),
+                reopened.HomePrimary?.ProfileId == second.ProfileId && split.RuleLists[0].Domains.SequenceEqual(first.RedirectDomains),
                 "split mode or saved primary did not survive reopening");
             Capture(window, "home-split.png");
 

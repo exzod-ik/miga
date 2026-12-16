@@ -21,8 +21,8 @@ data class RuleList(
 
     fun normalized(): RuleList {
         require(name.isNotBlank() && name.length <= 100) { "Укажите название списка" }
-        require(count <= 1000) { "Допустимо до 1000 правил в списке" }
-        require(apps.all { it.matches(packageName) && it.length <= 255 }) { "Проверьте имена пакетов Android" }
+        require(count <= if (source.isEmpty()) 10000 else 1000) { "Превышен лимит правил списка" }
+        require(apps.all(::validPackage)) { "Проверьте имена пакетов Android" }
         require(source.isEmpty() || validSource(source) && remoteId > 0 && version > 0) { "Некорректный источник" }
         return copy(name = name.trim(), apps = apps.distinct(), domains = domains.map(DomainNames::pattern).distinct(),
             ips = ips.map(Ipv4Interval::normalize).distinct())
@@ -41,6 +41,7 @@ data class RuleList(
 
     companion object {
         private val packageName = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
+        fun validPackage(value: String) = value.length <= 255 && value.matches(packageName)
         fun validSource(value: String) = runCatching {
             val uri = URI(value)
             value.length <= 1024 && uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
@@ -52,7 +53,9 @@ data class RuleList(
 data class RuleLibrary(
     val lists: List<RuleList> = emptyList(),
     val assignments: Map<String, Map<String, Boolean>> = emptyMap(),
-    val muted: Set<String> = emptySet()
+    val muted: Set<String> = emptySet(),
+    val choices: Map<String, String> = emptyMap(),
+    val enableWhenAssigned: Set<String> = emptySet()
 ) {
     fun localCopy(source: String, remoteId: Long): RuleList? {
         if (remoteId <= 0 || source.isEmpty()) return null
@@ -75,10 +78,39 @@ data class RuleLibrary(
 
     fun without(id: String) = copy(assignments = assignments - id, muted = muted - id)
 
+    internal fun edit(target: RuleList, transfers: Map<Pair<String, RouteTab>, Set<String>>): RuleLibrary {
+        require(target.source.isEmpty())
+        var next = this
+        for ((key, selected) in transfers) {
+            val (id, tab) = key
+            val from = next.lists.single { it.id == id && it.source.isEmpty() && id != target.id }
+            next = next.store(when (tab) {
+                RouteTab.APPS -> from.copy(apps = from.apps - selected.intersect(target.apps))
+                RouteTab.DOMAINS -> from.copy(domains = from.domains - selected.intersect(target.domains))
+                RouteTab.IP -> from.copy(ips = from.ips - selected.intersect(target.ips))
+            })
+        }
+        return next.store(target)
+    }
+
     fun assign(server: String, list: String, active: Boolean?): RuleLibrary {
         val entries = assignments[server].orEmpty().toMutableMap()
         if (active == null) entries.remove(list) else entries[list] = active
-        return copy(assignments = if (entries.isEmpty()) assignments - server else assignments + (server to entries))
+        return copy(assignments = if (entries.isEmpty()) assignments - server else assignments + (server to entries),
+            enableWhenAssigned = if (active == null) enableWhenAssigned else enableWhenAssigned - list)
+    }
+
+    fun bind(list: String, server: String?, active: Boolean): RuleLibrary {
+        val cleared = assignments.keys.fold(this) { lib, id -> lib.assign(id, list, null) }
+        if (server != null) return cleared.assign(server, list, active)
+        return cleared.copy(enableWhenAssigned = if (active) enableWhenAssigned + list else enableWhenAssigned - list)
+    }
+
+    fun uniqueName(base: String, except: String? = null): String {
+        var name = base.take(100)
+        var i = 1
+        while (lists.any { it.id != except && it.name.equals(name, true) }) name = base.take(90) + " (${++i})"
+        return name
     }
 
     fun availableFor(server: String) = lists.filterNot { it.id in assignments[server].orEmpty() }
@@ -103,25 +135,27 @@ data class RuleLibrary(
             }
         }
         next[server] = assignments[server].orEmpty() + selected.associateWith { true }
-        return copy(assignments = next)
+        return copy(assignments = next, enableWhenAssigned = enableWhenAssigned - selected)
     }
 
-    fun remove(id: String) = assignments.keys.fold(copy(lists = lists.filterNot { it.id == id })) { lib, server ->
+    fun remove(id: String) = assignments.keys.fold(copy(lists = lists.filterNot { it.id == id },
+        enableWhenAssigned = enableWhenAssigned - id)) { lib, server ->
         lib.assign(server, id, null)
     }
 
     fun validate(settings: SavedSettings) {
         val ids = lists.map { it.id }.toSet()
-        require(ids.size == lists.size && ids.size <= 1000 && lists.sumOf { it.count } <= 10000)
+        require(ids.size == lists.size && ids.size <= 1100 && lists.sumOf { it.count } <= 13000)
         require(lists.all { UUID.fromString(it.id).toString() == it.id && it.normalized() == it })
         require(lists.map { it.name.lowercase() }.distinct().size == lists.size) { "Такое название уже занято" }
         val profiles = settings.profiles.associateBy { it.id }
         require(profiles.keys.containsAll(muted) && profiles.keys.containsAll(assignments.keys))
+        require(ids.containsAll(enableWhenAssigned))
         val owners = mutableSetOf<String>()
         assignments.forEach { (server, refs) ->
-            require(ids.containsAll(refs.keys))
+            require(ids.containsAll(refs.keys) && refs.keys.none { it in enableWhenAssigned })
             if (profiles.getValue(server).enabled) refs.forEach { (id, active) ->
-                require(!active || owners.add(id)) { "Список уже активен на другом сервере. Отключите его в маршрутах." }
+                require(!active || owners.add(id)) { "Список уже активен на другом сервере. Проверьте назначение в списках правил." }
             }
         }
     }
@@ -140,12 +174,15 @@ data class RuleLibrary(
             refs.forEach { (id, active) -> out.writeUTF(id); out.writeBoolean(active) }
         }
         strings(muted)
+        out.writeInt(choices.size)
+        choices.forEach { (key, id) -> out.writeUTF(key); out.writeUTF(id) }
+        strings(enableWhenAssigned)
     }
 
     companion object {
-        fun read(input: DataInputStream): RuleLibrary {
-            fun count() = input.readInt().also { require(it in 0..1000) }
-            fun strings() = List(count()) { input.readUTF() }
+        fun read(input: DataInputStream, version: Int): RuleLibrary {
+            fun count(max: Int = 1100) = input.readInt().also { require(it in 0..max) }
+            fun strings() = List(count(10000)) { input.readUTF() }
             val lists = List(count()) {
                 RuleList(input.readUTF(), input.readUTF(), strings(), strings(), strings(),
                     input.readUTF(), input.readLong(), input.readLong())
@@ -157,7 +194,14 @@ data class RuleLibrary(
                 repeat(count()) { require(map.put(input.readUTF(), input.readBoolean()) == null) }
                 require(refs.put(server, map) == null)
             }
-            return RuleLibrary(lists, refs, strings().toSet())
+            val muted = strings().toSet()
+            val choices = mutableMapOf<String, String>()
+            if (version >= 12) repeat(count(26000)) {
+                val key = input.readUTF()
+                require(key.length == 64 && choices.put(key, input.readUTF()) == null)
+            }
+            val pending = if (version >= 13) strings().toSet() else emptySet()
+            return RuleLibrary(lists, refs, muted, choices, pending)
         }
     }
 }
@@ -173,65 +217,101 @@ internal fun SavedSettings.activeLists(profile: ServerProfile): List<RuleList> {
         library.lists.filter { links[it.id] == true }
 }
 
+internal fun SavedSettings.unified(): SavedSettings {
+    if (assignments.isEmpty() && domainRules.isEmpty() && ipv4Rules.isEmpty()) return this
+    var lib = library
+    for (profile in profiles) {
+        val old = manual(profile)
+        if (old.count == 0) continue
+        var i = 0
+        var id: String
+        do {
+            id = UUID.nameUUIDFromBytes("local:${profile.id}:${i++}".toByteArray()).toString()
+        } while (lib.lists.any { it.id == id })
+        val list = old.copy(id = id, name = lib.uniqueName("Мои правила · " + profile.name)).normalized()
+        lib = lib.store(list).bind(id, profile.id, profile.id !in library.muted)
+    }
+    return copy(assignments = emptyMap(), domainRules = emptyList(), ipv4Rules = emptyList(),
+        library = lib.copy(muted = emptySet()))
+}
+
+internal class Origin(val list: RuleList, val profile: ServerProfile, val value: String)
+internal data class Intersection(val tab: RouteTab, val value: String, val key: String, val group: String,
+    val participants: List<Origin>, val candidates: List<Origin>, val winner: Origin?) {
+    fun affects(id: String) = participants.any { it.list.id == id && it.profile.id != winner?.profile?.id }
+    val message get() = if (winner == null) "Конфликт · $value" else "$value → ${winner.profile.name} · ${winner.list.name}"
+}
+
 internal class RoutePlan(saved: SavedSettings) {
+    val intersections = mutableListOf<Intersection>()
     val conflicts = mutableListOf<String>()
     val apps = mutableMapOf<String, String>()
     val ips = mutableListOf<SavedIpv4Rule>()
     val domains = mutableListOf<SavedDomainRule>()
 
-    fun noRouteAfterConflicts(directAvailable: Boolean) = conflicts.isNotEmpty() && apps.isEmpty() &&
-        (!directAvailable || ips.isEmpty() && domains.isEmpty())
-
     init {
-        val names = saved.profiles.associate { it.id to it.name }
-        fun warn(value: String, owners: Collection<String>) {
-            if (conflicts.size < 100) conflicts.add(value + " · " + owners.joinToString { names.getValue(it) })
-            else if (conflicts.size == 100) conflicts.add("Есть и другие пересечения")
-        }
         val manualDomains = saved.domainRules.associateBy { it.profileId to it.pattern }
         val manualIps = saved.ipv4Rules.associateBy { it.profileId to Ipv4Interval.parse(it.expression) }
-        val packages = mutableMapOf<String, MutableSet<String>>()
-        val patterns = mutableMapOf<String, MutableSet<String>>()
-        val points = sortedMapOf<java.math.BigInteger, MutableList<Pair<String, Int>>>()
-        saved.routeProfiles.forEach { profile ->
-            val id = profile.id
-            saved.activeLists(profile).forEach { list ->
-                list.apps.forEach { packages.getOrPut(it) { mutableSetOf() }.add(id) }
-                list.domains.forEach { patterns.getOrPut(it) { mutableSetOf() }.add(id) }
-                list.ips.map(Ipv4Interval::parse).forEach { ip ->
-                    points.getOrPut(ip.first) { mutableListOf() }.add(id to 1)
-                    points.getOrPut(ip.last + java.math.BigInteger.ONE) { mutableListOf() }.add(id to -1)
-                }
+        fun resolve(tab: RouteTab, value: String, rules: Collection<Origin>): String? {
+            val first = rules.first().profile.id
+            if (rules.all { it.profile.id == first }) return first
+            val local = rules.any { it.list.source.isEmpty() }
+            val top = rules.filter { it.list.source.isEmpty() == local }.distinctBy { it.list.id }.sortedBy { it.list.id }
+            val group = tab.name + ":" + top.joinToString("|") { it.list.id + "@" + it.profile.id }
+            val key = java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256")
+                .digest("$group:$value".toByteArray())).toString(16).padStart(64, '0')
+            val winner = if (top.all { it.profile.id == top.first().profile.id }) top.first()
+                else top.find { it.list.id == saved.library.choices[key] }
+            intersections.add(Intersection(tab, value, key, group, rules.toList(), top, winner))
+            if (winner == null) conflicts.add(value + " · " + top.joinToString { it.profile.name })
+            return winner?.profile?.id
+        }
+        val packages = mutableMapOf<String, MutableList<Origin>>()
+        val patterns = mutableMapOf<String, MutableList<Origin>>()
+        val points = sortedMapOf<java.math.BigInteger, MutableList<Pair<Origin, Int>>>()
+        for (profile in saved.routeProfiles) for (list in saved.activeLists(profile)) {
+            list.apps.forEach { packages.getOrPut(it) { mutableListOf() }.add(Origin(list, profile, it)) }
+            list.domains.forEach { patterns.getOrPut(it) { mutableListOf() }.add(Origin(list, profile, it)) }
+            list.ips.forEach {
+                val ip = Ipv4Interval.parse(it)
+                val rule = Origin(list, profile, it)
+                points.getOrPut(ip.first) { mutableListOf() }.add(rule to 1)
+                points.getOrPut(ip.last + java.math.BigInteger.ONE) { mutableListOf() }.add(rule to -1)
             }
         }
-        packages.forEach { (app, owners) -> if (owners.size == 1) apps[app] = owners.single() else warn(app, owners) }
+        packages.forEach { (app, owners) -> resolve(RouteTab.APPS, app, owners)?.let { apps[app] = it } }
         patterns.forEach { (name, owners) ->
-            owners.forEach { domains.add(manualDomains[it to name] ?: SavedDomainRule("domain-" + domains.size, it, name)) }
-            val matches = owners.toMutableSet()
+            val matches = owners.toMutableList()
             var suffix = name.removePrefix("*.")
             while ('.' in suffix) {
-                patterns["*." + suffix]?.let(matches::addAll)
+                if (name != "*.$suffix") patterns["*.$suffix"]?.let(matches::addAll)
                 suffix = suffix.substringAfter('.')
             }
-            if (matches.size > 1) warn(name, matches)
+            resolve(RouteTab.DOMAINS, name, matches)?.let {
+                domains.add(manualDomains[it to name] ?: SavedDomainRule("domain-" + domains.size, it, name))
+            }
         }
-        val current = mutableMapOf<String, Int>()
+        val current = mutableSetOf<Origin>()
         var start = java.math.BigInteger.ZERO
         points.forEach { (point, changes) ->
             if (current.isNotEmpty()) {
                 val interval = Ipv4Interval(start, point - java.math.BigInteger.ONE)
                 val range = Ipv4Interval.canonical(interval)
-                if (current.size == 1) {
-                    val owner = current.keys.single()
-                    ips.add(manualIps[owner to interval] ?: SavedIpv4Rule("ip-" + ips.size, owner, range))
+                resolve(RouteTab.IP, range, current)?.let {
+                    ips.add(manualIps[it to interval] ?: SavedIpv4Rule("ip-" + ips.size, it, range))
                 }
-                else warn(range, current.keys)
             }
-            changes.forEach { (id, delta) ->
-                val n = current.getOrDefault(id, 0) + delta
-                if (n == 0) current.remove(id) else current[id] = n
-            }
+            changes.forEach { (rule, delta) -> if (delta > 0) current.add(rule) else current.remove(rule) }
             start = point
         }
     }
+}
+
+internal fun RoutePlan.changesTo(after: RoutePlan): String {
+    val before = intersections.associateBy { it.tab to it.value }
+    return after.intersections.mapNotNull {
+        val old = before[it.tab to it.value]?.winner?.profile
+        if (old?.id == it.winner?.profile?.id) null
+        else "\n${it.value}: ${old?.name ?: "Конфликт"} → ${it.winner?.profile?.name ?: "Конфликт"}"
+    }.joinToString("")
 }

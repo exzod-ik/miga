@@ -141,6 +141,11 @@ class UserPackageTest {
         assertThrows(IllegalArgumentException::class.java) { runBlocking { dest.repo.previewPackage(pack,true,false) } }
         dest.repo.assignPackage("org.example.app",null)
         val before = dest.repo.load()
+        val migrated = before.unified()
+        val updated = planImport(migrated, pack, true, false, false) { error("No credentials expected") }.after.unified()
+        assertEquals(listOf("target.example"), RoutePlan(updated).domains.map { it.pattern })
+        assertEquals(updated, planImport(updated, pack, false, false, false) { error("No credentials expected") }.after)
+        assertEquals(updated, planImport(updated, pack, true, false, false) { error("No credentials expected") }.after)
         val replace = dest.repo.previewPackage(pack,true,false)
         assertEquals(before, dest.repo.load())
         assertTrue(replace.changes.any { it.contains("Удалить домен old.example") })

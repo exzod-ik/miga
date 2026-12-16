@@ -88,33 +88,19 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     var newSshServer by remember { mutableStateOf(false) }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var serverDetailsId by rememberSaveable { mutableStateOf<String?>(null) }
-    var routeTabName by rememberSaveable { mutableStateOf(RouteTab.APPS.name) }
     var routeProfile by rememberSaveable { mutableStateOf<String?>(null) }
-    var routeProfileChosen by rememberSaveable { mutableStateOf(false) }
-    var manualOpen by rememberSaveable { mutableStateOf(false) }
-    var showAssignments by rememberSaveable { mutableStateOf(false) }
-    var conflictPrompt by remember { mutableStateOf<Boolean?>(null) }
+    val snack = remember { SnackbarHostState() }
+    val conflicts = remember(saved) { saved?.blockingConflicts().orEmpty() }
+    val blocked = conflicts.isNotEmpty()
+    var resolving by remember(blocked) { mutableStateOf(false) }
+    val applyLabel = if (blocked) "Разрешить конфликты" else "Применить изменения"
     fun applyRules(exit: Boolean) {
-        val config = saved
-        if (config != null && !config.full.enabled && RoutePlan(config).conflicts.isNotEmpty()) conflictPrompt = exit
-        else onApply(exit)
+        if (blocked) resolving = true else onApply(exit)
     }
-    conflictPrompt?.let { exit ->
-        val empty = saved?.let { RoutePlan(it).noRouteAfterConflicts(directAvailable) } == true
-        AlertDialog(onDismissRequest = { conflictPrompt = null }, title = { Text("Конфликт маршрутов") },
-            text = { Text(if (empty) "После исключения пересечений не останется маршрутов. VPN будет отключён, трафик пойдёт напрямую."
-                else "Общие части правил будут пропущены. Без других совпадений трафик пойдёт напрямую.") },
-            confirmButton = { TextButton({ conflictPrompt = null; onApply(exit) }) { Text("Применить") } },
-            dismissButton = { TextButton({ conflictPrompt = null }) { Text("Отмена") } })
-    }
-    var advanced by rememberSaveable { mutableStateOf(false) }
-    var search by rememberSaveable { mutableStateOf("") }
-    var assignedOnly by rememberSaveable { mutableStateOf(false) }
     fun addConnection() {
         editingId = null
         editorName = Editor.ADD.name
     }
-    val snack = remember { SnackbarHostState() }
     val serverScroll = rememberScrollState()
     val vpsScroll = rememberScrollState()
     LaunchedEffect(sshVpsId) { vpsScroll.scrollTo(0) }
@@ -138,10 +124,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
             editingId = null
         }
     }
-    LaunchedEffect(page, directAvailable) {
-        if (page == Page.ROUTES && !directAvailable) routeTabName = RouteTab.APPS.name
-    }
-    LaunchedEffect(page) { onRoutesVisible(page == Page.ROUTES) }
+    LaunchedEffect(page, resolving) { onRoutesVisible(page == Page.ROUTES || resolving) }
     BackHandler(enabled = editor == Editor.NONE && page in setOf(Page.SETTINGS, Page.DIAGNOSTICS, Page.ABOUT)) {
         pageName = if (page == Page.SETTINGS) settingsReturnPage else Page.SETTINGS.name
     }
@@ -159,13 +142,17 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
         if (status.phase == Phase.UNAVAILABLE) snack.showSnackbar(startFailed)
     }
     MaterialTheme(colorScheme = colors) {
-        updates.Observe(snack, dirty && !applying && editor == Editor.NONE, {
+        if (resolving) RulePriorityDialog(conflicts, catalog, applying, dismiss = { resolving = false }) { choices ->
+            model.changeLists { it.applyPriorities(choices) }
+            resolving = false
+        }
+        updates.Observe(snack, applyLabel.takeIf { dirty && !applying && editor == Editor.NONE }, {
             !applying && !model.dirty.value && !model.administrationBusy() && editor == Editor.NONE &&
                 model.status.value.phase !in setOf(Phase.STOPPING, Phase.PREPARING, Phase.STARTING)
         }, { if (dirty && !applying) applyRules(false) })
         if (exitPrompt) AlertDialog(onDismissRequest = { exitPrompt = false },
-            title = { Text("Применить изменения перед выходом?") },
-            confirmButton = { TextButton({ exitPrompt = false; applyRules(true) }) { Text("Применить") } },
+            title = { Text(if (blocked) "Перед применением нужно разрешить конфликты" else "Применить изменения перед выходом?") },
+            confirmButton = { TextButton({ exitPrompt = false; applyRules(true) }) { Text(if (blocked) applyLabel else "Применить") } },
             dismissButton = {
                 Row {
                     TextButton({ exitPrompt = false; onExit() }) { Text("Выйти без сохранения") }
@@ -194,9 +181,9 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                         val perRow = if (maxWidth / LocalDensity.current.fontScale < 200.dp) 2 else 4
                         Column(Modifier.background(colors.surface).windowInsetsPadding(NavigationBarDefaults.windowInsets)) {
                             HorizontalDivider(color = colors.outlineVariant)
-                            Button(onClick = { applyRules(false) }, enabled = dirty && !applying,
+                            Button(onClick = { applyRules(false) }, enabled = (dirty || blocked) && !applying,
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
-                                Text(if (applying) "Применяем…" else "Применить изменения")
+                                Text(if (applying) "Применяем…" else applyLabel)
                             }
                             navPages.chunked(perRow).forEach { row ->
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
@@ -211,7 +198,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                             verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
                                             horizontalAlignment = Alignment.CenterHorizontally) {
                                             Icon(painterResource(pageIcon(item)), null, tint = text, modifier = Modifier.size(18.dp))
-                                            Text(if (item == Page.ROUTES) "Маршруты" else pageTitle(item),
+                                            Text(if (item == Page.ROUTES) "Правила" else pageTitle(item),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = text, textAlign = TextAlign.Center, maxLines = 2,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
@@ -269,12 +256,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                         else -> onStart()
                                     }
                                 }
-                                RoutePlan(settings).noRouteAfterConflicts(directAvailable) -> {
-                                    pageName = Page.ROUTES.name
-                                    showAssignments = true
-                                    manualOpen = false
-                                    scope.launch { snack.showSnackbar("Устраните конфликты. Нет доступных маршрутов.") }
-                                }
+                                blocked -> resolving = true
                                 !settings.hasRoutingRules(directAvailable) -> {
                                     pageName = Page.ROUTES.name
                                     scope.launch { snack.showSnackbar(if (directAvailable)
@@ -365,10 +347,6 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                             onAdministration = { sshVpsId = "profile:${profile.id}"; pageName = Page.VPS.name },
                             onRoutes = {
                                 routeProfile = profile.id
-                                manualOpen = false
-                                showAssignments = true
-                                routeProfileChosen = true
-                                advanced = false
                                 pageName = Page.ROUTES.name
                             },
                             onDeleteConnection = onDeleteConnection)
@@ -396,33 +374,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 Page.ROUTES -> Column(base.imePadding().padding(horizontal = 15.dp, vertical = 12.dp)) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
                     if (saved == null) Text(stringResource(R.string.settings_unavailable))
-                    else if (!manualOpen || saved!!.routeProfiles.isEmpty()) {
-                        RuleListsScreen(saved!!, model, applying, directAvailable, showAssignments, { showAssignments = it },
-                            routeProfile, { routeProfile = it; routeProfileChosen = true },
-                            { routeProfile = it; routeProfileChosen = true; advanced = false; manualOpen = true }, ::addConnection)
-                    } else {
-                        BackHandler { manualOpen = false }
-                        TextButton({ manualOpen = false }) { Text("← Назад к маршрутам") }
-                        val fullMode = (applied ?: saved)?.full?.enabled == true
-                        val routeStatus: @Composable () -> Unit = {
-                            if (fullMode) Text("Правила действуют в раздельном режиме.")
-                            if (tunnelOn(status.phase) && applied?.let { current -> saved?.sameRoutes(current) == false } == true)
-                                Text("Есть неприменённые маршруты.", color = MaterialTheme.colorScheme.primary)
-                        }
-                        if (advanced) TextButton(onClick = { advanced = false }) { Text("Вернуться к простому списку") }
-                        if (!advanced) SimpleRoutes(saved!!, catalog, applying, directAvailable, model,
-                            if (routeProfileChosen) routeProfile else saved?.primaryVpnProfile?.id ?: saved?.routeProfiles?.firstOrNull()?.id,
-                            { routeProfile = it; routeProfileChosen = true }, routeStatus, onAdvanced = { advanced = true },
-                            onTunnel = if (fullMode) ({ pageName = Page.TUNNEL.name }) else null)
-                        else {
-                            routeStatus()
-                            RoutesScreen(saved!!, catalog, applying, directAvailable, model, search, { search = it },
-                                assignedOnly, { assignedOnly = it },
-                                if (directAvailable) RouteTab.valueOf(routeTabName) else RouteTab.APPS,
-                                { routeTabName = it.name }, onEdit = { kind, id -> editingId = id; editorName = kind.name },
-                                onReloadApps = { onRoutesVisible(true) }, modifier = Modifier.weight(1f))
-                        }
-                    }
+                    else RuleListsScreen(saved!!, model, applying, directAvailable, catalog, routeProfile,
+                        { routeProfile = it }, ::addConnection)
                 }
                 Page.SETTINGS -> PageColumn(base) {
                     Header(pageTitle(page), onBack = { pageName = settingsReturnPage })

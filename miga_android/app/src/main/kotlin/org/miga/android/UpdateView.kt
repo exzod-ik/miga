@@ -110,7 +110,7 @@ internal class UpdateView(private val context: Context, private val scope: Corou
     }
 
     @Composable
-    fun Observe(snack: SnackbarHostState, offerApply: Boolean, canInstall: () -> Boolean, apply: () -> Unit) {
+    fun Observe(snack: SnackbarHostState, applyLabel: String?, canInstall: () -> Boolean, apply: () -> Unit) {
         val ready by rememberUpdatedState(canInstall)
         LaunchedEffect(automatic, source) {
             if (automatic && !current.endsWith("-qa")) while (isActive) {
@@ -160,7 +160,7 @@ internal class UpdateView(private val context: Context, private val scope: Corou
             },
             confirmButton = {
                 if (busy) TextButton({ job?.cancel() }) { Text("Отмена") }
-                else if (offerApply) TextButton({ dialog = false; apply() }) { Text("Применить изменения") }
+                else if (applyLabel != null) TextButton({ dialog = false; apply() }) { Text(applyLabel) }
                 else if (!ready()) TextButton({},enabled = false) { Text("Обновить") }
                 else Button({
                     if (context.packageManager.canRequestPackageInstalls()) install()

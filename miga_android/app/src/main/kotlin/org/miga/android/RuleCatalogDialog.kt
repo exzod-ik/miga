@@ -25,7 +25,8 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 
 @Composable
-internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, dismiss: () -> Unit, save: (RuleList, String?) -> Unit) {
+internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, profiles: List<ServerProfile>, initial: String?,
+    dismiss: () -> Unit, save: (RuleList, String?) -> Unit, batch: (List<CatalogItem>, String?, Boolean) -> Unit) {
     val context = LocalContext.current
     val source = before?.source ?: context.rulesSource()
     val browser = remember(context, source) { CatalogBrowser(context) }
@@ -36,6 +37,12 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, dismiss: () 
     var reload by remember { mutableIntStateOf(0) }
     var selectedId by remember { mutableLongStateOf(0L) }
     var previewId by remember { mutableLongStateOf(before?.remoteId ?: 0L) }
+    var server by remember { mutableStateOf(initial) }
+    var activation by remember { mutableStateOf<Boolean?>(null) }
+    val active = activation ?: (server != null)
+    val picked = remember { mutableStateMapOf<Long, CatalogItem>() }
+    var failure by remember { mutableStateOf("") }
+    val next = picked.values.firstOrNull { it.list == null }
     val scroll = rememberScrollState()
     val results = remember(browser, query, page, reload) { CatalogResult() }
     LaunchedEffect(results) {
@@ -43,6 +50,18 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, dismiss: () 
             selectedId = 0
             scroll.scrollTo(0)
             results.load(browser, source, query, page, 0)
+        }
+    }
+    LaunchedEffect(next?.id, results, results.loading, previewId) {
+        if (next == null || previewId != 0L || results.loading) return@LaunchedEffect
+        try {
+            val item = RuleCatalog.load(browser, source, id = next.id, importing = true).single()
+            require(item.list != null)
+            if (picked.containsKey(next.id)) picked[next.id] = item
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            picked.remove(next.id)
+            failure = "Не удалось загрузить «${next.name}». Выберите список повторно."
         }
     }
     fun back() {
@@ -63,7 +82,12 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, dismiss: () 
                     Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.titleLarge)
                 if (previewId != 0L) {
                     val existing = if (before == null) library.localCopy(source, previewId) else null
-                    key(previewId) { CatalogPreview(browser, source, previewId, before, existing, ::back, save) }
+                    key(previewId) { CatalogPreview(browser, source, previewId, before, existing, ::back) { list, key ->
+                        if (before != null) save(list, key) else {
+                            picked[previewId] = CatalogItem(previewId, list.name, "", list.version, "", list, key)
+                            back()
+                        }
+                    } }
                 } else {
                     Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
                         Text(source, style = MaterialTheme.typography.bodySmall)
@@ -88,14 +112,23 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, dismiss: () 
                                 if (results.rows.isNotEmpty()) Text("Выберите строку и нажмите «Просмотр» или коснитесь строки дважды.",
                                     Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodySmall)
                                 CatalogTable(results.rows, library, source, selectedId, { focus.clearFocus(); selectedId = it },
-                                    { focus.clearFocus(); selectedId = it; previewId = it })
+                                    { focus.clearFocus(); selectedId = it; previewId = it }, picked.keys) { item ->
+                                        failure = ""
+                                        if (picked.remove(item.id) == null) picked[item.id] = item
+                                    }
                                 if (results.rows.isEmpty()) Text("Ничего не найдено", Modifier.padding(vertical = 8.dp))
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    ListActivation(profiles, server, active, true, "Включить", { server = it }, { activation = it })
+                    if (failure.isNotEmpty()) Text(failure, color = MaterialTheme.colorScheme.error)
+                    Text(if (next != null) "Загрузка…" else "Выбрано списков: ${picked.size} · Правил: ${picked.values.sumOf { it.list?.count ?: 0 }}")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        Button({ batch(picked.values.toList(), server, active) }, enabled = picked.isNotEmpty() && next == null) {
+                            Text("Импортировать (${picked.size})")
+                        }
                         TextButton(dismiss) { Text("Отмена") }
-                        Button({ previewId = selectedId }, enabled = results.rows.any { it.id == selectedId }) { Text("Просмотр") }
+                        TextButton({ previewId = selectedId }, enabled = results.rows.any { it.id == selectedId }) { Text("Просмотр") }
                     }
                 }
             }
@@ -124,9 +157,9 @@ private class CatalogResult {
 }
 
 @Composable
-private fun CatalogTable(rows: List<CatalogItem>, library: RuleLibrary, source: String, selectedId: Long, select: (Long) -> Unit, preview: (Long) -> Unit) {
+private fun CatalogTable(rows: List<CatalogItem>, library: RuleLibrary, source: String, selectedId: Long, select: (Long) -> Unit, preview: (Long) -> Unit, checked: Set<Long>, toggle: (CatalogItem) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val width = maxOf(maxWidth, 320.dp * LocalDensity.current.fontScale)
+        val width = maxOf(maxWidth, 390.dp * LocalDensity.current.fontScale)
         Column(Modifier.horizontalScroll(rememberScrollState()).width(width)) {
             CatalogRow(null, MaterialTheme.colorScheme.surfaceVariant)
             rows.forEach { item ->
@@ -135,7 +168,7 @@ private fun CatalogTable(rows: List<CatalogItem>, library: RuleLibrary, source: 
                 val color = if (chosen) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface
                 CatalogRow(item, color, Modifier.semantics { selected = chosen }
                     .combinedClickable(onClick = { select(item.id) }, onDoubleClick = { preview(item.id) },
-                        onClickLabel = "Выбрать список"), added = added)
+                        onClickLabel = "Выбрать список"), added = added, checked = item.id in checked, toggle = { toggle(item) })
                 HorizontalDivider()
             }
         }
@@ -143,11 +176,12 @@ private fun CatalogTable(rows: List<CatalogItem>, library: RuleLibrary, source: 
 }
 
 @Composable
-private fun CatalogRow(item: CatalogItem?, color: Color, modifier: Modifier = Modifier, added: Boolean = false) {
+private fun CatalogRow(item: CatalogItem?, color: Color, modifier: Modifier = Modifier, added: Boolean = false, checked: Boolean = false, toggle: () -> Unit = {}) {
     val style = if (item == null) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall
     val textColor = contentColorFor(color)
     Row(modifier.background(color).fillMaxWidth().heightIn(min = if (item == null) 36.dp else 48.dp).padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        if (item != null) Checkbox(checked, { toggle() }, enabled = !added) else Spacer(Modifier.width(48.dp))
         Column(Modifier.weight(32f).padding(horizontal = 4.dp)) {
             Text(item?.name ?: "Название", style = style, color = textColor)
             if (added) Text("Уже добавлен", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
@@ -191,7 +225,7 @@ private fun ColumnScope.CatalogPreview(browser: CatalogBrowser, source: String, 
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         TextButton(back) { Text(if (before == null) "Назад" else "Отмена") }
         if (list != null && existing == null) Button({ if (before == null) save(list, item.importKey) else save(list.copy(id = before.id), null) }) {
-            Text(if (before == null) "Импортировать" else "Обновить")
+            Text(if (before == null) "Выбрать список" else "Обновить")
         }
     }
 }

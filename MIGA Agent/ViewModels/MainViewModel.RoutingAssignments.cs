@@ -5,6 +5,8 @@ public sealed record RoutingAssignment(string Value, string Servers);
 public partial class MainViewModel
 {
     private bool _hadRoutingRules;
+    internal Dictionary<string, string> RuleChoices { get; private set; } = new();
+    internal Models.ClientConfig PreviewLists() => CaptureClientConfig(validateMss: false);
 
     internal Services.CatalogImports CatalogImports { get; } = new();
     internal List<Models.RuleList> RuleLists { get; private set; } = [];

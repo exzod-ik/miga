@@ -41,6 +41,9 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("rule_lists")]
         public List<RuleList> RuleLists { get; set; } = [];
 
+        [JsonPropertyName("rule_choices")]
+        public Dictionary<string, string> RuleChoices { get; set; } = new();
+
         [JsonPropertyName("servers")]
         public List<ServerEntry> Servers { get; set; } = new List<ServerEntry>();
     }

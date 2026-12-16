@@ -58,12 +58,16 @@ class DomainRuleSet(rules: List<DomainRule>, skipConflicts: Boolean = false) {
         if (rows.isEmpty()) return null
         val name = DomainNames.normalize(domain)
         var owner: String? = null
+        var best = 0
         for (rule in rows) {
             val wildcard = rule.pattern.startsWith("*.")
             val suffix = rule.pattern.removePrefix("*.")
             if (name != suffix && !(wildcard && name.endsWith(".$suffix"))) continue
-            if (owner != null && owner != rule.profileId) return null
-            owner = rule.profileId
+            val rank = if (wildcard) suffix.length else name.length + 1
+            if (rank > best) {
+                owner = rule.profileId
+                best = rank
+            } else if (rank == best && owner != rule.profileId) owner = null
         }
         return owner
     }

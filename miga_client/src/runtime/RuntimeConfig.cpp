@@ -48,11 +48,21 @@ const Server* Configuration::Process(const std::string& name) const {
 }
 
 const Server* Configuration::Domain(const std::string& name) const {
+    const auto domain = Lower(name);
     const Server* match = nullptr;
+    size_t best = 0;
     for (const auto& server : servers) {
-        if (!server.rules.IsDomainRedirect(name)) continue;
-        if (match) return nullptr;
-        match = &server;
+        size_t rank = 0;
+        const auto& rules = server.rules;
+        if (std::find(rules.domainRules.begin(), rules.domainRules.end(), domain) != rules.domainRules.end())
+            rank = domain.size() + 1;
+        else for (const auto& suffix : rules.wildcardDomainSuffixes) {
+            if (suffix.size() <= rank || !domain.ends_with(suffix)) continue;
+            if (domain.size() == suffix.size() || domain[domain.size() - suffix.size() - 1] == '.')
+                rank = suffix.size();
+        }
+        if (rank > best) { best = rank; match = &server; }
+        else if (rank == best) match = nullptr;
     }
     return match;
 }

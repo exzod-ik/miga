@@ -152,7 +152,7 @@ namespace MIGA_Agent.ViewModels
 
         private bool CanApplyConfiguration() => CanUpdateClient &&
             (!(HasClientEdits || _exchangeNeedsReload || ReconnectRequired) || _localState is ServiceControllerStatus.Running or ServiceControllerStatus.Stopped) &&
-            HasPreparedChanges;
+            HasPreparedChanges && !HasBlockingRuleConflicts;
 
         [RelayCommand]
         private void AddServer()
@@ -207,6 +207,7 @@ namespace MIGA_Agent.ViewModels
             Servers.Clear();
             CatalogImports.Discard();
             RuleLists = [.. config.RuleLists];
+            RuleChoices = new(config.RuleChoices);
             _pendingPackageRouting = config.PendingPackageRouting;
             LogLevel = config.LogLevel;
             MaxProtocolVersion = config.MaxProtocolVersion;
@@ -386,6 +387,7 @@ namespace MIGA_Agent.ViewModels
                 RoutingMode = RoutingMode,
                 FullRoutingProfileId = FullRoutingProfileId,
                 PrimaryProfileId = PrimaryProfileId,
+                RuleChoices = includeRules ? new(RuleChoices) : new(),
                 RuleLists = includeRules ? [.. RuleLists] : [],
                 Servers = SavedClientProfiles.Select(tab => tab.ToServerEntry(includeRules)).ToList()
             };

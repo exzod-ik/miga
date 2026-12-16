@@ -107,7 +107,7 @@ public partial class MainViewModel
     private static bool AdministrationOnly(ClientConfig config, ServerEntry row) => row.HiddenFromRoutes && !row.Enabled &&
         !row.RequiresInvitation && row.ProfileId != config.PrimaryProfileId && row.ProfileId != config.FullRoutingProfileId &&
         (config.PendingPackageRouting is not { } pending || row.SharedId != pending.Primary) &&
-        row.RedirectProcesses.Count == 0 && row.RedirectIps.Count == 0 && row.RedirectDomains.Count == 0;
+        row.Binding.Lists.Count == 0 && row.RedirectProcesses.Count == 0 && row.RedirectIps.Count == 0 && row.RedirectDomains.Count == 0;
 
     private bool StageRouteVisibility(ServerTabViewModel tab, string profileId, bool hidden)
     {

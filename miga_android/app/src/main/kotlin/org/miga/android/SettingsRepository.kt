@@ -42,7 +42,7 @@ data class SavedIpv4Rule(val id: String, val profileId: String, val expression: 
 data class SavedDomainRule(val id: String, val profileId: String, val pattern: String)
 
 data class SavedSettings(
-    val schemaVersion: Int = 11,
+    val schemaVersion: Int = 13,
     val profiles: List<ServerProfile> = emptyList(),
     val activeProfileId: String? = null,
     val assignments: Map<String, String> = emptyMap(),
@@ -60,7 +60,7 @@ data class SavedSettings(
     val primaryVpnProfile get() = enabledVpnProfiles.let { available ->
         available.find { it.id == full.profileId } ?: available.find { it.id == activeProfileId } ?: available.firstOrNull()
     }
-    val selectedPackages: Set<String> get() = assignments.keys
+    val selectedPackages: Set<String> get() = assignments.keys + library.lists.flatMap { it.apps }
 }
 
 internal fun SavedSettings.sameRoutes(other: SavedSettings): Boolean =
@@ -79,7 +79,7 @@ internal fun SavedSettings.administrationOnly(profile: ServerProfile): Boolean =
     profile.hiddenFromRoutes && !profile.enabled && !profile.requiresInvitation &&
         profile.id != activeProfileId && profile.id != full.profileId && profile.id != dnsProfileId &&
         profile.id !in assignments.values && ipv4Rules.none { it.profileId == profile.id } &&
-        domainRules.none { it.profileId == profile.id }
+        domainRules.none { it.profileId == profile.id } && library.assignments[profile.id].isNullOrEmpty()
 
 internal fun SavedSettings.withRoutesFrom(other: SavedSettings) = copy(library = other.library, assignments = other.assignments,
     ipv4Rules = other.ipv4Rules, domainRules = other.domainRules, dnsProfileId = other.dnsProfileId)
@@ -174,7 +174,7 @@ object SettingsCodec {
             if (bytes.size > 1_000_000) throw SettingsCorrupt("Settings are too large")
             val input = DataInputStream(ByteArrayInputStream(bytes))
             val version = input.readInt()
-            if (version !in 1..11) throw SettingsCorrupt("Unsupported settings version $version; settings were kept")
+            if (version !in 1..13) throw SettingsCorrupt("Unsupported settings version $version; settings were kept")
             val count = input.readInt()
             if (count !in 0..100) throw SettingsCorrupt("Invalid profile count")
             var limit = ProtocolLimit.Automatic
@@ -213,7 +213,7 @@ object SettingsCodec {
                 if (size !in 0..1000) throw SettingsCorrupt("Invalid domain rule count")
                 List(size) { SavedDomainRule(input.readUTF(), input.readUTF(), input.readUTF()) }
             } else emptyList()
-            val library = if (version >= 9) RuleLibrary.read(input) else RuleLibrary()
+            val library = if (version >= 9) RuleLibrary.read(input, version) else RuleLibrary()
             if (version >= 11) {
                 val value = input.readUTF()
                 limit = ProtocolLimit.entries.singleOrNull { it.value == value } ?: throw SettingsCorrupt("Invalid protocol limit")
@@ -227,7 +227,8 @@ object SettingsCodec {
                 .distinctBy { Ipv4Interval.parse(it.expression) }
             val normalizedDomains = domains.map { it.copy(pattern = DomainNames.pattern(it.pattern)) }
                 .distinctBy { it.pattern }
-            return SavedSettings(11, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains, library = library, protocolLimit = limit).also(::validate)
+            val restored = SavedSettings(13, profiles, active, assignments, dns, mode, normalizedRules, normalizedDomains, library = library, protocolLimit = limit).also(::validate)
+            return if (version < 12) restored.unified().also(::validate) else restored
         } catch (ex: SettingsCorrupt) {
             throw ex
         } catch (_: Exception) {
@@ -236,7 +237,7 @@ object SettingsCodec {
     }
 
     fun validate(settings: SavedSettings) {
-        if (settings.schemaVersion != 11 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
+        if (settings.schemaVersion != 13 || settings.captureMode == CaptureMode.FULL_PUBLIC_IPV4) throw SettingsCorrupt("Unsupported settings version; settings were kept")
         settings.library.validate(settings)
         if (settings.profiles.size > 100 || settings.profiles.map { it.id }.toSet().size != settings.profiles.size ||
             settings.profiles.map { it.secretRef }.toSet().size != settings.profiles.size) throw SettingsCorrupt("Invalid profiles")
@@ -683,12 +684,10 @@ class SettingsRepository(
         val profiles = saved.profiles.filter { it.id in ids }
         require(withAccess.size <= 1) { "Разрешена копия доступа только для одного профиля" }
         require(profiles.isNotEmpty() && profiles.size == ids.size && ids.containsAll(withAccess)) { "Проверьте выбор серверов" }
+        val exported = saved.exportablePackage(ThemeChoice.SYSTEM).servers.associateBy { it.id }
         val rows = profiles.map { profile ->
             val invitation = if (profile.id in withAccess) invitationForShare(profile) else null
-            SharedServer(profile.id, profile.name, profile.address, profile.firstPort, profile.lastPort,
-                saved.assignments.filterValues { it == profile.id }.keys.sorted(),
-                saved.ipv4Rules.filter { it.profileId == profile.id }.map { it.expression }.distinctBy(Ipv4Interval::parse),
-                saved.domainRules.filter { it.profileId == profile.id }.map { it.pattern }, invitation)
+            exported.getValue(profile.id).copy(invitation = invitation)
         }
         val primary = saved.full.profileId ?: saved.activeProfileId
         val routing = primary?.takeIf { it in ids }?.let { SharedRouting(it, !saved.full.enabled) }
@@ -767,6 +766,7 @@ class SettingsRepository(
         }
         // App-only routing must leave unassigned UIDs on their physical network.
         val plan = RoutePlan(saved)
+        require(plan.conflicts.isEmpty()) { "Разрешите конфликты в списках правил" }
         val assignments = plan.apps
         val ipRules = plan.ips
         val domainRules = plan.domains

@@ -152,16 +152,41 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
         domains.removeAll { row -> (row.profileId in scope && (row.pattern to row.profileId) !in incomingDomains)
             .also { if (it) changes += "Удалить домен ${row.pattern}" } }
     }
+    val library = if (!replace || pack.legacy) old.library else old.library.copy(lists = old.library.lists.map { list ->
+        if (list.source.isNotEmpty()) return@map list
+        val owners = old.library.assignments.filterValues { list.id in it }.keys
+        val owner = owners.firstOrNull { it in scope } ?: return@map list
+        val retained = list.copy(
+            apps = if (pack.platform != "android") list.apps else list.apps.filter { incomingApps[it] == owner },
+            domains = list.domains.filter { (it to owner) in incomingDomains },
+            ips = list.ips.filter { (Ipv4Interval.parse(it) to owner) in incomingIp }
+        )
+        if (retained != list) {
+            require(owners.size == 1) { "Сначала выберите один сервер для списка «${list.name}»" }
+            (list.apps - retained.apps.toSet()).forEach { changes += "Удалить приложение $it из «${list.name}»" }
+            (list.domains - retained.domains.toSet()).forEach { changes += "Удалить домен $it из «${list.name}»" }
+            (list.ips - retained.ips.toSet()).forEach { changes += "Удалить IP $it из «${list.name}»" }
+        }
+        retained
+    })
+    val local = library.assignments.flatMap { (owner, refs) ->
+        library.lists.filter { it.source.isEmpty() && it.id in refs }.map { it to owner }
+    }
+    val knownApps = local.flatMap { (list, owner) -> list.apps.map { it to owner } }.groupBy({ it.first }, { it.second })
+    val knownDomains = local.flatMap { (list, owner) -> list.domains.map { it to owner } }.toMutableList()
+    knownDomains += domains.map { it.pattern to it.profileId }
     fun conflict(key: String) {
         require(!replace) { "Конфликт с правилом вне области замены: $key. Выберите дополнение или отредактируйте правило." }
         changes += "Конфликт $key — оставить локальный маршрут"
     }
     val intervals = ip.map { Ipv4Interval.parse(it.expression) to it.profileId }.toMutableList()
+    intervals += local.flatMap { (list, owner) -> list.ips.map { Ipv4Interval.parse(it) to owner } }
     for (s in imported) {
         val id = mapping.getValue(s.id)
         val targetName = profiles.first { it.id == id }.name
         if (pack.platform == "android") for (app in s.apps) {
-            val owner = apps[app]
+            if (id in knownApps[app].orEmpty()) continue
+            val owner = apps[app] ?: knownApps[app]?.firstOrNull()
             if (owner != null && owner != id) conflict(app)
             else if (owner == null) { apps[app] = id; changes += "Добавить $app → $targetName" }
         } else if (s.apps.isNotEmpty()) changes += "Пропустить процессов Windows: ${s.apps.size} («${s.name}»)"
@@ -176,9 +201,13 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
             }
         }
         for (pattern in s.domains) {
-            if (domains.any { it.pattern == pattern && it.profileId == id }) continue
-            if (domains.any { it.profileId != id && DomainNames.overlap(it.pattern, pattern) }) conflict(pattern)
-            else { domains += SavedDomainRule(newId(), id, pattern); changes += "Добавить $pattern → $targetName" }
+            if ((pattern to id) in knownDomains) continue
+            if (knownDomains.any { (value, owner) -> owner != id && DomainNames.overlap(value, pattern) }) conflict(pattern)
+            else {
+                domains += SavedDomainRule(newId(), id, pattern)
+                knownDomains += pattern to id
+                changes += "Добавить $pattern → $targetName"
+            }
         }
     }
     var full = old.full
@@ -202,7 +231,7 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
             changes += "Основной сервер «${server.name}», полный режим для публичного IPv4 TCP/UDP"
         }
     }
-    val result = old.copy(profiles = profiles, assignments = apps, ipv4Rules = ip, domainRules = domains,
+    val result = old.copy(profiles = profiles, assignments = apps, ipv4Rules = ip, domainRules = domains, library = library,
         activeProfileId = active, full = full)
     SettingsCodec.validate(result)
     return PackagePreview(old, result, changes, secrets, replacedRefs)

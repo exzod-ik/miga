@@ -1,4 +1,5 @@
 using Microsoft.Win32;
+using Rules = MIGA_Agent.Models.RuleList;
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
@@ -21,7 +22,13 @@ public partial class RoutingEditor : UserControl
     private string? _requestedProfile;
     internal NotificationCenter Notifications { get; set; } = new();
 
-    public RoutingEditor() => InitializeComponent();
+    public System.Windows.Input.ICommand ResolveConflictsCommand { get; }
+
+    public RoutingEditor()
+    {
+        ResolveConflictsCommand = new CommunityToolkit.Mvvm.Input.RelayCommand(ResolveConflicts);
+        InitializeComponent();
+    }
 
     private void Editor_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
@@ -43,7 +50,6 @@ public partial class RoutingEditor : UserControl
 
     internal void ShowProfile(string profileKey)
     {
-        RoutesTab.IsChecked = true;
         ManualPanel.Visibility = Visibility.Collapsed;
         ListsPanel.Visibility = Visibility.Visible;
         _requestedProfile = profileKey;
@@ -51,26 +57,60 @@ public partial class RoutingEditor : UserControl
         if (IsVisible) RefreshServers();
     }
 
-    private void RefreshServers()
+    private void RefreshServers(string? listId = null)
     {
-        if (ServerBox == null || RuleList == null) return;
-        var selected = ServerBox.SelectedItem as ServerTabViewModel;
-        var servers = _model?.RouteClientProfiles.ToArray() ?? [];
+        if (ServerBox == null || RuleList == null || _model == null) return;
+        var id = listId ?? SelectedList?.Id;
         _loading = true;
-        ServerBox.ItemsSource = servers;
-        var requested = _requestedProfile is { } key ? servers.FirstOrDefault(server => MainViewModel.RuleProfileKey(server.ToServerEntry(includeRules: false)) == key) : null;
+        var local = _model.RuleLists.Where(x => x.Source == null).ToArray();
+        ServerBox.ItemsSource = local;
+        ServerBox.SelectedItem = local.FirstOrDefault(x => x.Id == id);
+        var previous = RouteServer.SelectedItem as ServerOption;
+        var options = Options(true).ToArray();
+        RouteServer.ItemsSource = options;
+        RouteServer.SelectedItem = (_requestedProfile == null ? options.FirstOrDefault(o => o == previous)
+            : options.FirstOrDefault(o => o.Server != null && MainViewModel.RuleProfileKey(o.Server.ToServerEntry(false)) == _requestedProfile))
+            ?? options[0];
         _requestedProfile = null;
-        ServerBox.SelectedItem = requested ?? (servers.Contains(selected) ? selected :
-            servers.Contains(_model?.HomePrimary) ? _model!.HomePrimary : servers.FirstOrDefault());
-        RouteServer.ItemsSource = servers;
-        RouteServer.SelectedItem = SelectedServer;
         _loading = false;
+        if (SelectedList == null && ManualPanel.Visibility == Visibility.Visible)
+        {
+            ManualPanel.Visibility = Visibility.Collapsed;
+            ListsPanel.Visibility = Visibility.Visible;
+        }
         RefreshLists();
-        if (selected != SelectedServer) ResetInput();
+        if (listId != null) ResetInput();
         RefreshRules();
     }
 
-    private ServerTabViewModel? SelectedServer => ServerBox.SelectedItem as ServerTabViewModel;
+    private Rules? SelectedList => ServerBox.SelectedItem is Rules list ? _model?.RuleLists.Find(l => l.Id == list.Id) : null;
+
+    private static string[] Values(Rules list, RedirectKind kind) => kind switch
+    {
+        RedirectKind.Process => list.Apps,
+        RedirectKind.Domain => list.Domains,
+        _ => list.Ips
+    };
+
+    private Rules Replace(Rules list, string[] values) => _kind switch
+    {
+        RedirectKind.Process => list with { Apps = values },
+        RedirectKind.Domain => list with { Domains = values },
+        _ => list with { Ips = values }
+    };
+
+    private bool UpdateRules(Rules list, string[] values)
+    {
+        if (values.Length > ClientConfigCodec.MaxRuleCount)
+        {
+            Notify("Слишком много правил.", NotificationKind.Warning);
+            return false;
+        }
+        Store(Replace(list, values));
+        Changed();
+        RefreshRules();
+        return true;
+    }
 
     private void ServerBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -96,13 +136,13 @@ public partial class RoutingEditor : UserControl
 
     private void RefreshRules()
     {
-        var server = SelectedServer;
-        _all = server == null ? [] : _model!.GetServerRoutingRules(_kind, server);
-        ApplicationTab.Content = $"Приложения ({server?.RedirectProcesses.Count ?? 0})";
-        DomainTab.Content = $"Домены ({server?.RedirectDomains.Count ?? 0})";
-        AddressTab.Content = $"IP ({server?.RedirectIps.Count ?? 0})";
+        var server = SelectedList;
+        _all = server == null ? [] : Values(server, _kind).Select(v => new RedirectItemViewModel(v)).ToArray();
+        ApplicationTab.Content = $"Приложения ({server?.Apps.Length ?? 0})";
+        DomainTab.Content = $"Домены ({server?.Domains.Length ?? 0})";
+        AddressTab.Content = $"IP ({server?.Ips.Length ?? 0})";
         EditorFields.IsEnabled = server != null;
-        EditorStatus.Text = server is null ? "Добавьте сервер на вкладке «Мои серверы»." : "";
+        EditorStatus.Text = server is null ? "Выберите локальный список." : "";
         RuleColumnTitle.Text = _kind switch
         {
             RedirectKind.Process => "Приложение",
@@ -121,8 +161,12 @@ public partial class RoutingEditor : UserControl
     private void FilterRules()
     {
         var selected = _visible.Where(row => row.Selected).Select(row => row.Item).ToHashSet();
+        var list = SelectedList;
+        var matches = list == null ? null : _model!.PlanLists().Intersections.Where(x => x.Kind == _kind && x.Affects(list.Id))
+            .SelectMany(x => x.Participants.Where(p => p.Id == list.Id).Select(p => (p.Value, Entry: x)))
+            .ToLookup(x => x.Value, x => x.Entry);
         _visible = _all.Where(item => item.Value.Contains(FindRuleBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
-            .Select(item => new RuleRow(item) { Selected = selected.Contains(item) }).ToArray();
+            .Select(item => new RuleRow(item, matches?[item.Value].ToArray() ?? []) { Selected = selected.Contains(item) }).ToArray();
         RuleList.ItemsSource = _visible;
         RefreshControls();
     }
@@ -137,8 +181,8 @@ public partial class RoutingEditor : UserControl
         DeleteButton.IsEnabled = !_editingList && selected != 0;
         SelectionActions.Visibility = selected == 0 ? Visibility.Collapsed : Visibility.Visible;
         SelectedRuleCount.Text = $"Выбрано {selected}";
-        RuleCount.Text = SelectedServer == null ? "" : filtered ? $"Найдено {_visible.Length} из {_all.Count}" : $"Правил {_all.Count}";
-        EmptyRules.Visibility = SelectedServer != null && _visible.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RuleCount.Text = SelectedList == null ? "" : filtered ? $"Найдено {_visible.Length} из {_all.Count}" : $"Правил {_all.Count}";
+        EmptyRules.Visibility = SelectedList != null && _visible.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyRules.Text = filtered ? "Поиск ничего не нашёл" : "Правил пока нет";
         RefreshAddButton();
     }
@@ -158,7 +202,7 @@ public partial class RoutingEditor : UserControl
         AddHelp.Text = RuleInputHelp;
         CloseEditButton.Visibility = _editingList ? Visibility.Visible : Visibility.Collapsed;
         PickButton.Visibility = _editingList ? Visibility.Collapsed : Visibility.Visible;
-        PickButton.Content = applications ? "Процессы…" : "Перенести с другого сервера…";
+        PickButton.Content = applications ? "Процессы…" : "Перенести из списка…";
         PickButton.ToolTip = applications ? "Выбрать из списка приложений и процессов" : null;
         PickButton.Margin = new Thickness(0, 6, applications ? 3 : 0, 0);
         BrowseExeButton.Visibility = !_editingList && applications ? Visibility.Visible : Visibility.Collapsed;
@@ -166,7 +210,7 @@ public partial class RoutingEditor : UserControl
     }
 
     private void RefreshAddButton() =>
-        AddButton.IsEnabled = SelectedServer != null && (_editingList || !string.IsNullOrWhiteSpace(AddRuleBox.Text));
+        AddButton.IsEnabled = SelectedList != null && (_editingList || !string.IsNullOrWhiteSpace(AddRuleBox.Text));
 
     private void AddRuleBox_TextChanged(object sender, TextChangedEventArgs e)
     {
@@ -195,8 +239,8 @@ public partial class RoutingEditor : UserControl
 
     private void EditList_Click(object sender, RoutedEventArgs e)
     {
-        if (SelectedServer is not { } server) return;
-        SetListEditing(true, _model!.GetRoutingRuleList(_kind, server));
+        if (SelectedList is not { } server) return;
+        SetListEditing(true, string.Join(Environment.NewLine, Values(server, _kind)));
         EditorStatus.Text = "";
         AddRuleBox.Focus();
     }
@@ -218,37 +262,31 @@ public partial class RoutingEditor : UserControl
 
     private void SaveList()
     {
-        if (SelectedServer is not { } server) return;
-        bool declined = false;
-        bool Confirm(string action, IReadOnlyList<string> changes)
+        if (SelectedList is not { } server) return;
+        try
         {
-            var dialog = new IssuesDialog("Подтвердите изменение списка",
-                $"Правки для «{server.DisplayName}» будут сохранены при применении изменений.", changes, action)
-                { Owner = Window.GetWindow(this) };
-            declined = dialog.ShowDialog() != true;
-            return !declined;
+            var values = ReadValues(AddRuleBox.Text);
+            var old = Values(server, _kind);
+            var changes = old.Except(values).Select(x => "Удалить: " + x).Concat(values.Except(old).Select(x => "Добавить: " + x)).ToList();
+            if (changes.Count != 0 && new IssuesDialog("Подтвердите изменение списка", server.Name, changes, "Заменить список")
+                { Owner = Window.GetWindow(this) }.ShowDialog() != true) return;
+            if (UpdateRules(server, values)) SetListEditing(false);
         }
-
-        bool replaced = _model!.ReplaceRoutingRules(_kind, server, AddRuleBox.Text, Confirm, out string report);
-        if (replaced || (!declined && report.Length == 0)) SetListEditing(false);
-        if (replaced) RefreshRules();
-        Notify(report, replaced ? NotificationKind.Success : NotificationKind.Warning);
+        catch (InvalidDataException ex) { Notify(ex.Message, NotificationKind.Warning); }
     }
+
+    private string[] ReadValues(string text) => RuleCatalog.Normalize(_kind, text.Split(['\r', '\n', ';', ','],
+        StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
     private void Delete_Click(object sender, RoutedEventArgs e) => DeleteRules(all: false);
     private void DeleteAll_Click(object sender, RoutedEventArgs e) => DeleteRules(all: true);
 
     private void DeleteRules(bool all)
     {
-        if (_editingList || SelectedServer is not { } server) return;
+        if (_editingList || SelectedList is not { } server) return;
         var items = all ? _all : _visible.Where(row => row.Selected).Select(row => row.Item).ToArray();
-        bool Confirm(int count) => MessageDialog.Confirm(Window.GetWindow(this),
-            $"Удалить правил: {count}. Сервер «{server.DisplayName}», категория «{CategoryName()}».",
-            "Удалить правила", defaultYes: false);
-        int removed = _model!.DeleteServerRoutingRules(_kind, server, items, Confirm);
-        if (removed == 0) return;
-        Notify($"Удалено правил: {removed}. Примените изменения для сохранения.", NotificationKind.Success);
-        RefreshRules();
+        if (items.Count == 0 || !Confirm($"Удалить правил: {items.Count}. Список «{server.Name}», категория «{CategoryName()}».")) return;
+        UpdateRules(server, Values(server, _kind).Except(items.Select(i => i.Value)).ToArray());
     }
 
     private string CategoryName() => _kind switch
@@ -271,7 +309,7 @@ public partial class RoutingEditor : UserControl
 
     private void AddRules(IEnumerable<string> selected, string typed)
     {
-        if (SelectedServer is not { } server) return;
+        if (SelectedList is not { } server) return;
         var invalid = typed.Split(['\r', '\n', ',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(value => RoutingRuleInput.Normalize(_kind, value) == null).ToArray();
         if (invalid.Length != 0)
@@ -279,17 +317,13 @@ public partial class RoutingEditor : UserControl
             Notify($"Неверный ввод: {string.Join(", ", invalid.Take(3))}. {AddHelp.Text}", NotificationKind.Warning);
             return;
         }
-        bool assigned = _model!.AssignRoutingRules(_kind, server, selected, typed, ConfirmTransfer, out string report);
-        if (assigned)
+        try
         {
-            AddRuleBox.Clear();
-            RefreshRules();
+            var values = Values(server, _kind).Union(ReadValues(typed)).Union(selected).ToArray();
+            if (UpdateRules(server, values)) AddRuleBox.Clear();
         }
-        Notify(report, assigned ? NotificationKind.Success : NotificationKind.Warning);
+        catch (InvalidDataException ex) { Notify(ex.Message, NotificationKind.Warning); }
     }
-
-    private bool ConfirmTransfer(string target, IReadOnlyList<string> rules) => new IssuesDialog("Подтвердите перенос правил",
-        $"Перенести указанные правила на «{target}»?", rules, "Подтвердить перенос") { Owner = Window.GetWindow(this) }.ShowDialog() == true;
 
     private void Pick_Click(object sender, RoutedEventArgs e) => ShowRulePicker(transferOnly: _kind != RedirectKind.Process);
 
@@ -297,11 +331,32 @@ public partial class RoutingEditor : UserControl
 
     private void ShowRulePicker(bool transferOnly)
     {
-        if (SelectedServer is not { } server) return;
-        var picker = new RoutingAssignmentsWindow(_model!, _kind, server, transferOnly) { Owner = Window.GetWindow(this) };
+        if (SelectedList is not { } server) return;
+        Rules? from = null;
+        if (transferOnly)
+        {
+            var options = _model!.RuleLists.Where(l => l.Id != server.Id && l.Source == null && Values(l, _kind).Length > 0).ToArray();
+            if (options.Length == 0) { Notify("В других локальных списках нет правил этой категории.", NotificationKind.Warning); return; }
+            if (options.Length == 1) from = options[0];
+            else
+            {
+                var dialog = Dialog("Перенести из списка", out var panel, out var buttons);
+                var choices = new ListBox { ItemsSource = options, DisplayMemberPath = "Name", SelectedIndex = 0 };
+                panel.Children.Add(choices);
+                buttons.Children.Add(ActionButton("Выбрать", () => dialog.DialogResult = true));
+                if (dialog.ShowDialog() != true || choices.SelectedItem is not Rules source) return;
+                from = source;
+            }
+        }
+        var picker = new RoutingAssignmentsWindow(_model!, _kind, null, transferOnly,
+            from == null ? _model!.RuleLists.SelectMany(l => l.Apps).Distinct().Select(v => new RoutingAssignment(v, "")) :
+                Values(from, _kind).Select(v => new RoutingAssignment(v, from.Name)), from == null ? null : server.Name) { Owner = Window.GetWindow(this) };
         if (picker.ShowDialog() != true) return;
-        Notify(picker.Report, NotificationKind.Success);
-        RefreshRules();
+        if (from == null) { AddRules(picker.Picked, ""); return; }
+        var values = Values(server, _kind).Union(picker.Picked).ToArray();
+        if (values.Length > ClientConfigCodec.MaxRuleCount) { Notify("Слишком много правил.", NotificationKind.Warning); return; }
+        Store(Replace(from, Values(from, _kind).Except(picker.Picked).ToArray()));
+        UpdateRules(server, values);
     }
 
     private void Notify(string message, NotificationKind kind)
@@ -309,9 +364,11 @@ public partial class RoutingEditor : UserControl
         if (!string.IsNullOrWhiteSpace(message)) Notifications.Show("Маршрутизация", message, kind);
     }
 
-    private sealed class RuleRow(RedirectItemViewModel item)
+    private sealed class RuleRow(RedirectItemViewModel item, RulePlan.Intersection[] issues)
     {
         public RedirectItemViewModel Item { get; } = item;
+        public string Display { get; } = item.Value + string.Concat(issues.Select(i => " · " + i.Message));
+        public int Severity { get; } = issues.Any(i => i.Winner == null) ? 2 : issues.Length > 0 ? 1 : 0;
         public bool Selected { get; set; }
     }
 }

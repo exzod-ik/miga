@@ -64,7 +64,7 @@ public partial class MainViewModel
         if (_effectiveConfig is not { } active) return new(false, null, null, null);
         bool libraryChanged = !RuleLists.SequenceEqual(active.RuleLists) &&
             !SameConfig(new() { RuleLists = RuleLists }, new() { RuleLists = active.RuleLists });
-        bool rulesChanged = libraryChanged || SavedClientProfiles.Any(tab =>
+        bool rulesChanged = libraryChanged || !RuleChoices.OrderBy(x => x.Key).SequenceEqual(active.RuleChoices.OrderBy(x => x.Key)) || SavedClientProfiles.Any(tab =>
             HasRuleChanges(tab) || FindRuleProfile(tab.ToServerEntry(false)) is { } original &&
             (original.Binding.Manual != tab.RuleBinding.Manual || !original.Binding.Lists.OrderBy(x => x.Key)
                 .SequenceEqual(tab.RuleBinding.Lists.OrderBy(x => x.Key))));
@@ -214,6 +214,7 @@ public partial class MainViewModel
             FullRoutingProfileId = config.FullRoutingProfileId,
             PrimaryProfileId = config.PrimaryProfileId,
             PendingPackageRouting = config.PendingPackageRouting,
+            RuleChoices = config.RuleChoices,
             RuleLists = config.RuleLists,
             Servers = config.Servers
         };
@@ -229,9 +230,11 @@ public partial class MainViewModel
         if (conflictingOptions.Count > 0 && !_dialogService.ShowIssuesConfirmation("Общие настройки требуют подтверждения",
             "Заменить указанные значения текущими правками?", conflictingOptions)) return false;
         var issues = IsFullRouting ? new List<string>() : RulePlan.Create(CaptureClientConfig()).Warnings;
-        if (issues.Count > 0 && !_dialogService.ShowIssuesConfirmation("Обнаружены пересечения настроек",
-            "Общие части правил будут пропущены. Без других совпадений трафик пойдёт напрямую. " +
-            (saveOnly ? "Сохранить?" : "Применить?"), issues)) return false;
+        if (issues.Count > 0)
+        {
+            _dialogService.ShowError("Разрешите конфликты в разделе «Списки правил».", "Конфликт маршрутов");
+            return false;
+        }
         EnsureProfilesCanBeSaved();
 
         var desired = CaptureClientConfig();
@@ -271,7 +274,7 @@ public partial class MainViewModel
                 {
                     if (changed)
                     {
-                        var priorRevision = await _configService.TrySaveWithRevisionAsync(previous.Config, written) ??
+                        var priorRevision = await _configService.TryRestoreAsync(previous, written) ??
                             throw new IOException("Не удалось восстановить действующую конфигурацию. Правки остались в открытом окне.");
                         if (reconnect || stopWithoutRoute && _localState == ServiceControllerStatus.Stopped)
                             _exchangeNeedsReload = !await RestartTunnelAsync(priorRevision);

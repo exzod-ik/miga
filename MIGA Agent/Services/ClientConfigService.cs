@@ -109,7 +109,8 @@ namespace MIGA_Agent.Services
             try
             {
                 var config = ClientConfigCodec.Decode(reader.ReadToEnd(), out bool migrated);
-                return new(config, Revision(data), migrated);
+                migrated |= RulePlan.Migrate(config);
+                return new(config, Revision(data), migrated) { OriginalBytes = data };
             }
             catch (JsonException ex)
             {
@@ -126,11 +127,19 @@ namespace MIGA_Agent.Services
         public Task<string?> TrySaveWithRevisionAsync(ClientConfig config, ClientConfigSnapshot expected) =>
             SaveAsync(Path.GetFullPath(ConfigFilePath), config, expected);
 
-        private async Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
+        public Task<string?> TryRestoreAsync(ClientConfigSnapshot previous, ClientConfigSnapshot expected) =>
+            previous.OriginalBytes is { } bytes && Revision(bytes) == previous.Revision
+                ? WriteAsync(Path.GetFullPath(ConfigFilePath), bytes, expected)
+                : TrySaveWithRevisionAsync(previous.Config, expected);
+
+        private Task<string?> SaveAsync(string path, ClientConfig config, ClientConfigSnapshot? expected)
         {
             ClientConfigCodec.Validate(config);
-            byte[] data = RulePlan.Encode(config, SerializerOptions);
+            return WriteAsync(path, RulePlan.Encode(config, SerializerOptions), expected);
+        }
 
+        private async Task<string?> WriteAsync(string path, byte[] data, ClientConfigSnapshot? expected)
+        {
             await WriteGate.WaitAsync();
             try
             {

@@ -263,13 +263,13 @@ internal static class UserPackageExchange
         if (!package.Legacy)
         {
             if (package.Platform == "windows")
-                ApplyRules(after, package, destination, s => s.RedirectProcesses, p => p.Apps,
+                ApplyRules(after, package, destination, RedirectKind.Process, s => s.RedirectProcesses, p => p.Apps,
                     value => value.Trim().ToLowerInvariant(), (a,b) => a == b, replace, changes, unchanged, skipped);
-            ApplyRules(after, package, destination, s => s.RedirectIps, p => p.Ipv4,
+            ApplyRules(after, package, destination, RedirectKind.Ip, s => s.RedirectIps, p => p.Ipv4,
                 value => Ipv4Range.TryParse(value, out var range) ? range.ToString() : value,
                 (a,b) => Ipv4Range.TryParse(a, out var first) && Ipv4Range.TryParse(b, out var second) && first.Overlaps(second),
                 replace, changes, unchanged, skipped);
-            ApplyRules(after, package, destination, s => s.RedirectDomains, p => p.Domains,
+            ApplyRules(after, package, destination, RedirectKind.Domain, s => s.RedirectDomains, p => p.Domains,
                 value => UserPackageCodec.Domain(value) ?? value,
                 UserPackageCodec.DomainsOverlap, replace, changes, unchanged, skipped);
         }
@@ -360,9 +360,10 @@ internal static class UserPackageExchange
         var rows = new List<SharedServer>();
         foreach (var server in selected)
         {
+            var rules = ListRoutes(server, config).ToLookup(r => r.Kind, r => r.Value);
             rows.Add(new(ExchangeId(server), DisplayName(server), server.ServerIp,
-                server.ControlPorts.Start, server.ControlPorts.End, server.RedirectProcesses,
-                server.RedirectIps, server.RedirectDomains, null));
+                server.ControlPorts.Start, server.ControlPorts.End, rules[RedirectKind.Process].ToArray(),
+                rules[RedirectKind.Ip].ToArray(), rules[RedirectKind.Domain].ToArray(), null));
         }
 
         UserPackageCodec.Encode(new("windows", rows, routing));
@@ -375,10 +376,13 @@ internal static class UserPackageExchange
         return UserPackageCodec.Encode(new("windows", rows, routing));
     }
 
-    internal static IEnumerable<ExportRoute> ListRoutes(ServerEntry server) =>
-        server.RedirectProcesses.Select(value => new ExportRoute(server, RedirectKind.Process, value))
-            .Concat(server.RedirectIps.Select(value => new ExportRoute(server, RedirectKind.Ip, value)))
-            .Concat(server.RedirectDomains.Select(value => new ExportRoute(server, RedirectKind.Domain, value)));
+    internal static IEnumerable<ExportRoute> ListRoutes(ServerEntry server, ClientConfig? config = null)
+    {
+        var local = config?.RuleLists.Where(l => l.Source == null && server.Binding.Lists.ContainsKey(l.Id)).ToArray() ?? [];
+        return server.RedirectProcesses.Concat(local.SelectMany(l => l.Apps)).Distinct().Select(value => new ExportRoute(server, RedirectKind.Process, value))
+            .Concat(server.RedirectIps.Concat(local.SelectMany(l => l.Ips)).Distinct().Select(value => new ExportRoute(server, RedirectKind.Ip, value)))
+            .Concat(server.RedirectDomains.Concat(local.SelectMany(l => l.Domains)).Distinct().Select(value => new ExportRoute(server, RedirectKind.Domain, value)));
+    }
 
     internal static IEnumerable<ImportRoute> ListImportRoutes(SharedServer server, string platform) =>
         (platform == "windows" ? server.Apps : []).Select(value => new ImportRoute(server.Id, RedirectKind.Process, value))
@@ -468,7 +472,7 @@ internal static class UserPackageExchange
     private static bool SameEndpoint(ServerEntry profile, SharedServer server) =>
         SameHost(profile, server) && profile.ControlPorts.Start == server.First && profile.ControlPorts.End == server.Last;
 
-    private static void ApplyRules(ClientConfig config, UserPackage package, Dictionary<string, ServerEntry> mapping,
+    private static void ApplyRules(ClientConfig config, UserPackage package, Dictionary<string, ServerEntry> mapping, RedirectKind kind,
         Func<ServerEntry, List<string>> existingRules, Func<SharedServer, IReadOnlyList<string>> packageRules,
         Func<string, string> key, Func<string, string, bool> overlaps, bool replace,
         List<string> changes, List<string> unchanged, List<string> skipped)
@@ -486,6 +490,26 @@ internal static class UserPackageExchange
         {
             var retained = new HashSet<string>(StringComparer.Ordinal);
             var desiredSet = desired.ToHashSet(StringComparer.Ordinal);
+            if (replace)
+            {
+                for (int i = 0; i < config.RuleLists.Count; i++)
+                {
+                    var list = config.RuleLists[i];
+                    if (list.Source != null || !owner.Binding.Lists.ContainsKey(list.Id)) continue;
+                    var values = kind == RedirectKind.Process ? list.Apps : kind == RedirectKind.Domain ? list.Domains : list.Ips;
+                    var keep = values.Where(rule => desiredSet.Contains(key(rule))).ToArray();
+                    if (keep.Length == values.Length) continue;
+                    if (config.Servers.Any(other => other != owner && other.Binding.Lists.ContainsKey(list.Id)))
+                        throw new InvalidDataException($"Сначала выберите один сервер для списка «{list.Name}».");
+                    foreach (var rule in values.Except(keep)) changes.Add($"Удалить {rule} из «{list.Name}» → {DisplayName(owner)}");
+                    config.RuleLists[i] = kind switch
+                    {
+                        RedirectKind.Process => list with { Apps = keep },
+                        RedirectKind.Domain => list with { Domains = keep },
+                        _ => list with { Ips = keep }
+                    };
+                }
+            }
             existingRules(owner).RemoveAll(rule =>
             {
                 string normalized = key(rule);
@@ -495,8 +519,8 @@ internal static class UserPackageExchange
             });
         }
 
-        var localRules = config.Servers.SelectMany(server => existingRules(server)
-            .Select(value => (Owner: server, Key: key(value)))).ToList();
+        var localRules = config.Servers.SelectMany(server => ListRoutes(server, config)
+            .Where(route => route.Kind == kind).Select(route => (Owner: server, Key: key(route.Value)))).ToList();
         foreach (var (owner, desired) in desiredByTarget)
         {
             foreach (string incoming in desired)

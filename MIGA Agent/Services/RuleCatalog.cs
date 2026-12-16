@@ -16,7 +16,12 @@ internal static class RuleCatalog
     private static readonly string FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MIGA", "rules-source");
     private const string DefaultSource = "https://miga.exzod.dev";
     private static Func<string, Task<string>> Document = DirectAsync;
-    internal static void UseWebView(Func<string, Task<string>> loader) => Document = loader;
+    internal static Func<string, Task<string>> UseWebView(Func<string, Task<string>> loader)
+    {
+        var previous = Document;
+        Document = loader;
+        return previous;
+    }
     internal static string Source => ResolveSource(File.Exists(FileName) ? File.ReadAllText(FileName) : null);
 
     internal static string ResolveSource(string? value) => string.IsNullOrWhiteSpace(value) ? DefaultSource : value.Trim();

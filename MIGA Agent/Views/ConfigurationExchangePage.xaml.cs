@@ -284,7 +284,7 @@ public partial class ConfigurationExchangePage : UserControl
                 string name = UserPackageExchange.DisplayName(server);
                 var serverBox = AddExportOption(ExportServers, $"{name} · {server.ServerIp}");
                 _serverChecks.Add((server, serverBox));
-                foreach (var route in UserPackageExchange.ListRoutes(server))
+                foreach (var route in UserPackageExchange.ListRoutes(server, _exportConfig))
                     _routeChecks.Add((route, AddExportOption(ExportRoutes, $"{route.Value} → {name}")));
             }
             ExportSettings.IsChecked = true;

@@ -142,8 +142,16 @@ public partial class MainViewModel
         _unpublishedSessionPolls = 0;
     }
 
+    public bool HasBlockingRuleConflicts { get; private set; }
+
     private void NotifyHomeStatus()
     {
+        bool blocked = !IsFullRouting && HasPreparedChanges && PlanLists().Warnings.Count > 0;
+        if (HasBlockingRuleConflicts != blocked)
+        {
+            HasBlockingRuleConflicts = blocked;
+            OnPropertyChanged(nameof(HasBlockingRuleConflicts));
+        }
         OnPropertyChanged(nameof(CanInteractWithConfiguration));
         OnPropertyChanged(nameof(CanToggleHomeSplit));
         OnPropertyChanged(nameof(ReconnectRequired));

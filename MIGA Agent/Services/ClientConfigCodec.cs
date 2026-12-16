@@ -88,6 +88,8 @@ public static class ClientConfigCodec
         if (root.TryGetProperty("rule_lists", out var lists))
             config.RuleLists = lists.Deserialize<List<RuleList>>() ?? throw Invalid();
         else if (config.Servers.Count != 0) migrated = true;
+        if (root.TryGetProperty("rule_choices", out var choices))
+            config.RuleChoices = choices.Deserialize<Dictionary<string, string>>() ?? throw Invalid();
         Validate(config);
         return config;
     }

@@ -248,7 +248,8 @@ internal static class MigaIncomingDataTests
             var hidden = settings.Servers.Single(entry => entry.ProfileId == importedId);
             var knownRoute = settings.Servers.Single(entry => entry.ProfileId == routeId);
             Check(settings.Servers.Count == 2 && hidden.HiddenFromRoutes && !hidden.Enabled &&
-                settings.PrimaryProfileId == routeId && knownRoute.Enabled && knownRoute.RedirectDomains.SequenceEqual(["keep.example"]) &&
+                settings.PrimaryProfileId == routeId && knownRoute.Enabled &&
+                RulePlan.Create(settings).Routes[settings.Servers.IndexOf(knownRoute)].RedirectDomains.SequenceEqual(["keep.example"]) &&
                 access.Imports == 1 && access.Values[importedId] == invitation && !File.Exists(admin.FilePath),
                 "import changed routing, replaced an SSH record or duplicated a hidden invitation");
             OpenSection("VpnServersTab");

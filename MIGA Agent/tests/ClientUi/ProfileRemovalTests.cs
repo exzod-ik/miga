@@ -161,8 +161,12 @@ internal static class ProfileRemovalTests
         var model = new MainViewModel(runtime, config, dialogs, profiles);
         await model.Initialization;
         var first = model.Servers[0]; var second = model.Servers[1]; var third = model.Servers[2];
-        Check(model.AssignRoutingRules(RedirectKind.Process, first, ["keep-draft.exe"], "", (_, _) => false, out _), "couldn't create retained draft");
-        Check(model.AssignRoutingRules(RedirectKind.Process, third, ["remove-draft.exe"], "", (_, _) => false, out _), "couldn't create deleted draft");
+        var retained = model.RuleLists.Single(list => first.RuleBinding.Lists.ContainsKey(list.Id));
+        model.RuleLists[model.RuleLists.IndexOf(retained)] = retained with { Apps = ["primary.exe", "keep-draft.exe"] };
+        var draft = new RuleList(Guid.NewGuid().ToString(), "Draft", ["remove-draft.exe"], [], []);
+        third.RuleBinding.Lists[draft.Id] = true;
+        model.RuleLists.Add(draft);
+        model.ListsChanged();
         if (!full)
         {
             await CheckRoutingMenuAsync(directory, model, dialogs, third, config);
@@ -173,8 +177,8 @@ internal static class ProfileRemovalTests
             runtime.Stops == 0 && runtime.LastApplied is null && profiles.Removed.Count == 0 && !model.Servers.Contains(third),
             "ordinary removal was not staged");
         var disk = await config.LoadAsync();
-        Check(disk.Servers.Count == 3 && disk.Servers[0].RedirectProcesses.SequenceEqual(["primary.exe"]) &&
-            first.RedirectProcesses.Any(rule => rule.Value == "keep-draft.exe") &&
+        Check(disk.Servers.Count == 3 && RulePlan.Create(disk).Routes[0].RedirectProcesses.SequenceEqual(["primary.exe"]) &&
+            model.RuleLists.Any(list => list.Id == retained.Id && list.Apps.Contains("keep-draft.exe")) &&
             !File.Exists(config.ConfigFilePath + ".draft.json"), "local deletion altered the active configuration");
         Check(await model.SaveAndApplyConfigurationAsync() && profiles.Removed.SequenceEqual([unused]),
             "apply did not remove the selected profile");
@@ -195,7 +199,8 @@ internal static class ProfileRemovalTests
         disk = await config.LoadAsync();
         var hidden = disk.Servers.Single(row => row.ProfileId == (full ? primary : secondary));
         Check(hidden.HiddenFromRoutes && !hidden.Enabled && profiles.Removed.SequenceEqual([unused]) &&
-            (full ? hidden.RedirectProcesses.Contains("primary.exe") : hidden.RedirectDomains.Contains("active.example")),
+            disk.RuleLists.Any(list => hidden.Binding.Lists.ContainsKey(list.Id) &&
+                (full ? list.Apps.Contains("primary.exe") : list.Domains.Contains("active.example"))),
             "hiding did not preserve the saved profile, credentials, and rules");
         Check(disk.RoutingMode == (full ? "full" : "split") && disk.PrimaryProfileId == (full ? secondary : primary),
             "active deletion left invalid primary or mode");
@@ -248,7 +253,8 @@ internal static class ProfileRemovalTests
                     RaiseRowAction("Удалить подключение с этого устройства");
                     string message = await checks.ExpectedError.Task.WaitAsync(TimeSpan.FromSeconds(5));
                     Check(message.Contains("список администрируемых серверов") && message.Contains("Подключение и правила маршрутизации сохранены") &&
-                        window.IsVisible && model.Servers.Contains(selected) && selected.RedirectProcesses.Any(rule => rule.Value == "remove-draft.exe") &&
+                        window.IsVisible && model.Servers.Contains(selected) &&
+                        model.RuleLists.Any(l => selected.RuleBinding.Lists.ContainsKey(l.Id) && l.Apps.Contains("remove-draft.exe")) &&
                         clientBefore == await File.ReadAllTextAsync(config.ConfigFilePath) && !File.Exists(config.ConfigFilePath + ".draft.json") &&
                         invalidAdmin == await File.ReadAllTextAsync(admin.FilePath), "damaged VPS data closed WPF, changed state or gave an unclear error");
                 }
@@ -264,10 +270,10 @@ internal static class ProfileRemovalTests
                 menu.IsOpen = false;
             }
             var editor = (RoutingEditor)window.FindName("RoutesPanel");
-            ((RadioButton)editor.FindName("DomainTab")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-            Check(editor.IsVisible && ReferenceEquals(((ComboBox)editor.FindName("ServerBox")).SelectedItem, selected) &&
-                ((ListBox)editor.FindName("RuleList")).Items.Count == 0 && model.HomePrimary == model.Servers[0],
-                "routing menu used a same-name row, changed primary or didn't show empty rules");
+            var filter = (ComboBox)editor.FindName("RouteServer");
+            Check(editor.IsVisible && filter.SelectedIndex == model.RouteClientProfiles.ToList().IndexOf(selected) + 2 &&
+                ((StackPanel)editor.FindName("ListRows")).Children.OfType<DockPanel>().Count() == 1 && model.HomePrimary == model.Servers[0],
+                "routing menu used a same-name row, changed primary or didn't show assigned list");
         }
         finally { window.Close(); resources.Remove(pages); resources.Remove(fluent); }
     }

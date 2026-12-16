@@ -380,9 +380,21 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal fun changeLists(list: RuleList? = null, importKey: String? = null, update: (RuleLibrary) -> RuleLibrary) = change {
+    internal fun changeLists(list: RuleList? = null, importKey: String? = null, onSuccess: () -> Unit = {},
+                             update: (RuleLibrary) -> RuleLibrary) = change(onSuccess = onSuccess) {
         val updated = repository.changeLists(update)
         if (list != null && importKey != null) catalogImports.stage(list, importKey)
+        updated
+    }
+
+    internal fun importLists(items: List<CatalogItem>, server: String?, active: Boolean) = change {
+        val updated = repository.changeLists { library ->
+            items.fold(library) { lib, item ->
+                val list = requireNotNull(item.list)
+                lib.store(list.copy(name = lib.uniqueName(list.name))).bind(list.id, server, active)
+            }
+        }
+        items.forEach { item -> item.importKey?.let { catalogImports.stage(requireNotNull(item.list), it) } }
         updated
     }
 
@@ -395,7 +407,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun normalize(settings: SavedSettings): SavedSettings {
-        val updated = routingDefaults(settings)
+        val updated = routingDefaults(settings.unified())
         if (updated != settings) editor.write(SettingsCodec.encode(updated), updated.full)
         return updated
     }
@@ -449,6 +461,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         editLock.withLock {
             if (!mutableDirty.value) return
             val changes = editor.changes()
+            require(changes.after.full.enabled || RoutePlan(changes.after).conflicts.isEmpty()) { "Разрешите конфликты в списках правил" }
             val rollback = updateVpn(changes.after)
             try {
                 val importedTheme = editor.theme.takeIf { it != editor.originalTheme }

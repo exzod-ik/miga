@@ -16,33 +16,36 @@ public partial class RoutingAssignmentsWindow : Window
 {
     private readonly MainViewModel _model;
     private readonly RedirectKind _kind;
-    private readonly ServerTabViewModel _target;
+    private readonly ServerTabViewModel? _target;
+    private readonly string? _listTarget;
+    internal string[] Picked { get; private set; } = [];
     private readonly List<RoutingChoice> _choices;
     private ListCollectionView? _filteredChoices;
     private readonly string _listHeading;
 
-    internal RoutingAssignmentsWindow(MainViewModel model, RedirectKind kind, ServerTabViewModel target, bool transferOnly)
+    internal RoutingAssignmentsWindow(MainViewModel model, RedirectKind kind, ServerTabViewModel? target, bool transferOnly, IEnumerable<RoutingAssignment>? choices = null, string? listTarget = null)
     {
         _model = model;
+        _listTarget = listTarget;
         _kind = kind;
         _target = target;
-        _choices = model.GetRoutingAssignments(kind, excludeServer: transferOnly ? target : null)
+        _choices = (choices ?? model.GetRoutingAssignments(kind, excludeServer: transferOnly ? target : null))
             .Select(rule => new RoutingChoice(rule.Value, rule.Servers)).ToList();
         InitializeComponent();
 
         (Title, _listHeading) = kind switch
         {
             RedirectKind.Process when !transferOnly => ("Приложения и процессы", "Запущенные, установленные и назначенные"),
-            RedirectKind.Process => ("Перенос правил для приложений", "Правила других серверов"),
-            RedirectKind.Ip => ("Назначение IP-адресов", "Правила других серверов"),
-            _ => ("Назначение доменов", "Правила других серверов")
+            RedirectKind.Process => ("Перенос правил для приложений", "Правила других списков"),
+            RedirectKind.Ip => ("Назначение IP-адресов", "Правила других списков"),
+            _ => ("Назначение доменов", "Правила других списков")
         };
         Heading.Text = Title;
         BrowseButton.Visibility = transferOnly ? Visibility.Collapsed : Visibility.Visible;
         if (transferOnly)
         {
             AssignButton.Content = "Перенести";
-            if (_choices.Count == 0) Status.Text = "На других серверах нет правил этой категории.";
+            if (_choices.Count == 0) Status.Text = "В других списках нет правил этой категории.";
         }
 
         RefreshChoices();
@@ -164,6 +167,13 @@ public partial class RoutingAssignmentsWindow : Window
     private void Assign_Click(object sender, RoutedEventArgs e)
     {
         var selected = _choices.Where(choice => choice.IsSelected).Select(choice => choice.Value);
+        if (_target == null)
+        {
+            Picked = selected.ToArray();
+            if (_listTarget != null && !ConfirmTransfer(_listTarget, Picked)) return;
+            DialogResult = true;
+            return;
+        }
         if (_model.AssignRoutingRules(_kind, _target, selected, string.Empty, ConfirmTransfer, out string report))
         {
             Report = report;

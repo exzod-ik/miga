@@ -126,6 +126,6 @@ public partial class MainViewModel
         if (!HasVpnAccess(entry)) return false;
         if (config.RoutingMode == "full") return config.FullRoutingProfileId == entry.ProfileId;
         string? primary = config.PrimaryProfileId.Length == 0 ? config.Servers.FirstOrDefault(HasVpnAccess)?.ProfileId : config.PrimaryProfileId;
-        return primary == entry.ProfileId || entry.RedirectProcesses.Count != 0 || entry.RedirectDomains.Count != 0 || entry.RedirectIps.Count != 0;
+        return primary == entry.ProfileId || entry.Binding.Lists.ContainsValue(true) || entry.RedirectProcesses.Count != 0 || entry.RedirectDomains.Count != 0 || entry.RedirectIps.Count != 0;
     }
 }

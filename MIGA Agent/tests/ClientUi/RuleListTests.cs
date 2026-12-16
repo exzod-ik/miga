@@ -66,18 +66,34 @@ internal static class RuleListTests
         string device = CatalogImports.Fingerprint(key, "device");
         Check(device.Length == 64 && device == CatalogImports.Fingerprint(key, "device"));
         Check(device != CatalogImports.Fingerprint(key, "other") && device != CatalogImports.Fingerprint(new('b', 64), "device"));
-        config.RuleLists.Add(list);
+        config.RuleLists.Add(list with { EnableWhenAssigned = true });
+        var waiting = ClientConfigCodec.Decode(System.Text.Encoding.UTF8.GetString(RulePlan.Encode(config, new())), out _);
+        Check(waiting.RuleLists.Single().EnableWhenAssigned && RulePlan.Create(waiting).Routes.All(r => !r.RedirectDomains.Contains("chat.example.org")));
+        config.RuleLists[0] = list;
         a.Binding.Lists[list.Id] = false;
         b.Binding.Lists[list.Id] = true;
         ClientConfigCodec.Validate(config);
         var plan = RulePlan.Create(config);
-        Check(plan.Warnings.Count == 3 && plan.Routes[0].RedirectProcesses.SequenceEqual(["two.exe"]));
-        Check(plan.Routes[0].RedirectIps.SequenceEqual(["1.1.1.1-1.1.1.3", "1.1.1.7-1.1.1.10"]));
+        Check(plan.Warnings.Count == 0 && plan.Intersections.Count == 3 && plan.Routes[0].RedirectProcesses.SequenceEqual(["one.exe", "two.exe"]));
+        Check(plan.Routes[0].RedirectIps.SequenceEqual(["1.1.1.1-1.1.1.3", "1.1.1.4-1.1.1.6", "1.1.1.7-1.1.1.10"]));
         Check(plan.Routes[1].RedirectIps.Count == 0);
         var saved = RulePlan.Encode(config, new());
         var restored = ClientConfigCodec.Decode(System.Text.Encoding.UTF8.GetString(saved), out _);
         Check(restored.Servers[0].RedirectIps.SequenceEqual(a.RedirectIps) && restored.Servers[1].RedirectProcesses.Count == 0);
         Check(restored.RuleLists.Single().Version == 2 && restored.Servers[1].Binding.Lists[list.Id]);
+        Check(RulePlan.Migrate(restored) && !RulePlan.Migrate(restored));
+        Check(restored.RuleLists.Count == 2 && restored.Servers[0].RedirectProcesses.Count == 0);
+        restored.RuleLists[0] = list with { Source = null, Version = 0, RemoteId = 0 };
+        var conflict = RulePlan.Create(restored);
+        Check(conflict.Warnings.Count == 3);
+        try { RulePlan.Encode(restored, new()); throw new Exception("Conflict bypass"); } catch (InvalidDataException) { }
+        foreach (var entry in conflict.Intersections) restored.RuleChoices[entry.Key] = list.Id;
+        var decided = ClientConfigCodec.Decode(System.Text.Encoding.UTF8.GetString(RulePlan.Encode(restored, new())), out _);
+        var routes = RulePlan.Create(decided);
+        Check(routes.Warnings.Count == 0 && routes.Routes[1].RedirectDomains.Single() == "chat.example.org");
+        Check(routes.Routes[1].RedirectIps.Single() == "1.1.1.4-1.1.1.6" && routes.Routes[0].RedirectIps.Count == 2);
+        decided.Servers[1].Enabled = false;
+        Check(RulePlan.Create(decided).Routes[0].RedirectProcesses.Contains("one.exe"));
         a.Binding.Lists[list.Id] = true;
         try { ClientConfigCodec.Validate(config); throw new Exception("Duplicate activation"); } catch (InvalidDataException) { }
         b.Enabled = false;

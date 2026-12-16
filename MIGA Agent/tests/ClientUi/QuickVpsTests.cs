@@ -133,8 +133,10 @@ internal static class QuickVpsTests
         Check(await model.SaveHiddenAdminInvitationAsync(current, "Replacement", replaceObsolete: true),
             "an already-saved current invitation prevented cleanup after completed installation");
         var after = await config.LoadAsync();
+        RulePlan.Migrate(old);
         var expected = old.Servers.Where(row => row.ProfileId != oldAdmin).ToArray();
         Check(after.PrimaryProfileId == route && after.Servers.Count == 5 && access.Imports == 1 && access.Removed.SequenceEqual([oldAdmin]) &&
+            JsonSerializer.Serialize(after.RuleLists) == JsonSerializer.Serialize(old.RuleLists) &&
             JsonSerializer.Serialize(after.Servers.Where(row => row.ProfileId != newAdmin).ToArray()) == JsonSerializer.Serialize(expected) &&
             model.Servers.Contains(editedProfile) && editedProfile.RedirectDomains.Single().Value == "draft.example",
             "superseded invitation cleanup changed routing settings, a different endpoint, or a draft");
@@ -227,13 +229,18 @@ internal static class QuickVpsTests
             normal.ConnectionName == "Pending" && model.RouteClientProfiles.SequenceEqual([normal]) &&
             model.HomePrimary == normal && runtime.Changes == 0, "admin import changed the draft or active tunnel");
         Check(model.StageRouteVisibility(admin, false) && model.RouteClientProfiles.Contains(admin.Profile), "local restoration failed");
-        admin.Profile.RedirectDomains.Add(new("admin.example"));
+        var local = new RuleList(Guid.NewGuid().ToString(), "Admin routes", [], ["admin.example"], []);
+        model.RuleLists.Add(local);
+        admin.Profile.RuleBinding.Lists[local.Id] = true;
+        model.ListsChanged();
         Check(await model.ChooseHomeProfileAsync(admin.Profile), "could not choose restored profile as primary");
         Check(await model.SaveAndApplyConfigurationAsync(), "could not apply restored profile: " + model.ApplyPreparedError);
         Check(model.StageRouteVisibility(admin, true) && model.HomePrimary == normal && !model.RouteClientProfiles.Contains(admin.Profile),
             "hiding a profile changed the incorrect primary");
         Check(await model.SaveAndApplyConfigurationAsync(), "could not apply profile hiding");
-        Check((await config.ReadSnapshotAsync()).Config.Servers.Single(row => row.ProfileId == adminId).RedirectDomains.SequenceEqual(["admin.example"]),
+        var hidden = (await config.ReadSnapshotAsync()).Config;
+        var hiddenServer = hidden.Servers.Single(row => row.ProfileId == adminId);
+        Check(hidden.RuleLists.Any(l => hiddenServer.Binding.Lists.ContainsKey(l.Id) && l.Domains.SequenceEqual(["admin.example"])),
             "hiding removed the profile's domain rule");
         var normalCard = (await model.ReadAdminCardProfilesAsync()).Single(row => row.Id == normalId);
         Check(model.StageRouteVisibility(normalCard, true) && await model.SaveAndApplyConfigurationAsync() &&
@@ -241,7 +248,7 @@ internal static class QuickVpsTests
             "hiding the last route left the local capture running");
         Check(model.StageRouteVisibility(admin, false) && await model.SaveAndApplyConfigurationAsync() &&
             access.Imports == 1 && admin.Profile.StoredCredentialId == adminId &&
-            admin.Profile.RedirectDomains.Single().Value == "admin.example", "restoring replaced profile access or rules");
+            admin.Profile.RuleBinding.Lists[local.Id] && model.RuleLists.Contains(local), "restoring replaced profile access or rules");
     }
 
     private static async Task CheckRouteVisibilityOnCloseAsync(string root)
@@ -430,7 +437,7 @@ internal static class QuickVpsTests
             await reopened.RefreshQuickProfilesAsync();
             var revoked = model.Servers.Single(tab => tab.DisplayName == "NewYork");
             Check(reopened.ShowConnectThisDevice && revoked.RequiresInvitation && revoked.ProfileId == null &&
-                revoked.RedirectDomains.Any(rule => rule.Value == "preserve-after-revoke.example") &&
+                model.RuleLists.Any(l => revoked.RuleBinding.Lists.ContainsKey(l.Id) && l.Domains.Contains("preserve-after-revoke.example")) &&
                 access.Removed.Count == 0, "revocation did not restore the local connection action and preserve the server");
 
             ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
@@ -446,7 +453,8 @@ internal static class QuickVpsTests
             await reopened.ConnectThisDeviceCommand.ExecuteAsync(null);
             Check(!reopened.ShowConnectThisDevice && remote.Created.Count == 2 && access.Imports == 1 &&
                 model.Servers.Count == 2 && runtime.Changes == 1 &&
-                model.Servers.Single(tab => tab.DisplayName == "NewYork").RedirectDomains.Any(rule => rule.Value == "preserve-after-revoke.example"),
+                model.RuleLists.Any(l => model.Servers.Single(tab => tab.DisplayName == "NewYork").RuleBinding.Lists.ContainsKey(l.Id) &&
+                    l.Domains.Contains("preserve-after-revoke.example")),
                 "reissuing access duplicated the server, lost its rules, or changed the active VPN");
             Check(await model.SaveAndApplyConfigurationAsync() && access.Imports == 2 && runtime.Changes == 2,
                 "explicit apply did not replace the revoked invitation");
@@ -475,8 +483,8 @@ internal static class QuickVpsTests
             var rebuilt = new MainViewModel(runtime, config, dialogs, access);
             await rebuilt.Initialization;
             Check(final.Servers.Single().ProfileId == existingId && final.Servers[0].ConnectionName == "Adjacent" &&
-                final.PrimaryProfileId == existingId && final.Servers[0].RedirectDomains.SequenceEqual(["preserve.example"]) &&
-                rebuilt.Servers.Single().RedirectProcesses.Any(rule => rule.Value == "keep-draft.exe") &&
+                final.PrimaryProfileId == existingId && RulePlan.Create(final).Routes[0].RedirectDomains.SequenceEqual(["preserve.example"]) &&
+                rebuilt.PlanLists().Routes.Single().RedirectProcesses.Contains("keep-draft.exe") &&
                 access.Removed.SequenceEqual([importedId, replacementId]) && runtime.Changes == 3 && !model.ExchangeNeedsReload,
                 "local removal deleted the wrong row, lost the neighboring draft or changed live VPN");
         }

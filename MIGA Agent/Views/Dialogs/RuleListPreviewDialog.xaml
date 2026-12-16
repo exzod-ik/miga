@@ -1,0 +1,79 @@
+<Window x:Class="MIGA_Agent.Views.Dialogs.RuleListPreviewDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+        Width="600" MinWidth="450" MinHeight="340">
+    <Border Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Padding="18,16">
+        <DockPanel>
+            <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                <Button DockPanel.Dock="Right" Content="Закрыть" IsCancel="True" Padding="16,6"/>
+                <TextBlock x:Name="Count" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           AutomationProperties.LiveSetting="Polite"/>
+            </DockPanel>
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                <TextBlock x:Name="SourceInfo" DockPanel.Dock="Right" VerticalAlignment="Center"
+                           Margin="8,0,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                <WrapPanel x:Name="Categories"/>
+            </DockPanel>
+            <Grid DockPanel.Dock="Top" Margin="0,0,0,10">
+                <TextBox x:Name="Search" TextChanged="Search_Changed" AutomationProperties.Name="Поиск по правилам"/>
+                <TextBlock x:Name="Placeholder" Text="Поиск по правилам" IsHitTestVisible="False" Margin="10,0"
+                           VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+            </Grid>
+            <TextBlock x:Name="Summary" DockPanel.Dock="Top" Margin="0,0,0,10" TextWrapping="Wrap">
+                <Hyperlink x:Name="CommonLink" Click="Details_Click" ToolTip="Посмотреть приоритет правил">
+                    <Run x:Name="CommonMessage"/>
+                </Hyperlink>
+            </TextBlock>
+            <Border Style="{StaticResource TabPageFrame}">
+                <Grid>
+                    <ListBox x:Name="Rows" MaxHeight="Infinity" HorizontalContentAlignment="Stretch" BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             Background="Transparent" Padding="0" AutomationProperties.Name="Правила из каталога">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="Padding" Value="0"/>
+                                <Setter Property="Margin" Value="0"/>
+                                <Setter Property="BorderThickness" Value="0"/>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderThickness="0,0,0,1" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                                        MinHeight="31" Padding="10,5">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Value}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="1" Visibility="{Binding DetailVisibility}"
+                                                   VerticalAlignment="Center" Margin="12,0,0,0" MaxWidth="195" TextWrapping="Wrap">
+                                            <Hyperlink Click="Details_Click" Tag="{Binding Issues}" ToolTip="Посмотреть приоритет правил">
+                                                <Hyperlink.Style>
+                                                    <Style TargetType="Hyperlink">
+                                                        <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HasError}" Value="True">
+                                                                <Setter Property="Foreground" Value="{DynamicResource MigaRuleConflictBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Hyperlink.Style>
+                                                <Run Text="{Binding Message, Mode=OneWay}"/>
+                                            </Hyperlink>
+                                        </TextBlock>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                </Grid>
+            </Border>
+        </DockPanel>
+    </Border>
+</Window>

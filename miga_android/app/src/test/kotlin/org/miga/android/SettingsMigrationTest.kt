@@ -71,7 +71,7 @@ class SettingsMigrationTest {
                     out.writeUTF("*.Example.ORG.")
                 }
             }
-            if (version >= 9) RuleLibrary().write(out)
+            if (version >= 9) repeat(3) { out.writeInt(0) }
         }
         return Base64.getEncoder().encodeToString(bytes.toByteArray())
     }
@@ -79,9 +79,9 @@ class SettingsMigrationTest {
     @Test fun legacyEquivalentRowsCollapseWhileDistinctOverlapsSurviveReopen() = runBlocking {
         val store = Store(document(5, repeatedRules = true))
         val configured = SettingsRepository(store, Secrets()) { false }.load()
-        assertEquals(listOf(ipRule, "88888888-8888-4888-8888-888888888888"), configured.ipv4Rules.map { it.id })
-        assertEquals(listOf(domainRule), configured.domainRules.map { it.id })
-        assertEquals(mapOf("org.example.one" to first, "org.example.two" to second), configured.assignments)
+        assertEquals(listOf("9.9.9.0/24", "9.9.9.128/25"), configured.library.lists.flatMap { it.ips })
+        assertEquals(listOf("*.example.org"), configured.library.lists.flatMap { it.domains })
+        assertEquals(mapOf("org.example.one" to first, "org.example.two" to second), RoutePlan(configured).apps)
         assertEquals(configured, SettingsRepository(store, Secrets()) { false }.load())
         assertEquals(1, store.writes)
     }
@@ -127,18 +127,52 @@ class SettingsMigrationTest {
         assertTrue(secrets.reads.isEmpty())
     }
 
+    @Test fun previousLibraryKeepsAssignmentsAndPriorityChoices() {
+        val prefix = Base64.getDecoder().decode(document(12))
+        val bytes = ByteArrayOutputStream()
+        val key = "a".repeat(64)
+        DataOutputStream(bytes).use { out ->
+            out.write(prefix, 0, prefix.size - 12)
+            out.writeInt(1)
+            out.writeUTF(domainRule)
+            out.writeUTF("Видео")
+            out.writeInt(0)
+            out.writeInt(1)
+            out.writeUTF("video.example.net")
+            out.writeInt(0)
+            out.writeUTF("")
+            out.writeLong(0)
+            out.writeLong(0)
+            out.writeInt(1)
+            out.writeUTF(second)
+            out.writeInt(1)
+            out.writeUTF(domainRule)
+            out.writeBoolean(true)
+            out.writeInt(0)
+            out.writeInt(1)
+            out.writeUTF(key)
+            out.writeUTF(domainRule)
+            out.writeUTF("auto")
+        }
+        val saved = SettingsCodec.decode(Base64.getEncoder().encodeToString(bytes.toByteArray()))
+        assertTrue(saved.library.enableWhenAssigned.isEmpty())
+        assertEquals(mapOf(key to domainRule), saved.library.choices)
+        assertEquals(mapOf(domainRule to true), saved.library.assignments[second])
+        assertEquals(saved, SettingsCodec.decode(SettingsCodec.encode(saved)))
+    }
+
     @Test fun schemaSixOpensInSplitModeWithWorkingProfilesAndAllRules() = runBlocking {
         val store = Store(document(6))
         val saved = SettingsRepository(store, Secrets()) { false }.load()
-        assertEquals(11, saved.schemaVersion)
+        assertEquals(13, saved.schemaVersion)
         assertTrue(saved.profiles.all { it.enabled })
         assertEquals(ProtocolLimit.Automatic, saved.protocolLimit)
         assertEquals(CaptureMode.PUBLIC_IPV4_RULES, saved.captureMode)
         assertFalse(saved.full.strict)
         assertNull(saved.full.profileId)
-        assertEquals(setOf(first, second), saved.assignments.values.toSet())
-        assertEquals(second, saved.ipv4Rules.single().profileId)
-        assertEquals(first, saved.domainRules.single().profileId)
+        assertEquals(setOf(first, second), RoutePlan(saved).apps.values.toSet())
+        assertEquals(second, RoutePlan(saved).ips.single().profileId)
+        assertEquals(first, RoutePlan(saved).domains.single().profileId)
         assertFalse(saved.profiles.any { it.requiresInvitation })
         assertEquals(saved, SettingsCodec.decode(store.value))
     }
@@ -149,13 +183,13 @@ class SettingsMigrationTest {
             val secrets = Secrets()
             val repository = SettingsRepository(store, secrets) { false }
             val saved = repository.load()
-            assertEquals(11, saved.schemaVersion)
+            assertEquals(13, saved.schemaVersion)
             assertEquals(listOf(first, second), saved.profiles.map { it.id })
             assertEquals(listOf("First", "Second"), saved.profiles.map { it.name })
             assertEquals(first, saved.activeProfileId)
-            assertEquals(mapOf("org.example.one" to first, "org.example.two" to if (version == 1) first else second), saved.assignments)
-            assertEquals(if (version >= 3) listOf(SavedIpv4Rule(ipRule, second, "9.9.9.0/24")) else emptyList<SavedIpv4Rule>(), saved.ipv4Rules)
-            assertEquals(if (version >= 4) listOf(SavedDomainRule(domainRule, first, "*.example.org")) else emptyList<SavedDomainRule>(), saved.domainRules)
+            assertEquals(mapOf("org.example.one" to first, "org.example.two" to if (version == 1) first else second), RoutePlan(saved).apps)
+            assertEquals(if (version >= 3) listOf("9.9.9.0/24") else emptyList(), saved.library.lists.flatMap { it.ips })
+            assertEquals(if (version >= 4) listOf("*.example.org") else emptyList(), saved.library.lists.flatMap { it.domains })
             assertTrue(saved.profiles.all { it.requiresInvitation })
             assertEquals(saved, SettingsCodec.decode(store.value))
             assertEquals(saved, repository.load())
@@ -190,6 +224,7 @@ class SettingsMigrationTest {
         val before = repository.load()
         val updated = repository.saveProfile(first, "Renamed", "8.8.4.4", "10000", "15000",
             InvitationSecret(testInvitation("8.8.4.4", 10000, 15000)))
+        assertEquals(before.library, updated.library)
         assertEquals(before.assignments, updated.assignments)
         assertEquals(before.ipv4Rules, updated.ipv4Rules)
         assertEquals(before.domainRules, updated.domainRules)
@@ -210,7 +245,9 @@ class SettingsMigrationTest {
     @Test fun renamingAndEditingRulesDoNotUnlockMigratedProfile() = runBlocking<Unit> {
         val repository = SettingsRepository(Store(document(4)), Secrets()) { false }
         repository.renameProfile(first, "Renamed", "8.8.8.8")
-        repository.saveDomainRule(domainRule, first, "*.new.example.org")
+        repository.changeLists { lib ->
+            lib.store(lib.lists.single { it.domains.isNotEmpty() }.copy(domains = listOf("*.new.example.org")))
+        }
         repository.saveProfile(first, "Still pending", "8.8.8.8", "2000", "3000", null)
         assertTrue(repository.load().profiles.all { it.requiresInvitation })
         assertThrows(IllegalArgumentException::class.java) {
@@ -288,11 +325,10 @@ class SettingsMigrationTest {
         repository.load()
         repository.saveProfile(first, "First", "8.8.8.8", "10000", "15000",
             InvitationSecret(testInvitation("8.8.8.8", 10000, 15000)))
-        repository.assignPackage("org.example.two", null)
-        repository.deleteIpv4Rule(ipRule)
+        repository.changeLists { lib -> lib.bind(lib.assignments.getValue(second).keys.single(), second, false) }
         val session = repository.snapshot(setOf("org.example.one"), true)
         assertEquals(setOf(first), session.profiles.keys)
-        assertEquals(listOf(domainRule), session.domainRules.map { it.id })
+        assertEquals(listOf("*.example.org"), session.domainRules.map { it.pattern })
         assertTrue(repository.load().profiles.last().requiresInvitation)
     }
 
