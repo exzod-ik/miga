@@ -145,7 +145,7 @@ bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     stopping_.store(false);
     sessionAdminEnabled_.store(true);
     resumeRequested_.store(false);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(_WIN32)
     warmedPaths_.clear();
 #endif
     bootstrapAvailability_.store(BootstrapAvailability::Unchecked);
@@ -523,6 +523,9 @@ bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, bool m
         (void)warmupPause;
         (void)warmupContent;
 #endif
+#ifdef _WIN32
+        warmedPaths_.clear();
+#endif
         socketEpoch_.fetch_add(1, std::memory_order_relaxed);
     }
     RequestResume();
@@ -739,6 +742,14 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
             std::lock_guard lock(mutex_);
             if (stopping_.load() || socketEpoch_.load(std::memory_order_relaxed) != entryEpoch || Clock::now() >= deadline)
                 return outcome;
+#ifdef _WIN32
+            if (request.version == ControlVersion::V21 && stage != PathStage::None) {
+                const auto key = (static_cast<uint32_t>(dataPath) << 16) | destination;
+                static const Bytes padding(1000, 0);
+                if (!warmedPaths_.count(key) && Send(socket, serverIp_, destination, padding))
+                    warmedPaths_.insert(key);
+            }
+#endif
             if (!Send(socket, serverIp_, destination, outgoing)) return outcome;
             if (mobileBind && attempt == 1) {
                 statusRequest = NewRequest();

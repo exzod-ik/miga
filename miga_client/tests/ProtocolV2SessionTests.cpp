@@ -204,6 +204,7 @@ struct Responder {
     std::chrono::seconds dropAllDuration;
     Clock::time_point dropAllUntil{};
     Id firstSession{};
+    std::atomic<unsigned> controlWarmups{0}, dataWarmups{0};
     std::atomic<unsigned> helloCount{0}, resumeCount{0}, rejectedStatusCount{0}, droppedReadyCount{0}, droppedStatusCount{0};
     std::atomic<ResumeMode> resumeMode{ResumeMode::Accept};
     std::atomic<bool> answerChallenge{false};
@@ -419,6 +420,12 @@ struct Responder {
                 std::array<uint8_t, MaxControl + 1> packet{}; sockaddr_in peer{}; SocketLength peerSize = sizeof(peer);
                 const int length = recvfrom(socket, reinterpret_cast<char*>(packet.data()), static_cast<int>(packet.size()), 0, reinterpret_cast<sockaddr*>(&peer), &peerSize);
                 if (length <= 0) continue;
+#ifdef _WIN32
+                if (length == 1000 && std::all_of(packet.begin(), packet.begin() + length, [](uint8_t b) { return b == 0; })) {
+                    (socket == control || socket == serviceControl ? controlWarmups : dataWarmups).fetch_add(1);
+                    continue;
+                }
+#endif
                 if (socket == control || socket == serviceControl)
                     HandleControl(packet.data(), static_cast<size_t>(length), peer, socket);
                 else {
@@ -469,6 +476,7 @@ void ConnectedLifecycle(bool dual = false) {
         Require(!client.Snapshot() && client.Status() == "connecting", "no ready status before address");
         Require(client.RequestAddress(0x7f000001), "first address request");
         Await([&] { return client.Snapshot() != nullptr; }, server, "initial session timeout");
+        Require(!server.controlWarmups.load() && !server.dataWarmups.load(), "unexpected v2.0 warmup");
         Require(client.OpenDiagnostics() == Bytes(66, 7), "diagnostic parameters through authenticated control");
         auto initial = client.Snapshot();
         Require(client.Status() == "ready", "ready status after BIND");
@@ -659,6 +667,7 @@ void UpgradeFromLegacyHello() {
     session.ConfigureLoginConfirmation(stored.load(), [&](auto mode) { stored.store(mode); return true; });
     Require(session.Start(0xc0a80102), "version negotiation start");
     Await([&] { return session.HasNegotiatedUpgrade() && bool(session.Snapshot()); }, server, "negotiated READY", std::chrono::seconds(20));
+    Require(server.dataWarmups.load() == 1, "expected one v2.1 data warmup");
     Require(session.Snapshot()->version == ControlVersion::V21 && server.helloCount.load() == 2 &&
         server.releasedLegacy.load() && stored.load() == ProtocolV2Session::LoginConfirmation::Challenge,
         "highest common version was not confirmed after two handshakes");
@@ -851,6 +860,9 @@ void PrivateBootstrapCompatibility() {
             client.SetTransportOffer(0x0300, [](uint32_t) {});
             Require(ProtocolV2SessionTestAccess::CheckBootstrap(client, BoundSocket(), server.invitation.portStart,
                     Id{55}, true, true, 3000), "automatic bootstrap deadline");
+#ifdef _WIN32
+            Require(server.controlWarmups.load() == 1, "expected one v2.1 control warmup across retries");
+#endif
             Require(server.protectedAttempts.load() == (modern ? 1u : 2u) &&
                     server.legacyAttempts.load() == (modern ? 0u : 1u), "unexpected legacy exposure");
         }

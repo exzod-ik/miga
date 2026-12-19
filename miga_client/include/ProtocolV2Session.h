@@ -200,6 +200,8 @@ private:
     std::atomic<int> warmupPause_{150};
     std::atomic<int> warmupContent_{0};
     uint64_t warmedEpoch_ = 0;
+#endif
+#if defined(__ANDROID__) || defined(_WIN32)
     std::unordered_set<uint32_t> warmedPaths_;
 #endif
     std::atomic<int64_t> lastActivity_{0};
