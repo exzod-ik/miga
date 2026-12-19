@@ -102,6 +102,20 @@ internal object VpsAccess {
 
         suspend fun refreshService(): Connection = inspectService(session)
 
+        suspend fun routingReport(context: Context, expected: VpnIdentity, isCurrent: () -> Boolean): String =
+            withContext(Dispatchers.IO) {
+                requireAdministrationRoute(isCurrent)
+                if (verifiedIdentity() != expected) throw AdministrationPreflightError("identity_changed")
+                val command = context.assets.open("server-routing.sh").bufferedReader().use { it.readText() }
+                    .replace("\r\n", "\n")
+                val report = executeCommand(session, command, 30_000, 192 * 1024) {
+                    requireAdministrationRoute(isCurrent)
+                }
+                requireAdministrationRoute(isCurrent)
+                if (report.isBlank()) throw AdministrationError("admin_response_unavailable")
+                report
+            }
+
         suspend fun installAddresses(): List<VpsInstallAddress> = withContext(Dispatchers.IO) {
             check(connected && probe == Probe.CLEAN)
             val reply = execute(session, """
@@ -409,13 +423,19 @@ internal object VpsAccess {
     private suspend fun execute(session: Session, script: String, probeRights: Boolean = false,
                                 timeoutMillis: Long = 10_000, maxReplyBytes: Int = 8192,
                                 beforeDispatch: () -> Unit = {}) : JSONObject {
+        val invoke = "python3 -c '" + script.replace("'", "'\"'\"'") + "'"
+        val unprivileged = if (probeRights) {
+            "if ! command -v sudo >/dev/null || ! sudo -n -l -- $invoke >/dev/null 2>&1; then echo '{\"state\":\"denied\"}'; else sudo -n $invoke; fi"
+        } else "sudo -n $invoke"
+        val command = "if [ \"\$(id -u)\" = 0 ]; then $invoke; else $unprivileged; fi"
+        return JSONObject(executeCommand(session, command, timeoutMillis, maxReplyBytes, beforeDispatch))
+    }
+
+    private suspend fun executeCommand(session: Session, command: String, timeoutMillis: Long,
+                                       maxReplyBytes: Int, beforeDispatch: () -> Unit): String {
         val channel = session.openChannel("exec") as ChannelExec
         try {
-            val invoke = "python3 -c '" + script.replace("'", "'\"'\"'") + "'"
-            val unprivileged = if (probeRights) {
-                "if ! command -v sudo >/dev/null || ! sudo -n -l -- $invoke >/dev/null 2>&1; then echo '{\"state\":\"denied\"}'; else sudo -n $invoke; fi"
-            } else "sudo -n $invoke"
-            channel.setCommand("if [ \"\$(id -u)\" = 0 ]; then $invoke; else $unprivileged; fi")
+            channel.setCommand(command)
             channel.setInputStream(null)
             val input = channel.inputStream
             beforeDispatch()
@@ -433,7 +453,7 @@ internal object VpsAccess {
                 kotlinx.coroutines.delay(25)
             }
             check(channel.exitStatus == 0) { "VPS отклонил операцию. Проверьте службу, права и версию сервера." }
-            return JSONObject(buf.toString("UTF-8"))
+            return buf.toString("UTF-8")
         } finally { channel.disconnect() }
     }
 

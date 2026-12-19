@@ -1,0 +1,167 @@
+<Window x:Class="MIGA_Agent.Views.Dialogs.ServerManagementWindow" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="640" Height="526" MinWidth="430" MinHeight="390" UseLayoutRounding="True"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner">
+    <Window.Resources>
+        <Style x:Key="Section" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="17"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="Caption" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}"/>
+            <Setter Property="Margin" Value="0,4,18,4"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="MaxWidth" Value="168"/>
+        </Style>
+        <Style x:Key="Value" TargetType="TextBlock">
+            <Setter Property="Margin" Value="0,4"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="Action" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Padding" Value="12,5"/>
+            <Setter Property="MinWidth" Value="152"/>
+        </Style>
+    </Window.Resources>
+    <Border x:Name="ShellFrame" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Padding="16,12,16,16">
+        <DockPanel x:Name="body">
+            <WrapPanel DockPanel.Dock="Top" x:Name="tools" Visibility="Collapsed" Margin="0,0,0,10">
+                <Button x:Name="invitations" Content="Приглашения" Padding="12,5" Margin="0,0,8,0"/>
+                <Button x:Name="ports" Content="Управляющие порты…" Padding="12,5" Visibility="Collapsed"/>
+            </WrapPanel>
+            <TextBlock x:Name="unsupported" Text="Эта версия сервера поддерживает управление приглашениями."
+                       TextWrapping="Wrap" Visibility="Collapsed"/>
+            <TabControl x:Name="tabs">
+                <TabItem Header="Сводка">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Margin="16" Grid.IsSharedSizeScope="True">
+                            <DockPanel Margin="0,0,0,6">
+                                <Button DockPanel.Dock="Right" x:Name="refresh" Content="Обновить сводку" Style="{StaticResource Action}"/>
+                                <TextBlock Text="Служба" Style="{StaticResource Section}"/>
+                            </DockPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Caption"/>
+                                    <ColumnDefinition/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="Состояние" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" x:Name="serviceState" Text="—" Style="{StaticResource Value}"/>
+                                <TextBlock Grid.Row="1" Text="Версия" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="version" Text="—" Style="{StaticResource Value}"/>
+                                <TextBlock Grid.Row="2" Text="Сеансы" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" x:Name="sessionCount" Text="—" Style="{StaticResource Value}"/>
+                            </Grid>
+                            <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,14"/>
+                            <DockPanel Margin="0,0,0,6">
+                                <Button DockPanel.Dock="Right" x:Name="probe" Content="Проверить UDP" Style="{StaticResource Action}"/>
+                                <TextBlock Text="Сеть" Style="{StaticResource Section}"/>
+                            </DockPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Caption"/>
+                                    <ColumnDefinition/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="Интерфейс" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" x:Name="networkInterface" Text="—" Style="{StaticResource Value}"/>
+                                <TextBlock Grid.Row="1" Text="Ошибки UDP" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="udpErrors" Text="—" Style="{StaticResource Value}"/>
+                                <TextBlock Grid.Row="2" Text="Ошибки TUN" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" x:Name="tunErrors" Text="—" Style="{StaticResource Value}"/>
+                                <TextBlock Grid.Row="3" Text="Проверка UDP" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="3" Grid.Column="1" x:Name="udpResult" Text="Не запускалась" Style="{StaticResource Value}"/>
+                            </Grid>
+                            <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Margin="0,14"/>
+                            <DockPanel Margin="0,0,0,6">
+                                <Button DockPanel.Dock="Right" x:Name="synchronize" Content="Синхронизировать…" Style="{StaticResource Action}"/>
+                                <TextBlock Text="Время сервера" Style="{StaticResource Section}"/>
+                            </DockPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="Caption"/>
+                                    <ColumnDefinition/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="Дата и время (UTC)" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" x:Name="serverTime" Text="—" Style="{StaticResource Value}"/>
+                                <TextBlock Grid.Row="1" Text="Синхронизация NTP" Style="{StaticResource Caption}"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="ntp" Text="—" Style="{StaticResource Value}"/>
+                            </Grid>
+                            <TextBlock x:Name="syncResult" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,4,0,0"/>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+                <TabItem Header="Сеансы" x:Name="sessionsTab">
+                    <DockPanel Margin="16">
+                        <WrapPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                            <Button x:Name="reloadSessions" Content="Обновить сеансы" Padding="12,5" Margin="0,0,8,4"/>
+                            <Button x:Name="disconnect" Content="Отключить сеанс…" Padding="12,5" Margin="0,0,0,4" IsEnabled="False"
+                                    ToolTipService.ShowOnDisabled="True" ToolTipService.IsEnabled="False"
+                                    ToolTip="Сеансы этого приглашения можно отключить по SSH или из другого административного VPN-профиля."/>
+                        </WrapPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="Открытые сеансы" x:Name="sessionHeading"
+                                   Style="{StaticResource Section}" Margin="0,0,0,12"/>
+                        <Grid>
+                            <ListBox x:Name="sessions" MaxHeight="Infinity" FontSize="{Binding FontSize, ElementName=body}"
+                                     HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                     AutomationProperties.Name="Открытые сеансы">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="8,6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,10,0">
+                                                <TextBlock Text="{Binding Client}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{Binding Protocol, StringFormat='Протокол {0}'}" Margin="0,3,0,0"
+                                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                            </StackPanel>
+                                            <TextBlock Grid.Column="1" Text="{Binding State}" VerticalAlignment="Center"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock x:Name="emptySessions" Visibility="Collapsed" HorizontalAlignment="Center"
+                                       VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        </Grid>
+                    </DockPanel>
+                </TabItem>
+                <TabItem Header="Маршрутизация" x:Name="routingTab"/>
+                <TabItem Header="Настройки" x:Name="settingsTab">
+                    <ScrollViewer x:Name="settingsPage" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="settingsBody" Margin="16">
+                            <TextBlock Text="Настройки службы" Style="{StaticResource Section}" Margin="0,0,0,8"/>
+                            <Label Content="Сервер DNS (IPv4)" Target="{Binding ElementName=dns}"/>
+                            <TextBox x:Name="dns"/>
+                            <Label Content="Уровень журналирования" Target="{Binding ElementName=log}"/>
+                            <ComboBox x:Name="log"/>
+                            <Label Content="Максимум сеансов" Target="{Binding ElementName=limit}"/>
+                            <TextBox x:Name="limit" Width="72" HorizontalAlignment="Left"/>
+                            <WrapPanel Margin="0,12,0,0">
+                                <Button x:Name="reloadSettings" Content="Обновить настройки" Padding="12,5" Margin="0,0,8,4"/>
+                                <Button x:Name="applySettings" Content="Применить настройки" Padding="12,5" Margin="0,0,0,4"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="details" TextWrapping="Wrap" Margin="0,8"/>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+            </TabControl>
+        </DockPanel>
+    </Border>
+</Window>

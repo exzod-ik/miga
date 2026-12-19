@@ -82,7 +82,8 @@ namespace MIGA_Agent.ViewModels
                 var request = ServerAdministration.ViaSsh(_sshManager);
                 if (await SupportsUnifiedManagementAsync(request))
                 {
-                    new ServerManagementWindow(request, ServiceHost(), DisplayName, ImportClientInvitationAsync)
+                    new ServerManagementWindow(request, ServiceHost(), DisplayName, ImportClientInvitationAsync,
+                        routingReport: () => ServerRoutingWindow.CollectAsync(_sshManager))
                     {
                         Owner = Application.Current.MainWindow
                     }.ShowDialog();

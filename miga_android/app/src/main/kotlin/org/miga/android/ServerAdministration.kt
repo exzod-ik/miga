@@ -7,7 +7,9 @@ import android.os.PersistableBundle
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -224,6 +226,7 @@ internal fun ServerAdministrationDialog(card: AdministrationCard, access: Admini
     var busy by state.busy
     var error by state.error
     var details by state.details
+    var routingReport by remember(card.id, access.route?.initiator) { mutableStateOf<String?>(null) }
     var tab by state.tab
     var clients by state.clients
     var sessions by state.sessions
@@ -476,6 +479,30 @@ internal fun ServerAdministrationDialog(card: AdministrationCard, access: Admini
                                     else "Ответ UDP не получен."
                             } }, enabled = !busy) { Text("Проверить UDP") }
                             if (details.isNotEmpty()) Text(details)
+                            val ssh = access.route as? AdministrationRoute.Ssh
+                            OutlinedButton({
+                                if (ssh != null) run {
+                                    routingReport = null
+                                    routingReport = ssh.connection.routingReport(context, ssh.identity) { liveRoute(ssh) }
+                                }
+                            }, enabled = !busy && ssh != null) {
+                                Text(if (routingReport == null) "Проверить маршрутизацию" else "Повторить проверку")
+                            }
+                            if (ssh == null) Text("Для проверки маршрутизации подключитесь по SSH.")
+                            routingReport?.let { report ->
+                                Text("Маршрутизация на VPS", style = MaterialTheme.typography.titleMedium)
+                                OutlinedButton({
+                                    val clip = ClipData.newPlainText("Маршрутизация MIGA", report)
+                                    clip.description.extras = PersistableBundle().apply {
+                                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                                    }
+                                    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+                                }, enabled = !busy) { Text("Скопировать отчёт") }
+                                val lines = remember(report) { report.lines() }
+                                LazyColumn(Modifier.heightIn(max = 320.dp).horizontalScroll(rememberScrollState())) {
+                                    items(lines.size) { Text(lines[it], softWrap = false, style = MaterialTheme.typography.bodySmall) }
+                                }
+                            }
                         }
                         4 -> {
                             OutlinedButton({ run { readPorts() } }, enabled = !busy) { Text("Обновить диапазон") }

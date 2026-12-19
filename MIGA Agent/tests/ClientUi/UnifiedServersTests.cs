@@ -1528,6 +1528,7 @@ internal static class UnifiedServersTests
         public int InspectCalls { get; private set; }
         public int RecoverCalls { get; private set; }
         public int InterfaceRequests { get; private set; }
+        public Func<string, TimeSpan, Task<string>>? RoutingReport { get; set; }
         public string ServiceHost { get; set; } = "owned.example.org";
         public string? InvitationPage { get; set; }
         public Func<string, string>? InvitationListReply { get; set; }
@@ -1625,6 +1626,8 @@ internal static class UnifiedServersTests
                 case nameof(ISshManager.ExecuteCheckedAsync) when InvitationPage != null &&
                     args is [string command, ..] && command == "miga-server settings get --json":
                     return Task.FromResult("""{"max_sessions":64}""");
+                case nameof(ISshManager.ExecuteCheckedAsync) when RoutingReport != null && args is [string command, TimeSpan timeout]:
+                    return RoutingReport(command, timeout);
                 case nameof(ISshManager.ExecuteCheckedAsync) when args is [ServerIPv4.Query, ..]:
                     InterfaceRequests++;
                     return FailInterfaceList ? Task.FromException<string>(new IOException("synthetic interface request failure")) :

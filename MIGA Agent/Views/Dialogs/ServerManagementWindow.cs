@@ -10,29 +10,25 @@ namespace MIGA_Agent.Views.Dialogs;
 
 internal enum ServerManagementSection { All, Diagnostics, Settings }
 
-internal sealed class ServerManagementWindow : Window
+internal sealed partial class ServerManagementWindow : Window
 {
     private readonly ServerAdminRequest request;
-    private readonly StackPanel body = new() { Margin = new Thickness(16) };
     private readonly NotificationCenter notifications;
-    private readonly TextBlock details = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
-    private readonly TextBox dns = new();
-    private readonly TextBox limit = new() { Width = 72, HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly ComboBox log = new() { ItemsSource = new[] { "none", "error", "warning", "info", "debug" } };
-    private readonly ListBox sessions = new() { DisplayMemberPath = nameof(SessionRow.Display), MinHeight = 96, MaxHeight = 160 };
     private JsonElement settings;
 
     private sealed record SessionRow(string Id, string Client, string ClientKey, string Protocol, bool Active)
     {
-        public string Display => $"{Client} · {Protocol} · {(Active ? "активен" : "ожидает подключения")}";
+        public string State => Active ? "Активен" : "Ожидает подключения";
     }
 
     internal ServerManagementWindow(ServerAdminRequest request, string host, string server, Func<string, Task>? import = null,
                                     Func<JsonElement, Task>? applyPorts = null, string? profileId = null,
                                     ServerManagementSection section = ServerManagementSection.All,
                                     Func<string, bool>? canDisconnectClient = null,
-                                    Func<Guid, string, string, Task<JsonElement>>? disconnectSession = null)
+                                    Func<Guid, string, string, Task<JsonElement>>? disconnectSession = null,
+                                    Func<Task<string>>? routingReport = null)
     {
+        InitializeComponent();
         this.request = section == ServerManagementSection.All ? ServerAdministration.WithMutationRetries(request) : request;
         Title = (section switch
         {
@@ -40,125 +36,103 @@ internal sealed class ServerManagementWindow : Window
             ServerManagementSection.Settings => "Настройки службы — ",
             _ => "Управление службой MIGA — "
         }) + server;
-        Width = 640;
-        Height = 650;
-        MinWidth = 430;
-        MinHeight = 390;
-        ShowInTaskbar = false;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        Content = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-
-        var tools = new WrapPanel();
-        body.Children.Add(tools);
-        var invitations = Add(tools, "Приглашения", () =>
+        notifications = NotificationHost.Attach(this);
+        log.ItemsSource = new[] { "none", "error", "warning", "info", "debug" };
+        if (section == ServerManagementSection.Settings)
         {
+            settingsTab.Content = null;
+            body.Children.Remove(tabs);
+            settingsBody.Margin = new Thickness(0);
+            body.Children.Add(settingsPage);
+        }
+        else
+        {
+            if (section == ServerManagementSection.Diagnostics) tabs.Items.Remove(settingsTab);
+            else tools.Visibility = Visibility.Visible;
+            routingTab.Content = ServerRoutingWindow.CreatePanel(routingReport, notifications, body);
+            tabs.SelectionChanged += async (_, args) =>
+            {
+                if (args.Source == tabs && sessionsTab.IsSelected && sessions.ItemsSource == null)
+                    await Run(ReadSessions, "Обновление сеансов");
+            };
+        }
+
+        invitations.Click += (_, _) =>
             new ServerClientsWindow(this.request, import ?? (_ => Task.CompletedTask), server: server) { Owner = this }.ShowDialog();
-            return Task.CompletedTask;
-        });
-        invitations.Visibility = section == ServerManagementSection.All ? Visibility.Visible : Visibility.Collapsed;
-        Add(tools, "Состояние", () => ShowDetails("status"));
-        Add(tools, "Сеть", () => ShowDetails("network"));
-        Add(tools, "Время", () => ShowDetails("time"));
-        Add(tools, "Синхронизировать время…", async () =>
+        ports.Click += (_, _) =>
+            new OnlineControlPortsWindow(this.request, host, applyPorts, profileId) { Owner = this }.ShowDialog();
+        refresh.Click += async (_, _) => await Run(ReadOverview, "Обновление сводки");
+        synchronize.Click += async (_, _) =>
         {
             if (!MessageDialog.Confirm(this, "Запустить синхронизацию часов на сервере?", Title)) return;
-            await this.request(Guid.NewGuid(), "server", "sync_time", null);
-            details.Text = "Запрос синхронизации принят. Результат доступен в разделе «Время».";
-        });
-        Add(tools, "Проверить UDP", async () =>
+            await Run(async () =>
+            {
+                await this.request(Guid.NewGuid(), "server", "sync_time", null);
+                syncResult.Text = "Запрос синхронизации принят. Обновите сводку, чтобы проверить результат.";
+                syncResult.Visibility = Visibility.Visible;
+            }, "Синхронизация времени");
+        };
+        probe.Click += async (_, _) => await Run(async () =>
         {
-            var ticket = await this.request(Guid.NewGuid(), "udp_probe", "prepare", null);
-            details.Text = await ServerAdministration.CheckUdpAsync(host, ticket)
-                ? "Сервер подтвердил получение UDP-пакета, клиент получил проверенный ответ."
-                : "Ответ UDP не получен.";
-        });
-        var ports = Add(tools, "Управляющие порты…", () =>
-        {
-            new OnlineControlPortsWindow(this.request, host, applyPorts, profileId) { Owner = this }.ShowDialog();
-            return Task.CompletedTask;
-        });
-        ports.Visibility = Visibility.Collapsed;
-        body.Children.Add(details);
-
-        var sessionHeading = new TextBlock { Text = "Сеансы", FontWeight = FontWeights.SemiBold };
-        body.Children.Add(sessionHeading);
-        body.Children.Add(sessions);
-        var sessionActions = new WrapPanel();
-        body.Children.Add(sessionActions);
-        Add(sessionActions, "Обновить сеансы", ReadSessions);
-        var disconnect = Add(sessionActions, "Отключить сеанс…", async () =>
+            udpResult.Text = "Выполняется…";
+            try
+            {
+                var ticket = await this.request(Guid.NewGuid(), "udp_probe", "prepare", null);
+                udpResult.Text = await ServerAdministration.CheckUdpAsync(host, ticket)
+                    ? "Пакеты доставлены в обоих направлениях."
+                    : "Ответ UDP не получен.";
+            }
+            catch
+            {
+                udpResult.Text = "Проверка не завершена.";
+                throw;
+            }
+        }, "Проверка UDP");
+        reloadSessions.Click += async (_, _) => await Run(ReadSessions, "Обновление сеансов");
+        disconnect.Click += async (_, _) =>
         {
             if (sessions.SelectedItem is not SessionRow row || !CanDisconnect(row) ||
                 !MessageDialog.Confirm(this, "Отключить выбранный сеанс?", Title)) return;
-            Guid id = Guid.NewGuid();
-            if (disconnectSession != null) await disconnectSession(id, row.Id, row.ClientKey);
-            else await this.request(id, "session", "disconnect", new Dictionary<string, object?> { ["id"] = row.Id });
-            await ReadSessions();
-        });
-        disconnect.IsEnabled = false;
-        disconnect.ToolTip = "Сеансы этого приглашения можно отключить по SSH или из другого административного VPN-профиля.";
-        ToolTipService.SetShowOnDisabled(disconnect, true);
+            await Run(async () =>
+            {
+                Guid id = Guid.NewGuid();
+                if (disconnectSession != null) await disconnectSession(id, row.Id, row.ClientKey);
+                else await this.request(id, "session", "disconnect", new Dictionary<string, object?> { ["id"] = row.Id });
+                await ReadSessions();
+            }, "Отключение сеанса");
+        };
         sessions.SelectionChanged += (_, _) =>
         {
-            bool hasSelection = sessions.SelectedItem is SessionRow;
             disconnect.IsEnabled = sessions.SelectedItem is SessionRow row && CanDisconnect(row);
-            ToolTipService.SetIsEnabled(disconnect, hasSelection && !disconnect.IsEnabled);
+            ToolTipService.SetIsEnabled(disconnect, sessions.SelectedItem != null && !disconnect.IsEnabled);
         };
-
         bool CanDisconnect(SessionRow row) => canDisconnectClient?.Invoke(row.ClientKey) != false;
 
-        int settingsStart = body.Children.Count;
-        body.Children.Add(new TextBlock { Text = "Настройки службы", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 0) });
-        Field("Сервер DNS (IPv4)", dns);
-        Field("Уровень журналирования", log);
-        Field("Максимум сеансов", limit);
-        var settingActions = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-        body.Children.Add(settingActions);
-        Add(settingActions, "Обновить настройки", ReadSettings);
-        Add(settingActions, "Применить настройки", SaveSettings);
-        if (section == ServerManagementSection.Diagnostics)
-            foreach (UIElement field in body.Children.Cast<UIElement>().Skip(settingsStart)) field.Visibility = Visibility.Collapsed;
-        if (section == ServerManagementSection.Settings)
-            foreach (var field in new UIElement[] { tools, sessionHeading, sessions, sessionActions }) field.Visibility = Visibility.Collapsed;
-        notifications = NotificationHost.Attach(this);
+        reloadSettings.Click += async (_, _) => await Run(ReadSettings, "Обновление настроек");
+        applySettings.Click += async (_, _) => await Run(SaveSettings, "Применение настроек");
         Loaded += async (_, _) => await Run(async () =>
         {
             var capabilities = await this.request(Guid.Empty, "client", "capabilities", null);
             if (!capabilities.TryGetProperty("management", out _))
             {
-                foreach (UIElement item in body.Children)
-                    if (item != tools && item != details) item.Visibility = Visibility.Collapsed;
-                foreach (UIElement item in tools.Children.Cast<UIElement>().Skip(1)) item.Visibility = Visibility.Collapsed;
-                details.Text = "Эта версия сервера поддерживает управление приглашениями.";
+                tabs.Visibility = settingsPage.Visibility = Visibility.Collapsed;
+                unsupported.Visibility = Visibility.Visible;
                 return;
             }
             if (section == ServerManagementSection.All && capabilities.TryGetProperty("control_ports", out var feature) && feature.GetInt32() == 1)
                 ports.Visibility = Visibility.Visible;
-            if (section != ServerManagementSection.Settings) await ShowDetails("status");
+            if (section != ServerManagementSection.Settings) await ReadOverview();
             if (section != ServerManagementSection.Diagnostics) await ReadSettings();
-        });
+        }, "Загрузка данных сервера");
     }
 
-    private Button Add(Panel panel, string label, Func<Task> action)
+    private async Task Run(Func<Task> operation, string title)
     {
-        var button = new Button { Content = label, Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 4) };
-        panel.Children.Add(button);
-        button.Click += async (_, _) => await Run(action);
-        return button;
-    }
-
-    private void Field(string label, Control input)
-    {
-        body.Children.Add(new Label { Content = label, Target = input });
-        body.Children.Add(input);
-    }
-
-    private async Task Run(Func<Task> operation)
-    {
+        if (!body.IsEnabled) return;
         body.IsEnabled = false;
-        var progress = notifications.ShowProgress("Управление сервером");
+        var progress = notifications.ShowProgress(title);
         try { await operation(); }
-        catch (Exception error) { notifications.Show("Управление сервером", SshCommandErrors.UserMessage(error), NotificationKind.Error); }
+        catch (Exception error) { notifications.Show(title, SshCommandErrors.UserMessage(error), NotificationKind.Error); }
         finally
         {
             notifications.Dismiss(progress);
@@ -166,31 +140,52 @@ internal sealed class ServerManagementWindow : Window
         }
     }
 
-    private async Task ShowDetails(string operation)
+    private async Task ReadOverview()
     {
-        var result = await request(Guid.Empty, "server", operation, null);
-        details.Text = operation switch
+        await ReadSection("status", "Служба", result =>
         {
-            "status" => $"Служба {(result.GetProperty("running").GetBoolean() ? "запущена" : "остановлена")}. " +
-                $"Версия {result.GetProperty("version").GetString()}. Сеансов {result.GetProperty("sessions")} из {result.GetProperty("max_sessions")}.",
-            "network" => $"Интерфейс {result.GetProperty("interface").GetString()}\n" +
-                $"Ошибки UDP (приём / отправка): {result.GetProperty("udp_receive_errors")} / {result.GetProperty("udp_send_errors")}\n" +
-                $"Ошибки TUN (чтение / запись): {result.GetProperty("tun_read_errors")} / {result.GetProperty("tun_write_errors")}",
-            "time" => $"Время сервера: {DateTimeOffset.FromUnixTimeSeconds(result.GetProperty("unix_time").GetInt64()):u}\n" +
-                $"Синхронизация NTP: {result.GetProperty("ntp_synchronized").ValueKind switch
-                {
-                    JsonValueKind.True => "подтверждена",
-                    JsonValueKind.False => "не подтверждена",
-                    _ => "состояние недоступно"
-                }}. {result.GetProperty("sync_request").GetString() switch
-                {
-                    "running" => "Запрос выполняется.",
-                    "requested" => "Команда синхронизации выполнена.",
-                    "failed" => "Команда синхронизации завершилась с ошибкой.",
-                    _ => ""
-                }}",
-            _ => throw new InvalidDataException()
-        };
+            serviceState.Text = result.GetProperty("running").GetBoolean() ? "Запущена" : "Остановлена";
+            version.Text = result.GetProperty("version").GetString();
+            sessionCount.Text = $"{result.GetProperty("sessions")} из {result.GetProperty("max_sessions")}";
+        }, serviceState, version, sessionCount);
+        await ReadSection("network", "Сеть", result =>
+        {
+            networkInterface.Text = result.GetProperty("interface").GetString();
+            udpErrors.Text = $"Приём — {result.GetProperty("udp_receive_errors")}, отправка — {result.GetProperty("udp_send_errors")}";
+            tunErrors.Text = $"Чтение — {result.GetProperty("tun_read_errors")}, запись — {result.GetProperty("tun_write_errors")}";
+        }, networkInterface, udpErrors, tunErrors);
+        syncResult.Visibility = Visibility.Collapsed;
+        await ReadSection("time", "Время сервера", result =>
+        {
+            serverTime.Text = DateTimeOffset.FromUnixTimeSeconds(result.GetProperty("unix_time").GetInt64())
+                .ToString("dd.MM.yyyy  HH:mm:ss", CultureInfo.InvariantCulture);
+            ntp.Text = result.GetProperty("ntp_synchronized").ValueKind switch
+            {
+                JsonValueKind.True => "Подтверждена",
+                JsonValueKind.False => "Не подтверждена",
+                _ => "Состояние недоступно"
+            };
+            syncResult.Text = result.GetProperty("sync_request").GetString() switch
+            {
+                "running" => "Запрос выполняется.",
+                "requested" => "Команда синхронизации выполнена.",
+                "failed" => "Команда синхронизации завершилась с ошибкой.",
+                _ => ""
+            };
+            syncResult.Visibility = syncResult.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }, serverTime, ntp);
+    }
+
+    private async Task ReadSection(string operation, string title, Action<JsonElement> display, params TextBlock[] values)
+    {
+        if (!IsVisible) return;
+        try { display(await request(Guid.Empty, "server", operation, null)); }
+        catch (Exception error)
+        {
+            foreach (var value in values) value.Text = "—";
+            values[0].Text = "Нет данных";
+            notifications.Show(title, SshCommandErrors.UserMessage(error), NotificationKind.Error);
+        }
     }
 
     private async Task ReadSessions()
@@ -212,7 +207,9 @@ internal sealed class ServerManagementWindow : Window
             if (cursor is not null && (!cursors.Add(cursor) || cursors.Count > 512)) throw new InvalidDataException();
         } while (cursor is not null);
         sessions.ItemsSource = rows;
-        details.Text = rows.Count == 0 ? "Открытых сеансов нет." : $"Сеансов: {rows.Count}.";
+        sessionHeading.Text = $"Открытые сеансы ({rows.Count})";
+        emptySessions.Text = "Открытых сеансов нет.";
+        emptySessions.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void DisplaySettings(JsonElement result)

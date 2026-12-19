@@ -19,6 +19,7 @@ internal static class AdministrationCardTests
 {
     internal static async Task RunAsync(string directory)
     {
+        await VerifyRoutingReportAsync();
         await VerifyAddressRowsAsync(directory);
         await VerifyTunnelHandoffAsync(directory);
         const string host = "server.example";
@@ -130,6 +131,7 @@ internal static class AdministrationCardTests
         await VerifyInvitationRevisionAsync();
         await VerifyIssuanceWindowLifetimeAsync();
         await VerifyOwnSessionAsync();
+        await VerifyManagementSectionsAsync();
         await VerifyCardRemovalAsync(directory, saved, model, tunnel, access, dialogs, key, pin, primary, profileOnly, alternate, hiddenWithRules);
         Console.WriteLine("Administration cards: live access refresh, SSH pagination, compatible settings and ports, client restrictions, time sync, invitation rebase and late issuance passed");
     }
@@ -1007,11 +1009,18 @@ internal static class AdministrationCardTests
             next = (string?)null
         });
         int disconnects = 0;
+        int sessionReads = 0;
+        bool networkFailure = false;
+        var theme = ThemePreference.Selected;
+        ThemePreference.Apply(Application.Current, "Dark");
         var window = new ServerManagementWindow((_, scope, operation, _) => Task.FromResult((scope, operation) switch
         {
             ("client", "capabilities") => Json("""{"management":1}"""),
             ("server", "status") => Json("""{"running":true,"version":"2.1","sessions":2,"max_sessions":64}"""),
-            ("session", "list") => data,
+            ("server", "network") => networkFailure ? throw new IOException() :
+                Json("""{"interface":"ens192","udp_receive_errors":0,"udp_send_errors":0,"tun_read_errors":0,"tun_write_errors":0}"""),
+            ("server", "time") => Json("""{"unix_time":1797685200,"ntp_synchronized":true,"sync_request":""}"""),
+            ("session", "list") => ++sessionReads == 1 ? data : Json("""{"sessions":[],"next":null}"""),
             _ => throw new InvalidOperationException("Unexpected session request")
         }), "server.example", "Сервер", section: ServerManagementSection.Diagnostics,
             canDisconnectClient: client => client != ProtocolInvitation.ParseClientId(own),
@@ -1024,17 +1033,133 @@ internal static class AdministrationCardTests
         try
         {
             await RenderAsync(window);
-            var all = Walk(window).OfType<Button>().ToArray();
-            Click(all.Single(button => Equals(button.Content, "Обновить сеансы")));
+            Require(window.tabs.Items.Count == 3 && window.tabs.SelectedIndex == 0 && window.serviceState.Text == "Запущена" &&
+                window.networkInterface.Text == "ens192" && window.ntp.Text == "Подтверждена" && sessionReads == 0,
+                "overview did not load all diagnostics independently from sessions");
+            UnifiedServersTests.Capture(window, "diagnostics-dark.png");
+            window.Height = 650;
             await RenderAsync(window);
-            var sessions = Walk(window).OfType<ListBox>().Single();
-            var disconnect = all.Single(button => Equals(button.Content, "Отключить сеанс…"));
+            UnifiedServersTests.Capture(window, "diagnostics-tall.png");
+            window.routingTab.IsSelected = true;
+            await RenderAsync(window);
+            var routing = Walk(window).OfType<Button>().Single(button => Equals(button.Content, "Проверить маршрутизацию"));
+            Require(!routing.IsEnabled && Walk(window).OfType<TextBlock>().Any(t => t.IsVisible && t.Text.Contains("по SSH")),
+                "routing must explain why a VPN-only session cannot run shell commands");
+            window.sessionsTab.IsSelected = true;
+            await RenderAsync(window);
+            var sessions = window.sessions;
+            var disconnect = window.disconnect;
+            Require(sessionReads == 1 && sessions.Items.Count == 2 && sessions.ActualHeight > 300, "session list did not fill tab");
+            UnifiedServersTests.Capture(window, "diagnostics-sessions.png");
             sessions.SelectedIndex = 0;
             Require(!disconnect.IsEnabled, "the initiating VPN invitation offered its own session disconnect");
             Click(disconnect);
             Require(disconnects == 0, "the known rejection was dispatched");
             sessions.SelectedIndex = 1;
             Require(disconnect.IsEnabled, "the admin could not select another invitation's session");
+            Click(window.reloadSessions);
+            await RenderAsync(window);
+            Require(window.emptySessions.IsVisible && !disconnect.IsEnabled, "empty session list did not clear selection");
+            window.tabs.SelectedIndex = 0;
+            ThemePreference.Apply(Application.Current, "Light");
+            window.Width = window.MinWidth;
+            window.Height = window.MinHeight;
+            await RenderAsync(window);
+            UnifiedServersTests.Capture(window, "diagnostics-narrow.png");
+            Require(window.synchronize.IsVisible && window.synchronize.ActualWidth >= 152 &&
+                window.udpErrors.ActualWidth > 100, "overview clipped at minimum size");
+            networkFailure = true;
+            Click(window.refresh);
+            await RenderAsync(window);
+            Require(window.networkInterface.Text == "Нет данных" && window.serviceState.Text == "Запущена" &&
+                window.ntp.Text == "Подтверждена", "partial failure lost the other diagnostics");
+        }
+        finally
+        {
+            window.Close();
+            ThemePreference.Apply(Application.Current, theme);
+        }
+    }
+
+    private static async Task VerifyManagementSectionsAsync()
+    {
+        int routingCalls = 0;
+        var previous = ThemePreference.Selected;
+        ThemePreference.Apply(Application.Current, "Dark");
+        try
+        {
+            foreach (var section in new[] { ServerManagementSection.Settings, ServerManagementSection.All, ServerManagementSection.Diagnostics })
+            {
+                var window = new ServerManagementWindow((_, scope, operation, _) => Task.FromResult((scope, operation) switch
+                {
+                    ("client", "capabilities") => Json("""{"management":1,"control_ports":1}"""),
+                    ("server", "status") => Json("""{"running":true,"version":"2.1","sessions":0,"max_sessions":64}"""),
+                    ("server", "network") => Json("""{"interface":"eth0","udp_receive_errors":1,"udp_send_errors":2,"tun_read_errors":0,"tun_write_errors":0}"""),
+                    ("server", "time") => Json("""{"unix_time":1797685200,"ntp_synchronized":false,"sync_request":"running"}"""),
+                    ("settings", "get") => Json("""{"dns_server":"192.0.2.1","log_level":"info","max_sessions":64}"""),
+                    _ => throw new InvalidOperationException("Unexpected management request")
+                }), "server.example", "Сервер", section: section, routingReport: () =>
+                {
+                    routingCalls++;
+                    return Task.FromResult("=== Пересылка IPv4 ===\nnet.ipv4.ip_forward = 1\n\n=== Таблица маршрутизации ===\ndefault via 192.0.2.1 dev eth0");
+                });
+                window.Show();
+                try
+                {
+                    await RenderAsync(window);
+                    Require(window.tools.IsVisible == (section == ServerManagementSection.All), "wrong management toolbar");
+                    if (section != ServerManagementSection.Diagnostics)
+                    {
+                        if (section == ServerManagementSection.All) window.settingsTab.IsSelected = true;
+                        await RenderAsync(window);
+                        Require(window.dns.IsVisible && window.dns.Text == "192.0.2.1" && window.limit.Text == "64",
+                            "settings are missing or were not populated");
+                        continue;
+                    }
+                    window.routingTab.IsSelected = true;
+                    await RenderAsync(window);
+                    Require(routingCalls == 0, "routing ran automatically");
+                    Click(Walk(window).OfType<Button>().Single(b => Equals(b.Content, "Проверить маршрутизацию")));
+                    await RenderAsync(window);
+                    Require(routingCalls == 1 && Walk(window).OfType<TextBox>().Single().Text.Contains("ip_forward"),
+                        "routing report did not load inside the diagnostics window");
+                    UnifiedServersTests.Capture(window, "diagnostics-routing.png");
+                }
+                finally { window.Close(); }
+            }
+        }
+        finally { ThemePreference.Apply(Application.Current, previous); }
+    }
+
+    private static async Task VerifyRoutingReportAsync()
+    {
+        using var ssh = DispatchProxy.Create<ISshManager, UnifiedServersTests.SimulatedSsh>();
+        var transport = (UnifiedServersTests.SimulatedSsh)ssh;
+        var reply = new TaskCompletionSource<string>();
+        int calls = 0;
+        transport.RoutingReport = (command, timeout) =>
+        {
+            Require(!command.Contains('\r') && command.Contains("MIGA_V2_FORWARD") && command.Contains("MIGA_V2_NAT")
+                && command.Contains("sudo -n") && timeout == TimeSpan.FromSeconds(30), "invalid routing script or SSH timeout");
+            return ++calls == 1 ? reply.Task : Task.FromResult("new report");
+        };
+        var window = new ServerRoutingWindow(() => ServerRoutingWindow.CollectAsync(ssh));
+        window.Show();
+        try
+        {
+            await RenderAsync(window);
+            var buttons = Walk(window).OfType<Button>().ToArray();
+            var repeat = buttons.Single(button => Equals(button.Content, "Повторить проверку"));
+            var copy = buttons.Single(button => Equals(button.Content, "Скопировать отчёт"));
+            var output = Walk(window).OfType<TextBox>().Single();
+            Require(calls == 1 && !repeat.IsEnabled && !copy.IsEnabled, "routing allowed overlapping checks");
+            reply.SetResult("FORWARD\n[Ошибка, код 1]\nPOSTROUTING");
+            await RenderAsync(window);
+            Require(output.IsReadOnly && output.Text.Contains("POSTROUTING") && copy.IsEnabled && repeat.IsEnabled,
+                "partial routing report unavailable");
+            Click(repeat);
+            await RenderAsync(window);
+            Require(calls == 2 && output.Text == "new report", "repeat did not replace the routing report");
         }
         finally { window.Close(); }
     }

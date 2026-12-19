@@ -655,9 +655,17 @@ public partial class AdminPanel
             {
                 Show(new ServerManagementWindow(request, channel.Host, card.DisplayName, ImportAsync,
                     section: section == "settings" ? ServerManagementSection.Settings : ServerManagementSection.Diagnostics,
+                    routingReport: channel.Ssh == null ? null : CollectRoutingReportAsync,
                     canDisconnectClient: clientId => !activeChannel.IsOwnVpnClient(clientId),
                     disconnectSession: (id, sessionId, clientId) => RequestAsync(card, id, "session", "disconnect",
                         new Dictionary<string, object?> { ["id"] = sessionId }, null, ShowChannel, clientId)));
+            }
+
+            async Task<string> CollectRoutingReportAsync()
+            {
+                var ssh = await FindChannelAsync(card, requiredInitiator: "ssh");
+                ShowChannel(ssh);
+                return await ServerRoutingWindow.CollectAsync(ssh.Ssh!.CardSshManager);
             }
 
             void ShowChannel(ServerAdminChannel selected)

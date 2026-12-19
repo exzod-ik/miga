@@ -84,6 +84,11 @@ internal sealed class ServerDiagnosticsWindow : Window
         udpActions.Children.Add(_udpCancel);
         udpPanel.Children.Add(udpActions);
         udpPanel.Children.Add(_udpStatus);
+        var routing = ServerRoutingWindow.CreateButton(this, () => ServerRoutingWindow.CollectAsync(_sshManager));
+        routing.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding(nameof(IsEnabled)) { Source = _udpStart });
+        routing.HorizontalAlignment = HorizontalAlignment.Left;
+        routing.Margin = new Thickness(0, 8, 0, 0);
+        udpPanel.Children.Add(routing);
         Grid.SetRow(udpPanel, 1);
         layout.Children.Add(udpPanel);
         Grid.SetRow(report, 2);
