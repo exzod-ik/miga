@@ -145,7 +145,11 @@ struct NetworkRuntime::Impl {
     std::shared_ptr<Configuration> Prepare(const std::vector<ServerConfig>& servers, uint16_t mss, int level,
         const std::string& fullRoutingProfileId, bool dnsResolverEnabled, uint32_t dnsResolverReservedThrough,
         const std::shared_ptr<const Configuration>& previous, std::unordered_map<size_t, TunnelRouteCache::Route>& ready);
+    Clock::time_point nextDnsCheck{};
     DWORD DnsWait();
+    void DnsUnavailable(const std::shared_ptr<const Configuration>& current, size_t server,
+        std::optional<uint16_t> id = {}, const SocketTuple* tuple = nullptr);
+    void DnsSendFailed(const SocketTuple& tuple, size_t server, uint16_t id);
     void Worker(auto& mailbox, DWORD (Impl::*nextWait)() = nullptr) {
         HANDLE events[]{stop, mailbox.Event()};
         while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
@@ -171,7 +175,7 @@ struct NetworkRuntime::Impl {
     void Summary();
     void SocketLoop();
     void RetryPort(uint32_t port);
-    void Request(const FlowKey& key);
+    void Request(const FlowKey& key, size_t failedServer = 0);
     void RemoveWaiting(const FlowKey& key);
     Packet Take(Waiting& group);
     void Classified(const FlowKey& key, const RouteDecision& decision, bool dnsQuery,
@@ -194,7 +198,7 @@ struct NetworkRuntime::Impl {
         Clock::time_point capturedAt, bool waitedForRoute = false);
     void SyntheticResponse(uint8_t* bytes, const WINDIVERT_ADDRESS& address, const PacketView& view,
         size_t server, Clock::time_point capturedAt);
-    void RetrySynthetic(uint32_t ip);
+    void RetrySynthetic(uint32_t ip, size_t failedServer = 0);
     bool SyntheticAddress(uint32_t ip) const {
         return SyntheticDnsResolver::Contains(*config, ip);
     }

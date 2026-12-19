@@ -556,10 +556,43 @@ void NetworkRuntime::Impl::QueueRouteRefresh() {
         routeRefreshPending.store(false);
 }
 
+void NetworkRuntime::Impl::DnsSendFailed(const SocketTuple& tuple, size_t server, uint16_t id) {
+    if (!classifierCommands.TryPush([this, current = config, tuple, server, id] {
+        if (published.load() == current) DnsUnavailable(current, server, id, &tuple);
+    })) Drop("dns_queue_full");
+}
+
+void NetworkRuntime::Impl::DnsUnavailable(const std::shared_ptr<const Configuration>& current, size_t server,
+    std::optional<uint16_t> id, const SocketTuple* tuple) {
+    SyntheticDnsResolver::Outputs output;
+    std::vector<uint32_t> wake;
+    const bool synthetic = tuple && !tuple->ipv6 && tuple->localPort == syntheticDns.Port();
+    if (current->dnsResolverEnabled && (!tuple || synthetic))
+        syntheticDns.Unavailable(*current, server, buffers, output, wake, id, tuple);
+    if (!synthetic) dns.Unavailable(server, buffers, output, id, tuple);
+    if (output.empty() && wake.empty()) return;
+    networkCommands.Push([this, current, output = std::move(output), wake = std::move(wake), server] {
+        if (prepared || config != current) return;
+        for (const auto& item : output) Send(item.packet, item.route, true);
+        for (auto ip : wake) RetrySynthetic(ip, server);
+    });
+}
+
 DWORD NetworkRuntime::Impl::DnsWait() {
+    const auto now = Clock::now();
+    const auto idle = (Clock::time_point::max)();
+    if (syntheticDns.NextDeadline() == idle && !dns.HasQueries()) return INFINITE;
+    if (nextDnsCheck <= now) {
+        nextDnsCheck = now + std::chrono::milliseconds(100);
+        const auto current = published.load();
+        if (current && !current->fullRoutingServerId) {
+            dns.Reconfigure(*current);
+            for (const auto& server : current->servers)
+                if (!server.transport->ReadyForDns()) DnsUnavailable(current, server.transport->id);
+        }
+    }
     auto deadline = syntheticDns.NextDeadline();
-    if (deadline == (Clock::time_point::max)()) return INFINITE;
-    if (deadline <= Clock::now()) {
+    if (deadline <= now) {
         const auto current = published.load();
         if (!current) return INFINITE;
         SyntheticDnsResolver::Outputs output;
@@ -569,8 +602,9 @@ DWORD NetworkRuntime::Impl::DnsWait() {
             for (const auto& item : output) Send(item.packet, item.route, true);
         });
         deadline = syntheticDns.NextDeadline();
-        if (deadline == (Clock::time_point::max)()) return INFINITE;
     }
+    if (deadline == idle && !dns.HasQueries()) return INFINITE;
+    deadline = (std::min)(deadline, nextDnsCheck);
     const auto delay = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
     return delay > 0 ? static_cast<DWORD>(delay) : 0;
 }
@@ -744,7 +778,7 @@ void NetworkRuntime::Impl::RetryPort(uint32_t port) {
     for (auto it = range.first; it != range.second; ++it) Request(it->second);
 }
 
-void NetworkRuntime::Impl::Request(const FlowKey& key) {
+void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
     auto found = waiting.find(key);
     if (prepared || found == waiting.end() || found->second.outstanding || found->second.retryQueued || found->second.packets.empty()) return;
     auto& group = found->second;
@@ -765,7 +799,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key) {
     const auto packet = candidate;
     auto current = config;
     const auto request = ++nextRequest;
-    if (!classifierCommands.TryPush([this, packet, current, request, key] {
+    if (!classifierCommands.TryPush([this, packet, current, request, key, failedServer] {
         auto active = published.load();
         if (!active || active->version != current->version) {
             networkCommands.Push([this, key, request, version = current->version] {
@@ -796,7 +830,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key) {
                     serverOverride = 0;
                 else if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(process, forcedRoute))
                     serverOverride = forcedRoute.serverId;
-                syntheticDns.Route(packet, *current, processName, buffers, now, decision, dnsOutput, serverOverride);
+                syntheticDns.Route(packet, *current, processName, buffers, now, decision, dnsOutput, serverOverride, failedServer);
                 if (decision.route.translatedIp && serverOverride)
                     decision.reason = *serverOverride ? "diagnostic_override" : "synthetic_direct_bypass";
             } else {
@@ -892,7 +926,7 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
         diagnostics.Observe(first.view.tuple, decision.owner->owner->process, decision.route, decision.reason);
     if (SyntheticAddress(first.view.tuple.remoteIp) &&
         decision.route.kind == FlowRoute::Kind::Unavailable) {
-        if (decision.negativeDnsAnswer) RejectSyntheticConnection(first, reinject, network);
+        if (decision.rejectConnection) RejectSyntheticConnection(first, reinject, network);
         while (!group.packets.empty()) {Take(group); Drop(decision.reason);}
         RemoveWaiting(key);
         return;
@@ -1077,6 +1111,12 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     auto ready = routes.find(route.serverId);
     if (ready == routes.end() || !ready->second.mtu || ready->second.revision != windowsRoutes.Revision() ||
         (!resumed && routePendingServers.count(route.serverId))) {
+        if (!config->fullRoutingServerId && packet.view.tuple.protocol == 17 && packet.view.tuple.remotePort == 53 &&
+            packet.view.length >= packet.view.header + 20) {
+            QueueRouteRefresh();
+            DnsSendFailed(packet.view.tuple, route.serverId, Read16(bytes + packet.view.header + 8));
+            return;
+        }
         if (routeWaiting.size() >= 1024 || packet.bytes->size() > 4 * 1024 * 1024 - routePendingBytes) {
             Drop("interface_route_queue_full"); return;
         }
@@ -1154,7 +1194,15 @@ void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const
         }};
     Buffer icmp;
     bool pending = false;
+    const bool splitDns = !config->fullRoutingServerId && view.tuple.protocol == 17 && view.tuple.remotePort == 53 &&
+        view.length >= view.header + 20;
+    const uint16_t dnsId = splitDns ? Read16(work + view.header + 8) : 0;
     const auto error = transport->session->Send(work, view.length, view.tuple.localIp, output, icmp, pending);
+    if (splitDns && (pending || error)) {
+        DnsSendFailed(view.tuple, route.serverId, dnsId);
+        if (error) Drop(error);
+        return;
+    }
     if (pending) {
         if (sessionWaiting.size() >= 1024 || view.length > 4 * 1024 * 1024 - sessionWaitingBytes) { Drop("session_queue_full"); return; }
         sessionWaiting.push_back({{buffers.Copy(work, view.length), address, view, Clock::now(),
@@ -1413,9 +1461,9 @@ void NetworkRuntime::Impl::SyntheticResponse(uint8_t* bytes, const WINDIVERT_ADD
     })) Drop("synthetic_dns_queue_full");
 }
 
-void NetworkRuntime::Impl::RetrySynthetic(uint32_t ip) {
+void NetworkRuntime::Impl::RetrySynthetic(uint32_t ip, size_t failedServer) {
     for (auto& [key, group] : waiting)
-        if (key.dstIp == ip && !group.readyGeneration) Request(key);
+        if (key.dstIp == ip && !group.readyGeneration) Request(key, failedServer);
 }
 
 void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view,

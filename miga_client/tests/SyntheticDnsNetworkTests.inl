@@ -433,6 +433,106 @@
         assert(Read16(failure.data() + 28) == 1005 && (failure[31] & 15) == 2);
 
         before = submissions.size();
+        using Access = miga::v2::ProtocolV2SessionTestAccess;
+        auto& firstSession = Native(runtime->config->ById(1)->transport->session);
+        auto& secondSession = Native(runtime->config->ById(2)->transport->session);
+        const auto checkLoss = [&] {
+            runtime->nextDnsCheck = {};
+            runtime->DnsWait();
+            Pump(*runtime);
+            assert(runtime->sessionWaiting.empty() && runtime->routeWaiting.empty());
+        };
+        const auto connect = [&](uint32_t ip, uint16_t sourcePort, const char* process) {
+            auto packet = MakePacket(true, sourcePort);
+            Write32(packet.bytes->data() + 16, ip);
+            readPacket(packet);
+            observe(packet, sourcePort, process);
+            receive(packet);
+        };
+
+        queryName("lost.example", 1100);
+        assert(submissions.size() == before + 3);
+        receive(negative(submissions[before], 3));
+        fromServer(negative(unwrap(submissions[before + 2], 2), 3), 2);
+        assert(submissions.size() == before + 3);
+        Access::Disconnect(firstSession);
+        checkLoss();
+        assert(submissions.size() == before + 4);
+        checkNegative(before + 3, 1100, 3);
+
+        before = submissions.size();
+        queryName("single.example", 1101);
+        assert(submissions.size() == before + 2);
+        const auto liveQuery = unwrap(submissions[before + 1], 2);
+        receive(answer(submissions[before], shared));
+        const auto singleIp = dnsAddress(1101);
+        fromServer(answer(liveQuery, 0xcb007156), 2);
+        connect(singleIp, 53300, "late.exe");
+        assert(submissions.size() == before + 4 && Read32(unwrap(submissions.back(), 2).data() + 16) == 0xcb007156);
+        connect(singleIp, 53301, "chrome.exe");
+        assert(submissions.size() == before + 5 && !lastSubmissionOutbound && submissions.back()[33] == 0x14);
+
+        before = submissions.size();
+        queryName("during.example", 1102);
+        receive(answer(submissions[before], shared));
+        const auto duringIp = dnsAddress(1102);
+        connect(duringIp, 53302, "late.exe");
+        assert(submissions.size() == before + 3);
+        Access::Disconnect(secondSession);
+        checkLoss();
+        assert(submissions.size() == before + 4 && !lastSubmissionOutbound && submissions.back()[33] == 0x14);
+
+        before = submissions.size();
+        queryName("offline.example", 1103);
+        assert(submissions.size() == before + 1 && Read32(submissions.back().data() + 16) == resolver);
+        receive(answer(submissions[before], shared));
+        const auto offlineIp = dnsAddress(1103);
+        connect(offlineIp, 53303, "unrelated.exe");
+        assert(submissions.size() == before + 3 && Read32(submissions.back().data() + 16) == shared);
+        connect(offlineIp, 53304, "late.exe");
+        assert(submissions.size() == before + 4 && !lastSubmissionOutbound && submissions.back()[33] == 0x14);
+        queryName("absent.example", 1104);
+        receive(negative(submissions[before + 4], 3));
+        assert(submissions.size() == before + 6);
+        checkNegative(before + 5, 1104, 3);
+
+        SyntheticDnsResolver::Outputs offlineRetries;
+        runtime->syntheticDns.Cleanup(Clock::now() + std::chrono::milliseconds(2100), *runtime->config,
+            runtime->buffers, offlineRetries);
+        assert(offlineRetries.empty());
+        Access::Ready(firstSession, 20001);
+        before = submissions.size();
+        runtime->DrainSessions();
+        connect(offlineIp, 53305, "chrome.exe");
+        assert(submissions.size() == before + 1);
+        fromServer(answer(unwrap(submissions.back(), 1), shared), 1);
+        assert(submissions.size() == before + 2 && Read32(unwrap(submissions.back(), 1).data() + 16) == shared);
+
+        before = submissions.size();
+        auto race = dns(BuildSyntheticDnsQuery("race.example", 1, 1105), {17, local, 53000, resolver, 53}, true);
+        Receive(*runtime, race);
+        std::function<void()> classify;
+        assert(runtime->classifierCommands.Pop(classify));
+        classify();
+        Access::Disconnect(firstSession);
+        Pump(*runtime);
+        assert(runtime->sessionWaiting.empty() && submissions.size() == before + 1);
+        receive(negative(submissions[before], 3));
+        checkNegative(before + 1, 1105, 3);
+
+        Access::Ready(firstSession, 20001);
+        Access::Ready(secondSession, 20002);
+        before = submissions.size();
+        runtime->DrainSessions();
+        auto savedRoute = runtime->routes.extract(1);
+        queryName("route.example", 1106);
+        assert(runtime->routeWaiting.empty() && submissions.size() == before + 2);
+        runtime->routes.insert(std::move(savedRoute));
+        receive(negative(submissions[before], 3));
+        fromServer(negative(unwrap(submissions[before + 1], 2), 3), 2);
+        checkNegative(before + 2, 1106, 3);
+
+        before = submissions.size();
         auto full = std::make_shared<Configuration>(*runtime->config);
         ++full->version;
         full->fullRoutingServerId = 2;
@@ -446,6 +546,9 @@
         const auto fullQuery = unwrap(submissions.back(), 2);
         assert(Read16(fullQuery.data() + 20) == 53000);
         assert(Read16(fullQuery.data() + 28) == 1003);
+        Access::Disconnect(secondSession);
+        receive(dns(BuildSyntheticDnsQuery(tunnelName, 1, 1107), {17, local, 53000, resolver, 53}, true));
+        assert(submissions.size() == before + 1 && runtime->sessionWaiting.size() == 1);
 
         runtime->Stop();
         assert(runtime->syntheticDns.Port() == 0);

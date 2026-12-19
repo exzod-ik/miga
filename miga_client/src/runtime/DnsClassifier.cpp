@@ -1,6 +1,36 @@
 #include "runtime/DnsClassifier.h"
 
 namespace miga::runtime {
+Packet MakeDnsPacket(const WINDIVERT_ADDRESS& address, const SocketTuple& tuple, bool outbound,
+    std::span<const uint8_t> payload, PacketBufferPool& buffers, Clock::time_point now) {
+    const size_t header = tuple.ipv6 ? 40 : 20;
+    std::vector<uint8_t> bytes(header + 8 + payload.size());
+    if (tuple.ipv6) {
+        bytes[0] = 0x60;
+        Write16(bytes.data() + 4, static_cast<uint16_t>(bytes.size() - header));
+        bytes[6] = 17;
+        bytes[7] = 64;
+        std::copy(tuple.local6.begin(), tuple.local6.end(), bytes.begin() + 8);
+        std::copy(tuple.remote6.begin(), tuple.remote6.end(), bytes.begin() + 24);
+    } else {
+        bytes[0] = 0x45;
+        bytes[8] = 64;
+        bytes[9] = 17;
+        Write16(bytes.data() + 2, static_cast<uint16_t>(bytes.size()));
+        Write32(bytes.data() + 12, tuple.localIp);
+        Write32(bytes.data() + 16, tuple.remoteIp);
+    }
+    Write16(bytes.data() + header, tuple.localPort);
+    Write16(bytes.data() + header + 2, tuple.remotePort);
+    Write16(bytes.data() + header + 4, static_cast<uint16_t>(bytes.size() - header));
+    std::copy(payload.begin(), payload.end(), bytes.begin() + header + 8);
+    Packet packet{buffers.Copy(bytes.data(), bytes.size()), address, {}, now};
+    packet.address.Outbound = outbound;
+    packet.address.Loopback = (tuple.localIp >> 24) == 127 && (tuple.remoteIp >> 24) == 127;
+    packet.view.Read(bytes.data(), bytes.size());
+    return packet;
+}
+
 bool DnsMessage::Name(const uint8_t* data, size_t size, size_t& offset, std::string& result) {
     size_t cursor = offset, consumed = 0;
     bool jumped = false;
@@ -90,6 +120,7 @@ uint64_t DnsClassifier::TakeOverflows() {const auto count = overflows_; overflow
 void DnsClassifier::Reconfigure(const Configuration& config) {
     if (version_ == config.version) return;
     version_ = config.version;
+    pendingPrimary_.clear();
     decltype(dynamic_) updated;
     for (const auto& item : dynamic_) if (const auto* server = config.Domain(item.second.question)) {
         const MappingKey key{item.first.ip, server->transport->id, item.first.ip6};
@@ -168,9 +199,16 @@ std::vector<DnsClassifier::Output> DnsClassifier::Query(const Packet& packet, co
     if (!primary) return {{packet, {}}};
     auto group = std::make_shared<Group>();
     group->original = message.id; group->question = message.question; group->tuple = packet.view.tuple;
+    group->address = packet.address;
+    group->type = message.type;
+    group->flags = Read16(packet.bytes->data() + packet.view.header + 10);
     group->expires = now + std::chrono::seconds(30);
     group->primary = primary->transport->id;
     std::vector<Output> result;
+    if (!primary->transport->ReadyForDns()) {
+        Fail(*group, pool, result);
+        return result;
+    }
     const auto append = [&](const Server& server) {
         const auto id = Allocate(now);
         if (!id) return;
@@ -178,13 +216,39 @@ std::vector<DnsClassifier::Output> DnsClassifier::Query(const Packet& packet, co
         copy.bytes = pool.Copy(packet.bytes->data(), packet.view.length);
         Write16(copy.bytes->data() + copy.view.header + 8, *id);
         queries_[*id] = {group, server.transport->id};
+        if (server.transport->id == group->primary) pendingPrimary_.insert(*id);
         queryDeadlines_.Set(*id, group->expires);
         result.push_back({std::move(copy), {FlowRoute::Kind::Tunnel, server.transport->id, 0}});
     };
     append(*primary);
     if (result.empty()) return {};
-    for (const auto& server : config.servers) if (server.transport->id != primary->transport->id) append(server);
+    for (const auto& server : config.servers) if (server.transport->id != primary->transport->id && server.transport->ReadyForDns()) append(server);
     return result;
+}
+
+void DnsClassifier::Fail(Group& group, PacketBufferPool& pool, std::vector<Output>& outputs) {
+    if (group.failed || group.answers.contains(group.primary)) return;
+    group.failed = true;
+    const auto wire = BuildSyntheticDnsAnswer({group.question, group.type, group.original, group.flags}, {}, 2, 0);
+    if (wire.empty()) return;
+    PacketView view;
+    view.tuple = group.tuple;
+    outputs.push_back({MakeDnsPacket(group.address, view.IncomingTuple(), false, wire, pool, Clock::now()), {}});
+}
+
+void DnsClassifier::Unavailable(size_t server, PacketBufferPool& pool, std::vector<Output>& outputs,
+    std::optional<uint16_t> id, const SocketTuple* tuple) {
+    const auto fail = [&](uint16_t queryId) {
+        const auto& query = queries_.at(queryId);
+        if (query.server != server || (tuple && !Exact(*tuple, query.group->tuple))) return false;
+        if (query.group->expires > Clock::now()) Fail(*query.group, pool, outputs);
+        return true;
+    };
+    if (id) {
+        if (pendingPrimary_.contains(*id) && fail(*id)) pendingPrimary_.erase(*id);
+    } else {
+        std::erase_if(pendingPrimary_, fail);
+    }
 }
 
 std::optional<Packet> DnsClassifier::Response(Packet packet, size_t serverId, const Configuration& config, Clock::time_point now) {
@@ -196,8 +260,9 @@ std::optional<Packet> DnsClassifier::Response(Packet packet, size_t serverId, co
         auto& query = found->second;
         auto& group = *query.group;
         const auto reversed = packet.view.IncomingTuple();
-        if (group.expires <= now || query.server != serverId || !Exact(group.tuple, reversed) ||
+        if (group.failed || group.expires <= now || query.server != serverId || !Exact(group.tuple, reversed) ||
             message.question != group.question) return {};
+        pendingPrimary_.erase(message.id);
         group.answers[serverId] = {message.addresses, now};
         const auto actual = group.answers.find(group.primary);
         if (actual != group.answers.end()) {
@@ -242,15 +307,17 @@ std::optional<Packet> DnsClassifier::Response(Packet packet, size_t serverId, co
 
 void DnsClassifier::Cleanup(Clock::time_point now) {
     uint16_t query = 0;
-    for (size_t i = 0; i < 128 && queryDeadlines_.PopDue(now, query); ++i)
+    for (size_t i = 0; i < 128 && queryDeadlines_.PopDue(now, query); ++i) {
+        pendingPrimary_.erase(query);
         if (queries_.erase(query)) freeIds_.push_back(query);
+    }
     MappingKey key{};
     for (size_t i = 0; i < 128 && translationDeadlines_.PopDue(now, key); ++i) translations_.erase(key);
     for (size_t i = 0; i < 128 && dynamicDeadlines_.PopDue(now, key); ++i) dynamic_.erase(key);
 }
 
 void DnsClassifier::Clear() {
-    queries_.clear(); dynamic_.clear(); translations_.clear();
+    pendingPrimary_.clear(); queries_.clear(); dynamic_.clear(); translations_.clear();
     queryDeadlines_.Clear(); translationDeadlines_.Clear(); dynamicDeadlines_.Clear();
     ResetIds(); overflows_ = 0; version_ = 0;
 }

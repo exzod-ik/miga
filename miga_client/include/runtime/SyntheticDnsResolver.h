@@ -22,12 +22,14 @@ public:
     void Stop();
     Clock::time_point NextDeadline() const { return deadlines_.Next((Clock::time_point::max)()); }
     uint16_t Port() const { return port_.load(std::memory_order_relaxed); }
+    void Unavailable(const Configuration& config, size_t server, PacketBufferPool& buffers, Outputs& outputs, std::vector<uint32_t>& wake,
+        std::optional<uint16_t> id = {}, const SocketTuple* tuple = nullptr);
     void Cleanup(Clock::time_point now, const Configuration& config, PacketBufferPool& buffers, Outputs& outputs);
     bool Query(const Packet& packet, const Configuration& config, PacketBufferPool& buffers,
         Clock::time_point now, Outputs& outputs, size_t replyServer = 0);
     void Route(const Packet& packet, const Configuration& config, const std::string& process,
         PacketBufferPool& buffers, Clock::time_point now, RouteDecision& decision, Outputs& outputs,
-        std::optional<size_t> serverOverride = std::nullopt);
+        std::optional<size_t> serverOverride = std::nullopt, size_t failedServer = 0);
     void Response(const Packet& packet, size_t server, const Configuration& config, PacketBufferPool& buffers,
         Clock::time_point now, Outputs& outputs, uint32_t& wakeAddress);
 private:
@@ -67,7 +69,7 @@ private:
         Clock::time_point now, Outputs& outputs, uint32_t wakeAddress);
     void Reply(const Packet& query, std::span<const uint8_t> wire, PacketBufferPool& buffers, Outputs& outputs);
     void FailClient(const Packet& query, PacketBufferPool& buffers, Outputs& outputs);
-    void Complete(const Key& key, const Answer* answer, PacketBufferPool& buffers, Outputs& outputs);
+    void Complete(const Key& key, const Answer* answer, PacketBufferPool& buffers, Outputs& outputs, bool skipped = false);
     bool Configure(const Configuration& config);
     void Start();
     Logger* logger_;

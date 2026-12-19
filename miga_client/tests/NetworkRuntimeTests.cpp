@@ -22,6 +22,11 @@ struct ProtocolV2SessionTestAccess {
         Random(state->keys.dataC2S.data(), state->keys.dataC2S.size());
         Random(state->keys.dataS2C.data(), state->keys.dataS2C.size());
         session.Publish(state);
+        session.state_.store(ProtocolV2Session::State::Ready);
+    }
+    static void Disconnect(ProtocolV2Session& session) {
+        session.Publish({});
+        session.state_.store(ProtocolV2Session::State::Recovering);
     }
     static void ReadyAdmin(ProtocolV2Session& session, uint16_t port) {
         auto state = std::make_shared<SessionSnapshot>();
@@ -1132,6 +1137,40 @@ struct NetworkRuntimeTests {
         Receive(*runtime, query);
         Pump(*runtime);
         assert(submissions.size() == before + 6 && Read32(submissions[before + 4].data() + 16) == 0xc6336401);
+        using Access = miga::v2::ProtocolV2SessionTestAccess;
+        auto& first = Native(rules->ById(1)->transport->session);
+        auto& second = Native(rules->ById(2)->transport->session);
+        Access::Disconnect(second);
+        Receive(*runtime, query);
+        Pump(*runtime);
+        assert(submissions.size() == before + 7 && Read32(submissions.back().data() + 16) == 0xc6336401);
+        reply(1, submissions.back(), 0xcb007115);
+        assert(submissions.size() == before + 8);
+        Access::Disconnect(first);
+        runtime->DnsWait();
+        Pump(*runtime);
+        const auto checkFailure = [&] {
+            const auto& packet = submissions.back();
+            assert(!lastSubmissionOutbound && Read32(packet.data() + 12) == resolver);
+            assert(Read16(packet.data() + 28) == 1234 && (packet[31] & 15) == 2);
+            assert(runtime->sessionWaiting.empty());
+        };
+        assert(submissions.size() == before + 9);
+        checkFailure();
+        Receive(*runtime, query);
+        Pump(*runtime);
+        assert(submissions.size() == before + 10);
+        checkFailure();
+        assert(!runtime->dns.HasQueries());
+        auto denied = runtime->dns.Query(query, *rules, "unrelated.exe", runtime->buffers, Clock::now());
+        assert(denied.size() == 1 && !denied.front().packet.address.Outbound &&
+            (denied.front().packet.bytes->at(31) & 15) == 2);
+        auto plain = DnsPacket(1235, false);
+        auto offline = *rules;
+        offline.servers[1].rules.domainRules.clear();
+        offline.Index();
+        auto direct = runtime->dns.Query(plain, offline, "unrelated.exe", runtime->buffers, Clock::now());
+        assert(direct.size() == 1 && direct.front().route.kind == FlowRoute::Kind::Direct);
     }
     static void BootstrapDnsTests(Logger& logger, ConfigManager& source) {
         assert(Impl::BootstrapHosts("# comment\r\n198.18.0.1 vps.example\r\n::1 vps.example\r\n"

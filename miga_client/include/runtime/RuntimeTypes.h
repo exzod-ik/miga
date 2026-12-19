@@ -67,6 +67,6 @@ struct RouteDecision {
     const char* reason = "no_matching_rule";
     bool resolutionPending = false;
     bool ownerIndependent = false;
-    bool negativeDnsAnswer = false;
+    bool rejectConnection = false;
 };
 }

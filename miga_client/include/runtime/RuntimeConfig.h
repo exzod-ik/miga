@@ -13,6 +13,7 @@ struct Transport {
     uint16_t localPort = 0;
     SOCKET reservation = INVALID_SOCKET;
     std::shared_ptr<ClientSession> session;
+    bool ReadyForDns() const { return session && session->Status() == "ready"; }
     ~Transport();
 };
 struct Server {

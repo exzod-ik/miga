@@ -1,9 +1,12 @@
 #pragma once
 
 #include "RuntimeConfig.h"
+#include "SyntheticDnsWire.h"
 #include "../PacketBufferPool.h"
 
 namespace miga::runtime {
+Packet MakeDnsPacket(const WINDIVERT_ADDRESS& address, const SocketTuple& tuple, bool outbound,
+    std::span<const uint8_t> payload, PacketBufferPool& buffers, Clock::time_point now);
 struct DnsMessage {
     std::string question;
     uint16_t id = 0, type = 0;
@@ -26,6 +29,9 @@ public:
     std::vector<Output> Query(const Packet& packet, const Configuration& config, const std::string& process,
         PacketBufferPool& pool, Clock::time_point now);
     std::optional<Packet> Response(Packet packet, size_t serverId, const Configuration& config, Clock::time_point now);
+    bool HasQueries() const { return !pendingPrimary_.empty(); }
+    void Unavailable(size_t server, PacketBufferPool& pool, std::vector<Output>& outputs,
+        std::optional<uint16_t> id = {}, const SocketTuple* tuple = nullptr);
     void Cleanup(Clock::time_point now);
     void Clear();
 private:
@@ -36,13 +42,16 @@ private:
     struct MappingHash { size_t operator()(const MappingKey& key) const; };
     struct Group {
         struct Answer {std::vector<std::pair<uint32_t, uint32_t>> addresses; Clock::time_point received;};
-        uint16_t original = 0;
+        uint16_t original = 0, type = 0, flags = 0;
+        WINDIVERT_ADDRESS address{};
+        bool failed = false;
         size_t primary = 0;
         std::string question;
         SocketTuple tuple;
         Clock::time_point expires;
         std::unordered_map<size_t, Answer> answers;
     };
+    static void Fail(Group& group, PacketBufferPool& pool, std::vector<Output>& outputs);
     struct QueryState { std::shared_ptr<Group> group; size_t server; };
     struct Translation { uint32_t ip; Clock::time_point expires; };
     struct Dynamic { Clock::time_point expires; std::string question; };
@@ -52,6 +61,7 @@ private:
     uint64_t overflows_ = 0;
     uint64_t version_ = 0;
     std::unordered_map<uint16_t, QueryState> queries_;
+    std::unordered_set<uint16_t> pendingPrimary_;
     std::unordered_map<MappingKey, Translation, MappingHash> translations_;
     std::unordered_map<MappingKey, Dynamic, MappingHash> dynamic_;
     DeadlineIndex<uint16_t> queryDeadlines_;

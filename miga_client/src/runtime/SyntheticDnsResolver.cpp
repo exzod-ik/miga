@@ -26,26 +26,6 @@ std::span<const uint8_t> Payload(const Packet& packet) {
     return {bytes + offset + 8, size_t(length) - 8};
 }
 
-Packet MakePacket(const WINDIVERT_ADDRESS& address, const SocketTuple& tuple, bool outbound,
-    std::span<const uint8_t> payload, PacketBufferPool& buffers, Clock::time_point now) {
-    std::vector<uint8_t> bytes(28 + payload.size());
-    bytes[0] = 0x45;
-    bytes[8] = 64;
-    bytes[9] = 17;
-    Write16(bytes.data() + 2, static_cast<uint16_t>(bytes.size()));
-    Write32(bytes.data() + 12, tuple.localIp);
-    Write32(bytes.data() + 16, tuple.remoteIp);
-    Write16(bytes.data() + 20, tuple.localPort);
-    Write16(bytes.data() + 22, tuple.remotePort);
-    Write16(bytes.data() + 24, static_cast<uint16_t>(bytes.size() - 20));
-    std::copy(payload.begin(), payload.end(), bytes.begin() + 28);
-    Packet packet{buffers.Copy(bytes.data(), bytes.size()), address, {}, now};
-    packet.address.Outbound = outbound;
-    packet.address.Loopback = (tuple.localIp >> 24) == 127 && (tuple.remoteIp >> 24) == 127;
-    packet.view.Read(bytes.data(), bytes.size());
-    return packet;
-}
-
 uint32_t ReadSystemUpstream() {
     ULONG length = 0;
     if (GetNetworkParams(nullptr, &length) != ERROR_BUFFER_OVERFLOW || !length) return 0;
@@ -131,6 +111,29 @@ bool SyntheticDnsResolver::Configure(const Configuration& config) {
     return enabled;
 }
 
+void SyntheticDnsResolver::Unavailable(const Configuration& config, size_t server, PacketBufferPool& buffers, Outputs& outputs,
+    std::vector<uint32_t>& wake, std::optional<uint16_t> id, const SocketTuple* tuple) {
+    if (!server || version_ != config.version) return;
+    const auto cancel = [&](auto it) {
+        const auto& state = it->second;
+        if (state.wakeAddress) wake.push_back(state.wakeAddress);
+        Complete(state.key, nullptr, buffers, outputs, true);
+        pending_.erase(state.key);
+        deadlines_.Erase(it->first);
+        queries_.erase(it);
+    };
+    if (id) {
+        const auto it = queries_.find(*id);
+        if (it != queries_.end() && it->second.key.server == server && tuple && Exact(*tuple, it->second.tuple))
+            cancel(it);
+        return;
+    }
+    for (auto it = queries_.begin(); it != queries_.end();) {
+        auto current = it++;
+        if (current->second.key.server == server) cancel(current);
+    }
+}
+
 void SyntheticDnsResolver::Cleanup(Clock::time_point now, const Configuration& config,
     PacketBufferPool& buffers, Outputs& outputs) {
     if (!Configure(config)) return;
@@ -185,7 +188,7 @@ void SyntheticDnsResolver::QueueQuery(const QueryState& state, PacketBufferPool&
     Clock::time_point now, Outputs& outputs) {
     const auto server = state.key.server;
     const FlowRoute route = server ? FlowRoute{FlowRoute::Kind::Tunnel, server, 0} : FlowRoute{};
-    outputs.push_back({MakePacket(state.address, state.tuple, true, state.wire, buffers, now), route});
+    outputs.push_back({MakeDnsPacket(state.address, state.tuple, true, state.wire, buffers, now), route});
 }
 
 const SyntheticDnsResolver::Answer* SyntheticDnsResolver::Resolve(const Key& key, const Packet& origin,
@@ -199,7 +202,7 @@ void SyntheticDnsResolver::Reply(const Packet& query, std::span<const uint8_t> w
     PacketBufferPool& buffers, Outputs& outputs) {
     if (wire.empty()) return;
     const auto& tuple = query.view.tuple;
-    outputs.push_back({MakePacket(query.address, {17, tuple.remoteIp, 53, tuple.localIp, tuple.localPort},
+    outputs.push_back({MakeDnsPacket(query.address, {17, tuple.remoteIp, 53, tuple.localIp, tuple.localPort},
         false, wire, buffers, Clock::now()), {}});
 }
 
@@ -208,7 +211,7 @@ void SyntheticDnsResolver::FailClient(const Packet& query, PacketBufferPool& buf
     if (question) Reply(query, BuildSyntheticDnsAnswer(*question, {}, 2), buffers, outputs);
 }
 
-void SyntheticDnsResolver::Complete(const Key& key, const Answer* answer, PacketBufferPool& buffers, Outputs& outputs) {
+void SyntheticDnsResolver::Complete(const Key& key, const Answer* answer, PacketBufferPool& buffers, Outputs& outputs, bool skipped) {
     const auto found = lookups_.find({key.name, 0, key.upstream, key.source});
     if (found == lookups_.end()) return;
     auto& lookup = found->second;
@@ -221,9 +224,9 @@ void SyntheticDnsResolver::Complete(const Key& key, const Answer* answer, Packet
         lookup.responseCode = address ? 0 : 2;
         ttl = answer->ttl;
     } else {
-        if (!answer || (answer->responseCode != 0 && answer->responseCode != 3))
+        if (!skipped && (!answer || (answer->responseCode != 0 && answer->responseCode != 3)))
             lookup.responseCode = 2;
-        else if (answer->responseCode == 0 && lookup.responseCode == 3)
+        else if (answer && answer->responseCode == 0 && lookup.responseCode == 3)
             lookup.responseCode = 0;
         if (!lookup.pendingServers.empty()) return;
     }
@@ -256,6 +259,13 @@ bool SyntheticDnsResolver::Query(const Packet& packet, const Configuration& conf
     if (inserted) {
         const auto start = [&](size_t server) {
             key.server = server;
+            if (server) {
+                const auto* target = config.ById(server);
+                if (!target || !target->transport->ReadyForDns()) {
+                    cache_.erase(key);
+                    return;
+                }
+            }
             if (StartQuery(key, packet, buffers, now, outputs, 0, true))
                 lookup.pendingServers.insert(server);
             else
@@ -278,7 +288,7 @@ bool SyntheticDnsResolver::Query(const Packet& packet, const Configuration& conf
 }
 
 void SyntheticDnsResolver::Route(const Packet& packet, const Configuration& config, const std::string& process,
-    PacketBufferPool& buffers, Clock::time_point now, RouteDecision& decision, Outputs& outputs, std::optional<size_t> serverOverride) {
+    PacketBufferPool& buffers, Clock::time_point now, RouteDecision& decision, Outputs& outputs, std::optional<size_t> serverOverride, size_t failedServer) {
     decision.route = {FlowRoute::Kind::Unavailable};
     decision.reason = "synthetic_address_unavailable";
     if (!Configure(config)) return;
@@ -307,11 +317,16 @@ void SyntheticDnsResolver::Route(const Packet& packet, const Configuration& conf
         if (!server) server = domain;
     }
     const auto id = server ? server->transport->id : 0;
+    if (server && (id == failedServer || !server->transport->ReadyForDns())) {
+        decision.rejectConnection = true;
+        decision.reason = "synthetic_server_unavailable";
+        return;
+    }
     const auto* answer = Resolve({*name, id, upstream, packet.view.tuple.localIp}, packet, buffers, now, outputs, ip);
     if (!answer) {decision.resolutionPending = true; return;}
     if (answer->addresses.empty()) {
-        decision.negativeDnsAnswer = answer->responseCode == 0 || answer->responseCode == 3;
-        if (decision.negativeDnsAnswer) decision.reason = "synthetic_dns_negative";
+        decision.rejectConnection = answer->responseCode == 0 || answer->responseCode == 3;
+        if (decision.rejectConnection) decision.reason = "synthetic_dns_negative";
         return;
     }
     decision.route = {id ? FlowRoute::Kind::Tunnel : FlowRoute::Kind::Direct, id, answer->addresses.front()};
