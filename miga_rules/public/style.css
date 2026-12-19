@@ -169,6 +169,9 @@ main > form, .editor form { display: grid; gap: 18px }
 main > form { max-width: 500px; margin-block: 18px }
 label { display: grid; gap: 6px; font-size: 14px; font-weight: 550 }
 label:has([type=checkbox]) { display: block }
+form:not(:has(select[name="platform"] option[value="windows"]:checked)) #children-hint { display: none }
+#children-hint { line-height: 1.6 }
+#children-hint code { color: var(--accent); font-weight: 600; white-space: nowrap }
 form:has(option[value="universal"]:checked) .apps:has(textarea:placeholder-shown) { display: none }
 input:not([type=checkbox]), textarea, select { width: 100% }
 input, select, textarea { border: 1px solid var(--line); border-radius: 9px; font-size: 14px; font-weight: 400; background: var(--field); padding: 10px 12px; min-height: 44px }

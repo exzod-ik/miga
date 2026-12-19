@@ -330,8 +330,8 @@ function page(PDO $db, string $page, ?array $user, int $version): void {
         field('name','Название','text',$row['name'] ?? '');
         selectBox('platform','Платформа', $id ? [$row['platform'] => PLATFORMS[$row['platform']]] : PLATFORMS, $row['platform'] ?? 'windows');
         echo '<small>Универсальный список подходит для Windows и Android. В него можно добавить домены и публичные IPv4. Укажите по одному правилу в строке.</small>';
-        echo '<label class="apps">Процессы Windows (.exe) или пакеты Android<textarea rows="4" name="apps" placeholder=" ">',h(implode("\n",applicationLines($values))),'</textarea></label>';
-        echo '<small class="apps">Для Windows добавьте /children после имени, чтобы правило действовало и для дочерних процессов. Например, launcher.exe /children. Без пометки правило действует только для указанного приложения.</small>';
+        echo '<label class="apps">Процессы Windows (.exe) или пакеты Android<textarea rows="4" name="apps" aria-describedby="children-hint" placeholder=" ">',h(implode("\n",applicationLines($values))),'</textarea></label>';
+        echo '<small id="children-hint">Чтобы дочерние процессы использовали тот же маршрут, добавьте <code>/children</code> через пробел после имени программы. Без этой пометки правило действует только для самой программы.<br>Например, <code>launcher.exe /children</code></small>';
         foreach (['domains'=>'Доменные маски','ips'=>'IPv4, CIDR или диапазоны'] as $key=>$label)
             echo '<label>',h($label),'<textarea rows="4" name="',$key,'">',h(implode("\n",$values[$key] ?? [])),'</textarea></label>';
         submit('Опубликовать');
@@ -416,7 +416,7 @@ $content = ob_get_clean();
     'register'=>'Регистрация', 'upgrade'=>'Обновление', 'setup'=>'Установка', default=>'Каталог правил'
 })?> · M.I.G.A.</title>
 <link rel="icon" type="image/x-icon" href="favicon.ico?v=2">
-<link rel="stylesheet" href="style.css?v=10">
+<link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
 <?php navigation($current, $user); ?>
