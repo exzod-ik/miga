@@ -26,7 +26,13 @@ namespace MIGA_Agent.Views
         private readonly NotificationCenter _notificationCenter;
         private readonly IDialogService _dialogService;
 
-        private readonly AdminConfigService? _adminConfig;
+        private readonly AdminConfigService _adminConfig;
+        private int _savedServerRevision;
+
+        private sealed record SavedServerChoice(string Title, string Address, ManagedServerEntry? Ssh, AdminCardProfile? Profile)
+        {
+            public string ActionText => Profile != null ? "Подключить это устройство" : "Продолжить по SSH";
+        }
 
         public MainWindow(MainViewModel viewModel, NotificationCenter notificationCenter, IDialogService dialogService,
             AdminConfigService? adminConfig = null)
@@ -43,10 +49,18 @@ namespace MIGA_Agent.Views
             InitializeUpdates();
             ThemeSelection.SelectedValue = ThemePreference.Selected;
             ThemeSelection.SelectionChanged += ThemeSelection_Changed;
-            _adminConfig = adminConfig;
+            _adminConfig = adminConfig ?? new AdminConfigService();
             Notifications.UseCenter(notificationCenter);
             SharePanel.Notifications = notificationCenter;
             RoutesPanel.Notifications = notificationCenter;
+            StartChoices.AttachBackButton(TunnelHeader);
+            VpnCard.IsVisibleChanged += ServerCardVisibilityChanged;
+            StartChoices.FileChoice.Click += StartChoice_Click;
+            StartChoices.PasteChoice.Click += StartChoice_Click;
+            StartChoices.QrChoice.Click += StartChoice_Click;
+            StartChoices.VpsChoice.Click += StartChoice_Click;
+            StartChoices.SavedServers.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(SavedServer_Click));
+            StartChoices.IsVisibleChanged += (_, _) => _ = RefreshSavedServersAsync(viewModel);
             DataContext = viewModel;
             viewModel.SaveThemePreference = PersistThemePreference;
             viewModel.PropertyChanged += (_, e) =>
@@ -54,9 +68,12 @@ namespace MIGA_Agent.Views
                 if (e.PropertyName is nameof(MainViewModel.SavedClientProfiles) or nameof(MainViewModel.HomePrimary))
                 {
                     if (_adminPanel != null && ManagedServersPane.IsVisible) _ = _adminPanel.RefreshQuickProfilesAsync();
+                    if (VpnCard.IsVisible && VpnCard.DataContext is ServerTabViewModel server) RefreshVpnCard(viewModel, server);
                 }
                 if (e.PropertyName is nameof(MainViewModel.SavedClientProfiles) or nameof(MainViewModel.HomePrimary))
                     RefreshOpenedTunnelProfile(viewModel);
+                if (e.PropertyName == nameof(MainViewModel.SavedClientProfiles) && StartChoices.IsVisible)
+                    _ = RefreshSavedServersAsync(viewModel);
                 if (e.PropertyName == nameof(MainViewModel.DirectAdminAllowed) && !viewModel.DirectAdminAllowed)
                     _adminPanel?.CloseDirectSessions();
                 if (e.PropertyName == nameof(MainViewModel.ServiceStatus) && _adminPanel != null)
@@ -81,9 +98,11 @@ namespace MIGA_Agent.Views
 
         private void SetSection(string section)
         {
+            CloseVpnCard();
             HomePanel.Visibility = section == "Tunnel" ? Visibility.Visible : Visibility.Collapsed;
             ServersPanel.Visibility = section == "Servers" ? Visibility.Visible : Visibility.Collapsed;
             SharePanel.Visibility = section == "Share" ? Visibility.Visible : Visibility.Collapsed;
+            if (section != "Routes" && DataContext is MainViewModel routing) routing.SplitOnFirstRule = false;
             RoutesPanel.Visibility = section == "Routes" ? Visibility.Visible : Visibility.Collapsed;
             PreferencesPanel.Visibility = section == "Preferences" ? Visibility.Visible : Visibility.Collapsed;
             NavTunnel.IsChecked = section == "Tunnel";
@@ -140,7 +159,16 @@ namespace MIGA_Agent.Views
             }
         }
 
-        private void ProjectLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
+        private void RulesUrl_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            var source = RuleCatalog.ResolveSource(RulesUrl.Text);
+            var uri = RuleCatalog.Valid(source) ? new Uri(source) : null;
+            PortalLink.NavigateUri = uri;
+            PortalLink.IsEnabled = uri != null;
+            PortalLink.ToolTip = uri?.AbsoluteUri;
+        }
+
+        private void BrowserLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
         {
             e.Handled = true;
             try
@@ -149,7 +177,78 @@ namespace MIGA_Agent.Views
             }
             catch (Win32Exception)
             {
-                _notificationCenter.Show("GitHub", "Не удалось открыть ссылку в браузере.", NotificationKind.Error);
+                _notificationCenter.Show(sender == PortalLink ? "Источник правил и обновлений" : "GitHub",
+                    "Не удалось открыть ссылку в браузере.", NotificationKind.Error);
+            }
+        }
+
+        private void CloseVpnCard()
+        {
+            VpnCard.Visibility = Visibility.Collapsed;
+            VpnCard.DataContext = null;
+            VpnTable.Visibility = AddVpnServerButton.Visibility = Visibility.Visible;
+        }
+
+        private void OpenVpnCard_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button { DataContext: ServerTabViewModel server }) return;
+            VpnTable.Visibility = AddVpnServerButton.Visibility = Visibility.Collapsed;
+            VpnCard.DataContext = server;
+            if (DataContext is MainViewModel model) RefreshVpnCard(model, server);
+            VpnCard.Visibility = Visibility.Visible;
+            VpnCard.ScrollToTop();
+        }
+
+        private void RefreshVpnCard(MainViewModel model, ServerTabViewModel server)
+        {
+            bool primary = model.HomePrimary == server;
+            PrimaryStatus.Visibility = primary ? Visibility.Visible : Visibility.Collapsed;
+            MakePrimary.Visibility = primary ? Visibility.Collapsed : Visibility.Visible;
+            int index = model.SavedClientProfiles.ToList().IndexOf(server);
+            var route = index < 0 ? null : model.PlanLists().Routes.ElementAtOrDefault(index);
+            int count = route == null ? 0 : route.RedirectProcesses.Count + route.RedirectIps.Count + route.RedirectDomains.Count;
+            VpnRulesCount.Text = $"Активных правил · {count}";
+        }
+
+        internal async Task OpenManagementAsync(ServerTabViewModel server, bool invitations = false)
+        {
+            SetSection("Servers");
+            ManagedServersTab.IsChecked = true;
+            var panel = await ShowManagedServersAsync();
+            if (ManagedServersPane.IsVisible && !await panel.OpenProfileCardAsync(server, invitations))
+                _dialogService.ShowWarning("Карточка сервера недоступна в «Администрировании».");
+        }
+
+        private async void VpnAction_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement { DataContext: ServerTabViewModel server } action ||
+                DataContext is not MainViewModel model || !model.RouteClientProfiles.Contains(server)) return;
+            switch (action.Tag)
+            {
+                case "rename":
+                    string? name = _dialogService.ShowInputDialog("Новое название", "Переименовать сервер", server.DisplayName, "Переименовать");
+                    if (!string.IsNullOrWhiteSpace(name)) server.ConnectionName = name.Trim();
+                    break;
+                case "invitation":
+                    new InvitationSourceWindow(this, server).Open();
+                    break;
+                case "tunnel":
+                    OpenInTunnel(model, MainViewModel.RuleProfileKey(server.ToServerEntry()));
+                    break;
+                case "rules":
+                    RoutesPanel.ShowProfile(MainViewModel.RuleProfileKey(server.ToServerEntry()));
+                    SetSection("Routes");
+                    break;
+                case "admin":
+                    await OpenManagementAsync(server);
+                    break;
+                case "primary":
+                    await model.ChooseHomeProfileAsync(server);
+                    break;
+                case "remove":
+                    await RemoveVpnProfileAsync(model, server);
+                    if (!model.RouteClientProfiles.Contains(server)) CloseVpnCard();
+                    break;
             }
         }
 
@@ -157,38 +256,18 @@ namespace MIGA_Agent.Views
         {
             if (sender is not Button { DataContext: ServerTabViewModel server } button || DataContext is not MainViewModel model) return;
             var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom };
-            var rename = new MenuItem { Header = "Переименовать…", IsEnabled = server.IsNotBusy };
-            rename.Click += (_, _) =>
+            void Add(string title, string tag, bool enabled = true)
             {
-                string? name = _dialogService.ShowInputDialog("Новое название", "Переименовать сервер", server.DisplayName, "Переименовать");
-                if (!string.IsNullOrWhiteSpace(name)) server.ConnectionName = name.Trim();
-            };
-            var invitation = new MenuItem { Header = server.InvitationMenuTitle + "…", IsEnabled = server.IsNotBusy };
-            invitation.Click += (_, _) => new InvitationSourceWindow(this, server).Open();
-            var routing = new MenuItem { Header = "Посмотреть правила маршрутизации" };
-            routing.Click += (_, _) =>
-            {
-                RoutesPanel.ShowProfile(MainViewModel.RuleProfileKey(server.ToServerEntry()));
-                SetSection("Routes");
-            };
-            var remove = new MenuItem { Header = "Удалить подключение с этого устройства" };
-            remove.Click += async (_, _) => await RemoveVpnProfileAsync(model, server);
-            var management = new MenuItem { Header = "Открыть управление сервером",
-                IsEnabled = !server.RequiresInvitation && server.ProfileId is { Length: 32 } };
-            management.Click += async (_, _) =>
-            {
-                SetSection("Servers");
-                ManagedServersTab.IsChecked = true;
-                var panel = await ShowManagedServersAsync();
-                if (ManagedServersPane.IsVisible && !await panel.OpenProfileCardAsync(server))
-                    _dialogService.ShowWarning("Карточка сервера недоступна в «Администрировании».");
-            };
-            menu.Items.Add(rename);
-            menu.Items.Add(invitation);
+                var item = new MenuItem { Header = title, Tag = tag, IsEnabled = enabled, DataContext = server };
+                item.Click += VpnAction_Click;
+                menu.Items.Add(item);
+            }
+            Add("Переименовать…", "rename", server.IsNotBusy);
+            Add(server.InvitationMenuTitle + "…", "invitation", server.IsNotBusy);
             menu.Items.Add(new Separator());
-            menu.Items.Add(routing);
-            menu.Items.Add(management);
-            menu.Items.Add(remove);
+            Add("Посмотреть правила маршрутизации", "rules");
+            Add("Открыть управление сервером", "admin", !server.RequiresInvitation && server.ProfileId is { Length: 32 });
+            Add("Удалить подключение с этого устройства", "remove");
             button.ContextMenu = menu;
             menu.IsOpen = true;
         }
@@ -201,7 +280,7 @@ namespace MIGA_Agent.Views
                 string endpoint = server.ServerIp;
                 bool admin = _adminPanel is { RecordsLoaded: true } adminPanel
                     ? await adminPanel.HasVerifiedManagementAsync(endpoint, ReadFingerprint)
-                    : await (_adminConfig ?? new AdminConfigService()).HasVerifiedManagementAsync(endpoint, ReadFingerprint, SshManager.MatchesPinnedIdentity);
+                    : await _adminConfig.HasVerifiedManagementAsync(endpoint, ReadFingerprint, SshManager.MatchesPinnedIdentity);
                 await model.RemoveLocalProfileAsync(server, admin);
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -238,17 +317,51 @@ namespace MIGA_Agent.Views
             OpenedTunnelProfile.Text = profile is null ? "" : "Открыто подключение: " + profile.DisplayName;
         }
 
-        private void OpenClientLog_Click(object sender, RoutedEventArgs e)
+        private string? ExistingClientLog()
         {
-            if (DataContext is not MainViewModel model) return;
+            if (DataContext is not MainViewModel model) return null;
+            var path = model.ClientLogPath;
+            if (File.Exists(path)) return path;
+            _dialogService.ShowInfo("Журнал появится после запуска локальной службы.");
+            return null;
+        }
+
+        internal Func<Window, string?> PickLogDestination { get; set; } = owner =>
+        {
+            var picker = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "Скопировать журнал",
+                FileName = $"miga-session-{DateTime.Now:yyyyMMdd-HHmmss}.log",
+                Filter = "Журнал (*.log)|*.log|Текстовый файл (*.txt)|*.txt|Все файлы (*.*)|*.*",
+                DefaultExt = ".log",
+                OverwritePrompt = true
+            };
+            return picker.ShowDialog(owner) == true ? picker.FileName : null;
+        };
+
+        private async void CopyClientLog_Click(object sender, RoutedEventArgs e)
+        {
+            if (ExistingClientLog() is not { } source || PickLogDestination(this) is not { } destination) return;
+            CopyDiagnosticsLogButton.IsEnabled = false;
             try
             {
-                if (!File.Exists(model.ClientLogPath))
-                {
-                    _dialogService.ShowInfo("Журнал появится после запуска локальной службы.");
-                    return;
-                }
-                Process.Start(new ProcessStartInfo("notepad.exe") { ArgumentList = { model.ClientLogPath }, UseShellExecute = false })?.Dispose();
+                await Task.Run(() => ClientLog.Copy(source, destination));
+                _notificationCenter.Show("Диагностика", $"Журнал скопирован в «{destination}».", NotificationKind.Success);
+            }
+            catch (InvalidDataException error) { _dialogService.ShowError(error.Message); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                _dialogService.ShowError("Не удалось скопировать журнал. Проверьте, что файл доступен для записи.");
+            }
+            finally { CopyDiagnosticsLogButton.IsEnabled = true; }
+        }
+
+        private void OpenClientLog_Click(object sender, RoutedEventArgs e)
+        {
+            if (ExistingClientLog() is not { } path) return;
+            try
+            {
+                Process.Start(new ProcessStartInfo("notepad.exe") { ArgumentList = { path }, UseShellExecute = false })?.Dispose();
             }
             catch (Exception error) when (error is IOException or Win32Exception or InvalidOperationException)
             {
@@ -262,8 +375,27 @@ namespace MIGA_Agent.Views
                 new DiagnosticsWindow(model.HomeProfiles, profile) { Owner = this }.Show();
         }
 
+        private void ServerCardVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            bool open = VpnCard.IsVisible || _adminPanel?.VpsDetails.IsVisible == true;
+            ServersBack.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            if (!open) return;
+            ServersBack.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding(nameof(IsEnabled))
+            {
+                Source = VpnCard.IsVisible ? VpnCard : _adminPanel?.VpsDetails
+            });
+            ServersBack.Focus();
+        }
+
+        private void ServersBack_Click(object sender, RoutedEventArgs e)
+        {
+            if (_adminPanel?.VpsDetails.IsVisible == true) _adminPanel.ShowVpsList();
+            else if (VpnCard.IsVisible) CloseVpnCard();
+        }
+
         private void ShowVpnServers_Click(object sender, RoutedEventArgs e)
         {
+            CloseVpnCard();
             ManagedServersPane.Visibility = Visibility.Collapsed;
             VpnServersPane.Visibility = Visibility.Visible;
         }
@@ -288,23 +420,146 @@ namespace MIGA_Agent.Views
                     ? model.SyncVpsInvitationsAsync(entry, active, SshManager.MatchesPinnedIdentity)
                     : Task.CompletedTask)
             { AdminModel = DataContext as MainViewModel };
+            _adminPanel.VpsDetails.IsVisibleChanged += ServerCardVisibilityChanged;
             ManagedServersPane.Content = _adminPanel;
             return _adminPanel;
+        }
+
+        internal void ShowTunnel() => SetSection("Tunnel");
+
+        private async void StartChoice_Click(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
+            try
+            {
+                switch ((sender as Button)?.Name)
+                {
+                    case "FileChoice":
+                        if (MigaAddServerWindow.PickMigaFile(this) is { } path)
+                            await OpenUserPackageAsync(await ClientFileActivation.ReadSelectedFileAsync(path), System.IO.Path.GetExtension(path).Equals(".miga", StringComparison.OrdinalIgnoreCase) ? "Файл .miga" : "Файл");
+                        break;
+                    case "QrChoice":
+                        if (new MigaQrScanWindow(this).Read() is { } code) await OpenUserPackageAsync(code, "QR-код");
+                        break;
+                    case "PasteChoice":
+                        await OpenUserPackageAsync(MigaIncomingData.ValidateQr(Clipboard.GetText()), "Из буфера");
+                        break;
+                    case "VpsChoice":
+                        await StartVpsAsync();
+                        break;
+                }
+            }
+            catch (Exception) { _dialogService.ShowError("Не удалось открыть приглашение MIGA. Проверьте источник данных."); }
+        }
+
+        private async Task RefreshSavedServersAsync(MainViewModel model)
+        {
+            var revision = ++_savedServerRevision;
+            if (!StartChoices.IsVisible)
+            {
+                StartChoices.SavedServers.ItemsSource = null;
+                StartChoices.SavedSection.Visibility = Visibility.Collapsed;
+                return;
+            }
+            await model.Initialization;
+            if (revision != _savedServerRevision || !model.ShowGettingStarted) return;
+            var choices = new List<SavedServerChoice>();
+            try
+            {
+                var directory = await _adminConfig.LoadDirectoryAsync(System.IO.Path.Combine(AppContext.BaseDirectory, "config.json"));
+                if (revision != _savedServerRevision || !model.ShowGettingStarted) return;
+                var profiles = model.CanSaveFirstProfile
+                    ? await model.ReadAdminCardProfilesAsync(directory.RemovedProfileIds.ToHashSet(StringComparer.OrdinalIgnoreCase)) : [];
+                foreach (var profile in profiles.Where(row => row.Profile.HiddenFromRoutes))
+                    choices.Add(new(profile.Profile.DisplayName, profile.Profile.DisplayName == profile.Host
+                        ? "Доступ сохранён" : profile.Host, null, profile));
+                foreach (var entry in directory.Servers)
+                {
+                    if (entry.VerifiedManagement is { } binding && profiles.Any(profile =>
+                        string.Equals(profile.Fingerprint, binding.VpnFingerprint, StringComparison.OrdinalIgnoreCase)) &&
+                        entry.HasManagementContext(binding.VpnHost, SshManager.MatchesPinnedIdentity)) continue;
+                    choices.Add(new(string.IsNullOrWhiteSpace(entry.Name) ? entry.Host : entry.Name,
+                        $"{entry.User}@{entry.Host}" + (entry.SshCredentialId != null ? " · Пароль сохранён" : ""), entry, null));
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                if (revision == _savedServerRevision)
+                    _notificationCenter.Show("Серверы", "Не удалось прочитать список серверов SSH.", NotificationKind.Error);
+            }
+            if (revision != _savedServerRevision || !model.ShowGettingStarted) return;
+            StartChoices.SavedServers.ItemsSource = choices;
+            StartChoices.SavedSection.Visibility = choices.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            StartChoices.VpsChoice.Content = choices.Count > 0 ? "Добавить другой VPS" : "У меня есть VPS";
+            StartChoices.InvitationHint.Visibility = StartChoices.NewServerSeparator.Visibility =
+                choices.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            StartChoices.VpsChoice.Margin = choices.Count > 0 ? new Thickness(0, 12, 0, 0) : default;
+        }
+
+        private async void SavedServer_Click(object sender, RoutedEventArgs e)
+        {
+            if (e.OriginalSource is not Button { DataContext: SavedServerChoice choice } ||
+                DataContext is not MainViewModel { ShowGettingStarted: true, CanInteractWithConfiguration: true } model) return;
+            if (choice.Ssh is { } entry)
+            {
+                await StartVpsAsync(entry);
+                return;
+            }
+            if (choice.Profile is not { } profile) return;
+            try
+            {
+                if (await model.SaveFirstProfileAsync(null, choice.Title, profile))
+                {
+                    _notificationCenter.Show("Мои серверы", "Сервер добавлен", NotificationKind.Information);
+                    return;
+                }
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+            {
+                _dialogService.ShowError(error.Message);
+                return;
+            }
+            _dialogService.ShowWarning("Не удалось добавить сервер. Проверьте доступ в «Администрировании».");
+        }
+
+        private async Task StartVpsAsync(ManagedServerEntry? existing = null)
+        {
+            SetSection("Servers");
+            ManagedServersTab.IsChecked = true;
+            var panel = await ShowManagedServersAsync();
+            if (!ManagedServersPane.IsVisible || !panel.RecordsLoaded) return;
+            if (existing == null) panel.AddVpsServer();
+            else panel.ResumeVps(existing);
+        }
+
+        internal async Task<bool> ConfirmFirstAsync(MainViewModel model, string value, string? origin = null)
+        {
+            var source = MigaIncomingData.DecodeInvitation(value);
+            string suffix = origin == null ? "" : " · " + origin;
+            if (!_dialogService.ShowYesNo($"{source.Name}\n{source.Host} · UDP {source.First}–{source.Last}{suffix}\n\nСервер сразу сохранится в «Моих серверах».", "Добавить сервер?")) return false;
+            return await SaveFirstInvitationAsync(model, source.Invitation!, source.Name);
+        }
+
+        private async Task<bool> SaveFirstInvitationAsync(MainViewModel model, string invitation, string name)
+        {
+            if (!await model.SaveFirstProfileAsync(invitation, name))
+                throw new InvalidOperationException("Не удалось добавить сервер. Повторите попытку.");
+            SetSection("Tunnel");
+            _notificationCenter.Show("Мои серверы", "Сервер добавлен", NotificationKind.Information);
+            return true;
         }
 
         private async void AddVpnServer_Click(object sender, RoutedEventArgs e)
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return;
-            switch (new MigaAddServerWindow(this).Read())
+            var picker = new MigaAddServerWindow(this);
+            switch (picker.Read())
             {
                 case (MigaAddServerWindow.Method.Import, string payload):
-                    await OpenUserPackageAsync(payload);
+                    await OpenUserPackageAsync(payload, picker.Origin);
                     break;
                 case (MigaAddServerWindow.Method.Ssh, _):
-                    SetSection("Servers");
-                    ManagedServersTab.IsChecked = true;
-                    var panel = await ShowManagedServersAsync();
-                    if (ManagedServersPane.IsVisible) panel.AddVpsServer();
+                    await StartVpsAsync();
                     break;
             }
         }
@@ -314,11 +569,15 @@ namespace MIGA_Agent.Views
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return false;
             try
             {
+                if (model.CanSaveFirstProfile) return await SaveFirstInvitationAsync(model, payload, serverName);
                 var context = await model.ReadExchangeAsync();
                 var plan = await UserPackageExchange.PlanDeviceInvitationAsync(context.Current, payload, serverName,
                     model.ReadExchangeAccessAsync);
                 if (plan != null)
+                {
                     await model.StageExchangeAsync(context, plan);
+                    _dialogService.ShowInfo("Сервер добавлен в «Мои серверы». Чтобы сохранить подключение, нажмите «Применить изменения».");
+                }
                 return true;
             }
             catch (Exception error)
@@ -329,12 +588,16 @@ namespace MIGA_Agent.Views
             }
         }
 
-        internal async Task<bool> OpenUserPackageAsync(string payload)
+        internal Task<bool> OpenUserPackageAsync(string payload) => OpenUserPackageAsync(payload, "Файл .miga");
+
+        private async Task<bool> OpenUserPackageAsync(string payload, string origin)
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully) return false;
             try
             {
                 var package = MigaIncomingData.Decode(payload);
+                if (model.CanSaveFirstProfile && package.Legacy && package.Servers is [{ Invitation: not null }])
+                    return await ConfirmFirstAsync(model, payload, origin: origin);
                 var owner = Application.Current.Windows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this;
                 var context = await model.ReadExchangeAsync();
                 var preview = PackageExchangeWindow.PreviewImport(owner, model, context, package);
@@ -373,6 +636,11 @@ namespace MIGA_Agent.Views
         {
             if (DataContext is not MainViewModel model || !model.Initialization.IsCompletedSuccessfully ||
                 sender is not Button { DataContext: ServerTabViewModel row }) return;
+            await ShareAccessAsync(model, row);
+        }
+
+        internal async Task ShareAccessAsync(MainViewModel model, ServerTabViewModel row)
+        {
             try
             {
                 var context = await model.ReadExchangeAsync();
@@ -404,6 +672,16 @@ namespace MIGA_Agent.Views
             if (DataContext is not MainViewModel model || sender is not ToggleButton toggle) return;
             bool split = toggle.IsChecked == true;
             toggle.GetBindingExpression(ToggleButton.IsCheckedProperty)?.UpdateTarget();
+            if (split && !model.HasRoutingRules)
+            {
+                if (!model.CanToggleHomeSplit || model.HomePrimary is not { } server) return;
+                if (MessageDialog.ChooseFirstRule(this) is not { } source) return;
+                model.SplitOnFirstRule = true;
+                RoutesPanel.ShowProfile(MainViewModel.RuleProfileKey(server.ToServerEntry(false)));
+                SetSection("Routes");
+                RoutesPanel.OpenFirstRule(source);
+                return;
+            }
             await model.SetHomeSplitAsync(split);
         }
 

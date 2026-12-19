@@ -11,7 +11,8 @@ public partial class MainViewModel
     internal Services.CatalogImports CatalogImports { get; } = new();
     internal List<Models.RuleList> RuleLists { get; private set; } = [];
 
-    private bool HasRoutingRules => RouteClientProfiles.Any(tab => tab.Enabled &&
+    internal bool SplitOnFirstRule { get; set; }
+    internal bool HasRoutingRules => RouteClientProfiles.Any(tab => tab.Enabled &&
         (tab.RuleBinding.Manual && (tab.RedirectProcesses.Count > 0 || tab.RedirectDomains.Count > 0 || tab.RedirectIps.Count > 0)
         || RuleLists.Any(list => list.Count > 0 && tab.RuleBinding.Lists.GetValueOrDefault(list.Id))));
 
@@ -39,9 +40,11 @@ public partial class MainViewModel
             if (RoutingMode != (full ? "full" : "split") || full && FullRoutingServer != primary)
                 SetRoutingSelection(primary, full);
         }
+        bool requested = SplitOnFirstRule;
+        if (hasRules) SplitOnFirstRule = false;
         if (offerSplit && firstRule && fullAvailable)
         {
-            bool split = _dialogService.ShowYesNo("Добавлено первое правило маршрутизации. Включить раздельное туннелирование?", "Маршрутизация");
+            bool split = requested || _dialogService.ShowYesNo("Добавлено первое правило маршрутизации. Включить раздельное туннелирование?", "Маршрутизация");
             SetRoutingSelection(primary, full: !split);
         }
 

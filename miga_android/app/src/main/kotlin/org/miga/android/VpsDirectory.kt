@@ -34,10 +34,17 @@ import java.util.UUID
 
 internal data class Vps(val id: String, val name: String, val host: String, val port: Int, val user: String, val identity: VpnIdentity? = null, val pin: String = "", val verified: Boolean = true) {
     val confirmedIdentity get() = identity?.takeIf { verified && pin.isNotBlank() }
-    fun observeIdentity(observed: VpnIdentity?, fingerprint: String = pin): Vps {
-        val sameHostKey = pin.isNotBlank() && pin.trim().removePrefix("SHA256:") == fingerprint.trim().removePrefix("SHA256:")
-        return copy(identity = observed ?: identity?.takeIf { sameHostKey }, pin = fingerprint.trim(),
-            verified = observed != null || (sameHostKey && confirmedIdentity != null))
+    fun serviceKeyChanged(observed: VpnIdentity?) =
+        identity != null && observed != null && identity.publicKey != observed.publicKey
+
+    fun observeIdentity(observed: VpnIdentity?, fingerprint: String = pin, approved: VpnIdentity? = null): Vps {
+        val digest = fingerprint.trim().removePrefix("SHA256:")
+        if (digest.isBlank() || pin.isNotBlank() && pin.trim().removePrefix("SHA256:") != digest)
+            return copy(verified = false)
+        if (serviceKeyChanged(observed) && observed != approved)
+            return copy(pin = fingerprint.trim(), verified = false)
+        return copy(identity = observed ?: identity, pin = fingerprint.trim(),
+            verified = observed != null || confirmedIdentity != null)
     }
     val credentialRef get() = UUID.nameUUIDFromBytes(id.toByteArray(Charsets.UTF_8)).toString()
     fun credentialContext(fingerprint: String) =
@@ -45,6 +52,19 @@ internal data class Vps(val id: String, val name: String, val host: String, val 
     fun uri() = URI("ssh", user.ifBlank { null }, host, port, null, null, null)
     fun json() = JSONObject().put("id", id).put("name", name).put("host", host).put("port", port).put("user", user).put("pin", pin).put("verified", verified).apply {
         identity?.let { put("vpnHost", it.host); put("vpnKey", it.publicKey) }
+    }
+}
+
+internal fun android.content.SharedPreferences.removedAdministrationProfiles() =
+    getStringSet("removed_administration_profiles", null).orEmpty().toSet()
+
+internal fun android.content.SharedPreferences.savedVps(): List<Vps> {
+    val array = JSONArray(getString("servers", "[]"))
+    return List(array.length()) { index ->
+        val row = array.getJSONObject(index)
+        Vps(row.getString("id"), row.getString("name"), row.getString("host"), row.getInt("port"), row.getString("user"),
+            if (row.has("vpnKey")) VpnIdentity(row.getString("vpnHost"), row.getString("vpnKey")) else null,
+            row.optString("pin"), row.optBoolean("verified", true))
     }
 }
 
@@ -88,6 +108,55 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
     }
 }
 
+internal enum class VpsSetupAction(val label: String) {
+    CONFIRM_KEY("Подтвердить привязку"),
+    INSTALL("Установить службу"),
+    CHECK_OUTCOME("Проверить исход действия"),
+    RETRY("Повторить проверку"),
+    CONNECT("Подключить это устройство"),
+    RESUME("Продолжить добавление")
+}
+
+internal fun vpsSetupAction(probe: VpsAccess.Probe?, kitAvailable: Boolean, pendingLifecycle: Boolean,
+                            device: VpsSetupAction?, keyChanged: Boolean = false): VpsSetupAction? = when {
+    keyChanged -> VpsSetupAction.CONFIRM_KEY
+    pendingLifecycle -> VpsSetupAction.CHECK_OUTCOME
+    probe == VpsAccess.Probe.CLEAN && kitAvailable -> VpsSetupAction.INSTALL
+    probe == VpsAccess.Probe.FAILED -> VpsSetupAction.RETRY
+    else -> device
+}
+
+internal fun VpnIdentity.serviceFingerprint(): String {
+    if (!publicKey.matches(Regex("[A-Za-z0-9_-]{43}"))) return "Отпечаток недоступен"
+    val key = java.util.Base64.getUrlDecoder().decode(publicKey)
+    return java.security.MessageDigest.getInstance("SHA-256").digest(key).joinToString("") { "%02x".format(it) }
+}
+
+@Composable
+internal fun VpsKeyDialog(name: String, previous: VpnIdentity, observed: VpnIdentity, decide: (Boolean) -> Unit) {
+    AlertDialog(onDismissRequest = { decide(false) }, title = { Text("Подтвердить привязку") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("На сервере «$name» изменился ключ службы MIGA. Сверьте отпечатки с данными на VPS.")
+            Text("Было")
+            Text(previous.serviceFingerprint(), fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+            Text("Стало")
+            Text(observed.serviceFingerprint(), fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+            Text("Принять изменения и включить управление?")
+        } },
+        confirmButton = { TextButton({ decide(true) }) { Text("Да") } },
+        dismissButton = { TextButton({ decide(false) }) { Text("Нет") } })
+}
+
+@Composable
+internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAction?, enabled: Boolean, run: () -> Unit) {
+    Header(title, onBack = back)
+    if (action != null) {
+        Button(onClick = run, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(action.label, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        }
+    }
+}
+
 @Composable internal fun VpsDirectory(saved: SavedSettings, model: MigaViewModel,
                                      selectedId: String?, onSelect: (String?) -> Unit, onNavigate: () -> Unit,
                                      createRequested: Boolean, onCreateShown: () -> Unit,
@@ -96,14 +165,8 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
     val context = LocalContext.current
     val store = remember { context.getSharedPreferences("vps_directory", 0) }
     val passwords = remember { ProtectedFiles(context.applicationContext, "vps-ssh", "miga_vps_ssh_v1") }
-    var rows by remember {
-        val array = JSONArray(store.getString("servers", "[]"))
-        mutableStateOf(List(array.length()) { index -> array.getJSONObject(index).let {
-            Vps(it.getString("id"), it.getString("name"), it.getString("host"), it.getInt("port"), it.getString("user"),
-                if (it.has("vpnKey")) VpnIdentity(it.getString("vpnHost"), it.getString("vpnKey")) else null, it.optString("pin"), it.optBoolean("verified", true))
-        } })
-    }
-    var removedProfileIds by remember { mutableStateOf(store.getStringSet("removed_administration_profiles", null).orEmpty().toSet()) }
+    var rows by remember { mutableStateOf(store.savedVps()) }
+    var removedProfileIds by remember { mutableStateOf(store.removedAdministrationProfiles()) }
     fun save(next: List<Vps>, removed: Set<String> = removedProfileIds) {
         store.edit().putString("servers", JSONArray(next.map { it.json() }).toString())
             .putStringSet("removed_administration_profiles", removed).apply()
@@ -111,6 +174,8 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         removedProfileIds = removed
     }
     var edit by rememberSaveable { mutableStateOf<String?>(null) }
+    var setupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var initialLogin by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     LaunchedEffect(createRequested) {
         if (createRequested) {
             edit = ""
@@ -145,19 +210,38 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
     fun currentSsh(cardId: String, preferred: String?) = administrationSsh(
         rows.filter { (it.confirmedIdentity?.cardId ?: it.id) == cardId }, preferred,
         connected = { id -> connections[id]?.takeIf { it.connected } }, checking = authenticating::containsKey)
-    fun showServiceStatus(row: Vps, session: VpsAccess.Connection, pin: String = row.pin) {
-        outcomes[row.id] = session.status
-        val updated = row.observeIdentity(session.identity, pin)
-        if (updated != row) save(rows.map { if (it.id == row.id) updated else it })
+    fun showServiceStatus(row: Vps, session: VpsAccess.Connection, approved: VpnIdentity? = null, removed: Boolean = false) {
+        val savedRow = rows.firstOrNull { it.id == row.id && it.uri() == row.uri() && it.pin == row.pin } ?: return
+        val updated = if (removed && session.identity == null) savedRow.copy(identity = null, verified = false)
+            else savedRow.observeIdentity(session.identity, approved = approved)
+        outcomes[row.id] = if (updated.serviceKeyChanged(session.identity)) "Ключ сервера изменился" else session.status
+        if (updated != savedRow) {
+            if (selectedId != null && selectedId == savedRow.confirmedIdentity?.cardId &&
+                updated.confirmedIdentity != savedRow.confirmedIdentity) onSelect(row.id)
+            save(rows.map { if (it.id == row.id) updated else it })
+        }
     }
-    fun checkService(row: Vps) {
-        if (opening != null || verifying != null) return
+    LaunchedEffect(connections.toMap()) {
+        for (row in rows) {
+            val session = connections[row.id] ?: continue
+            if (session.connected && session.identity != null && row.observeIdentity(session.identity) != row)
+                showServiceStatus(row, session)
+        }
+    }
+    fun needsLogin(row: Vps): Boolean {
+        if (validVpsUser(row.user)) return false
+        edit = row.id
+        return true
+    }
+    fun checkService(row: Vps, approval: VpsAccess.Connection? = null) {
+        if (opening != null || verifying != null || needsLogin(row)) return
         opening = row.id
         scope.launch {
             val attempt = Any()
             var sshLease: Long? = null
             try {
                 val current = connections[row.id]?.takeIf { it.connected }
+                if (approval != null && (current !== approval || !row.serviceKeyChanged(approval.identity))) return@launch
                 val session = if (current != null) current.refreshService() else {
                     val credential = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         try { passwords.read(row.credentialRef, row.credentialContext(row.pin)) }
@@ -176,8 +260,11 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                             }
                         }
                 }
-                if (current != null) connections[row.id] = session
-                showServiceStatus(row, session)
+                if (current != null) {
+                    if (connections[row.id] !== current || !session.connected || row !in rows) return@launch
+                    connections[row.id] = session
+                }
+                showServiceStatus(row, session, approved = approval?.identity)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { outcomes[row.id] = error.message ?: "Команда не выполнена" }
             finally {
@@ -187,7 +274,6 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             }
         }
     }
-    var preview by remember { mutableStateOf<Pair<Vps, ServerQr>?>(null) }
     var working by remember { mutableStateOf(false) }
     var revision by remember { mutableIntStateOf(0) }
     var message by remember { mutableStateOf("") }
@@ -206,7 +292,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         if (selectedId != null && selected == null && directoryProfiles.profiles == saved.profiles) onSelect(null)
     }
     cards.filter { selectedId == null || it == selected }.forEach { card -> key(card.id) {
-        var endpointId by rememberSaveable { mutableStateOf<String?>(null) }
+        var endpointId by rememberSaveable(selectedId) { mutableStateOf(card.ssh.firstOrNull { it.id == selectedId }?.id) }
         val ssh = currentSsh(card.id, endpointId)
         fun isCurrent(route: AdministrationRoute): Boolean {
             val snapshot = Snapshot.takeSnapshot()
@@ -224,7 +310,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 }
             }
         }
-        val row = card.ssh.firstOrNull { it.id == endpointId } ?: ssh.endpoint
+        val row = ssh.endpoint
         val connection = row?.let { connections[it.id] }
         val direct = model.directAdministration[card.id]
         val access = rememberAdministrationAccess(card, ssh, status, direct, ::isCurrent)
@@ -245,39 +331,43 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val expanded = selected == card
         val hiddenProfiles = card.profiles.filter { it.hiddenFromRoutes }
         val visibleProfiles = card.profiles.filterNot { it.hiddenFromRoutes }
-        val canRestore = card.identity != null && hiddenProfiles.isNotEmpty()
+        val changedKey = connection?.takeIf { it.connected && row?.serviceKeyChanged(it.identity) == true }
+        val canRestore = changedKey == null && card.identity != null && hiddenProfiles.isNotEmpty()
+        val directProfiles = card.directProfiles.filterNot { MigaVpnService.current?.usesProfile(it.id) == true }
+        val canStartDirect = changedKey == null && !access.checkingTunnel && !model.adminHandoff.pending(card.id) && !sshHasConnection &&
+            !migaConnected && directProfiles.isNotEmpty()
         var directConnecting by remember(card.id) { mutableStateOf(false) }
-        var chooseDirect by remember(card.id) { mutableStateOf(false) }
+        var chooseDirect by remember(card.id, canStartDirect) { mutableStateOf(false) }
         fun connectDirect(profile: ServerProfile) {
             if (currentSsh(card.id, endpointId).let { it.connection != null || it.checking } ||
                 card.ssh.any { SshSessionService.isRequested(it.id) } ||
-                opening != null || verifying != null || directConnecting || migaConnected) return
+                opening != null || verifying != null || directConnecting || !canStartDirect) return
             val identity = card.identity ?: return
             chooseDirect = false
             directConnecting = true
             scope.launch {
-                try { model.connectHiddenAdministration(profile.id, identity) }
+                try { model.connectDirectAdministration(profile, identity) }
                 catch (error: CancellationException) { throw error }
                 catch (error: Exception) { model.report(error) }
                 finally { directConnecting = false }
             }
         }
         val directAction: @Composable () -> Unit = {
-            if (direct != null || canRestore && !sshHasConnection && !migaConnected) {
+            if (direct != null || canStartDirect) {
                 VariantPanel {
                     if (direct != null) {
-                        VariantRow("Отключить MIGA") { model.disconnectHiddenAdministration(card.id) }
+                        VariantRow("Отключить MIGA") { model.disconnectDirectAdministration(card.id) }
                     } else {
                         VariantRow("Подключиться по MIGA", enabled = !directConnecting &&
                             opening == null && verifying == null && !ssh.checking) {
-                            if (hiddenProfiles.size == 1) connectDirect(hiddenProfiles.single()) else chooseDirect = true
+                            if (directProfiles.size == 1) connectDirect(directProfiles.single()) else chooseDirect = true
                         }
                     }
                 }
             }
         }
         if (expanded && chooseDirect) QuickDialog("Выберите приглашение для управления", card.name, { chooseDirect = false }) {
-            hiddenProfiles.forEach { profile ->
+            directProfiles.forEach { profile ->
                 QuickAction(profile.name + " · " + profile.id.take(8)) { connectDirect(profile) }
             }
         }
@@ -286,7 +376,11 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             val identity = card.identity ?: return
             chooseRestore = false
             scope.launch {
-                try { model.restoreRouteProfile(profile.id, identity) }
+                try {
+                    model.restoreRouteProfile(profile.id, identity)
+                    if (saved.routeProfiles.isEmpty() && model.committedSettings().primaryVpnProfile?.id == profile.id)
+                        onOpen(profile.id)
+                }
                 catch (ex: CancellationException) { throw ex }
                 catch (ex: Exception) { model.report(ex) }
             }
@@ -331,16 +425,13 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             administration = false
             model.closeAdministration(card.id)
         }
-        val connectDeviceButton: @Composable (String, Boolean, () -> Unit) -> Unit = { label, enabled, connect ->
-            Button(onClick = connect, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(label) }
-        }
         if (row == null) {
             if (expanded) {
                 BackHandler { onSelect(null) }
-                Header("Управление VPS", onBack = { onSelect(null) })
-                VariantIdentity(card.name, card.address, details = listOf("Канал" to access.channel, "Роль" to access.role))
+                VpsSetupHeader("Управление VPS", { onSelect(null) }, VpsSetupAction.CONNECT.takeIf { canRestore },
+                    canEditProfiles, ::restoreConnection)
+                VariantIdentity(card.name, card.address, details = access.overview())
                 if (access.reason.isNotEmpty()) Text(access.reason)
-                if (canRestore) connectDeviceButton("Подключить это устройство", canEditProfiles, ::restoreConnection)
                 shareInvitationAction()
                 directAction()
                 VariantPanel {
@@ -363,7 +454,8 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val identity = card.identity
         val lifecycleJournal = model.lifecycleJournal
         val pendingLifecycle = lifecycleJournal.pending(card.id, card.ssh)
-        val clean = connection?.connected == true && connection.status.contains("Есть права на установку")
+        val probe = connection?.takeIf { it.connected }?.probe
+        val clean = probe == VpsAccess.Probe.CLEAN
         val active = connection?.serviceActive
         val lifecycleIdentity = row.confirmedIdentity?.takeIf {
             connection?.connected == true && connection.identity == it
@@ -383,6 +475,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         }
         fun openSsh(change: Boolean = false) {
             if (migaConnected || directConnecting || sshHasConnection && (!change || !sshConnected)) return
+            if (needsLogin(row)) return
             replacePassword = change
             verifying = row
         }
@@ -395,14 +488,14 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 catch (ex: Exception) { model.report(ex) }
             }
         }
-        val canIssue = identity != null && hiddenProfiles.isEmpty() && matches.isEmpty() &&
+        val canIssue = changedKey == null && identity != null && hiddenProfiles.isEmpty() && matches.isEmpty() &&
             (connection?.let { it.connected && it.ready && it.identity == identity } == true || pending != null)
         val offer = canRestore || canIssue
-        val canConnect = !working && (!canRestore || canEditProfiles)
-        val action = if (canRestore || pending == null) "Подключить это устройство" else "Продолжить добавление"
+        val canConnect = !working && canEditProfiles
+        val deviceAction = if (canRestore || pending == null) VpsSetupAction.CONNECT else VpsSetupAction.RESUME
         fun connectDevice() {
             menu = false
-            if (!offer || !canConnect) return
+            if (!offer || !canConnect || working) return
             if (canRestore) {
                 restoreConnection()
                 return
@@ -410,9 +503,17 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             val confirmedIdentity = identity ?: return
             working = true
             scope.launch {
-                try { preview = row to model.deviceInvitation(confirmedIdentity, connection) }
+                try {
+                    val qr = model.deviceInvitation(confirmedIdentity, connection)
+                    val request = checkNotNull(model.pendingDevice(confirmedIdentity))
+                    model.importDevice(row.name, qr)
+                    if (saved.routeProfiles.isEmpty() && model.committedSettings().primaryVpnProfile?.id == request) {
+                        model.finishDevice(confirmedIdentity)
+                        onOpen(request)
+                    }
+                }
                 catch (ex: CancellationException) { throw ex }
-                catch (ex: Exception) { message = ex.message ?: "Не удалось получить приглашение" }
+                catch (ex: Exception) { message = ex.message ?: "Не удалось добавить подключение" }
                 finally { working = false; revision++ }
             }
         }
@@ -439,6 +540,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 try {
                     confirmed = lifecycleJournal.confirmInstallation(attempt, result, refreshed.identity)
                     showServiceStatus(target, refreshed)
+                    if (target.serviceKeyChanged(refreshed.identity)) return
                     model.saveInstalledAdmin(target.name, checkNotNull(confirmed.installedIdentity), refreshed, confirmed.id)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) {
@@ -447,11 +549,11 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                     else "MIGA установлена. Проверьте исход выдачи приглашения администратора."
                     return
                 }
-            } else showServiceStatus(if (cleared) target.copy(identity = null, verified = false) else target, refreshed)
+            } else showServiceStatus(target, refreshed, removed = cleared)
             check(lifecycleJournal.reconcile(confirmed, receipt))
             outcomes[target.id] = when (receipt) {
                 VpsLifecycleReceipt.SUCCEEDED -> when (attempt.action) {
-                    "install" -> "MIGA установлена. Профиль администратора сохранён"
+                    "install" -> "Профиль администратора сохранён"
                     "remove" -> "Служба MIGA удалена"
                     "restart" -> "Перезапуск службы подтверждён"
                     else -> "Действие со службой подтверждено"
@@ -465,6 +567,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             val target = card.ssh.firstOrNull(attempt::canRecover) ?: return
             val session = connections[target.id]
             if (session?.connected != true) {
+                if (needsLogin(target)) return
                 replacePassword = false
                 verifying = target
                 return
@@ -475,6 +578,37 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { outcomes[target.id] = "Не удалось проверить исход. Повтор заблокирован." }
                 finally { opening = null }
+            }
+        }
+        fun runServiceAction(action: String) {
+            if (opening != null || pendingLifecycle != null) return
+            val plan = removalPlan
+            val session = connection ?: return
+            val expected = lifecycleIdentity ?: return
+            opening = row.id
+            serviceAction = null
+            scope.launch {
+                try {
+                    if (action != "remove") {
+                        val state = session.lifecycle(context, expected, "inspect")
+                        check(state.optString("status") == "installed") { lifecycleMessage(state) }
+                    }
+                    val attempt = lifecycleJournal.begin(card.id, row, action)
+                    val reply = when (action) {
+                        "remove" -> session.lifecycle(context, expected, "remove", checkNotNull(plan).getString("token"), attempt.id)
+                        "update", "reinstall" -> session.installVpn(context, expected.host, update = expected, id = attempt.id)
+                        else -> session.controlService(context, expected, action, attempt.id)
+                    }
+                    finishLifecycle(row, session, attempt, VpsLifecycleResult.read(reply))
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) {
+                    outcomes[row.id] = if (lifecycleJournal.atEndpoint(row.id) != null)
+                        "Действие не подтверждено. Проверьте исход перед повтором."
+                    else failure.message ?: "Действие не выполнено"
+                } finally {
+                    removalPlan = null
+                    opening = null
+                }
             }
         }
         fun prepareRemoval() {
@@ -495,13 +629,50 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 finally { opening = null }
             }
         }
+        var publicHost by rememberSaveable(row.id, row.host) { mutableStateOf(row.host) }
+        val setup = setupId == row.id && !serviceDetails && !sshDetails && pendingLifecycle == null
+        val installing = setup && clean && kitAvailable
         if (expanded) {
             BackHandler { goBack() }
-            Header(when {
+            val primary = if (sshDetails) null else vpsSetupAction(probe, kitAvailable, pendingLifecycle != null,
+                deviceAction.takeIf { offer && !serviceDetails && !installing }, changedKey != null)
+            var confirmKey by remember(row, connection) { mutableStateOf(false) }
+            val origin = pendingLifecycle?.let { card.ssh.firstOrNull(it::canRecover) }
+            val idle = opening == null && verifying == null
+            val canCheck = idle && !migaConnected && !directConnecting && (!sshHasConnection || sshConnected)
+            val enabled = when (primary) {
+                VpsSetupAction.CONFIRM_KEY -> canCheck
+                VpsSetupAction.INSTALL -> idle && (!installing || publicHost.isNotBlank())
+                VpsSetupAction.CHECK_OUTCOME -> idle && origin != null
+                VpsSetupAction.RETRY -> canCheck
+                VpsSetupAction.CONNECT, VpsSetupAction.RESUME -> canConnect
+                null -> false
+            }
+            VpsSetupHeader(when {
                 sshDetails -> "Реквизиты SSH"
                 serviceDetails -> "Действия службы"
+                installing -> "Установка MIGA"
                 else -> "Управление VPS"
-            }, onBack = ::goBack)
+            }, ::goBack, primary, enabled) {
+                when (primary) {
+                    VpsSetupAction.CONFIRM_KEY -> confirmKey = true
+                    VpsSetupAction.INSTALL -> install = true
+                    VpsSetupAction.CHECK_OUTCOME -> recoverLifecycle(checkNotNull(pendingLifecycle))
+                    VpsSetupAction.RETRY -> checkService(row)
+                    VpsSetupAction.CONNECT, VpsSetupAction.RESUME -> connectDevice()
+                    null -> Unit
+                }
+            }
+            if (confirmKey && changedKey != null) {
+                VpsKeyDialog(row.name, checkNotNull(row.identity), checkNotNull(changedKey.identity)) { accept ->
+                    confirmKey = false
+                    if (accept) checkService(row, changedKey)
+                }
+            }
+            if (primary == VpsSetupAction.CHECK_OUTCOME) {
+                Text("Повтор заблокирован до подтверждения", style = MaterialTheme.typography.bodySmall)
+                if (origin != null && origin.id != row.id) outcomes[origin.id]?.let { Text(it) }
+            }
             val sshState = when {
                 connection?.connected == true -> "Подключён"
                 hasCredential -> "Пароль сохранён"
@@ -510,12 +681,21 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             val overview = when {
                 sshDetails -> listOf("SSH" to sshState)
                 serviceDetails -> listOf("Служба MIGA" to serviceState)
-                else -> listOf("Служба MIGA" to serviceState, "Канал управления" to access.channel, "Роль" to access.role)
+                else -> access.overview(serviceState)
             }
-            VariantIdentity(card.name, if (sshDetails) row.host + ":" + row.port else card.address, details = overview)
+            if (installing) {
+                Text("Шаг 2 из 2 · ${row.name}")
+                VariantIdentity(card.name, card.address, details = listOf("Подключение по SSH" to sshState, "Права на установку" to "Есть"))
+                rowOutcome?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                OutlinedTextField(publicHost, { publicHost = it }, Modifier.fillMaxWidth(), enabled = opening == null,
+                    label = { Text("Публичный IPv4 VPS") }, singleLine = true)
+                Text("На VPS будет установлена и запущена служба MIGA.", style = MaterialTheme.typography.bodySmall)
+                TextButton({ setupId = null }) { Text("Открыть управление сервером") }
+            } else {
+            VariantIdentity(row.name, if (sshDetails) row.host + ":" + row.port else card.address, details = overview)
             if (sshDetails) {
                 VariantPanel {
-                    VariantRow("Пользователь SSH", row.user.ifBlank { "По умолчанию" })
+                    VariantRow("Пользователь SSH", row.user.ifBlank { "Не указан" })
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     VariantRow("Пароль SSH", if (hasCredential) "Сохранён на этом устройстве" else "Не сохранён")
                 }
@@ -536,22 +716,11 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             } else if (serviceDetails) {
                 rowOutcome?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 VariantPanel {
-                    VariantRow("Проверить состояние службы", enabled = opening == null && verifying == null &&
-                        !migaConnected && !directConnecting && (!sshHasConnection || connection?.connected == true)) { checkService(row) }
-                    if (pendingLifecycle != null) {
+                    if (primary != VpsSetupAction.RETRY) {
+                        VariantRow("Проверить состояние службы", enabled = canCheck) { checkService(row) }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        val origin = card.ssh.firstOrNull(pendingLifecycle::canRecover)
-                        VariantRow("Проверить исход действия", "Повтор заблокирован до подтверждения",
-                            enabled = origin != null && opening == null && verifying == null) { recoverLifecycle(pendingLifecycle) }
-                        if (origin != null && origin.id != row.id) {
-                            outcomes[origin.id]?.let { Text(it, Modifier.padding(12.dp)) }
-                        }
                     }
-                    if (clean && kitAvailable && pendingLifecycle == null) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        VariantRow("Установить MIGA", enabled = opening == null) { install = true }
-                    }
-                    val canControl = lifecycleIdentity != null && pendingLifecycle == null && opening == null && verifying == null
+                    val canControl = lifecycleIdentity != null && pendingLifecycle == null && idle
                     listOf(
                         "Запустить службу" to "start",
                         "Остановить службу" to "stop",
@@ -559,35 +728,35 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                         "Обновить службу" to "update",
                         "Переустановить службу" to "reinstall",
                     ).forEach { (label, action) ->
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         val applicable = when (action) {
                             "start" -> active == false
                             "stop", "restart" -> active == true
                             else -> kitAvailable
                         }
                         VariantRow(label, if (lifecycleIdentity == null) "Требуется проверенный SSH" else null,
-                            enabled = canControl && applicable) { serviceAction = action }
+                            enabled = canControl && applicable) {
+                            if (action == "start") runServiceAction(action) else serviceAction = action
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     VariantRow("Удалить службу с сервера", if (lifecycleIdentity == null) "Требуется проверенный SSH" else null,
                         enabled = canControl, onClick = ::prepareRemoval)
                 }
             } else {
                 rowOutcome?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                if (access.reason.isNotEmpty()) Text(access.reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (access.reason.isNotEmpty() && access.reason != rowOutcome) Text(access.reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (card.ssh.size > 1) {
                     VariantPanel {
                         card.ssh.forEach { endpoint ->
                             VariantRow(endpoint.name, "${endpoint.user}@${endpoint.host}:${endpoint.port}",
-                                enabled = endpoint != row && opening == null && verifying == null) { endpointId = endpoint.id }
+                                enabled = endpoint != row && !sshHasConnection && opening == null && verifying == null) { endpointId = endpoint.id }
                         }
                     }
                 }
-                if (offer) connectDeviceButton(action, canConnect, ::connectDevice)
-                shareInvitationAction()
-                if (clean && kitAvailable && pendingLifecycle == null) {
-                    VariantPanel { VariantRow("Установить MIGA", enabled = opening == null) { install = true } }
+                if (offer && primary != deviceAction) {
+                    OutlinedButton(::connectDevice, Modifier.fillMaxWidth(), enabled = canConnect) { Text(deviceAction.label) }
                 }
+                shareInvitationAction()
                 if (sshHasConnection) VariantPanel {
                     VariantRow("Отключить SSH", detail = if (sshConnected) null else "Восстанавливаем SSH…",
                         onClick = ::disconnectSsh)
@@ -608,6 +777,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                     VariantRow("Реквизиты SSH", symbol = "⌘") { sshDetails = true; onNavigate() }
                 }
             }
+            }
         } else {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) {
@@ -620,7 +790,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                 if (menu) QuickDialog("Действия с VPS", row.name + " · " + row.host + ":" + row.port + " · " + row.user,
                     { menu = false }) {
                     QuickAction("Открыть управление") { menu = false; onSelect(row.id) }
-                    if (offer) QuickAction(action, canConnect) { connectDevice() }
+                    if (offer) QuickAction(deviceAction.label, canConnect) { connectDevice() }
                     if (matches.isNotEmpty()) {
                         QuickAction("Открыть в Туннеле") {
                             menu = false
@@ -636,12 +806,14 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
             }
         }
         if (install && connection != null) {
-            var publicHost by rememberSaveable(row.id) { mutableStateOf(row.host) }
             AlertDialog(onDismissRequest = { if (opening == null) install = false },
-                title = { Text("Установить MIGA · " + row.name) },
-                text = { OutlinedTextField(publicHost, { publicHost = it }, enabled = opening == null,
-                    label = { Text("Публичный IPv4 VPS") }) },
-                confirmButton = { TextButton(enabled = pendingLifecycle == null && opening == null && publicHost.isNotBlank(), onClick = {
+                title = { Text("Установка MIGA") },
+                text = {
+                    if (installing) Text("Установить и запустить службу на ${row.name} · $publicHost?")
+                    else OutlinedTextField(publicHost, { publicHost = it }, enabled = opening == null,
+                        label = { Text("Публичный IPv4 VPS") })
+                },
+                confirmButton = { Button(enabled = pendingLifecycle == null && opening == null && publicHost.isNotBlank(), onClick = {
                     opening = row.id
                     scope.launch {
                         try {
@@ -655,12 +827,11 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                             install = false
                         } finally { opening = null }
                     }
-                }) { Text("Установить") } },
+                }) { Text("Установить службу") } },
                 dismissButton = { TextButton(enabled = opening == null, onClick = { install = false }) { Text("Отмена") } })
         }
         serviceAction?.let { action ->
             val title = when (action) {
-                "start" -> "Запустить службу"
                 "stop" -> "Остановить службу"
                 "restart" -> "Перезапустить службу"
                 "update" -> "Обновить службу"
@@ -681,67 +852,19 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                         }
                     } else if (action == "update" || action == "reinstall") {
                         Text("Ключи, приглашения и настройки сохранятся. Работающая служба перезапустится.")
-                    } else if (action != "start") Text("Действующие VPN-сеансы будут прерваны.")
+                    } else Text("Действующие VPN-сеансы будут прерваны.")
                 },
                 confirmButton = { TextButton(enabled = pendingLifecycle == null && opening == null && lifecycleIdentity != null, onClick = {
-                    val session = connection ?: return@TextButton
-                    val expected = lifecycleIdentity ?: return@TextButton
-                    opening = row.id
-                    serviceAction = null
-                    scope.launch {
-                        try {
-                            if (action != "remove") {
-                                val state = session.lifecycle(context, expected, "inspect")
-                                check(state.optString("status") == "installed") { lifecycleMessage(state) }
-                            }
-                            val attempt = lifecycleJournal.begin(card.id, row, action)
-                            val reply = when (action) {
-                                "remove" -> session.lifecycle(context, expected, "remove", checkNotNull(plan).getString("token"), attempt.id)
-                                "update", "reinstall" -> session.installVpn(context, expected.host, update = expected, id = attempt.id)
-                                else -> session.controlService(context, expected, action, attempt.id)
-                            }
-                            finishLifecycle(row, session, attempt, VpsLifecycleResult.read(reply))
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (failure: Exception) {
-                            outcomes[row.id] = if (lifecycleJournal.atEndpoint(row.id) != null)
-                                "Действие не подтверждено. Проверьте исход перед повтором."
-                            else failure.message ?: "Действие не выполнено"
-                        } finally {
-                            removalPlan = null
-                            opening = null
-                        }
-                    }
+                    runServiceAction(action)
                 }) { Text("Подтвердить") } },
                 dismissButton = { TextButton({ serviceAction = null }, enabled = opening == null) { Text("Отмена") } })
         }
         HorizontalDivider()
     } } }
     if (message.isNotEmpty()) Text(message)
-    preview?.let { (row, qr) ->
-        QuickDialog("Сохранить VPN-профиль?", row.name + " · " + row.host + ":" + row.port + " · " + row.user,
-            { if (!working) preview = null }) {
-            Text("Доступ для этого устройства готов. Сохраните подключение в список VPN-профилей.")
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                OutlinedButton(enabled = !working, onClick = { preview = null }) { Text("Отмена") }
-                Spacer(Modifier.width(8.dp))
-                Button(enabled = !working, onClick = {
-                    if (!working) {
-                        working = true
-                        scope.launch {
-                            try { model.importDevice(row.name, qr); preview = null }
-                            catch (ex: CancellationException) { throw ex }
-                            catch (ex: Exception) { message = ex.message ?: "Не удалось сохранить профиль" }
-                            finally { working = false; revision++ }
-                        }
-                    }
-                }) { Text("Сохранить профиль") }
-            }
-        }
-    }
     verifying?.let { row ->
-        var firstFingerprint by remember(row.id) { mutableStateOf<String?>(null) }
-        var password by remember(row.id) { mutableStateOf("") }
-        var rememberPassword by remember(row.id) { mutableStateOf(replacePassword) }
+        var password by remember(row.id) { mutableStateOf(initialLogin?.takeIf { row.id == setupId }?.first.orEmpty()) }
+        var rememberPassword by remember(row.id) { mutableStateOf(initialLogin?.takeIf { row.id == setupId }?.second ?: replacePassword) }
         var changingPassword by remember(row.id) { mutableStateOf(replacePassword) }
         val hasPassword by produceState<Boolean?>(null, row.credentialRef, row.pin) {
             value = null
@@ -753,85 +876,93 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         val useStored = hasPassword == true && !changingPassword
         var busy by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf("") }
-        AlertDialog(onDismissRequest = { if (!busy) verifying = null },
-            title = { Text("Подключиться по SSH · ${row.name}") },
-            text = { Column {
-                val fingerprint = firstFingerprint
-                if (fingerprint != null) {
-                    Text("Первое подключение к ${row.uri().rawAuthority}. Доверяете этому SSH-хосту?")
-                    Text(fingerprint)
-                } else {
-                    Text("Вход по SSH для ${row.uri().rawAuthority}")
-                }
-                if (fingerprint == null && useStored) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("••••••••", Modifier.weight(1f))
-                    TextButton(enabled = !busy, onClick = {
-                        password = ""; changingPassword = true; rememberPassword = true
-                    }) { Text("Изменить") }
-                } else if (fingerprint == null) {
-                    OutlinedTextField(password, { password = it }, label = { Text("Пароль SSH") },
-                        singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation())
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = rememberPassword, onCheckedChange = { rememberPassword = it }, enabled = !busy)
-                        Text("Сохранить пароль на этом устройстве")
+        var submit by remember(row.id) { mutableStateOf(initialLogin != null && row.id == setupId) }
+        fun verify() {
+            busy = true
+            var connectionPin = row.pin
+            error = ""
+            scope.launch {
+                val attempt = Any()
+                var sshLease: Long? = null
+                try {
+                    val credential = if (useStored) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        passwords.read(row.credentialRef, row.credentialContext(row.pin))
+                    } else password
+                    sshLease = SshSessionService.begin(context)
+                    val session = VpsAccess.connect(row.host, row.port, row.user, connectionPin, credential, { firstPin ->
+                        check(rows.any { it == row } && verifying == row)
+                        connectionPin = firstPin
+                        save(rows.map { if (it.id == row.id) it.copy(pin = firstPin, verified = false) else it })
+                    }) {
+                        authenticating[row.id] = attempt
+                        outcomes[row.id] = "SSH подключён · Проверяем права MIGA…"
                     }
-                }
-                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-            } },
-            confirmButton = { TextButton(enabled = !busy && hasPassword != null && (useStored || password.isNotBlank()), onClick = {
-                busy = true
-                val connectionPin = firstFingerprint ?: row.pin
-                error = ""
-                scope.launch {
-                    val attempt = Any()
-                    var sshLease: Long? = null
                     try {
-                        val credential = if (useStored) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            passwords.read(row.credentialRef, row.credentialContext(row.pin))
-                        } else password
-                        sshLease = SshSessionService.begin(context)
-                        val session = VpsAccess.connect(row.host, row.port, row.user, connectionPin, credential) {
-                            authenticating[row.id] = attempt
-                            outcomes[row.id] = "SSH подключён · Проверяем права MIGA…"
-                        }
-                        try {
-                            if (!useStored && !session.status.contains("Не удалось")) {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                    if (rememberPassword) passwords.put(row.credentialRef, row.credentialContext(connectionPin), credential, replace = true)
-                                    else passwords.delete(row.credentialRef)
-                                }
+                        if (!useStored && session.probe != VpsAccess.Probe.FAILED) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                if (rememberPassword) passwords.put(row.credentialRef, row.credentialContext(connectionPin), credential, replace = true)
+                                else passwords.delete(row.credentialRef)
                             }
-                        } catch (e: Exception) { session.close(); throw e }
-                        SshSessionService.replace(row.id, session, checkNotNull(sshLease)) {
-                            VpsAccess.connect(row.host, row.port, row.user, connectionPin, credential) {}
                         }
-                        credentialRevision++
-                        showServiceStatus(row, session, connectionPin)
-                        verifying = null
-                    } catch (e: VpsAccess.UnknownHostKey) {
-                        firstFingerprint = e.fingerprint
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) {
-                        password = ""
-                        firstFingerprint = null
-                        val hostKeyChanged = e is VpsAccess.HostKeyChanged
-                        if (changingPassword && !hostKeyChanged) {
-                            error = e.message ?: "Не удалось заменить пароль SSH"
-                            return@launch
-                        }
-                        SshSessionService.disconnect(row.id)
-                        if (hostKeyChanged) save(rows.map { if (it.id == row.id) row.copy(verified = false) else it })
-                        outcomes[row.id] = "Не удалось подключиться по SSH · " +
-                            (e.message ?: "Ошибка соединения")
-                        verifying = null
-                    } finally {
-                        if (sshLease != null) SshSessionService.finish()
-                        if (authenticating[row.id] === attempt) authenticating.remove(row.id)
-                        busy = false
+                    } catch (e: Exception) { session.close(); throw e }
+                    SshSessionService.replace(row.id, session, checkNotNull(sshLease)) {
+                        VpsAccess.connect(row.host, row.port, row.user, connectionPin, credential) {}
                     }
+                    credentialRevision++
+                    showServiceStatus(row.copy(pin = connectionPin), session)
+                    verifying = null
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    password = ""
+                    val hostKeyChanged = e is VpsAccess.HostKeyChanged
+                    if (changingPassword && !hostKeyChanged) {
+                        error = e.message ?: "Не удалось заменить пароль SSH"
+                        return@launch
+                    }
+                    SshSessionService.disconnect(row.id)
+                    if (hostKeyChanged) save(rows.map { if (it.id == row.id) it.copy(verified = false) else it })
+                    outcomes[row.id] = "Не удалось подключиться по SSH · " +
+                        (e.message ?: "Ошибка соединения")
+                    verifying = null
+                } finally {
+                    if (sshLease != null) SshSessionService.finish()
+                    if (authenticating[row.id] === attempt) authenticating.remove(row.id)
+                    busy = false
                 }
-            }) { Text(if (firstFingerprint == null) "Подключиться" else "Доверять и подключиться") } },
-            dismissButton = { TextButton({ verifying = null }, enabled = !busy) { Text("Отмена") } })
+            }
+        }
+        LaunchedEffect(hasPassword) {
+            if (submit && hasPassword != null) {
+                submit = false
+                initialLogin = null
+                if (!useStored && password.isNotBlank()) verify()
+            }
+        }
+        if (!submit) {
+            AlertDialog(onDismissRequest = { if (!busy) verifying = null },
+                title = { Text("Подключиться по SSH · ${row.name}") },
+                text = { Column {
+                    Text("Вход по SSH для ${row.uri().rawAuthority}")
+                    if (useStored) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("••••••••", Modifier.weight(1f))
+                        TextButton(enabled = !busy, onClick = {
+                            password = ""; changingPassword = true; rememberPassword = true
+                        }) { Text("Изменить") }
+                    } else {
+                        OutlinedTextField(password, { password = it }, label = { Text("Пароль SSH") },
+                            singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation())
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = rememberPassword, onCheckedChange = { rememberPassword = it }, enabled = !busy)
+                            Text("Сохранить пароль на этом устройстве")
+                        }
+                    }
+                    if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+                } },
+            confirmButton = { TextButton(enabled = !busy && hasPassword != null && (useStored || password.isNotBlank()), onClick = ::verify) {
+                Text("Подключиться")
+            } },
+                dismissButton = { TextButton({ verifying = null }, enabled = !busy) { Text("Отмена") } })
+        }
     }
     cards.firstOrNull { it.id == removing }?.let { card ->
         AlertDialog(onDismissRequest = { if (!removingBusy) removing = null }, title = { Text("Удалить сервер «${card.name}»?") },
@@ -847,7 +978,7 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
                             SshSessionService.disconnect(endpoint.id)
                             outcomes.remove(endpoint.id)
                         }
-                        model.disconnectHiddenAdministration(card.id)
+                        model.disconnectDirectAdministration(card.id)
                         model.closeAdministration(card.id)
                         save(rows.filterNot { it.id in endpoints }, (removedProfileIds + card.profiles.map { it.id }) - deleted)
                         onSelect(null)
@@ -867,31 +998,71 @@ private fun QuickAction(label: String, enabled: Boolean = true, destructive: Boo
         var host by rememberSaveable { mutableStateOf(row?.host.orEmpty()) }
         var port by rememberSaveable { mutableStateOf(vpsPortDraft(row?.port)) }
         var user by rememberSaveable { mutableStateOf(row?.user.orEmpty()) }
-        var error by remember { mutableStateOf("") }
-        AlertDialog(onDismissRequest = { edit = null }, title = { Text(if (row == null) "Добавить VPS" else "Изменить VPS") },
-            text = { Column {
-                OutlinedTextField(name, { name = it }, label = { Text("Название") }, singleLine = true)
-                OutlinedTextField(host, { host = it }, label = { Text("Имя хоста или IP") }, singleLine = true)
-                OutlinedTextField(port, { port = it }, label = { Text("Порт SSH") }, singleLine = true)
-                OutlinedTextField(user, { user = it }, label = { Text("Пользователь SSH") }, singleLine = true)
-                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-            } }, confirmButton = { TextButton({
-                val n = port.toIntOrNull()
-                if (name.isBlank() || name.length > 80 || host.isBlank() || n == null || n !in 1..65535 ||
-                    !user.matches(Regex("[a-zA-Z0-9._-]{0,64}"))) { error = "Проверьте название, адрес, порт и имя пользователя"; return@TextButton }
-                val value = Vps(row?.id ?: UUID.randomUUID().toString(), name.trim(), host.trim(), n, user)
-                if (runCatching { value.uri().host }.getOrNull() == null) { error = "Проверьте адрес VPS"; return@TextButton }
-                if (rows.any { it.id != value.id && it.uri() == value.uri() }) { error = "Такое подключение уже есть"; return@TextButton }
-                if (row != null && row.uri() != value.uri() && model.lifecycleJournal.atEndpoint(row.id) != null) {
-                    error = "Сначала проверьте исход действия со службой"
-                    return@TextButton
+        var error by remember { mutableStateOf(if (row != null && user.isBlank()) "Введите имя пользователя SSH" else "") }
+        var password by remember { mutableStateOf("") }
+        var savePassword by remember { mutableStateOf(false) }
+        fun saveVps(checkConnection: Boolean) {
+            if (user.isBlank()) { error = "Введите имя пользователя SSH"; return }
+            val n = port.toIntOrNull()
+            if (name.isBlank() || name.length > 80 || host.isBlank() || n == null || n !in 1..65535 ||
+                !validVpsUser(user)) { error = "Проверьте название, адрес, порт и имя пользователя"; return }
+            val value = Vps(row?.id ?: UUID.randomUUID().toString(), name.trim(), host.trim(), n, user)
+            if (runCatching { value.uri().host }.getOrNull() == null) { error = "Проверьте адрес VPS"; return }
+            if (rows.any { it.id != value.id && it.uri() == value.uri() }) { error = "Такое подключение уже есть"; return }
+            if (row != null && row.uri() != value.uri() && model.lifecycleJournal.atEndpoint(row.id) != null) {
+                error = "Сначала проверьте исход действия со службой"
+                return
+            }
+            if (row != null && row.uri() != value.uri()) { passwords.delete(row.credentialRef); SshSessionService.disconnect(row.id); outcomes.remove(row.id) }
+            val updated = if (row != null && row.uri() == value.uri()) value.copy(identity = row.identity, pin = row.pin, verified = row.verified) else value
+            save(if (row == null) rows + updated else rows.map { if (it.id == updated.id) updated else it })
+            edit = null
+            outcomes[updated.id] = "Реквизиты SSH сохранены"
+            if (row == null) {
+                onSelect(updated.id)
+                if (checkConnection) {
+                    setupId = updated.id
+                    initialLogin = password to savePassword
+                    replacePassword = false
+                    verifying = updated
                 }
-                if (row != null && row.uri() != value.uri()) { passwords.delete(row.credentialRef); SshSessionService.disconnect(row.id); outcomes.remove(row.id) }
-                val updated = if (row != null && row.uri() == value.uri()) value.copy(identity = row.identity, pin = row.pin, verified = row.verified) else value
-                save(if (row == null) rows + updated else rows.map { if (it.id == updated.id) updated else it })
-                edit = null
-                outcomes[updated.id] = "Реквизиты SSH сохранены"
-            if (row == null) onSelect(updated.id)
-            }) { Text("Сохранить") } }, dismissButton = { TextButton({ edit = null }) { Text("Отмена") } })
+            }
+        }
+        val fields: @Composable () -> Unit = {
+            OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Название сервера") }, singleLine = true)
+            OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(), label = { Text("Имя хоста или IP") }, singleLine = true)
+            OutlinedTextField(port, { port = it }, Modifier.fillMaxWidth(), label = { Text("Порт SSH") }, singleLine = true)
+            OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Пользователь SSH") }, singleLine = true)
+            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+        }
+        if (row == null) Dialog({ edit = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.fillMaxSize()) {
+                Column(Modifier.imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Header("Подключение по SSH", onBack = { edit = null })
+                    Text("Шаг 1 из 2 · Данные от провайдера")
+                    fields()
+                    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль SSH") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation())
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(savePassword, { savePassword = it })
+                        Text("Сохранить пароль на этом устройстве после успешного входа")
+                    }
+                    Text("При проверке запись VPS сохранится. Установка службы потребует отдельного подтверждения.",
+                        style = MaterialTheme.typography.bodySmall)
+                    Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val padding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
+                        Button({ saveVps(true) }, Modifier.weight(1.2f).fillMaxHeight(), contentPadding = padding) {
+                            Text("Проверить подключение", textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        }
+                        OutlinedButton({ saveVps(false) }, Modifier.weight(1f).fillMaxHeight(), contentPadding = padding) {
+                            Text("Сохранить сервер", textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        }
+                    }
+                }
+            }
+        } else AlertDialog(onDismissRequest = { edit = null }, title = { Text("Изменить VPS") },
+            text = { Column { fields() } }, confirmButton = { TextButton({ saveVps(false) }) { Text("Сохранить") } },
+            dismissButton = { TextButton({ edit = null }) { Text("Отмена") } })
     } }
 }

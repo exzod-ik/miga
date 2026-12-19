@@ -229,23 +229,25 @@ public partial class MainViewModel
         var conflictingOptions = PendingOptionConflicts(GetPendingEdits());
         if (conflictingOptions.Count > 0 && !_dialogService.ShowIssuesConfirmation("Общие настройки требуют подтверждения",
             "Заменить указанные значения текущими правками?", conflictingOptions)) return false;
-        var issues = IsFullRouting ? new List<string>() : RulePlan.Create(CaptureClientConfig()).Warnings;
-        if (issues.Count > 0)
+        var desired = CaptureClientConfig();
+        bool hasPendingChoices = _pendingInvitations.Count > 0 && desired.RuleChoices.Count > 0;
+        var plan = !IsFullRouting || hasPendingChoices ? RulePlan.Create(desired) : null;
+        if (!IsFullRouting && plan is { Warnings.Count: > 0 })
         {
             _dialogService.ShowError("Разрешите конфликты в разделе «Списки правил».", "Конфликт маршрутов");
             return false;
         }
         EnsureProfilesCanBeSaved();
 
-        var desired = CaptureClientConfig();
         ClientConfigCodec.Validate(desired);
         bool applyToService = !saveOnly || previous.Config.Servers.Any(old => old.ProfileId != null &&
-            desired.Servers.Any(entry => entry.ProfileId == old.ProfileId && entry.HiddenFromRoutes != old.HiddenFromRoutes));
+            !desired.Servers.Any(entry => entry.ProfileId == old.ProfileId && entry.HiddenFromRoutes == old.HiddenFromRoutes));
         var imported = new Dictionary<string, string>(StringComparer.Ordinal);
         bool committed = false;
         try
         {
             await PrepareEditedAccessAsync(desired, previous.Config, imported);
+            if (hasPendingChoices) plan!.RebindChoices(desired);
 
             bool changed = previous.RequiresMigration || !SameConfig(previous.Config, desired);
             if (!changed && previous.Revision == null && !_exchangeNeedsReload)
@@ -264,12 +266,12 @@ public partial class MainViewModel
                     previous.Config.Servers.Any(HasVpnAccess);
                 bool stopWithoutRoute = _localState == ServiceControllerStatus.Running &&
                     previous.Config.Servers.Any(HasVpnAccess) && !desired.Servers.Any(HasVpnAccess) &&
-                    desired.Servers.Any(entry => entry.HiddenFromRoutes && previous.Config.Servers.Any(old =>
-                        old.ProfileId == entry.ProfileId && HasVpnAccess(old)));
+                    previous.Config.Servers.Where(HasVpnAccess).All(old =>
+                        !desired.Servers.Any(entry => entry.ProfileId == old.ProfileId && !entry.HiddenFromRoutes));
                 bool success = stopWithoutRoute ? await StopLocalServiceAsync() : reconnect
-                    ? await RestartTunnelAsync(revision)
+                    ? await RestartTunnelAsync(revision, desired)
                     : _localState == ServiceControllerStatus.Stopped || _localState == ServiceControllerStatus.Running &&
-                        await ReloadLocalServiceAsync(expectedRevision: revision, reportOutcome: false);
+                        await ReloadLocalServiceAsync(desired, expectedRevision: revision, reportOutcome: false);
                 if (!success)
                 {
                     if (changed)
@@ -277,9 +279,9 @@ public partial class MainViewModel
                         var priorRevision = await _configService.TryRestoreAsync(previous, written) ??
                             throw new IOException("Не удалось восстановить действующую конфигурацию. Правки остались в открытом окне.");
                         if (reconnect || stopWithoutRoute && _localState == ServiceControllerStatus.Stopped)
-                            _exchangeNeedsReload = !await RestartTunnelAsync(priorRevision);
+                            _exchangeNeedsReload = !await RestartTunnelAsync(priorRevision, previous.Config);
                         else if (_localState == ServiceControllerStatus.Running)
-                            _exchangeNeedsReload = !await ReloadLocalServiceAsync(expectedRevision: priorRevision, reportOutcome: false);
+                            _exchangeNeedsReload = !await ReloadLocalServiceAsync(previous.Config, expectedRevision: priorRevision, reportOutcome: false);
                     }
                     ApplyPreparedError = "Локальная служба не подтвердила применение. Правки остались в открытом окне.";
                     _dialogService.ShowWarning(ApplyPreparedError);
@@ -306,6 +308,7 @@ public partial class MainViewModel
                     }
                     tab.MarkClean();
                 }
+                RuleChoices = new(desired.RuleChoices);
                 AcceptActiveConfig(desired);
             }
             finally { _restoringEdits = false; }
@@ -331,10 +334,15 @@ public partial class MainViewModel
         }
     }
 
-    private async Task<bool> RestartTunnelAsync(string revision)
+    private async Task<bool> RestartTunnelAsync(string revision, ClientConfig config)
     {
-        if (_localState != ServiceControllerStatus.Stopped && !await StopLocalServiceAsync()) return false;
-        return await StartLocalServiceAsync(revision);
+        _restartingTunnel = true;
+        try
+        {
+            if (_localState != ServiceControllerStatus.Stopped && !await StopLocalServiceAsync()) return false;
+        }
+        finally { _restartingTunnel = false; }
+        return await StartLocalServiceAsync(revision, config);
     }
 
     private async Task PrepareEditedAccessAsync(ClientConfig desired, ClientConfig previous, Dictionary<string, string> imported)

@@ -117,9 +117,9 @@ public partial class AdminPanel : UserControl, IDisposable
     private async Task LoadAsync()
     {
         string legacy = Path.Combine(AppContext.BaseDirectory, "config.json");
-        var existing = await config.ReadDirectoryAsync();
-        if (existing != null) removedProfileIds.UnionWith(existing.RemovedProfileIds);
-        foreach (var entry in existing?.Servers ?? await config.LoadAsync(legacy))
+        var directory = await config.LoadDirectoryAsync(legacy);
+        removedProfileIds.UnionWith(directory.RemovedProfileIds);
+        foreach (var entry in directory.Servers)
         {
             var server = CreateServer(entry.SshCredentialId);
             server.ConnectionName = entry.Name;
@@ -137,6 +137,8 @@ public partial class AdminPanel : UserControl, IDisposable
     {
         var server = new ManagedServerViewModel(dialogs, CreateSshManager(), importInvitation);
         server.IsCardCurrent = () => VpsDetails.Content is ServerAdministrationCard card && ReferenceEquals(card.Ssh, server) && VpsDetails.IsVisible;
+        server.RefreshCardAccessAsync = force => GetSshCard(server) is { HasIdentity: true } current && (force || !current.HasConfirmedSsh)
+            ? RefreshCardStatusAsync(current, connecting: server) : Task.CompletedTask;
         if (CardPinCheck != null) server.VerifyCardPin = CardPinCheck;
         server.ConfigureSshPasswords(sshPasswords, credentialId);
         server.SaveHiddenAdminInvitation = (invitation, name, replaceObsolete) =>
@@ -212,35 +214,37 @@ public partial class AdminPanel : UserControl, IDisposable
     private void VpsTable_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!e.WidthChanged) return;
-        double available = Math.Max(0, e.NewSize.Width - SystemParameters.VerticalScrollBarWidth - 12 - VpsActionsColumn.Width);
+        double total = Math.Max(0, e.NewSize.Width - SystemParameters.VerticalScrollBarWidth - 4);
+        VpsActionsColumn.Width = Math.Clamp(total - 378, 186, 200);
+        double available = Math.Max(0, total - VpsActionsColumn.Width);
         VpsUserColumn.Width = Math.Min(available, Math.Clamp(Math.Floor(available * 0.20), 96, 108));
         double flexible = available - VpsUserColumn.Width;
-        VpsServerColumn.Width = Math.Floor(flexible * 0.34);
-        VpsSshColumn.Width = Math.Floor(flexible * 0.30);
+        VpsServerColumn.Width = Math.Min(flexible, Math.Max(124, Math.Floor(flexible * 0.34)));
+        VpsSshColumn.Width = Math.Floor((flexible - VpsServerColumn.Width) * 0.45);
         VpsManagementColumn.Width = flexible - VpsServerColumn.Width - VpsSshColumn.Width;
     }
 
-    private void ShowDetails(ServerAdministrationCard card)
+    private void ShowDetails(ServerAdministrationCard card) => _ = ShowDetailsAsync(card);
+
+    private async Task ShowDetailsAsync(ServerAdministrationCard card)
     {
         var row = RowFor(card);
         if (VpsTable.Items.Contains(row)) VpsTable.SelectedItem = row;
         SetDetailsCard(card);
-        VpsDetails.Visibility = BackToVpsHost.Visibility = Visibility.Visible;
+        VpsDetails.Visibility = Visibility.Visible;
         AddVps.Visibility = VpsTable.Visibility = Visibility.Collapsed;
-        BackToVps.Focus();
-        if (card.HasIdentity) _ = RefreshCardStatusAsync(card);
-        else if (card.Ssh is { IsDraft: false } server) _ = server.RefreshQuickProfilesAsync();
+        if (card.HasIdentity) await RefreshCardStatusAsync(card);
+        else if (card.Ssh is { IsDraft: false } server) await server.RefreshQuickProfilesAsync();
     }
 
-    private void BackToVps_Click(object sender, RoutedEventArgs e) => ShowVpsList();
-
-    private void ShowVpsList()
+    internal void ShowVpsList()
     {
         var server = VpsTable.SelectedItem;
+        if (VpsDetails.Content is ServerAdministrationCard { Ssh: { } current }) current.IsSetup = false;
         if (VpsDetails.Content is ServerAdministrationCard { Ssh: { IsDraft: true } draft })
             sshCards.Remove(draft);
         SetDetailsCard(null);
-        VpsDetails.Visibility = BackToVpsHost.Visibility = Visibility.Collapsed;
+        VpsDetails.Visibility = Visibility.Collapsed;
         AddVps.Visibility = VpsTable.Visibility = Visibility.Visible;
         if (server is null)
         {
@@ -256,7 +260,23 @@ public partial class AdminPanel : UserControl, IDisposable
         }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    private void VpsTable_DoubleClick(object sender, MouseButtonEventArgs e)
+    private void VpsRowHover(object sender, MouseEventArgs e)
+    {
+        var row = (ListViewItem)sender;
+        if (row.IsMouseOver)
+        {
+            var brush = row.FindResource("MigaServerRowHoverBrush");
+            row.Resources["ListViewItemBackgroundPointerOver"] = brush;
+            row.Resources["ListViewItemBackgroundSelectedPointerOver"] = brush;
+        }
+        else
+        {
+            row.Resources.Remove("ListViewItemBackgroundPointerOver");
+            row.Resources.Remove("ListViewItemBackgroundSelectedPointerOver");
+        }
+    }
+
+    private void VpsTable_Click(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton != MouseButton.Left) return;
         for (var hit = e.OriginalSource as DependencyObject; hit != null && !ReferenceEquals(hit, VpsTable);
@@ -375,12 +395,48 @@ public partial class AdminPanel : UserControl, IDisposable
         if (!ready || !IsEnabled || VpsDetails.Content is ServerAdministrationCard { Ssh.IsDraft: true }) return;
         var server = CreateServer();
         server.IsDraft = true;
+        server.IsSetup = true;
         ShowDetails(GetSshCard(server));
+    }
+
+    internal void ResumeVps(ManagedServerEntry entry)
+    {
+        var server = savedEntries.FirstOrDefault(row => row.Value == entry).Key;
+        if (server == null || !IsEnabled || !server.IsNotBusy || server.IsDirty)
+        {
+            dialogs.ShowWarning("Запись сервера изменилась или занята. Проверьте её в «Администрировании».");
+            return;
+        }
+        if (VpsDetails.Content is ServerAdministrationCard { Ssh: { IsDraft: true } draft })
+        {
+            if (draft.IsDirty && !dialogs.ShowYesNo("Закрыть новую запись без сохранения и открыть сохранённый сервер?", "Открыть сервер?")) return;
+            sshCards.Remove(draft);
+        }
+        var card = GetSshCard(server);
+        card.Ssh = server;
+        if (ReferenceEquals(card.Ssh, server)) server.IsSetup = true;
+        ShowDetails(card);
+    }
+
+    private void ShowManagement_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: ServerAdministrationCard { Ssh: { } server } }) server.IsSetup = false;
+    }
+
+    private void ServerNameEditor_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is TextBox { IsVisible: true } editor)
+        {
+            editor.Focus();
+            editor.SelectAll();
+        }
     }
 
     private async void SaveServer_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { DataContext: ManagedServerViewModel server }) await ConfirmServerAsync(server);
+        if (sender is Button { DataContext: ManagedServerViewModel server } button &&
+            await ConfirmServerAsync(server) && button.Tag is ToggleButton rename)
+            rename.IsChecked = false;
     }
 
     private async void CardSsh_Click(object sender, RoutedEventArgs e)
@@ -393,7 +449,7 @@ public partial class AdminPanel : UserControl, IDisposable
     {
         bool CanToggle() => GetSshCard(server) is { IsAvailable: true, ShowSshSession: true } card &&
             ReferenceEquals(card.SshActionServer, server);
-        if (!CanToggle()) return;
+        if (!CanToggle() || server.ToggleSshCommand.IsRunning) return;
         if (!server.IsSshConnected && (server.IsDraft || server.IsDirty))
         {
             if (server.IsDraft && string.IsNullOrEmpty(server.ServerSshPassword))
@@ -404,7 +460,7 @@ public partial class AdminPanel : UserControl, IDisposable
             if (!await ConfirmServerAsync(server) || !CanToggle()) return;
         }
         await server.ToggleSshCommand.ExecuteAsync(null);
-        await RefreshSelectedAdminAccessAsync();
+        if (!server.IsSshConnected) await RefreshSelectedAdminAccessAsync();
     }
 
     internal async Task<bool> ConfirmServerAsync(ManagedServerViewModel server)
@@ -417,11 +473,32 @@ public partial class AdminPanel : UserControl, IDisposable
         var previous = savedEntries.GetValueOrDefault(server);
         bool endpointChanged = previous == null || !ManagedServerEntry.SameHost(previous.Host, server.ServerIp) ||
             previous.User != server.ServerSshUser;
-        if (endpointChanged && savedEntries.Any(row => !ReferenceEquals(row.Key, server) &&
-            row.Value.User == server.ServerSshUser && ManagedServerEntry.SameHost(row.Value.Host, server.ServerIp)))
+        if (endpointChanged)
         {
-            dialogs.ShowWarning("Сервер с таким адресом и пользователем SSH уже есть в списке.");
-            return false;
+            var others = savedEntries.Where(row => !ReferenceEquals(row.Key, server)).Select(row => row.Value);
+            var existing = others.FirstOrDefault(row => row.User.Trim() == server.ServerSshUser.Trim() &&
+                ManagedServerEntry.SameHost(row.Host, server.ServerIp));
+            if (existing != null)
+            {
+                if (!server.IsDraft)
+                    dialogs.ShowWarning("Сервер с таким адресом и пользователем SSH уже есть в списке.");
+                else if (dialogs.ShowYesNo($"Сервер «{existing.Name}» ({existing.User}@{existing.Host}) уже сохранён.\n\nОткрыть его без сохранения введённых данных?", "Открыть сохранённый сервер?"))
+                {
+                    ShowVpsList();
+                    ResumeVps(existing);
+                }
+                return false;
+            }
+            var matches = others.Where(row => !string.IsNullOrWhiteSpace(server.ConnectionName) &&
+                string.Equals(row.Name.Trim(), server.ConnectionName.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                !ManagedServerEntry.SameHost(row.Host, server.ServerIp)).ToArray();
+            if (matches.Length != 0)
+            {
+                var addresses = string.Join("\n", matches.Select(row => $"{row.User}@{row.Host}"));
+                var action = server.IsDraft ? "Добавить отдельный сервер?" : "Сохранить изменения?";
+                if (!dialogs.ShowYesNo($"Имя «{server.ConnectionName}» уже используется для другого адреса.\n\nСохранено\n{addresses}\n\nВведено\n{server.ServerSshUser}@{server.ServerIp}\n\n{action}",
+                    "Проверьте адрес сервера")) return false;
+            }
         }
         if (!await SaveRecordAsync(server)) return false;
         if (server.IsDraft)
@@ -541,12 +618,17 @@ public partial class AdminPanel : UserControl, IDisposable
     internal void CloseDirectSessions()
     {
         foreach (var card in identityCards.Values)
+        {
+            card.PausedDirect = null;
             if (card.DirectSession is not null) card.SetDirectSession(null);
+            else card.Notify();
+        }
     }
 
     public void Dispose()
     {
         directSessionsDisposed = true;
+        AdminModel = null;
         CloseDirectSessions();
         foreach (var server in servers) server.DisconnectSsh();
         editorLock?.Dispose();

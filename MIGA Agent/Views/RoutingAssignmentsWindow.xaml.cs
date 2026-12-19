@@ -47,9 +47,15 @@ public partial class RoutingAssignmentsWindow : Window
             AssignButton.Content = "Перенести";
             if (_choices.Count == 0) Status.Text = "В других списках нет правил этой категории.";
         }
-
+        else
+        {
+            ProcessHeader.Visibility = Visibility.Visible;
+            Status.Visibility = Visibility.Collapsed;
+            ChoicesList.ItemContainerStyle = (Style)ChoicesList.FindResource("ProcessRow");
+            ChoicesList.ItemTemplate = (DataTemplate)ChoicesList.FindResource("ProcessChoice");
+            Loaded += LoadRunningProcesses;
+        }
         RefreshChoices();
-        if (!transferOnly) Loaded += LoadRunningProcesses;
     }
 
     public string Report { get; private set; } = string.Empty;
@@ -65,6 +71,9 @@ public partial class RoutingAssignmentsWindow : Window
         AddProcessChoices(names, select: false);
     }
 
+    internal static string ProcessFileName(string? module, string processName) =>
+        string.IsNullOrEmpty(module) ? processName + ".exe" : module;
+
     private static HashSet<string> ReadRunningProcessNames()
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -75,8 +84,10 @@ public partial class RoutingAssignmentsWindow : Window
                 try
                 {
                     if (process.Id is 0 or 4) continue;
-                    string name = process.ProcessName;
-                    if (name.Length != 0) names.Add(name + ".exe");
+                    string? name = null;
+                    try { name = process.MainModule?.ModuleName; }
+                    catch (Win32Exception) { }
+                    names.Add(ProcessFileName(name, process.ProcessName));
                 }
                 catch (InvalidOperationException) { }
                 catch (Win32Exception) { }
@@ -90,7 +101,7 @@ public partial class RoutingAssignmentsWindow : Window
                 using var root = RegistryKey.OpenBaseKey(hive, view);
                 using var paths = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths");
                 if (paths != null)
-                    foreach (string exe in paths.GetSubKeyNames().Where(name => name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
+                    foreach (string exe in paths.GetSubKeyNames())
                         names.Add(exe);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
@@ -100,7 +111,7 @@ public partial class RoutingAssignmentsWindow : Window
 
     private void Browse_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFileDialog { Title = "Выбрать приложения", Filter = "Приложения Windows (*.exe)|*.exe", Multiselect = true };
+        var dialog = new OpenFileDialog { Title = "Выбрать приложения", Filter = "Все файлы (*.*)|*.*|Программы Windows (*.exe)|*.exe", Multiselect = true };
         if (dialog.ShowDialog(this) == true)
             AddProcessChoices(dialog.FileNames.Select(path => Path.GetFileName(path)), select: true);
     }
@@ -197,6 +208,7 @@ public partial class RoutingAssignmentsWindow : Window
         private bool _isSelected;
         public string Value { get; } = value;
         public string Servers { get; } = servers;
+        public string? ListHint => Servers.Length == 0 ? null : Servers;
         public bool IsSelected
         {
             get => _isSelected;

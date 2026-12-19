@@ -26,13 +26,21 @@ internal static class MigaIncomingDataTests
         var config = new ClientConfigService(Path.Combine(dir, "incoming-data-client.json"));
         var adminConfig = new AdminConfigService(Path.Combine(dir, "incoming-data-admin.json"));
         var dialogs = DispatchProxy.Create<IDialogService, MockDialogs>();
-        var model = new MainViewModel(new Offline(), config, dialogs);
+        var access = new AdministrativeImportAccess(new('a', 32), new('b', 32));
+        var model = new MainViewModel(new Offline(), config, dialogs, access);
         await model.Initialization;
 
         var window = new MainWindow(model, new NotificationCenter(), dialogs, adminConfig);
         window.Show();
         try
         {
+            async Task VerifyFirstAsync(Func<Task<bool>> open)
+            {
+                var prompts = ((MockDialogs)(object)dialogs).Prompts;
+                Check(!await open() && ((MockDialogs)(object)dialogs).Prompts == prompts + 1 &&
+                    model.ShowGettingStarted, "first invitation did not ask for confirmation or cancellation changed data");
+            }
+
             async Task VerifyPreviewAsync(Func<Task<bool>> open, string expectedTitle)
             {
                 Exception? failure = null;
@@ -64,10 +72,11 @@ internal static class MigaIncomingDataTests
                 string path = Path.Combine(dir, name + ".miga");
                 await File.WriteAllTextAsync(path, value);
                 string payload = await ClientFileActivation.ReadFileAsync(path);
-                await VerifyPreviewAsync(() => window.OpenUserPackageAsync(payload), title);
+                if (name == "vpn") await VerifyFirstAsync(() => window.OpenUserPackageAsync(payload));
+                else await VerifyPreviewAsync(() => window.OpenUserPackageAsync(payload), title);
             }
 
-            await VerifyPreviewAsync(() => ForwardFromSecondProcessAsync(window, Path.Combine(dir, "vpn.miga"), vpn), "Импорт .miga");
+            await VerifyFirstAsync(() => ForwardFromSecondProcessAsync(window, Path.Combine(dir, "vpn.miga"), vpn));
             Console.WriteLine("A second process opened a .miga file in the running WPF window");
 
             foreach (var (name, value, title) in new[]
@@ -82,7 +91,7 @@ internal static class MigaIncomingDataTests
                 await File.WriteAllBytesAsync(path, qr.GetGraphic(6));
                 string decoded = MigaQrScanWindow.ReadInvitationImage(path);
                 Check(decoded == value, "QR image changed the original invitation");
-                await VerifyPreviewAsync(() => window.OpenUserPackageAsync(decoded), title);
+                await VerifyFirstAsync(() => window.OpenUserPackageAsync(decoded));
             }
 
             var png = Path.Combine(dir, "vpn.png");
@@ -110,10 +119,10 @@ internal static class MigaIncomingDataTests
                     {
                         Button ButtonNamed(string label) => Elements(add).OfType<Button>()
                             .Single(button => Equals(button.Content, label));
-                        Check(ButtonNamed("Добавить по QR").IsVisible, "the QR input is missing");
-                        Check(Elements(add).OfType<Button>().Any(button => Equals(button.Content, "Новый сервер")) != administration,
+                        Check(ButtonNamed("QR-код").IsVisible, "the QR input is missing");
+                        Check(Elements(add).OfType<Button>().Any(button => button.IsVisible && Equals(button.Content, "У меня есть VPS")) != administration,
                             "the administration import should only offer invitation inputs");
-                        var fileButton = ButtonNamed("Приглашение");
+                        var fileButton = ButtonNamed("Файл .miga");
                         fileButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if (expected == null)
                         {
@@ -133,6 +142,7 @@ internal static class MigaIncomingDataTests
                 Check(result == expected && picks == 1, "add entry picked a file again or misread input");
                 if (result != null && administration)
                     Check(MigaIncomingData.DecodeInvitation(result).Invitation == vpn, "administration input changed the invitation");
+                else if (result == vpn) await VerifyFirstAsync(() => window.OpenUserPackageAsync(result));
                 else if (result != null)
                     await VerifyPreviewAsync(() => window.OpenUserPackageAsync(result), "Импорт .miga");
             }
@@ -148,7 +158,7 @@ internal static class MigaIncomingDataTests
             Exception? scannerFailure = null;
             var openScanner = addByQr.Dispatcher.InvokeAsync(() =>
             {
-                var qrButton = Elements(addByQr).OfType<Button>().Single(button => Equals(button.Content, "Добавить по QR"));
+                var qrButton = Elements(addByQr).OfType<Button>().Single(button => Equals(button.Content, "QR-код"));
                 _ = addByQr.Dispatcher.InvokeAsync(() =>
                 {
                     var scanner = addByQr.OwnedWindows.OfType<MigaQrScanWindow>().SingleOrDefault();
@@ -168,21 +178,30 @@ internal static class MigaIncomingDataTests
             await openScanner;
             if (scannerFailure != null) throw scannerFailure;
 
+            Check(Elements(window).OfType<Button>().Where(button => button.IsVisible && button.ClickMode == ClickMode.Release)
+                .Select(button => button.Content).OfType<string>().Intersect(["Файл .miga", "Из буфера", "QR-код",
+                    "У меня есть VPS", "Где взять сервер?"]).Count() == 5, "missing start actions");
             var chooseSource = window.Dispatcher.InvokeAsync(() =>
             {
                 var dialog = window.OwnedWindows.OfType<MigaAddServerWindow>().Single();
                 try
                 {
                     var choices = Elements(dialog).OfType<Button>().Where(button => button.IsVisible).ToArray();
-                    Check(choices.Select(button => button.Content).SequenceEqual(new[] { "Новый сервер", "Приглашение", "Добавить по QR" }),
-                        "the home Add Server dialog did not show exactly the three expected actions in order");
+                    Check(choices.Select(button => button.Content).SequenceEqual(new[] { "Файл .miga", "Из буфера", "QR-код", "У меня есть VPS", "Где взять сервер?" }),
+                        "unexpected source actions");
                     var positions = choices.Select(button => button.TranslatePoint(new Point(), dialog)).ToArray();
-                    Check(dialog.SizeToContent == SizeToContent.WidthAndHeight && positions[0].X == positions[1].X && positions[1].X == positions[2].X &&
-                          positions[0].Y < positions[1].Y && positions[1].Y < positions[2].Y,
-                        "the home Add Server dialog did not size to its vertical actions");
-                    Check(choices.All(button => Math.Abs(button.ActualWidth - choices[0].ActualWidth) < .1 &&
-                          button.HorizontalContentAlignment == HorizontalAlignment.Center),
-                        "the Add Server actions did not have equal widths and centered labels");
+                    Check(positions[0].X < positions[1].X && positions[1].X < positions[2].X &&
+                          positions[0].Y == positions[1].Y && positions[1].Y == positions[2].Y &&
+                          positions[2].Y < positions[3].Y && positions[3].Y < positions[4].Y &&
+                          choices.Take(3).All(button => Math.Abs(button.ActualWidth - choices[0].ActualWidth) <= 1) &&
+                          choices[3].ActualWidth >= 2.9 * choices[0].ActualWidth, "source tiles or VPS row misaligned");
+                    choices[4].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    dialog.UpdateLayout();
+                    var guide = Elements(dialog).OfType<ConnectionChoices>().Single();
+                    Program.CheckHeaderBack(guide.BackButton, "Где взять сервер?");
+                    guide.BackButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    dialog.UpdateLayout();
+                    Check(!guide.BackButton.IsVisible && choices.All(button => button.IsVisible), "Back lost add server choices");
                 }
                 finally { dialog.Close(); }
             }, DispatcherPriority.Background);
@@ -197,6 +216,14 @@ internal static class MigaIncomingDataTests
             catch (InvalidDataException) { }
             Check((await config.LoadAsync()).Servers.Count == 0 && !File.Exists(adminConfig.FilePath),
                 "reading or cancelling a preview saved a profile or grant");
+            var prompts = (MockDialogs)(object)dialogs;
+            prompts.Confirm = true;
+            int before = prompts.Prompts;
+            await ((ConfigurationExchangePage)window.FindName("SharePanel")).LoadImportAsync(Path.Combine(dir, "vpn.miga"));
+            var saved = await config.LoadAsync();
+            Check(prompts.Prompts == before + 1 && saved.Servers.Single().ProfileId == saved.FullRoutingProfileId &&
+                saved.RoutingMode == "full" && !model.HasUnsavedChanges && access.Imports == 1 && !model.ShowGettingStarted,
+                "accepting the first invitation through Import did not immediately persist just the profile");
         }
         finally { window.Close(); }
         await VerifyAdministrativeImportAsync(dir, vpn);
@@ -259,6 +286,62 @@ internal static class MigaIncomingDataTests
                 Elements(routes).OfType<TextBlock>().All(text => !text.IsVisible || text.Text != hidden.ConnectionName),
                 "the imported administration card appeared in My Servers");
 
+            OpenSection("NavShare");
+            var exchange = (ConfigurationExchangePage)window.FindName("SharePanel");
+            ((TabControl)exchange.FindName("ExchangeTabs")).SelectedIndex = 1;
+            await exchange.RefreshAsync();
+            var group = ((StackPanel)exchange.FindName("ExportLists")).Children.OfType<CheckBox>().Single();
+            var rule = ((StackPanel)exchange.FindName("ExportRoutes")).Children.OfType<CheckBox>().Single();
+            Check(group.IsChecked == true && rule.IsChecked == true, "local export group should include its rules");
+            group.IsChecked = false;
+            group.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Check(rule.IsChecked == false && ((CheckBox)exchange.FindName("ExportAllServers")).IsChecked == true,
+                "clearing an export list should deselect only its rules");
+            rule.IsChecked = true;
+            Check(group.IsChecked == true, "individual export selection did not update the list");
+            var all = UserPackageCodec.Decode(await exchange.SelectedExportAsync());
+            Check(exchange.FindName("OpenDevice") == null && all.Servers.Count == 2 &&
+                all.Servers.Any(s => s.Invitation == invitation) && all.Servers.Any(s => s.Invitation == access.Values[routeId]),
+                "server export must include both selected invitations without a second device page");
+            var profile = model.RouteClientProfiles.Single();
+            var extra = new RuleList(Guid.NewGuid().ToString(), "Дополнительный", [], ["keep.example", "extra.example"], []);
+            model.RuleLists.Add(extra);
+            profile.RuleBinding.Lists.Add(extra.Id, true);
+            model.ListsChanged();
+            await exchange.RefreshAsync();
+            var groups = ((StackPanel)exchange.FindName("ExportLists")).Children.OfType<CheckBox>().ToArray();
+            Check(groups.Length == 2, "missing overlapping export group");
+            async Task ToggleList(int index, bool include, params string[] expected)
+            {
+                groups[index].IsChecked = include;
+                groups[index].RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+                if (!((Button)exchange.FindName("SaveExport")).IsEnabled)
+                {
+                    Check(expected.Length == 0 && groups.All(g => g.IsChecked == false), "unexpected disabled export");
+                    return;
+                }
+                var exported = UserPackageCodec.Decode(await exchange.SelectedExportAsync());
+                Check(groups[index].IsChecked == include && exported.Servers.SelectMany(s => s.Domains).Order().SequenceEqual(expected.Order()),
+                    "overlapping lists did not preserve the selected routes in the exported file");
+            }
+            await ToggleList(1, false, "keep.example");
+            await ToggleList(1, true, "keep.example", "extra.example");
+            await ToggleList(0, false, "keep.example", "extra.example");
+            await ToggleList(1, false);
+            var clear = (Button)exchange.FindName("ClearAllExport");
+            clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await ToggleList(1, true, "keep.example", "extra.example");
+            Check(groups[0].IsChecked == false, "a subset list was selected implicitly");
+            await ToggleList(1, false);
+            await ToggleList(0, true, "keep.example");
+            profile.RuleBinding.Lists.Remove(extra.Id);
+            model.RuleLists.Remove(extra);
+            model.ListsChanged();
+
+            var onlyRules = UserPackageCodec.Decode(await exchange.SelectedExportAsync());
+            Check(onlyRules.Servers.Single() is { RoutesOnly: true, Invitation: null },
+                "a list exported without its server included an invitation");
+
             void OpenSection(string id) => ((RadioButton)window.FindName(id)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
             async Task ImportAsync(string file, bool confirmed, bool invalid = false)
@@ -269,7 +352,7 @@ internal static class MigaIncomingDataTests
                 var choose = window.Dispatcher.InvokeAsync(() =>
                 {
                     var dialog = window.OwnedWindows.OfType<MigaAddServerWindow>().Single(child => child.IsVisible);
-                    var input = Elements(dialog).OfType<Button>().Single(item => Equals(item.Content, "Приглашение"));
+                    var input = Elements(dialog).OfType<Button>().Single(item => Equals(item.Content, "Файл .miga"));
                     input.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 }, DispatcherPriority.Background);
                 button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -285,6 +368,58 @@ internal static class MigaIncomingDataTests
         Check((await reopened.ReadAdminCardProfilesAsync()).Any(row => row.Id == importedId) &&
             reopened.RouteClientProfiles.Select(profile => profile.ProfileId).SequenceEqual([routeId]),
             "reopening MIGA lost the administration card or exposed it in routing");
+
+        var firstConfig = new ClientConfigService(Path.Combine(directory, "first-hidden.json"));
+        await firstConfig.SaveAsync(new ClientConfig
+        {
+            Servers = [(await config.LoadAsync()).Servers.Single(row => row.ProfileId == importedId)]
+        });
+        var first = new MainViewModel(new Offline(), firstConfig, dialogs, access);
+        await first.Initialization;
+        var resources = Application.Current.Resources.MergedDictionaries;
+        var fluent = new ResourceDictionary { Source = new("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml") };
+        resources.Add(fluent);
+        var firstWindow = new MainWindow(first, new NotificationCenter(), dialogs, admin);
+        try
+        {
+            firstWindow.Show();
+            var choices = (ConnectionChoices)firstWindow.FindName("StartChoices");
+            var saved = (ItemsControl)choices.FindName("SavedServers");
+            await WaitAsync(() => saved.Items.Count == 1 && Elements(saved).OfType<Button>().Any());
+            firstWindow.UpdateLayout();
+            UnifiedServersTests.Capture(firstWindow, "tunnel-activate.png");
+            var removed = importedId.ToUpperInvariant();
+            await ReloadChoicesAsync([new("Other VPS", "192.0.2.140", "root")], [removed]);
+            Check(saved.Items.Count == 1 && Elements(saved).OfType<TextBlock>().Any(text => text.Text == "Other VPS"),
+                "Tunnel offered a removed invitation alongside the remaining SSH server");
+            await ReloadChoicesAsync([], [removed]);
+            Check(!choices.SavedSection.IsVisible && saved.Items.Count == 0 && Equals(choices.VpsChoice.Content, "У меня есть VPS"),
+                "Tunnel still offered a saved server after removing the last server and invitation");
+            await ReloadChoicesAsync([], []);
+            await WaitAsync(() => saved.Items.Count == 1 && Elements(saved).OfType<Button>().Any());
+
+            async Task ReloadChoicesAsync(ManagedServerEntry[] entries, string[] removedIds)
+            {
+                var previous = saved.ItemsSource;
+                firstWindow.NavServers.RaiseEvent(new RoutedEventArgs(RadioButton.ClickEvent));
+                await admin.SaveAsync(entries, removedIds);
+                firstWindow.ShowTunnel();
+                await WaitAsync(() => saved.ItemsSource != null && saved.ItemsSource != previous);
+                firstWindow.UpdateLayout();
+            }
+
+            Elements(saved).OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitAsync(() => !first.ShowGettingStarted && !first.HasUnsavedChanges);
+        }
+        finally
+        {
+            firstWindow.Close();
+            resources.Remove(fluent);
+        }
+        var restored = await firstConfig.LoadAsync();
+        Check(restored.Servers.Single() is { Enabled: true, HiddenFromRoutes: false } && restored.RoutingMode == "full" &&
+            restored.FullRoutingProfileId == importedId && !first.HasUnsavedChanges && access.Imports == 1,
+            "first device connection duplicated the invitation or still requires Apply");
 
         static async Task WaitAsync(Func<bool> ready)
         {
@@ -385,7 +520,7 @@ internal static class MigaIncomingDataTests
     {
         internal Dictionary<string, string> Values { get; } = new()
         {
-            [routeId] = QuickVpsTests.MakeInvitation("192.0.2.11", 5, 1)
+            [routeId] = QuickVpsTests.MakeInvitation("192.0.2.11", 5, 1, 10000, 15000)
         };
         internal int Imports { get; private set; }
         public Task<string> ExportAccessAsync(string profileId) => Task.FromResult(Values[profileId]);

@@ -11,6 +11,11 @@
                 <TextBlock x:Name="Count" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                            AutomationProperties.LiveSetting="Polite"/>
             </DockPanel>
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                <ContentControl x:Name="PreviewActions" DockPanel.Dock="Right" Margin="8,0,0,0"/>
+                <ContentControl x:Name="PreviewAssignment" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+                <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" FontWeight="SemiBold" FontSize="18" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            </DockPanel>
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
                 <TextBlock x:Name="SourceInfo" DockPanel.Dock="Right" VerticalAlignment="Center"
                            Margin="8,0,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
@@ -21,7 +26,7 @@
                 <TextBlock x:Name="Placeholder" Text="Поиск по правилам" IsHitTestVisible="False" Margin="10,0"
                            VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
             </Grid>
-            <TextBlock x:Name="Summary" DockPanel.Dock="Top" Margin="0,0,0,10" TextWrapping="Wrap">
+            <TextBlock x:Name="Summary" DockPanel.Dock="Top" Margin="0,0,0,10" Padding="8,5" TextWrapping="Wrap">
                 <Hyperlink x:Name="CommonLink" Click="Details_Click" ToolTip="Посмотреть приоритет правил">
                     <Run x:Name="CommonMessage"/>
                 </Hyperlink>

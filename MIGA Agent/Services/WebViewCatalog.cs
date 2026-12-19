@@ -74,8 +74,8 @@ internal static class WebViewCatalog
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
-            var text = await ReadAsync();
-            if (IsCatalog(text))
+            var text = await ReadCatalogAsync();
+            if (text != null)
             {
                 await RememberCookiesAsync(core, url);
                 return text;
@@ -136,14 +136,18 @@ internal static class WebViewCatalog
         })()
         """;
 
-    private static async Task<string> ReadAsync()
+    private static async Task<string?> ReadCatalogAsync()
     {
         try
         {
             var raw = await HostView!.ExecuteScriptAsync(Extract);
-            return JsonSerializer.Deserialize<string>(raw, Json) ?? "";
+            return await Task.Run(() =>
+            {
+                var text = JsonSerializer.Deserialize<string>(raw, Json) ?? "";
+                return IsCatalog(text) ? text : null;
+            });
         }
-        catch (Exception) { return ""; }
+        catch (Exception) { return null; }
     }
 
     private static bool IsCatalog(string text)

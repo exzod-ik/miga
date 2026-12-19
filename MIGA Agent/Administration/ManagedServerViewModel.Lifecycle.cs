@@ -12,18 +12,16 @@ public partial class ManagedServerViewModel
 {
     private ServerLifecycle.Result? installation;
     private bool managementRestored;
-    private VerifiedVpsManagement? legacyManagement;
 
     [ObservableProperty]
     private bool _managementInspectionOnly = true;
 
     internal void LoadManagementBinding(ManagedServerEntry entry)
     {
-        VerifiedManagement = entry.VerifiedManagement;
+        VerifiedManagement = entry.VerifiedManagement ?? entry.AcceptedManagement;
         AcceptedManagement = entry.ManagementInspectionOnly ? null : entry.AcceptedManagement;
         ManagementInspectionOnly = entry.ManagementInspectionOnly ||
             entry.VerifiedManagement == null && entry.AcceptedManagement == null;
-        legacyManagement = !ManagementInspectionOnly && AcceptedManagement == null ? entry.VerifiedManagement : null;
     }
 
     public bool CanManageInstalled => IsSshConnected && managementRestored && installation?.Status == "installed";
@@ -52,32 +50,41 @@ public partial class ManagedServerViewModel
         connectedHost == ServerIp && connectedUser == ServerSshUser && connectedHost != null && connectedUser != null
             ? new(host, vpn, connectedHost, DefaultSshPort, connectedUser, ssh) : null;
 
+    private static bool SameManagementEndpoint(VerifiedVpsManagement expected, VerifiedVpsManagement observed) =>
+        expected.SshHost == observed.SshHost && expected.SshPort == observed.SshPort && expected.SshUser == observed.SshUser;
+
     private static bool SameManagementIdentity(VerifiedVpsManagement? expected, VerifiedVpsManagement? observed) =>
-        expected != null && observed != null && expected.SshHost == observed.SshHost &&
-        expected.SshPort == observed.SshPort && expected.SshUser == observed.SshUser &&
+        expected != null && observed != null && SameManagementEndpoint(expected, observed) &&
         string.Equals(expected.SshFingerprint, observed.SshFingerprint, StringComparison.OrdinalIgnoreCase) &&
         string.Equals(expected.VpnFingerprint, observed.VpnFingerprint, StringComparison.OrdinalIgnoreCase);
 
-    private void InvalidateManagementBinding()
+    private void InvalidateManagementBinding(bool preserveIdentity = false)
     {
+        var previous = preserveIdentity ? AcceptedManagement ?? VerifiedManagement : null;
         managementRestored = false;
         editingDnsBaseline = editingLogBaseline = null;
         pendingServerSettings = null;
-        legacyManagement = null;
         ManagementInspectionOnly = true;
         AcceptedManagement = null;
-        VerifiedManagement = null;
+        VerifiedManagement = previous;
     }
 
-    private bool CanConfirmLegacyManagement => SameManagementIdentity(legacyManagement, VerifiedManagement);
-
-    private async Task ConfirmLegacyManagementAsync()
+    private async Task ConfirmChangedManagementAsync()
     {
-        if (legacyManagement is not { } previous || !CanConfirmLegacyManagement ||
-            !_dialogService.ShowYesNo($"Подтвердить управление на «{DisplayName}»? Свежая проверка SSH и ключа службы совпала с сохранённой записью.",
-                "Подтвердить привязку")) return;
-        await UpdateServerDemoStatusAsync(previous);
-        if (!CanManageInstalled) _dialogService.ShowWarning("Не удалось подтвердить прежнюю привязку. Проверьте состояние сервера.");
+        if (VerifiedManagement is not { } previous || installation is not { } current ||
+            ObserveManagementIdentity(current) is not { } observed) return;
+
+        string changes = "";
+        if (!string.Equals(previous.SshFingerprint, observed.SshFingerprint, StringComparison.OrdinalIgnoreCase))
+            changes += $"\n\nSSH\nБыло: {previous.SshFingerprint}\nСтало: {observed.SshFingerprint}";
+        if (!string.Equals(previous.VpnFingerprint, observed.VpnFingerprint, StringComparison.OrdinalIgnoreCase))
+            changes += $"\n\nСлужба MIGA\nБыло: {previous.VpnFingerprint}\nСтало: {observed.VpnFingerprint}";
+        if (changes.Length == 0 || !_dialogService.ShowYesNo(
+            $"На сервере «{DisplayName}» изменился ключ. Сверьте отпечатки с данными на VPS.{changes}\n\nПринять изменения и включить управление?",
+            "Подтвердить привязку", defaultYes: false)) return;
+
+        await UpdateServerDemoStatusAsync(observed);
+        if (!CanManageInstalled) _dialogService.ShowWarning("Не удалось подтвердить ключи. Проверьте состояние сервера.");
     }
 
     private void AdoptInstallation(ServerLifecycle.Result reply)
@@ -85,46 +92,12 @@ public partial class ManagedServerViewModel
         installation = reply;
         var observed = ObserveManagementIdentity(reply) ??
             throw new InvalidDataException("Не удалось подтвердить ключи SSH и службы.");
-        legacyManagement = null;
         ManagementInspectionOnly = false;
         AcceptedManagement = VerifiedManagement = observed;
         managementRestored = true;
         editingDnsBaseline = editingLogBaseline = null;
         ObserveServerSettings(reply.Dns, reply.Log);
         NotifyLifecycle();
-    }
-
-    private async Task RestoreManagementAsync()
-    {
-        IsBusy = true;
-        const string title = "Восстановление управления";
-        var notification = _dialogService.ShowPersistent(title);
-        try
-        {
-            var reply = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
-            if (reply.Status != "installed" || reply.Invitations is null || reply.Ports is not { Length: 2 })
-            {
-                _dialogService.ClosePersistent(notification, title, ServerLifecycle.Failure(reply.Reason ?? (reply.Status == "clean" ? "changed" : null)), isError: true);
-                await UpdateServerDemoStatusAsync();
-                return;
-            }
-            AdoptInstallation(reply);
-            await UpdateServerDemoStatusAsync();
-            if (!CanManageInstalled)
-            {
-                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, isError: true);
-                return;
-            }
-            _dialogService.ClosePersistent(notification, title,
-                $"Управление сервером восстановлено. UDP {reply.Ports[0]}–{reply.Ports[1]}, действующих приглашений {reply.Invitations}, лимит сессий {reply.MaxSessions}. " +
-                "Существующие клиенты сохранены. Локальные правила и секреты клиентов на этом ПК управляются в разделе «Серверы»." +
-                (reply.PendingPorts ? "\nЗавершите восстановление портов в настройках." : ""));
-        }
-        catch
-        {
-            _dialogService.ClosePersistent(notification, title, "Не удалось прочитать данные установки. Проверьте SSH и повторите восстановление.", isError: true);
-        }
-        finally { IsBusy = false; }
     }
 
     [RelayCommand]

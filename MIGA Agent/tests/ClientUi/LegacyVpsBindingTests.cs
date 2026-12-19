@@ -25,45 +25,47 @@ internal static class LegacyVpsBindingTests
         Check(!json.Contains("ManagementInspectionOnly") && !json.Contains("AcceptedManagement"), "legacy fixture has modern provenance fields");
 
         var first = await OpenAsync((await config.LoadAsync()).Single());
-        Check(first.Model.ShowSavedSshPassword && !first.Model.CanManageInstalled &&
-            first.Model.DynamicDemoButtonText == "Подтвердить привязку", "legacy row did not allow read-only confirmation");
-        await first.Model.CheckCardStatusCommand.ExecuteAsync(null);
-        Check(first.Model.AcceptedManagement == null, "second inspect silently trusted a legacy observation");
-        first.Prompt.Accept = false;
-        await first.Model.DynamicDemoCommand.ExecuteAsync(null);
-        Check(!first.Model.CanManageInstalled && first.Transport.Inspects == 2, "cancelling confirmation contacted the VPS");
-        first.Prompt.Accept = true;
-        await first.Model.DynamicDemoCommand.ExecuteAsync(null);
-        Check(first.Transport.Inspects == 3 && first.Model.CanManageInstalled &&
-            first.Model.AcceptedManagement == OldBinding && !first.Model.ManagementInspectionOnly, "confirmation did not persist the matched identities");
+        Check(first.Model.ShowSavedSshPassword && first.Model.CanManageInstalled && first.Model.AcceptedManagement == OldBinding &&
+            !first.Model.ManagementInspectionOnly && first.Transport.Inspects == 1 && first.Prompt.Confirmations == 0,
+            "matching legacy keys did not restore management automatically");
         var accepted = Entry(first.Model);
         first.Model.DisconnectSsh();
+        foreach (var entry in new[] { accepted, legacyRecord with { ManagementInspectionOnly = true },
+            new ManagedServerEntry("NewYork", Host, "root", SshCredentialId: credential), new ManagedServerEntry("NewYork", Host, "root") })
+        {
+            var fresh = await ReopenAsync(entry);
+            Check(fresh.Model.CanManageInstalled && fresh.Model.AcceptedManagement == OldBinding &&
+                fresh.Transport.Inspects == 1 && fresh.Prompt.Confirmations == 0, "automatic management failed on reconnect or re-add");
+        }
+
         var reopened = await ReopenAsync(accepted);
-        Check(reopened.Model.CanManageInstalled && reopened.Transport.Inspects == 1 && reopened.Prompt.Confirmations == 0,
-            "accepted installation was not recognized automatically after reopening");
         reopened.Transport.VpnFingerprint = OtherVpnKey;
         await reopened.Model.CheckCardStatusCommand.ExecuteAsync(null);
         CheckUntrusted(reopened.Model, "key change during an existing session");
+        await reopened.Model.CheckCardStatusCommand.ExecuteAsync(null);
+        CheckUntrusted(reopened.Model, "repeated check after a key change");
         var changed = await ReopenAsync(Entry(reopened.Model), vpn: OtherVpnKey);
         CheckUntrusted(changed.Model, "changed MIGA key after reopening");
+        await changed.Model.DynamicDemoCommand.ExecuteAsync(null);
+        Check(changed.Prompt.Confirmations == 1 && changed.Prompt.Message.Contains(VpnKey) &&
+            changed.Prompt.Message.Contains(OtherVpnKey) && changed.Transport.Inspects == 1, "key change prompt or cancellation failed");
+        CheckUntrusted(changed.Model, "cancelled key change");
+        changed.Prompt.Accept = true;
+        await changed.Model.DynamicDemoCommand.ExecuteAsync(null);
+        Check(changed.Model.CanManageInstalled && changed.Model.AcceptedManagement?.VpnFingerprint == OtherVpnKey &&
+            changed.Transport.Inspects == 2, "confirmed key was not checked and adopted");
+        var rotated = await ReopenAsync(Entry(changed.Model), vpn: OtherVpnKey);
+        Check(rotated.Model.CanManageInstalled && rotated.Prompt.Confirmations == 0, "confirmed key prompted again");
 
-        var fresh = await OpenAsync(new("NewYork", Host, "root", SshCredentialId: credential));
-        CheckUntrusted(fresh.Model, "new or re-added row with the same SSH pin");
-        await fresh.Model.CheckCardStatusCommand.ExecuteAsync(null);
-        CheckUntrusted(fresh.Model, "second inspect on a new row");
-        var freshAgain = await ReopenAsync(Entry(fresh.Model));
-        CheckUntrusted(freshAgain.Model, "fresh observation after reopening");
-
-        var wrongLegacy = await OpenAsync(legacyRecord, vpn: OtherVpnKey);
-        CheckUntrusted(wrongLegacy.Model, "legacy row with a different MIGA key");
-        var wrongLegacyAgain = await ReopenAsync(Entry(wrongLegacy.Model), vpn: OtherVpnKey);
-        CheckUntrusted(wrongLegacyAgain.Model, "mismatched legacy observation after reopening");
-
-        var delayed = await OpenAsync(legacyRecord);
+        var delayed = await OpenAsync(legacyRecord, vpn: OtherVpnKey);
+        CheckUntrusted(delayed.Model, "legacy key change");
         delayed.Prompt.Accept = true;
-        delayed.Transport.VpnFingerprint = OtherVpnKey;
+        delayed.Transport.VpnFingerprint = new string('E', 64);
         await delayed.Model.DynamicDemoCommand.ExecuteAsync(null);
         CheckUntrusted(delayed.Model, "key changed between preview and confirmation");
+        var invalid = await OpenAsync(accepted, vpn: new string('Z', 64));
+        Check(!invalid.Model.CanManageInstalled && invalid.Prompt.Confirmations == 0 &&
+            invalid.Model.VerifiedManagement == OldBinding, "invalid key granted management or erased prior evidence");
 
         var wrongSsh = await OpenAsync(legacyRecord, ssh: OtherSshPin);
         Check(!wrongSsh.Model.IsSshConnected && wrongSsh.Model.AcceptedManagement == null &&
@@ -78,8 +80,8 @@ internal static class LegacyVpsBindingTests
         Check(!clean.Model.CanManageInstalled && clean.Model.AcceptedManagement == null &&
             clean.Model.ManagementInspectionOnly, "removed MIGA installation kept its acceptance");
         var reinstalled = await ReopenAsync(Entry(clean.Model));
-        CheckUntrusted(reinstalled.Model, "MIGA reinstalled with the same key");
-        Console.WriteLine("Legacy VPS binding: old JSON, match and explicit read-only confirmation, automatic reopen, fresh and re-added rows, SSH/MIGA rotation, clean and rights denial passed");
+        Check(reinstalled.Model.CanManageInstalled && reinstalled.Prompt.Confirmations == 0, "matching key after clean inspection");
+        Console.WriteLine("VPS binding: automatic login and re-add, rotation, cancellation, recheck, invalid keys and access denial passed");
 
         async Task<(ManagedServerViewModel Model, TestTransport Transport, Decision Prompt)> ReopenAsync(ManagedServerEntry row,
             string? vpn = null, string? ssh = null)
@@ -116,7 +118,7 @@ internal static class LegacyVpsBindingTests
 
     private static void CheckUntrusted(ManagedServerViewModel model, string scenario) =>
         Check(!model.CanManageInstalled && model.AcceptedManagement == null && model.ManagementInspectionOnly &&
-            model.DynamicDemoButtonText == "Восстановить управление", scenario + " obtained management or legacy confirmation");
+            model.DynamicDemoButtonText == "Подтвердить привязку" && model.VerifiedManagement == OldBinding, scenario + " lost prior binding or gained management");
 
     private static void Check(bool ok, string message)
     {
@@ -125,11 +127,14 @@ internal static class LegacyVpsBindingTests
 
     public class Decision : DispatchProxy
     {
+        public string Message { get; private set; } = "";
         public bool Accept { get; set; }
         public int Confirmations { get; private set; }
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             if (method?.Name != nameof(IDialogService.ShowYesNo)) return null;
+            Message = (string)args![0]!;
+            Check(args[2] is false, "changed key accepted by default");
             Confirmations++;
             return Accept;
         }

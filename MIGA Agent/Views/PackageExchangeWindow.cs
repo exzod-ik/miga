@@ -17,13 +17,12 @@ namespace MIGA_Agent.Views;
 internal sealed class PackageExchangeWindow : Window
 {
     private readonly StackPanel _options = new() { Margin = new Thickness(0, 10, 0, 10) };
-    private readonly ListBox _details = new() { MaxHeight = double.PositiveInfinity };
+    private readonly ListBox _details = new() { Margin = new Thickness(0, 0, 0, 10) };
     private readonly ScrollViewer _mapping = new()
     {
         Visibility = Visibility.Collapsed, MaxHeight = 115, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
     };
     private readonly NotificationCenter notifications;
-    private readonly Button _review = new() { Content = "Предпросмотр", Padding = new Thickness(12, 6, 12, 6) };
     private readonly Button _confirm = new() { IsEnabled = false, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(8, 0, 8, 0) };
     private readonly WrapPanel _buttons = new() { HorizontalAlignment = HorizontalAlignment.Right };
     private bool _working;
@@ -37,7 +36,6 @@ internal sealed class PackageExchangeWindow : Window
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         _confirm.Content = confirm;
-        _buttons.Children.Add(_review);
         _buttons.Children.Add(_confirm);
         _buttons.Children.Add(new Button { Content = "Отмена", IsCancel = true, Padding = new Thickness(12, 6, 12, 6) });
         var footer = new StackPanel();
@@ -67,7 +65,6 @@ internal sealed class PackageExchangeWindow : Window
         else
         {
             SizeToContent = SizeToContent.Height;
-            _review.Visibility = Visibility.Collapsed;
             var host = new NotificationHost { Margin = new Thickness(0) };
             footer.Children.Add(host);
             notifications = host.Center;
@@ -165,8 +162,81 @@ internal sealed class PackageExchangeWindow : Window
             dialog._mapping.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        void Invalidate()
+        bool closed = false;
+        bool running = false;
+        bool refreshRequested = false;
+
+        Task<string> ReadAccessAsync(string id) => dialog.Dispatcher.InvokeAsync(() =>
+            closed ? throw new OperationCanceledException() : model.ReadExchangeAccessAsync(id)).Task.Unwrap();
+
+        void ShowPreview(ExchangePreview resultPlan)
         {
+            var messages = resultPlan.Changes.ToList();
+            if (resultPlan.Theme is { } theme && theme != ThemePreference.Selected)
+                messages.Add($"Тема: {ConfigurationExchangePage.ThemeLabel(ThemePreference.Selected)} → {ConfigurationExchangePage.ThemeLabel(theme)}");
+            messages.AddRange(resultPlan.Unchanged.Select(item => $"Без изменений: {item}"));
+            messages.AddRange(resultPlan.Skipped.Select(item => $"Будет пропущено: {item}"));
+            if (resultPlan.ForeignApps > 0)
+                messages.Add($"Пропустить назначения приложений Android: {resultPlan.ForeignApps}. Правила приложений Windows сохраняются.");
+            if (messages.Count == 0) messages.Add("Настройки уже совпадают с пакетом.");
+            var result = resultPlan.Config;
+            string primaryId = result.RoutingMode == "full" ? result.FullRoutingProfileId : result.PrimaryProfileId;
+            var primary = result.Servers.FirstOrDefault(server => !string.IsNullOrWhiteSpace(primaryId) && server.ProfileId == primaryId);
+            string primaryName = primary != null ? $"«{UserPackageExchange.DisplayName(primary)}»" : "не выбран";
+            messages.Insert(0, $"После применения: основной сервер {primaryName}, режим {(result.RoutingMode == "split" ? "раздельный" : "полный")}.");
+            dialog._details.ItemsSource = messages;
+            preview = resultPlan;
+            dialog._confirm.IsEnabled = true;
+        }
+
+        async Task CalculateAsync()
+        {
+            if (matching == null)
+            {
+                matching = await Task.Run(() => UserPackageExchange.MatchAsync(context.Current, package, ReadAccessAsync));
+                if (closed) return;
+                UpdateMappingControls();
+                refreshRequested = false;
+            }
+            var targets = selectors.Select((selection, index) =>
+                (!manual ? matching.Rows[index].Target : null) ?? (selection.Picker.SelectedItem as TargetChoice)?.Index).ToArray();
+            if (targets.Any(target => target == null))
+            {
+                dialog._details.ItemsSource = sourceLabels.Select((label, index) =>
+                    $"{label} · {(targets[index] == null ? "выберите цель: " + matching.Rows[index].Reason : "цель определена")}").ToArray();
+                return;
+            }
+            bool replace = mode.SelectedIndex == 1;
+            bool applyRouting = routing.IsChecked == true;
+            var plan = await Task.Run(() => UserPackageExchange.PlanAsync(context.Current, package,
+                replace, applyRouting, ReadAccessAsync, targets, matching));
+            if (!closed && !refreshRequested) ShowPreview(plan);
+        }
+
+        async Task RefreshAsync()
+        {
+            running = true;
+            while (refreshRequested && !closed)
+            {
+                await Task.Yield();
+                if (closed) break;
+                refreshRequested = false;
+                try
+                {
+                    await CalculateAsync();
+                }
+                catch (Exception error)
+                {
+                    if (!closed && !refreshRequested)
+                        dialog._details.ItemsSource = new[] { $"Не удалось подготовить импорт. {error.Message}" };
+                }
+            }
+            running = false;
+        }
+
+        void RefreshPreview()
+        {
+            if (closed) return;
             preview = null;
             scope.Text = (package.Legacy, mode.SelectedIndex) switch
             {
@@ -175,61 +245,19 @@ internal sealed class PackageExchangeWindow : Window
                 _ => "К выбранным серверам добавятся недостающие правила. Сохранённые правила, реквизиты и серверы останутся."
             };
             dialog._confirm.IsEnabled = false;
-            dialog._details.ItemsSource = sourceLabels;
+            dialog._details.ItemsSource = new[] { "Подготовка предпросмотра…" };
+            refreshRequested = true;
+            if (!running) _ = RefreshAsync();
         }
 
-        matchingMode.SelectionChanged += (_, _) => { UpdateMappingControls(); Invalidate(); };
-        mode.SelectionChanged += (_, _) => Invalidate();
-        routing.Checked += (_, _) => Invalidate();
-        routing.Unchecked += (_, _) => Invalidate();
-        foreach (var (_, picker) in selectors) picker.SelectionChanged += (_, _) => Invalidate();
-        dialog._review.Click += async (_, _) =>
-        {
-            dialog.SetWorking(true);
-            try
-            {
-                matching ??= await UserPackageExchange.MatchAsync(context.Current, package, model.ReadExchangeAccessAsync);
-                UpdateMappingControls();
-                var targets = selectors.Select((selection, index) =>
-                    (!manual ? matching.Rows[index].Target : null) ?? (selection.Picker.SelectedItem as TargetChoice)?.Index).ToArray();
-                if (targets.Any(target => target == null))
-                {
-                    dialog._details.ItemsSource = sourceLabels.Select((label, index) =>
-                        $"{label} · {(targets[index] == null ? "выберите цель: " + matching.Rows[index].Reason : "цель определена")}").ToArray();
-                    dialog.notifications.Show("Импорт .miga", "Выберите цели для оставшихся строк и снова откройте предпросмотр.", NotificationKind.Warning);
-                    return;
-                }
-                preview = await UserPackageExchange.PlanAsync(context.Current, package,
-                    mode.SelectedIndex == 1, routing.IsChecked == true, model.ReadExchangeAccessAsync, targets, matching);
-                var messages = preview.Changes.ToList();
-                if (preview.Theme is { } theme && theme != ThemePreference.Selected)
-                    messages.Add($"Тема: {ConfigurationExchangePage.ThemeLabel(ThemePreference.Selected)} → {ConfigurationExchangePage.ThemeLabel(theme)}");
-                messages.AddRange(preview.Unchanged.Select(item => $"Без изменений: {item}"));
-                messages.AddRange(preview.Skipped.Select(item => $"Будет пропущено: {item}"));
-                if (preview.ForeignApps > 0)
-                    messages.Add($"Пропустить назначения приложений Android: {preview.ForeignApps}. Правила приложений Windows сохраняются.");
-                if (messages.Count == 0) messages.Add("Настройки уже совпадают с пакетом.");
-                var result = preview.Config;
-                string primaryId = result.RoutingMode == "full" ? result.FullRoutingProfileId : result.PrimaryProfileId;
-                var primary = result.Servers.FirstOrDefault(server => !string.IsNullOrWhiteSpace(primaryId) && server.ProfileId == primaryId);
-                string primaryName = primary != null ? $"«{UserPackageExchange.DisplayName(primary)}»" : "не выбран";
-                messages.Insert(0, $"После применения: основной сервер {primaryName}, режим {(result.RoutingMode == "split" ? "раздельный" : "полный")}.");
-                dialog._details.ItemsSource = messages;
-                dialog.notifications.Show("Импорт .miga", "После импорта нажмите «Применить изменения» в главном окне, чтобы записать конфигурацию.", NotificationKind.Information);
-            }
-            catch (Exception error)
-            {
-                preview = null;
-                dialog.notifications.Show("Импорт .miga", error.Message, NotificationKind.Error);
-            }
-            finally
-            {
-                dialog.SetWorking(false);
-                dialog._confirm.IsEnabled = preview != null;
-            }
-        };
-        dialog._confirm.Click += (_, _) => dialog.DialogResult = true;
-        Invalidate();
+        dialog.Loaded += (_, _) => RefreshPreview();
+        dialog.Closed += (_, _) => closed = true;
+        matchingMode.SelectionChanged += (_, _) => { UpdateMappingControls(); RefreshPreview(); };
+        mode.SelectionChanged += (_, _) => RefreshPreview();
+        routing.Checked += (_, _) => RefreshPreview();
+        routing.Unchecked += (_, _) => RefreshPreview();
+        foreach (var (_, picker) in selectors) picker.SelectionChanged += (_, _) => RefreshPreview();
+        dialog._confirm.Click += (_, _) => { if (preview != null) dialog.DialogResult = true; };
         return dialog.ShowDialog() == true ? preview : null;
     }
 
@@ -244,8 +272,8 @@ internal sealed class PackageExchangeWindow : Window
         });
         var qr = new Button { Content = "Показать QR-код", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(8, 0, 0, 0) };
         var copy = new Button { Content = "Скопировать приглашение", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(8, 0, 0, 0) };
-        dialog._buttons.Children.Insert(1, qr);
-        dialog._buttons.Children.Insert(2, copy);
+        dialog._buttons.Children.Insert(0, qr);
+        dialog._buttons.Children.Insert(1, copy);
         dialog._options.Children.Add(new TextBlock
         {
             Text = "QR, текст и файл .miga передают доступ к этому серверу. Лимит подключений и отзыв общие с исходным приглашением.",

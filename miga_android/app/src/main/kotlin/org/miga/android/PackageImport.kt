@@ -173,6 +173,7 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
         library.lists.filter { it.source.isEmpty() && it.id in refs }.map { it to owner }
     }
     val knownApps = local.flatMap { (list, owner) -> list.apps.map { it to owner } }.groupBy({ it.first }, { it.second })
+    val addedDomains = mutableListOf<SavedDomainRule>()
     val knownDomains = local.flatMap { (list, owner) -> list.domains.map { it to owner } }.toMutableList()
     knownDomains += domains.map { it.pattern to it.profileId }
     fun conflict(key: String) {
@@ -201,15 +202,33 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
             }
         }
         for (pattern in s.domains) {
-            if ((pattern to id) in knownDomains) continue
+            if ((pattern to id) in knownDomains || addedDomains.any { it.pattern == pattern && it.profileId == id }) continue
             if (knownDomains.any { (value, owner) -> owner != id && DomainNames.overlap(value, pattern) }) conflict(pattern)
             else {
-                domains += SavedDomainRule(newId(), id, pattern)
-                knownDomains += pattern to id
+                addedDomains += SavedDomainRule(newId(), id, pattern)
+                if (pack.firstDomainWins) knownDomains += pattern to id
                 changes += "Добавить $pattern → $targetName"
             }
         }
     }
+    val routes = old.copy(profiles = profiles, assignments = apps, ipv4Rules = ip,
+        domainRules = domains + addedDomains, library = library)
+    val hasExceptions = addedDomains.any { a ->
+        addedDomains.any { b -> a.profileId != b.profileId && DomainNames.overlap(a.pattern, b.pattern) }
+    }
+    val merged = if (hasExceptions) {
+        val nested = routes.unified()
+        val incoming = addedDomains.associate { it.pattern to it.profileId }
+        val domainChoices = nested.library.choices.toMutableMap()
+        val active = profiles.map { if (it.id in incoming.values) it.copy(enabled = true) else it }
+        for (issue in RoutePlan(nested.copy(profiles = active)).intersections) {
+            if (issue.tab != RouteTab.DOMAINS || issue.candidates.any { it.value !in incoming }) continue
+            val winner = issue.participants.firstOrNull { it.list.source.isEmpty() && it.value == issue.value && it.profile.id == incoming[issue.value] } ?: continue
+            domainChoices[issue.key] = winner.list.id
+            changes += "Приоритет для ${issue.value} у сервера «${winner.profile.name}»."
+        }
+        nested.copy(library = nested.library.copy(choices = domainChoices))
+    } else routes
     var full = old.full
     pack.settings?.strictFullMode?.let { strict ->
         if (strict != full.strict) changes += "Строгий режим: ${if (strict) "включить" else "выключить"}"
@@ -231,8 +250,7 @@ internal suspend fun planImport(old: SavedSettings, pack: UserPackage, replace: 
             changes += "Основной сервер «${server.name}», полный режим для публичного IPv4 TCP/UDP"
         }
     }
-    val result = old.copy(profiles = profiles, assignments = apps, ipv4Rules = ip, domainRules = domains, library = library,
-        activeProfileId = active, full = full)
+    val result = merged.copy(activeProfileId = active, full = full)
     SettingsCodec.validate(result)
     return PackagePreview(old, result, changes, secrets, replacedRefs)
 }

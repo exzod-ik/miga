@@ -2,6 +2,7 @@ using System.IO;
 using System.Reflection;
 using System.Security.AccessControl;
 using System.ServiceProcess;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -21,6 +22,8 @@ internal static class ProfileRemovalTests
         await CheckSavedRowBindingAsync(directory);
         await CheckLocalRemovalAsync(directory, full: false);
         await CheckLocalRemovalAsync(directory, full: true);
+        await CheckHiddenRemovalAsync(directory, pending: true);
+        await CheckHiddenRemovalAsync(directory, pending: false);
         Console.WriteLine("Profile removal: stable row routing, exact VPS identity, mixed roles, cancellation and split/full scope passed");
     }
 
@@ -208,6 +211,59 @@ internal static class ProfileRemovalTests
             Check(await model.RemoveLocalProfileAsync(first, hasManagement: false) && await model.SaveAndApplyConfigurationAsync() &&
                 (await config.LoadAsync()).Servers.Single().HiddenFromRoutes && model.HomeNeedsProfile,
                 "last profile can't be removed or empty tunnel didn't offer add");
+
+        var before = await config.LoadAsync();
+        var deleted = await model.RemoveAdministrationInvitationsAsync(
+            [new(affected, hidden.ProfileId!, "fingerprint", "client", hidden.ServerIp)]);
+        var after = await config.LoadAsync();
+        Check(deleted.SetEquals([hidden.ProfileId!]) && profiles.Removed.Contains(hidden.StoredCredentialId!) &&
+            !model.Servers.Contains(affected) && after.Servers.All(row => row.ProfileId != hidden.ProfileId) &&
+            after.Servers.Count == before.Servers.Count - 1 && !model.HasUnsavedChanges,
+            "removing both the route and its server retained the profile or its access");
+        Check(JsonSerializer.Serialize(before.RuleLists) == JsonSerializer.Serialize(after.RuleLists) &&
+            after.Servers.All(row => !row.Binding.Lists.Keys.Intersect(hidden.Binding.Lists.Keys).Any()),
+            "removing a server lost its lists or assigned them to another profile");
+    }
+
+    private static async Task CheckHiddenRemovalAsync(string directory, bool pending)
+    {
+        var config = new ClientConfigService(Path.Combine(directory, $"hidden-removal-{pending}.json"));
+        var admin = new AdminConfigService(Path.Combine(directory, $"hidden-admin-{pending}.json"));
+        string id = new('b', 32), other = new('c', 32), credential = new('f', 32);
+        var shared = Guid.NewGuid().ToString();
+        var list = new RuleList(Guid.NewGuid().ToString(), "Retained", ["browser.exe"], ["example.org"], ["9.9.9.4-9.9.9.6"]);
+        await config.SaveAsync(new ClientConfig
+        {
+            Servers =
+            [
+                new ServerEntry { ProfileId = id, CredentialId = credential, SharedId = shared, ConnectionName = "Removed", ServerIp = "server.example",
+                    HiddenFromRoutes = !pending, Enabled = pending, Binding = new(true, new() { [list.Id] = false }) },
+                new ServerEntry { ProfileId = other, ConnectionName = "Other", ServerIp = "server.example", Enabled = false, HiddenFromRoutes = true }
+            ],
+            RuleLists = [list],
+            PendingPackageRouting = pending ? null : new() { Primary = shared }
+        });
+        if (!pending) await admin.SaveAsync([], [id.ToUpperInvariant()]);
+        var access = new Profiles();
+        var runtime = new Runtime(config);
+        var dialogs = DispatchProxy.Create<IDialogService, Decisions>();
+        var model = new MainViewModel(runtime, config, dialogs, access, admin);
+        await model.Initialization;
+        if (pending)
+        {
+            var tab = model.Servers.Single(row => row.ProfileId == id);
+            Check(await model.RemoveLocalProfileAsync(tab, true), "could not stage route removal");
+            var deleted = await model.RemoveAdministrationInvitationsAsync([new(tab, id, "key", "client", tab.ServerIp)]);
+            Check(deleted.Count == 0 && !model.Servers.Contains(tab) && (await config.LoadAsync()).Servers.Count == 2 &&
+                access.Removed.Count == 0 && runtime.Stops == 0, "pending deletion affected the active configuration");
+            Check(await model.SaveAndApplyConfigurationAsync() && runtime.Stops == 1, "last route removal did not stop the tunnel");
+        }
+        var saved = await config.LoadAsync();
+        Check(saved.Servers.Single().ProfileId == other && saved.Servers.Single().Binding.Lists.Count == 0 &&
+            saved.RuleLists.Single().Id == list.Id && saved.PendingPackageRouting == null && access.Removed.SequenceEqual([credential]) &&
+            !model.HasUnsavedChanges && model.SavedClientProfiles.Single().ProfileId == other,
+            "pending or legacy removal left access behind, lost a rule list or removed a neighbor");
+        if (!pending) Check((await admin.ReadDirectoryAsync())!.RemovedProfileIds.Length == 0, "obsolete removal marker survived cleanup");
     }
 
     private static async Task CheckRoutingMenuAsync(string directory, MainViewModel model, IDialogService dialogs,

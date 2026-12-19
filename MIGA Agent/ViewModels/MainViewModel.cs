@@ -92,7 +92,7 @@ namespace MIGA_Agent.ViewModels
         public MainViewModel(
             ILocalServiceManager localService,
             IClientConfigService configService,
-            IDialogService dialogService, IClientProfileAccess? profileAccess = null)
+            IDialogService dialogService, IClientProfileAccess? profileAccess = null, AdminConfigService? adminConfig = null)
         {
             _localService = localService;
             _configService = configService;
@@ -103,7 +103,7 @@ namespace MIGA_Agent.ViewModels
 
             Servers.CollectionChanged += OnServersCollectionChanged;
 
-            Initialization = Application.Current.Dispatcher.InvokeAsync(LoadInitialDataAsync).Task.Unwrap();
+            Initialization = Application.Current.Dispatcher.InvokeAsync(() => LoadInitialDataAsync(adminConfig)).Task.Unwrap();
             _ = Services.CatalogImports.DeliverAsync();
         }
 
@@ -167,11 +167,13 @@ namespace MIGA_Agent.ViewModels
 
         // ========== Инициализация ==========
 
-        private async Task LoadInitialDataAsync()
+        private async Task LoadInitialDataAsync(AdminConfigService? adminConfig)
         {
             try
             {
-                await LoadClientConfigAsync();
+                var snapshot = await _configService.ReadSnapshotAsync();
+                var config = adminConfig == null ? snapshot.Config : await RemoveExcludedProfilesAsync(snapshot, adminConfig);
+                ShowClientConfig(config);
             }
             catch (InvalidOperationException ex) when (ex.Message.Contains("не установлена"))
             {
@@ -192,11 +194,6 @@ namespace MIGA_Agent.ViewModels
                 NotifyHomeStatus();
                 await RefreshHomeSessionAsync();
             }
-        }
-
-        private async Task LoadClientConfigAsync()
-        {
-            ShowClientConfig((await _configService.ReadSnapshotAsync()).Config);
         }
 
         private void ShowClientConfig(ClientConfig config, ClientConfig? persisted = null, bool offerSplit = false)
@@ -597,6 +594,7 @@ namespace MIGA_Agent.ViewModels
         // ========== Локальная служба ==========
 
         private long _serviceStatusRequest;
+        private bool _restartingTunnel;
 
         private async Task UpdateServiceStatusAsync(bool reportError = true)
         {
@@ -605,6 +603,7 @@ namespace MIGA_Agent.ViewModels
             {
                 var status = await Task.Run(_localService.GetStatus);
                 if (request != _serviceStatusRequest) return;
+                var previous = _localState;
                 _localState = status;
                 if (_localState != ServiceControllerStatus.Running) ResetHomeSessionStatus();
                 ServiceStatus = status switch
@@ -619,6 +618,13 @@ namespace MIGA_Agent.ViewModels
                     null => "Не найдена",
                     _ => "Неизвестно"
                 };
+                if (!_restartingTunnel && SyncAdminTunnelAsync is { } sync &&
+                    (previous != status || _serviceTransitionInProgress))
+                {
+                    if (status == ServiceControllerStatus.Stopped) await sync(null, false);
+                    else if (status == ServiceControllerStatus.Running && !_serviceTransitionInProgress && _effectiveConfig != null)
+                        await sync(_effectiveConfig, false);
+                }
             }
             catch (Exception ex)
             {
@@ -635,9 +641,9 @@ namespace MIGA_Agent.ViewModels
             (StopLocalServiceCommand as IAsyncRelayCommand)?.NotifyCanExecuteChanged();
         }
 
-        private Task<bool> StartLocalServiceAsync(string? revision = null) => ChangeServiceStateAsync(
+        private Task<bool> StartLocalServiceAsync(string? revision = null, ClientConfig? config = null) => ChangeServiceStateAsync(
             _localService.Start, System.ServiceProcess.ServiceControllerStatus.Running,
-            "Запускается…", "Туннель запущен", "Ошибка запуска туннеля", revision);
+            "Запускается…", "Туннель запущен", "Ошибка запуска туннеля", revision, config);
 
         private Task<bool> StopLocalServiceAsync() => ChangeServiceStateAsync(
             _localService.Stop, System.ServiceProcess.ServiceControllerStatus.Stopped,
@@ -645,7 +651,7 @@ namespace MIGA_Agent.ViewModels
 
         private async Task<bool> ChangeServiceStateAsync(Action operation,
             System.ServiceProcess.ServiceControllerStatus expectedState, string pending, string success, string failure,
-            string? revision = null)
+            string? revision = null, ClientConfig? config = null)
         {
             if (_serviceTransitionInProgress) return false;
             _serviceTransitionInProgress = true;
@@ -658,8 +664,14 @@ namespace MIGA_Agent.ViewModels
 
             string? error = null;
             bool revisionUnconfirmed = false;
+            ClientConfig? starting = null;
             try
             {
+                if (expectedState == ServiceControllerStatus.Running && SyncAdminTunnelAsync is { } prepare)
+                {
+                    starting = config ?? (await _configService.ReadSnapshotAsync()).Config;
+                    await prepare(starting, true);
+                }
                 await Task.Run(operation);
                 if (revision != null && !await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision))
                 {
@@ -674,6 +686,8 @@ namespace MIGA_Agent.ViewModels
             finally
             {
                 await UpdateServiceStatusAsync();
+                if (starting != null && _localState == ServiceControllerStatus.Running && SyncAdminTunnelAsync is { } sync)
+                    await sync(starting, false);
                 if (revisionUnconfirmed && _localState == System.ServiceProcess.ServiceControllerStatus.Running)
                     _exchangeNeedsReload = true;
                 _serviceTransitionInProgress = false;
@@ -689,7 +703,7 @@ namespace MIGA_Agent.ViewModels
             return error == null;
         }
 
-        private async Task<bool> ReloadLocalServiceAsync(bool quietWhenStopped = false, string? expectedRevision = null, bool reportOutcome = true)
+        private async Task<bool> ReloadLocalServiceAsync(ClientConfig reloading, bool quietWhenStopped = false, string? expectedRevision = null, bool reportOutcome = true)
         {
             try
             {
@@ -699,6 +713,7 @@ namespace MIGA_Agent.ViewModels
                     return false;
                 }
 
+                if (SyncAdminTunnelAsync is { } prepare) await prepare(reloading, true);
                 if (expectedRevision != null)
                 {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -710,6 +725,7 @@ namespace MIGA_Agent.ViewModels
                     await Task.Run(() => _localService.ReloadConfig());
                     if (reportOutcome) _dialogService.ShowInfo("Локальной службе отправлен запрос на применение конфигурации.");
                 }
+                if (SyncAdminTunnelAsync is { } sync) await sync(reloading, false);
                 return true;
             }
             catch (OperationCanceledException)

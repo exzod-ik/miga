@@ -20,6 +20,7 @@ internal static class AdministrationCardTests
     internal static async Task RunAsync(string directory)
     {
         await VerifyAddressRowsAsync(directory);
+        await VerifyTunnelHandoffAsync(directory);
         const string host = "server.example";
         const string alias = "alias.example";
         var primary = new string('a', 32);
@@ -91,6 +92,18 @@ internal static class AdministrationCardTests
         await panel.RefreshQuickProfilesAsync();
         Require(ReferenceEquals(details.Content, grouped) && ReferenceEquals(list.SelectedItem, grouped) &&
             ReferenceEquals(grouped.Ssh, grouped.SshRecords[1]), "refresh changed the card or SSH selection");
+        var matched = grouped.Profiles;
+        grouped.Update(grouped.SshRecords, [matched[0]]);
+        await panel.ProbeCardAccessAsync(grouped);
+        Require(grouped.ShowDirectSession && grouped.ShowSshSession && !grouped.ShowOperations &&
+            !grouped.HasHiddenRouteProfiles && access.StatusReads == 0,
+            "a saved visible invitation must offer direct management alongside SSH with the tunnel off");
+        grouped.Update(grouped.SshRecords, matched);
+        Require(grouped.DirectProfiles.SequenceEqual(matched),
+            "the direct invitation picker must include visible and hidden profiles for the same server");
+        grouped.Update(grouped.SshRecords, [matched[0] with { Fingerprint = new string('0', 64) }]);
+        Require(!grouped.ShowDirectSession, "a changed server key must not offer the previous invitation");
+        grouped.Update(grouped.SshRecords, matched);
         var beforeCopy = JsonSerializer.Serialize((await tunnel.ReadSnapshotAsync()).Config);
         foreach (var hidden in grouped.Profiles.Where(row => row.Profile.HiddenFromRoutes))
             Require(await model.ReadHiddenAdminInvitationAsync(hidden) == access.Values[hidden.Id],
@@ -117,7 +130,7 @@ internal static class AdministrationCardTests
         await VerifyInvitationRevisionAsync();
         await VerifyIssuanceWindowLifetimeAsync();
         await VerifyOwnSessionAsync();
-        await VerifyCardRemovalAsync(directory, saved, model, tunnel, access, dialogs, key, pin, primary, profileOnly, alternate);
+        await VerifyCardRemovalAsync(directory, saved, model, tunnel, access, dialogs, key, pin, primary, profileOnly, alternate, hiddenWithRules);
         Console.WriteLine("Administration cards: live access refresh, SSH pagination, compatible settings and ports, client restrictions, time sync, invitation rebase and late issuance passed");
     }
 
@@ -172,7 +185,7 @@ internal static class AdministrationCardTests
             var warning = ((ConnectionDialogs)dialogs).Warning;
             Require(warning.Contains("miga_client.exe") && !warning.Contains("SSH") && connect.IsEnabled &&
                 !rows[0].VpnAtSameHost!.ShowOperations, "missing MIGA client reported the wrong channel or left a busy card");
-            ((Hyperlink)panel.FindName("BackToVps")).RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            panel.ShowVpsList();
             await RenderAsync(window);
             Click(Walk(list).OfType<Button>().Single(button => button.DataContext == rows[0] &&
                 Equals(button.Content, "Подключиться по SSH")));
@@ -180,7 +193,7 @@ internal static class AdministrationCardTests
             Require(details.Content == rows[0] && Walk(details).OfType<PasswordBox>().Single().IsVisible &&
                 Walk(details).OfType<TextBox>().Any(box => box.IsVisible && !box.IsReadOnly && box.Text == "First"),
                 "the SSH button did not open the matching editable record");
-            ((Hyperlink)panel.FindName("BackToVps")).RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+            panel.ShowVpsList();
             rows[1].Ssh!.ServerIp = hosts[2];
             Require(list.Items.Count == 5 && !rows[1].HasSeparateVpn && !rows[2].HasSeparateVpn,
                 "multiple SSH entries at one address must stay independent");
@@ -193,7 +206,19 @@ internal static class AdministrationCardTests
             Require(await panel.OpenProfileCardAsync(firstVpn.Profiles.Single().Profile), "could not reopen VPN profile");
             await RenderAsync(window);
             VerifyVpnView(details);
-            await panel.RemoveCardAsync(rows[1].VpnAtSameHost!);
+            var visible = rows[1].VpnAtSameHost!;
+            Require(await panel.OpenProfileCardAsync(visible.Profiles.Single().Profile), "could not open visible profile");
+            await RenderAsync(window);
+            VerifyVpnView(details);
+            var direct = Walk(details).OfType<Button>().Single(button => button.IsVisible && button.IsEnabled &&
+                Equals(button.Content, "Подключиться по MIGA"));
+            ((ConnectionDialogs)dialogs).Warning = "";
+            Click(direct);
+            await RenderAsync(window);
+            Require(((ConnectionDialogs)dialogs).Warning.Contains("miga_client.exe") && direct.IsEnabled &&
+                !visible.ShowOperations && !visible.HasHiddenRouteProfiles && access.StatusReads == 0,
+                "direct management from a visible invitation must use the standalone client without enabling the tunnel");
+            await panel.RemoveCardAsync(visible);
             Require(list.Items.Contains(rows[1]) && !rows[1].HasSeparateVpn && (await config.LoadAsync()).Count == 2 &&
                 (await tunnel.LoadAsync()).Servers.Count == 3, "removing the VPN card changed SSH or routing");
         }
@@ -202,7 +227,7 @@ internal static class AdministrationCardTests
 
     public class ConnectionDialogs : UnifiedServersTests.TestDialogs
     {
-        internal string Warning { get; private set; } = "";
+        internal string Warning { get; set; } = "";
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             if (method?.Name == nameof(IDialogService.ShowWarning)) Warning = (string)args![0]!;
@@ -309,13 +334,13 @@ internal static class AdministrationCardTests
 
     private static async Task VerifyCardRemovalAsync(string directory, byte[] originalDirectory, MainViewModel model,
         ClientConfigService tunnel, LocalInvitations access, IDialogService dialogs, string key, string pin,
-        string primary, string profileOnly, string adminOnly)
+        string primary, string profileOnly, string adminOnly, string hiddenWithRules)
     {
         var config = new AdminConfigService(Path.Combine(directory, "ssh-admin-card-removal.json"));
         await File.WriteAllBytesAsync(config.FilePath, originalDirectory);
         var expected = (await tunnel.ReadSnapshotAsync()).Config;
-        expected.Servers.RemoveAll(row => row.ProfileId == adminOnly);
-        var retainedInvitations = access.Values.Where(pair => pair.Key != adminOnly).ToArray();
+        expected.Servers.RemoveAll(row => row.ProfileId == adminOnly || row.ProfileId == hiddenWithRules);
+        var retainedInvitations = access.Values.Where(pair => pair.Key != adminOnly && pair.Key != hiddenWithRules).ToArray();
         var primaryProfile = model.SavedClientProfiles.Single(row => row.ProfileId == primary);
         var otherProfile = model.SavedClientProfiles.Single(row => row.ProfileId == profileOnly);
         AdminPanel OpenPanel() => new(dialogs, _ => Task.FromResult(false), config)
@@ -351,8 +376,10 @@ internal static class AdministrationCardTests
             !await reopened.OpenProfileCardAsync(primaryProfile) && !await reopened.OpenProfileCardAsync(otherProfile),
             "a removed VPS reappeared after reopening administration");
         Require(JsonSerializer.Serialize(expected) == JsonSerializer.Serialize((await tunnel.ReadSnapshotAsync()).Config) &&
-            retainedInvitations.SequenceEqual(access.Values) && model.SavedClientProfiles.All(row => row.ProfileId != adminOnly),
-            "removal did not delete just the admin-only invitation and preserve routing");
+            retainedInvitations.SequenceEqual(access.Values) &&
+            model.SavedClientProfiles.All(row => row.ProfileId != adminOnly && row.ProfileId != hiddenWithRules) &&
+            model.RuleLists.Any(list => list.Domains.Contains("retained.example.org")),
+            "removal did not clean up hidden invitations and preserve routing profiles and lists");
     }
 
     private static async Task VerifyUnknownOutcomeAsync()
@@ -437,9 +464,15 @@ internal static class AdministrationCardTests
         await panel.ProbeCardAccessAsync(card);
         Require(!card.ShowOperations && card.VpnStatus.Contains("не удалось подтвердить"), "unsupported bound IPC exposed management");
 
+        access.Reply = () => Json("""{"management":0}""");
+        await panel.ProbeCardAccessAsync(card);
+        Require(!card.ShowOperations && !card.VpnStatus.Contains("Администратор сервера"),
+            "a ready tunnel without management rights must not claim administrator access");
+
         access.Reply = () => Json("""{"management":1,"client_roles":true}""");
         await panel.ProbeCardAccessAsync(card);
-        Require(card.ShowOperations && card.VpnStatus.Contains("Администратор сервера"), "admin 2.1 did not enable actions");
+        Require(card.ShowOperations && !card.ShowDirectSession && card.VpnStatus.Contains("Администратор сервера") &&
+            card.VpnStatus.Contains("Управление доступно через туннель MIGA"), "admin 2.1 did not explain tunnel access");
         service.Status = ServiceControllerStatus.Stopped;
         previous = access.StatusReads;
         await panel.ProbeCardAccessAsync(card);
@@ -471,7 +504,27 @@ internal static class AdministrationCardTests
                 "role demotion was not detected while the local service was running");
 
             access.Reply = () => Json("""{"management":1}""");
-            await panel.RefreshSelectedAdminAccessAsync(vpnOnly: true);
+            var opening = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            access.ReplyAsync = () => opening.Task;
+            var request = panel.OpenProfileCardAsync(card.Profiles.Single().Profile, invitations: true);
+            Require(!request.IsCompleted, "invitation shortcut returned before the permission check");
+            access.ReplyAsync = null;
+            bool opened = false;
+            var watcher = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+            watcher.Tick += (_, _) =>
+            {
+                if (window.OwnedWindows.OfType<ServerClientsWindow>().SingleOrDefault() is not { } dialog) return;
+                opened = true;
+                dialog.Close();
+            };
+            watcher.Start();
+            try
+            {
+                opening.SetResult(access.Reply());
+                Require(await request && opened, "delayed confirmation did not open invitations");
+            }
+            finally { watcher.Stop(); }
+
             var delayed = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
             access.ReplyAsync = () => delayed.Task;
             int reads = access.CapabilityReads;
@@ -488,6 +541,19 @@ internal static class AdministrationCardTests
             Require(card.ShowOperations, "a late result changed the previously open card");
             Require(selected != card && selected.ShowOperations,
                 $"the newly opened card did not obtain a read-only proof: {selected.VpnStatus}");
+            var details = (ContentControl)panel.FindName("VpsDetails");
+            var buttons = Buttons(details).Where(button => button.IsVisible).Select(button => button.Content).ToArray();
+            Require(selected.HasSsh && buttons.Contains("Приглашения") && buttons.Contains("Диагностика сервера") &&
+                !buttons.Contains("Подключиться по MIGA") && !buttons.Contains("Подключиться по SSH") &&
+                Walk(details).OfType<TextBlock>().Any(text => text.IsVisible && text.Text == selected.VpnStatus) &&
+                !Walk(details).OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "SSH отключён"),
+                "the active administrative tunnel must show the role and actions without prompting another login");
+            service.Status = ServiceControllerStatus.Stopped;
+            await panel.RefreshSelectedAdminAccessAsync(vpnOnly: true);
+            await RenderAsync(window);
+            Require(!selected.ShowOperations && !selected.VpnStatus.Contains("Администратор сервера") &&
+                Buttons(details).Any(button => button.IsVisible && Equals(button.Content, "Подключиться по MIGA")),
+                "losing the tunnel must restore direct login and clear the administrator status");
         }
         finally
         {
@@ -507,7 +573,7 @@ internal static class AdministrationCardTests
         fixture.ManagedDns = "192.0.2.53";
         fixture.ManagedLog = "info";
         fixture.LegacyConfig = """{"protocol":2,"dns_server":"192.0.2.53","log_level":"info"}""";
-        var fingerprint = new string('A', 64);
+        var fingerprint = fixture.ServiceKey = profiles[0].Fingerprint;
         var binding = new VerifiedVpsManagement(host, fingerprint, host, 22, "root", fixture.Fingerprint!);
         var server = new ManagedServerViewModel(dialogs, ssh, _ => Task.FromResult(false))
         {
@@ -1029,9 +1095,11 @@ internal static class AdministrationCardTests
             string expectedFingerprint, string expectedClientId)
         {
             var invitation = ProtocolInvitation.Parse(Values[profileId]);
-            Require(operationId != Guid.Empty && command.GetProperty("operation").GetString() == "capabilities" &&
-                invitation.ServerKeyFingerprint == expectedFingerprint && invitation.ClientId == expectedClientId,
+            Require(operationId != Guid.Empty && invitation.ServerKeyFingerprint == expectedFingerprint && invitation.ClientId == expectedClientId,
                 "the admin probe was not bound to the profile's server key and initiator");
+            var operation = command.GetProperty("operation").GetString();
+            if (operation == "list") return Task.FromResult(Json("""{"clients":[],"next":null}"""));
+            Require(operation == "capabilities", "unexpected administration command");
             CapabilityReads++;
             return ReplyAsync?.Invoke() ?? Task.FromResult(Reply?.Invoke() ?? throw new InvalidOperationException("Missing capability fixture"));
         }
@@ -1049,12 +1117,134 @@ internal static class AdministrationCardTests
         }
     }
 
+    private sealed class DirectSession(bool allowed = true) : IDirectServerAdminSession
+    {
+        internal Task Completion { get; set; } = Task.CompletedTask;
+        internal int Checks { get; private set; }
+        public bool IsAlive { get; private set; } = true;
+        public void Dispose() => IsAlive = false;
+        public Task DisconnectAsync()
+        {
+            Dispose();
+            return Completion;
+        }
+        public Task<JsonElement> RequestAsync(Guid requestId, JsonElement command, Func<bool> isCurrent)
+        {
+            Require(isCurrent() && IsAlive && command.GetProperty("operation").GetString() == "capabilities",
+                "restoring administration must recheck the bound invitation");
+            Checks++;
+            return Task.FromResult(Json(allowed ? """{"management":1}""" : """{"management":0}"""));
+        }
+    }
+
+    private static async Task VerifyTunnelHandoffAsync(string directory)
+    {
+        const string host = "192.0.2.50";
+        string primary = new('1', 32), other = new('2', 32);
+        var access = new LocalInvitations(new()
+        {
+            [primary] = QuickVpsTests.MakeInvitation(host, 1, 1),
+            [other] = QuickVpsTests.MakeInvitation(host, 1, 2)
+        })
+        {
+            Session = new("ready") { Protocol = "2.1", AdminReady = true },
+            Reply = () => Json("""{"management":1}""")
+        };
+        var tunnel = new ClientConfigService(Path.Combine(directory, "handoff.json"));
+        await tunnel.SaveAsync(new ClientConfig
+        {
+            RoutingMode = "full", FullRoutingProfileId = primary,
+            Servers = [new() { ProfileId = primary, ServerIp = host }, new() { ProfileId = other, ServerIp = host }]
+        });
+        var dialogs = DispatchProxy.Create<IDialogService, UnifiedServersTests.TestDialogs>();
+        var service = new TestLocalService { AllowTransitions = true };
+        var model = new MainViewModel(service, tunnel, dialogs, access);
+        await model.Initialization;
+        using var panel = new AdminPanel(dialogs, _ => Task.FromResult(false),
+            new AdminConfigService(Path.Combine(directory, "handoff-admin.json"))) { AdminModel = model };
+        await panel.ActivateAsync();
+        var card = ((ListView)panel.FindName("VpsTable")).Items.Cast<ServerAdministrationCard>().Single();
+        var selected = card.Profiles.Single(row => row.Id == primary);
+        var opened = new List<DirectSession>();
+        bool allow = true;
+        panel.OpenDirectSession = target =>
+        {
+            Require(target == selected && service.Status == ServiceControllerStatus.Stopped, "wrong invitation or overlapping session");
+            opened.Add(new(allow));
+            return Task.FromResult<IDirectServerAdminSession>(opened.Last());
+        };
+        var start = model.StartLocalServiceCommand;
+        var stop = model.StopLocalServiceCommand;
+        await start.ExecuteAsync(null);
+        await stop.ExecuteAsync(null);
+        Require(opened.Count == 0, "a tunnel alone must never create a direct session");
+        var separate = new DirectSession();
+        card.SetDirectSession(separate, card.Profiles.Single(row => row.Id == other));
+        await start.ExecuteAsync(null);
+        await stop.ExecuteAsync(null);
+        Require(separate.IsAlive && opened.Count == 0, "another invitation on the same server was interrupted");
+        var split = (await tunnel.ReadSnapshotAsync()).Config;
+        split.RoutingMode = "split";
+        split.PrimaryProfileId = primary;
+        var sync = model.SyncAdminTunnelAsync!;
+        await sync(split, true);
+        Require(separate.IsAlive, "a profile without active split rules must not interrupt administration");
+        split.Servers.Single(row => row.ProfileId == other).RedirectDomains.Add("handoff.example");
+        await sync(split, true);
+        Require(!separate.IsAlive && card.PausedDirect != null, "a second routed profile retained the direct session");
+        panel.CloseDirectSessions();
+        await sync(null, false);
+        Require(opened.Count == 0, "a cancelled direct session was restored");
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var direct = new DirectSession { Completion = gate.Task };
+        card.SetDirectSession(direct, selected);
+        var starting = start.ExecuteAsync(null);
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        for (int i = 0; direct.IsAlive && i < 100; i++) await Task.Delay(10);
+        Require(!direct.IsAlive && service.Status == ServiceControllerStatus.Stopped && !starting.IsCompleted,
+            "the tunnel did not wait for the previous session to release its slot");
+        gate.SetResult();
+        await starting;
+        await panel.ProbeCardAccessAsync(card, vpnOnly: true);
+        Require(card.ShowOperations && !card.ShowDirectSession && !card.IsDirectConnected && opened.Count == 0,
+            "management was not handed to the verified tunnel");
+        await stop.ExecuteAsync(null);
+        Require(card.IsDirectConnected && opened.Count == 1 && opened[0].Checks == 1,
+            "the previous direct session was not restored exactly once");
+        service.FailStart = true;
+        await start.ExecuteAsync(null);
+        Require(card.IsDirectConnected && opened.Count == 2, "failed tunnel start lost the direct session");
+        service.FailStart = false;
+        await start.ExecuteAsync(null);
+        allow = false;
+        await stop.ExecuteAsync(null);
+        Require(!card.IsDirectConnected && !card.ShowOperations && opened.Count == 3 && !opened.Last().IsAlive,
+            "an unconfirmed administrator retained access");
+        card.SetDirectSession(new DirectSession(), selected);
+        await start.ExecuteAsync(null);
+        selected.Profile.CredentialId = new string('3', 32);
+        await stop.ExecuteAsync(null);
+        Require(!card.IsDirectConnected && opened.Count == 3, "a replaced credential was reopened");
+        Console.WriteLine("Tunnel administration handoff: slot release, independent invitation, stop, startup failure, demotion and changed credential passed");
+    }
+
     private sealed class TestLocalService : ILocalServiceManager
     {
         internal ServiceControllerStatus Status { get; set; } = ServiceControllerStatus.Stopped;
         public ServiceControllerStatus? GetStatus() => Status;
-        public void Start() => throw new InvalidOperationException("Opening a card must not start the service");
-        public void Stop() => throw new InvalidOperationException();
+        internal bool AllowTransitions { get; init; }
+        internal bool FailStart { get; set; }
+        public void Start()
+        {
+            if (!AllowTransitions || FailStart) throw new InvalidOperationException("Unexpected start");
+            Status = ServiceControllerStatus.Running;
+        }
+        public void Stop()
+        {
+            if (!AllowTransitions) throw new InvalidOperationException("Unexpected stop");
+            Status = ServiceControllerStatus.Stopped;
+        }
         public void ReloadConfig() => throw new InvalidOperationException();
         public Task ReloadAndWaitForAppliedConfigurationAsync(string path, string revision, CancellationToken token) =>
             throw new InvalidOperationException();

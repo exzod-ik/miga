@@ -20,7 +20,8 @@ internal data class SharedServer(
 internal data class SharedRouting(val primary: String, val split: Boolean)
 internal data class SharedAndroidSettings(val theme: ThemeChoice, val strictFullMode: Boolean? = null)
 internal data class UserPackage(val servers: List<SharedServer>, val platform: String,
-    val routing: SharedRouting?, val legacy: Boolean = false, val settings: SharedAndroidSettings? = null)
+    val routing: SharedRouting?, val legacy: Boolean = false, val settings: SharedAndroidSettings? = null,
+    val firstDomainWins: Boolean = false)
 
 internal object UserPackageCodec {
     const val MAX_BYTES = 1_048_576
@@ -49,9 +50,12 @@ internal object UserPackageCodec {
         try {
             val root = strictObject(raw)
             val version = root.getAsJsonPrimitive("version").also { require(it.isNumber) }.asInt
-            require(root.string("format") == "miga-user" && version in 1..2)
-            root.fields(setOf("format", "version", "platform", "servers"),
-                if (version == 2) setOf("routing", "settings") else setOf("routing"))
+            require(root.string("format") == "miga-user" && version in 1..3)
+            val fields = setOf("format", "version", "platform", "servers")
+            if (version == 3) {
+                root.fields(fields + "domain_priority", setOf("routing", "settings"))
+                require(root.string("domain_priority") == "specific")
+            } else root.fields(fields, if (version == 2) setOf("routing", "settings") else setOf("routing"))
             val platform = root.string("platform")
             require(platform in setOf("android", "windows"))
             val settings = root.getAsJsonObject("settings")?.let { values ->
@@ -72,7 +76,7 @@ internal object UserPackageCodec {
             val servers = rows.map { item ->
                 val row = item.asJsonObject
                 row.fields(setOf("id","name","host","ports","apps","ipv4","domains"),
-                    if (version == 2) setOf("invitation", "routes_only") else setOf("invitation"))
+                    if (version >= 2) setOf("invitation", "routes_only") else setOf("invitation"))
                 val id = row.string("id")
                 require(UUID.fromString(id).toString() == id)
                 val name = row.string("name")
@@ -80,7 +84,7 @@ internal object UserPackageCodec {
                 val ports = row.getAsJsonArray("ports")
                 require(ports.size() == 2 && ports.all { it.isJsonPrimitive && it.asJsonPrimitive.isNumber })
                 val (host, first, last) = SessionValidator.endpoint(row.string("host"), ports[0].toString(), ports[1].toString())
-                require((version == 2 || first >= 1024) && host == row.string("host"))
+                require((version >= 2 || first >= 1024) && host == row.string("host"))
                 val invitation = if (row.has("invitation")) row.string("invitation") else null
                 invitation?.let { val qr = checkedInvitation(it)
                     require(qr.address == host && qr.firstPort == first && qr.lastPort == last) }
@@ -108,16 +112,29 @@ internal object UserPackageCodec {
                 require(it.getAsJsonPrimitive("split").isBoolean)
                 SharedRouting(it.string("primary"), it["split"].asBoolean).also { r -> require(servers.any { it.id == r.primary }) }
             }
-            return UserPackage(servers, platform, routing, settings = settings)
+            return UserPackage(servers, platform, routing, settings = settings, firstDomainWins = version < 3 && hasDomainExceptions(servers))
         } catch (_: Exception) {
             throw IllegalArgumentException("Некорректный или неподдерживаемый пользовательский пакет MIGA")
         }
     }
 
+    private fun hasDomainExceptions(servers: List<SharedServer>): Boolean {
+        val owners = servers.flatMap { server -> server.domains.map { it to server.id } }.toMap()
+        for ((domain, owner) in owners) {
+            forEachParentWildcard(domain) { parent ->
+                if (parent in owners && owners[parent] != owner) return true
+            }
+        }
+        return false
+    }
+
     fun encode(pack: UserPackage): ByteArray {
         val root = JsonObject().apply {
             addProperty("format", "miga-user")
-            addProperty("version", if (pack.settings != null || pack.servers.any { it.routesOnly || it.first < 1024 }) 2 else 1)
+            if (!pack.firstDomainWins && hasDomainExceptions(pack.servers)) {
+                addProperty("version", 3)
+                addProperty("domain_priority", "specific")
+            } else addProperty("version", if (pack.settings != null || pack.servers.any { it.routesOnly || it.first < 1024 }) 2 else 1)
             addProperty("platform", pack.platform)
             add("servers", JsonArray().apply { pack.servers.forEach { s -> add(JsonObject().apply {
                 addProperty("id", s.id); addProperty("name", s.name); addProperty("host", s.host)

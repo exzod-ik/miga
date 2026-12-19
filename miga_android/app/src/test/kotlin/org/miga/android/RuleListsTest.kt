@@ -18,12 +18,275 @@ class RuleListsTest {
         ipv4Rules = listOf(SavedIpv4Rule(id(), one.id, "9.9.9.1-9.9.9.10")),
         domainRules = listOf(SavedDomainRule(id(), one.id, "*.example.org")), library = library)
 
+    @Test fun catalogPreviewUsesRoutingPriorityAndExportGroupsKeepRuleTypes() {
+        val remote = list.copy(id = id(), name = "Remote", source = "https://example.org", remoteId = 2, version = 1)
+        val item = CatalogItem(2, remote.name, "", 1, "android", remote)
+        val local = RuleLibrary().store(list).bind(list.id, one.id, true)
+        val current = SavedSettings(profiles = listOf(one, two), library = local)
+        fun preview(server: String, enabled: Boolean) =
+            current.catalogWarning(local.withCatalog(listOf(item), server, enabled), setOf(remote.id))
+        val pending = local.withCatalog(listOf(item), null, true)
+        assertEquals(setOf(remote.id), pending.enableWhenAssigned)
+        assertNull(current.catalogWarning(pending, setOf(remote.id)))
+        assertTrue(local.withCatalog(listOf(item), null, false).enableWhenAssigned.isEmpty())
+        val assigned = pending.bind(remote.id, two.id, remote.id in pending.enableWhenAssigned)
+        assertEquals(preview(two.id, true), current.catalogWarning(assigned, setOf(remote.id)))
+        assertNull(preview(one.id, true))
+        assertNull(preview(two.id, false))
+        val message = requireNotNull(preview(two.id, true))
+        assertTrue(message.contains("Приоритет локального списка"))
+        assertTrue(message.contains(list.apps.single()) && message.contains(list.domains.single()))
+        assertTrue(message.contains("9.9.9.4"))
+        assertEquals(1, current.library.lists.size)
+        val options = current.exportablePackage(ThemeChoice.SYSTEM)
+        val group = list.exportRules(options.selectableRules().toList())
+        assertEquals(list.count, group.size)
+        assertEquals(group, options.select(PackageSelection(rules = group)).selectableRules())
+    }
+
+    @Test fun emptyTunnelOnlyOffersInvitationsOutsideAnActiveOrChangingSession() {
+        val empty = SavedSettings()
+        assertTrue(showConnectionChoices(empty, Phase.STOPPED))
+        assertFalse(showConnectionChoices(saved, Phase.STOPPED))
+        assertFalse(showConnectionChoices(null, Phase.IDLE))
+        for (phase in listOf(Phase.PREPARING, Phase.STARTING, Phase.STOPPING, Phase.REPLIED))
+            assertFalse(showConnectionChoices(empty, phase))
+    }
+
+    @Test fun exportKeepsSharedRulesThroughRecreationAndRoundTrip() {
+        val second = list.copy(id = id(), domains = list.domains + "second.example.org", name = "Second")
+        val lib = RuleLibrary(listOf(list, second)).assign(one.id, list.id, true).assign(one.id, second.id, true)
+        val pack = SavedSettings(profiles = listOf(one), library = lib).exportablePackage(ThemeChoice.SYSTEM)
+        val all = pack.allSelected()
+        val groups = lib.lists.map { ExportList(it.id, it.name, it.exportRules(all.rules.toList())) }
+        val (a, b) = groups
+        fun roundTrip(selection: PackageSelection): Set<ExchangeRule> =
+            UserPackageCodec.read(UserPackageCodec.encode(pack.select(selection)).inputStream()).selectableRules()
+        val onlyA = all.selectList(groups, b, false)
+        assertEquals(a.rules, roundTrip(onlyA))
+        val onlyB = all.selectList(groups, a, false)
+        assertFalse(onlyB.includes(a))
+        assertTrue(onlyB.includes(b))
+        assertFalse(onlyA.allRulesSelected(all))
+        assertFalse(onlyA.allRoutesSelected(all))
+        assertTrue(onlyB.allRulesSelected(all))
+        assertTrue(onlyB.allRoutesSelected(all))
+        val cleared = onlyB.routes(all, !onlyB.allRoutesSelected(all))
+        assertEquals(all.routes(all, false), cleared)
+        assertTrue(onlyB.copy(routing = false).allRulesSelected(all))
+        assertFalse(onlyB.copy(routing = false).allRoutesSelected(all))
+        assertEquals(b.rules, roundTrip(onlyB))
+        val restored = pack.restoreSelection(pack.saveSelection(onlyB.copy(settings = false, servers = emptySet())))
+        assertEquals(onlyB.copy(settings = false, servers = emptySet()), restored)
+        assertEquals(b.rules, roundTrip(restored))
+        assertTrue(restored.allRoutesSelected(all))
+        assertFalse(restored.includes(a))
+        assertTrue(restored.selectList(groups, b, false).rules.isEmpty())
+        assertEquals(onlyB.rules, onlyB.selectList(groups, a, true).rules)
+        val noRoutes = all.routes(all, false)
+        val fromEmpty = noRoutes.selectList(groups, b, true)
+        assertFalse(fromEmpty.includes(a))
+        assertTrue(fromEmpty.selectList(groups, b, false).rules.isEmpty())
+        assertFalse(noRoutes.routing)
+        assertTrue(noRoutes.rules.isEmpty())
+        assertEquals(all.servers, noRoutes.servers)
+        assertEquals(all.settings, noRoutes.settings)
+        assertTrue(all.routing)
+        assertEquals(all, noRoutes.routes(all, true))
+        assertEquals(onlyA, pack.restoreSelection(pack.saveSelection(onlyA)))
+        assertTrue(pack.copy(servers = emptyList()).restoreSelection(pack.saveSelection(onlyA)).isEmpty)
+    }
+
+    private val parent = RuleList(name = "Parent", domains = listOf("*.example.org"))
+    private val child = list.copy(domains = listOf("*.sub.example.org"))
+    private val host = "chat.sub.example.org"
+
+    private fun nestedDomains(third: ServerProfile? = null, childOwner: Int = 1, hostOwner: Int = 0): SavedSettings {
+        val profiles = listOfNotNull(one, two, third)
+        val lists = if (third == null) listOf(parent, child.copy(domains = child.domains + host))
+            else listOf(parent, child, RuleList(name = "Exception", domains = listOf(host)))
+        var lib = RuleLibrary(lists)
+        profiles.forEachIndexed { index, profile -> lib = lib.bind(lists[index].id, profile.id, true) }
+        val source = SavedSettings(profiles = profiles, activeProfileId = one.id, library = lib)
+        val choices = RoutePlan(source).intersections.associate {
+            it.key to lists[if (it.value == host) hostOwner else childOwner].id
+        }
+        return source.copy(library = lib.copy(choices = choices))
+    }
+
+    private suspend fun transferDomains(source: SavedSettings, exclude: String? = null): SavedSettings {
+        val pack = source.exportablePackage(ThemeChoice.SYSTEM)
+        val selection = pack.allSelected()
+        val outgoing = pack.select(selection.copy(rules = selection.rules.filterNot { it.server == exclude }.toSet()))
+            .withExportPriorities(source)
+        val decoded = UserPackageCodec.read(UserPackageCodec.encode(outgoing).inputStream())
+        return planImport(SavedSettings(), decoded, false, true, true) { error("secret") }.after.unified()
+    }
+
+    private fun checkDomains(saved: SavedSettings, childId: String, hostId: String) {
+        val plan = RoutePlan(saved)
+        assertTrue(plan.conflicts.isEmpty())
+        val rules = DomainRuleSet(plan.domains.map { DomainRule(it.id, it.profileId, it.pattern) }, skipConflicts = true)
+        assertEquals(one.id, rules.profileFor("other.example.org"))
+        assertEquals(childId, rules.profileFor("other.sub.example.org"))
+        assertEquals(hostId, rules.profileFor(host))
+    }
+
+    @Test fun oldAndroidPackagesKeepFirstDomainAndUnrelatedRules() = kotlinx.coroutines.runBlocking {
+        val raw = """
+            {"format":"miga-user","version":2,"platform":"android","servers":[
+            {"id":"f6df5563-3961-43f2-914f-b36cddeb4fc4","name":"A","host":"1.1.1.1","ports":[5100,5101],"apps":[],"ipv4":[],"domains":["*.example.org"]},
+            {"id":"48f0197a-050e-4c82-8e90-5d9606169cfa","name":"B","host":"2.2.2.2","ports":[5100,5101],"apps":[],"ipv4":[],"domains":["chat.example.org","other.example.net"]}]}
+        """.trimIndent()
+        for (version in 1..2) {
+            val pack = UserPackageCodec.parse(raw.replace("\"version\":2", "\"version\":$version"))
+            val imported = planImport(SavedSettings(), pack, false, true, true) { error("secret") }
+            val plan = RoutePlan(imported.after.unified())
+            assertTrue(plan.conflicts.isEmpty())
+            assertEquals(setOf("*.example.org", "other.example.net"), plan.domains.map { it.pattern }.toSet())
+            assertTrue(imported.changes.any { "chat.example.org" in it })
+            val onlyB = pack.copy(servers = pack.servers.drop(1))
+            assertTrue(planImport(SavedSettings(), onlyB, false, true, true) { error("secret") }
+                .after.domainRules.any { it.pattern == "chat.example.org" })
+        }
+    }
+
+    @Test fun nestedPrioritiesSurvivePartialActivationAndReset() = kotlinx.coroutines.runBlocking {
+        val third = ServerProfile(id(), "C", "3.3.3.3", 5100, 5101, id())
+        val source = nestedDomains(third, hostOwner = 2)
+        val pack = source.exportablePackage(ThemeChoice.SYSTEM).withExportPriorities(source)
+        val decoded = UserPackageCodec.read(UserPackageCodec.encode(pack).inputStream())
+        for (off in source.profiles) {
+            val profiles = source.profiles.map { it.copy(enabled = it.id != off.id) }
+            val target = SavedSettings(profiles = profiles)
+            val imported = planImport(target, decoded, false, true, true) { error("secret") }.after.unified()
+            val restored = StoredSettings(SettingsCodec.encode(imported), imported.full).decode()
+            val plan = RoutePlan(restored)
+            assertTrue(plan.conflicts.toString(), plan.conflicts.isEmpty())
+            val rules = DomainRuleSet(plan.domains.map { DomainRule(it.id, it.profileId, it.pattern) }, true)
+            assertEquals(if (off == third) two.id else third.id, rules.profileFor(host))
+            checkDomains(restored.copy(profiles = source.profiles), two.id, third.id)
+            if (off != third) {
+                val key = plan.intersections.single { it.value == host }.key
+                val reset = restored.copy(library = restored.library.applyPriorities(mapOf(key to null)))
+                assertTrue(RoutePlan(reset).conflicts.isNotEmpty())
+            }
+        }
+    }
+
+    @Test fun nestedDomainPrioritiesSurviveTransfer() = kotlinx.coroutines.runBlocking {
+        checkDomains(transferDomains(nestedDomains()), two.id, one.id)
+        val third = ServerProfile(id(), "C", "3.3.3.3", 5100, 5101, id())
+        val owners = listOf(one.id, two.id, third.id)
+        for (middle in 0..1) for (last in 0..2) {
+            val source = nestedDomains(third, middle, last)
+            checkDomains(transferDomains(source), owners[middle], owners[last])
+        }
+    }
+
+    @Test fun excludedDomainExceptionDoesNotBlockSelectedMasks() = kotlinx.coroutines.runBlocking {
+        val third = ServerProfile(id(), "C", "3.3.3.3", 5100, 5101, id())
+        val after = transferDomains(nestedDomains(third, hostOwner = 2), third.id)
+        checkDomains(after, two.id, two.id)
+        assertTrue(after.library.lists.none { host in it.domains })
+    }
+
+    @Test fun mixedImportWithNestedDomainsKeepsOneListPerServer() = kotlinx.coroutines.runBlocking {
+        val after = transferDomains(nestedDomains(hostOwner = 1))
+        val key = after.library.assignments.getValue(two.id).keys.single()
+        val imported = after.library.lists.single { it.id == key }
+        assertEquals(child.apps, imported.apps)
+        assertEquals(child.ips, imported.ips)
+        assertEquals(child.domains + host, imported.domains)
+        assertEquals(2, after.library.lists.size)
+    }
+
+    @Test fun domainExceptionKeepsTheSelectedServerAfterTransfer() = kotlinx.coroutines.runBlocking {
+        val a = RuleList(name = "First", domains = listOf("*.example.org"))
+        val b = RuleList(name = "Second", domains = listOf("chat.example.org"))
+        val lib = RuleLibrary(listOf(a, b)).bind(a.id, one.id, true).bind(b.id, two.id, true)
+        val source = SavedSettings(profiles = listOf(one, two), activeProfileId = one.id, library = lib)
+        val key = RoutePlan(source).intersections.single().key
+        fun export(winner: String): UserPackage {
+            val resolved = source.copy(library = lib.copy(choices = mapOf(key to winner)))
+            val pack = resolved.exportablePackage(ThemeChoice.SYSTEM).withExportPriorities(resolved)
+            return UserPackageCodec.read(UserPackageCodec.encode(pack).inputStream())
+        }
+        val imported = planImport(source.copy(library = RuleLibrary()), export(b.id), false, true, false) { error("secret") }.after
+        val plan = RoutePlan(imported)
+        assertTrue(plan.conflicts.isEmpty())
+        assertEquals(two.id, plan.intersections.single().winner?.profile?.id)
+        assertEquals(a.domains, export(a.id).servers.flatMap { it.domains })
+    }
+
+    @Test fun inactiveExceptionDoesNotOverrideSelectedWildcardOnImport() = kotlinx.coroutines.runBlocking {
+        val a = RuleList(name = "First", domains = listOf("*.example.org"))
+        val b = RuleList(name = "Second", domains = listOf("chat.example.org", "*.sub.example.org", "other.example.net"))
+        val lib = RuleLibrary(listOf(a, b)).bind(a.id, one.id, true).bind(b.id, two.id, false)
+        val source = SavedSettings(profiles = listOf(one, two), activeProfileId = one.id, library = lib)
+        val pack = source.exportablePackage(ThemeChoice.SYSTEM)
+        val all = pack.allSelected()
+        val onlyB = pack.select(all.copy(rules = all.rules.filter { it.server == two.id }.toSet()))
+        assertEquals(b.domains, onlyB.withExportPriorities(source).servers.last().domains)
+        val plan = RoutePlan(transferDomains(source))
+        assertTrue(plan.conflicts.isEmpty())
+        val rules = DomainRuleSet(plan.domains.map { DomainRule(it.id, it.profileId, it.pattern) }, skipConflicts = true)
+        assertEquals(one.id, rules.profileFor("chat.example.org"))
+        assertEquals(one.id, rules.profileFor("other.sub.example.org"))
+        assertEquals(two.id, rules.profileFor("other.example.net"))
+    }
+
+    @Test fun selectedListsOnDifferentServersKeepResolvedPrioritiesThroughImport() = kotlinx.coroutines.runBlocking {
+        val a = list.copy(ips = listOf("9.9.9.1-9.9.9.10", "2001:4860::1-2001:4860::9")).normalized()
+        val b = list.copy(id = id(), name = "Second", ips = list.ips + "2001:4860::4-2001:4860::6").normalized()
+        val lib = RuleLibrary(listOf(a, b)).bind(a.id, one.id, true).bind(b.id, two.id, true)
+        val source = SavedSettings(profiles = listOf(one, two), activeProfileId = one.id, library = lib)
+        val issues = RoutePlan(source).intersections
+        assertEquals(4, issues.size)
+        val current = source.copy(library = lib.copy(choices = issues.associate { it.key to b.id }))
+        val pack = current.exportablePackage(ThemeChoice.SYSTEM)
+        assertThrows(ExportConflict::class.java) { pack.withExportPriorities(source) }
+        val muted = source.copy(library = lib.bind(b.id, two.id, false))
+        val all = pack.allSelected()
+        for (tab in listOf(RouteTab.APPS, RouteTab.DOMAINS, RouteTab.IP)) {
+            val selection = all.copy(rules = all.rules.filter { it.type == tab }.toSet())
+            assertThrows(ExportConflict::class.java) { pack.select(selection).withExportPriorities(muted) }
+        }
+        val exported = pack.select(pack.allSelected()).withExportPriorities(current)
+        val decoded = UserPackageCodec.read(UserPackageCodec.encode(exported).inputStream())
+        assertTrue(decoded.servers.first().apps.isEmpty() && decoded.servers.first().domains.isEmpty())
+        assertEquals(b.apps, decoded.servers.last().apps)
+        assertEquals(b.domains, decoded.servers.last().domains)
+        assertEquals(b.ips, decoded.servers.last().ipv4)
+        assertEquals(listOf("9.9.9.1-9.9.9.3", "9.9.9.7-9.9.9.10", "2001:4860::1-2001:4860::3",
+            "2001:4860::7-2001:4860::9").map(org.miga.core.Ipv4Interval::normalize), decoded.servers.first().ipv4)
+        val imported = planImport(current.copy(library = RuleLibrary()), decoded, false, true, false) { error("secret") }.after
+        assertEquals(two.id, imported.assignments.getValue(b.apps.single()))
+        assertEquals(two.id, imported.domainRules.single().profileId)
+        assertEquals(6, imported.ipv4Rules.size)
+        val onlyA = pack.allSelected().let { it.copy(rules = it.rules.filter { rule -> rule.server == one.id }.toSet()) }
+        assertEquals(pack.select(onlyA), pack.select(onlyA).withExportPriorities(current))
+        val onlyRules = pack.allSelected().let { it.copy(servers = emptySet(), routing = false,
+            rules = it.rules.filter { rule -> rule.type == RouteTab.APPS }.toSet()) }
+        assertEquals(two.id, pack.select(onlyRules).withExportPriorities(current).servers.single().id)
+        assertEquals(a.ips, pack.servers.first().ipv4)
+    }
+
     @Test fun catalogUsesDefaultOnlyWhenNoSourceIsConfigured() {
         assertEquals("https://miga.exzod.dev", RuleCatalog.resolveSource(null))
         assertEquals("https://miga.exzod.dev", RuleCatalog.resolveSource(""))
         assertEquals("https://miga.exzod.dev", RuleCatalog.resolveSource("  "))
         assertEquals("https://example.org/rules", RuleCatalog.resolveSource(" https://example.org/rules "))
         assertFalse(RuleList.validSource(RuleCatalog.resolveSource("http://example.org")))
+    }
+
+    @Test fun portalLinkUsesTheEditedAddressOrTheDefaultAndRejectsInvalidSources() {
+        assertEquals(RuleCatalog.resolveSource(null), RuleCatalog.browserSource("  "))
+        assertEquals("https://example.org/catalog/", RuleCatalog.browserSource("  https://example.org/catalog/  "))
+        for (value in listOf("https://", "http://example.org", "file:///test", "https://user@example.org",
+            "https://example.org/?q=1", "https://example.org/#test")) {
+            assertNull(RuleCatalog.browserSource(value))
+        }
     }
 
     @Test fun catalogImportIsUniqueBySourceAndPublication() {
@@ -187,7 +450,7 @@ class RuleListsTest {
         assertTrue(draft.library.choices.isEmpty())
     }
 
-    @Test fun convertFromPrioritiesKeepsTheSelectedListAndTabAndWarnsAboutConflicts() {
+    @Test fun convertFromPrioritiesPreservesListAndAssignmentsAndWarnsAboutConflicts() {
         val remote = list.copy(source = "https://example.org", remoteId = 9, version = 3)
         val original = saved.unified()
         val draft = original.copy(library = original.library.store(remote))
@@ -198,7 +461,7 @@ class RuleListsTest {
         assertNull(RulePriorities(rows, domain.winner!!.list).catalogList)
         assertNull(RulePriorities(rows, remote.copy(id = id())).catalogList)
         val request = RulePriorities(rows, remote)
-        assertEquals(RouteTab.DOMAINS, request.affectedTab)
+        assertEquals(remote, request.catalogList)
         val local = requireNotNull(request.catalogList).asLocal()
         assertEquals(list, local)
         val converted = draft.copy(library = draft.library.store(local))
@@ -300,6 +563,32 @@ class RuleListsTest {
         assertTrue(deleted.library.assignments.isEmpty())
         assertEquals(saved.manual(one), deleted.manual(one))
         assertEquals(deleted, SettingsCodec.decode(SettingsCodec.encode(deleted)))
+    }
+
+    @Test fun firstActiveRuleRespectsRequestedSplitAndImportedMode() {
+        val before = SavedSettings(profiles = listOf(one, two), activeProfileId = one.id,
+            full = FullPreferences(true, two.id))
+        val after = before.copy(library = RuleLibrary(listOf(list)).bind(list.id, two.id, true))
+        assertEquals(FirstRuleAction.ENABLE, after.firstRuleAction(before, false, true, two.id))
+        assertEquals(FirstRuleAction.ASK, after.firstRuleAction(before, false, true, null))
+        assertEquals(FirstRuleAction.ASK, after.firstRuleAction(before, false, true, one.id))
+        assertEquals(FirstRuleAction.NONE, after.firstRuleAction(before, false, false, two.id))
+        assertEquals(FirstRuleAction.NONE, after.firstRuleAction(after, false, true, two.id))
+        assertEquals(FirstRuleAction.NONE, after.copy(full = FullPreferences(false, two.id))
+            .firstRuleAction(before, false, true, two.id))
+    }
+
+    @Test fun firstRuleRequiresUsableTrafficAndActiveBinding() {
+        val before = SavedSettings(profiles = listOf(one), full = FullPreferences(true, one.id))
+        fun action(rule: RuleList, active: Boolean = true, direct: Boolean = true): FirstRuleAction =
+            before.copy(library = RuleLibrary(listOf(rule)).bind(rule.id, one.id, active))
+                .firstRuleAction(before, direct, true, one.id)
+        assertEquals(FirstRuleAction.NONE, action(RuleList(name = "Empty")))
+        assertEquals(FirstRuleAction.NONE, action(list, active = false))
+        for (rule in listOf(list.copy(apps = emptyList(), ips = emptyList()), list.copy(apps = emptyList(), domains = emptyList()))) {
+            assertEquals(FirstRuleAction.NONE, action(rule, direct = false))
+            assertEquals(FirstRuleAction.ENABLE, action(rule))
+        }
     }
 
     @Test fun allRulesConflictingLeaveNoAppRoute() {

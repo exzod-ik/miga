@@ -81,6 +81,22 @@ class SettingsRepositoryTest {
         assertFalse(twice.sameRoutes(checkNotNull(installed.source)))
     }
 
+    @Test fun directManagementReadsVisibleAndHiddenInvitationsWithoutChangingRoutes() = runBlocking {
+        val repo = SettingsRepository(MemorySettings(), MemorySecrets()) { false }
+        val invitation = testInvitation()
+        val visible = repo.saveProfile(null, "VPS", "8.8.8.8", "12000", "12000", InvitationSecret(invitation))
+        val profile = visible.profiles.single()
+        val direct = repo.directAdministrationSession(profile)
+        assertEquals(invitation, direct.invitation)
+        assertEquals(visible, repo.load())
+        val hidden = repo.setRouteVisibility(profile.id, true)
+        assertEquals(direct.loginKey, repo.directAdministrationSession(hidden.profiles.single()).loginKey)
+        assertThrows(IllegalStateException::class.java) { runBlocking {
+            repo.directAdministrationSession(profile.copy(secretRef = "replaced"))
+        } }
+        assertEquals(hidden, repo.load())
+    }
+
     @Test fun deletingAdminInvitationsPreservesRoutingProfilesAndDraft() = runBlocking {
         val store = MemorySettings()
         val secrets = MemorySecrets()
@@ -96,6 +112,8 @@ class SettingsRepositoryTest {
         val live = add("Live", "1.1.1.1", hidden = true)
         persistent.configureRouting(route.id, false)
         persistent.editRules(ruled.id, RouteTab.DOMAINS, setOf("retained.example"), true)
+        val list = RuleList(name = "Saved list", apps = listOf("org.example.app"), ips = listOf("9.9.9.4-9.9.9.6")).normalized()
+        persistent.changeLists { it.store(list).bind(list.id, ruled.id, true) }
         val before = persistent.setRouteVisibility(ruled.id, true)
         val editor = SettingsEditor(secrets)
         editor.load(store.read())
@@ -104,13 +122,112 @@ class SettingsRepositoryTest {
 
         val targets = before.profiles.associate { it.id to it.secretRef }
         val committed = persistent.deleteAdministrationInvitations(targets) { it != live.id }
-        assertEquals(before.copy(profiles = before.profiles - admin), committed)
-        assertEquals(edited.copy(profiles = edited.profiles - admin), editor.removeCommittedProfiles(committed, setOf(admin.id)))
+        assertEquals(before.unified().withoutProfile(ruled.id).withoutProfile(admin.id), committed)
+        assertEquals(committed, store.read().decode())
+        assertTrue(list in committed.library.lists)
+        assertTrue(committed.library.lists.any { "retained.example" in it.domains })
+        assertFalse(ruled.id in committed.library.assignments)
+        assertEquals(edited.unified().withoutProfile(ruled.id).withoutProfile(admin.id),
+            editor.removeCommittedProfiles(committed, targets))
         editor.discard()
         assertEquals(committed, editor.read().decode())
         assertThrows(SecretUnavailable::class.java) { runBlocking { secrets.get(admin.secretRef) } }
         assertEquals(testInvitation(route.address), secrets.get(route.secretRef).invitation)
-        assertEquals(testInvitation(ruled.address), secrets.get(ruled.secretRef).invitation)
+        assertThrows(SecretUnavailable::class.java) { runBlocking { secrets.get(ruled.secretRef) } }
+        assertEquals(testInvitation(live.address), secrets.get(live.secretRef).invitation)
+    }
+
+    @Test fun removingServerDuringPendingDisconnectKeepsAccessUntilApply() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val saved = SettingsRepository(store, secrets) { false }
+        val profile = saved.saveProfile(null, "Route", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation("8.8.8.8"))).profiles.single()
+        val list = RuleList(name = "Detached", domains = listOf("example.org"))
+        val before = saved.changeLists { it.store(list).bind(list.id, profile.id, false) }
+        val targets = mapOf(profile.id to profile.secretRef)
+        val editor = SettingsEditor(secrets)
+        editor.load(store.read())
+        val draft = SettingsRepository(editor, editor) { false }
+        draft.setRouteVisibility(profile.id, true)
+        val committed = saved.deleteAdministrationInvitations(targets) { true }
+        assertEquals(before, committed)
+        val next = editor.removeCommittedProfiles(committed, targets)
+        assertTrue(next.profiles.isEmpty())
+        assertEquals(listOf(list), next.library.lists)
+        assertTrue(next.library.assignments.isEmpty())
+        assertTrue(profile.secretRef in secrets.values)
+        editor.discard()
+        assertEquals(before, editor.read().decode())
+        draft.setRouteVisibility(profile.id, true)
+        editor.removeCommittedProfiles(committed, targets)
+        saved.applyPackage(editor.changes())
+        assertEquals(next, store.read().decode())
+        assertTrue(secrets.values.isEmpty())
+    }
+
+    @Test fun removingServerBeforeConnectionRetainsListsAndDropsAccessOnlyOnSecondRemoval() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val saved = SettingsRepository(store, secrets) { false }
+        val profile = saved.saveProfile(null, "Route", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation("8.8.8.8"))).profiles.single()
+        val list = RuleList(name = "Retained", apps = listOf("org.example.app"))
+        val before = saved.changeLists { it.store(list).bind(list.id, profile.id, true) }
+        assertEquals(before, saved.deleteAdministrationInvitations(mapOf(profile.id to profile.secretRef)) { true })
+        assertTrue(profile.secretRef in secrets.values)
+        val after = saved.deleteConnection(profile.id) { true }
+        assertEquals(after, store.read().decode())
+        assertTrue(after.profiles.isEmpty() && secrets.values.isEmpty())
+        assertEquals(listOf(list), after.library.lists)
+        assertTrue(after.library.assignments.isEmpty())
+    }
+
+    @Test fun deletedServerDoesNotLoseRulesOrCredentialsOnFailedWrite() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val saved = SettingsRepository(store, secrets) { false }
+        val profile = saved.saveProfile(null, "Route", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation("8.8.8.8"))).profiles.single()
+        val list = RuleList(name = "Retained", domains = listOf("example.org"))
+        saved.changeLists { it.store(list).bind(list.id, profile.id, true) }
+        val before = saved.setRouteVisibility(profile.id, true)
+        val targets = mapOf(profile.id to profile.secretRef)
+        assertEquals(before, saved.deleteAdministrationInvitations(mapOf(profile.id to "stale")) { true })
+        store.failWrite = true
+        assertTrue(runCatching { saved.deleteAdministrationInvitations(targets) { true } }.isFailure)
+        assertEquals(before, store.read().decode())
+        assertTrue(profile.secretRef in secrets.values)
+        store.failWrite = false
+        val after = saved.deleteAdministrationInvitations(targets) { true }
+        assertTrue(after.profiles.isEmpty() && secrets.values.isEmpty())
+        assertEquals(listOf(list), after.library.lists)
+        assertTrue(after.library.assignments.isEmpty())
+    }
+
+    @Test fun firstRouteCommitsOnlyTheInvitationAndCanReuseHiddenAccess() = runBlocking {
+        val store = MemorySettings()
+        val secrets = MemorySecrets()
+        val persistent = SettingsRepository(store, secrets) { false }
+        val hidden = persistent.saveProfile(null, "Admin", "8.8.8.8", "12000", "12000",
+            InvitationSecret(testInvitation()), deviceRequest = java.util.UUID.randomUUID().toString(), hiddenAdmin = true)
+            .profiles.single()
+        val editor = SettingsEditor(secrets)
+        editor.load(store.read())
+        val draft = SettingsRepository(editor, editor) { false }
+        draft.renameProfile(hidden.id, "Pending", hidden.address)
+        val restored = persistent.setRouteVisibility(hidden.id, false, commitFirst = true)
+        val merged = editor.addCommittedProfile(restored, hidden.id)
+        assertEquals("Pending", merged.routeProfiles.single().name)
+        assertEquals("Admin", persistent.load().routeProfiles.single().name)
+        assertEquals(hidden.secretRef, merged.primaryVpnProfile?.secretRef)
+        assertTrue(merged.full.enabled && restored.full.enabled && editor.hasChanges)
+        persistent.setRouteVisibility(hidden.id, true)
+        val first = persistent.saveProfile(null, "VPN", "9.9.9.9", "12000", "12000",
+            InvitationSecret(testInvitation("9.9.9.9")), commitFirst = true)
+        assertEquals(first.routeProfiles.single().id, persistent.load().full.profileId)
+        assertTrue(first.full.enabled)
+        assertTrue(runCatching { persistent.setRouteVisibility(hidden.id, false, commitFirst = true) }.isFailure)
     }
 
     @Test fun hiddenAdminCommitPreservesDraftAndRestoresSameRulesAndSecret() = runBlocking {

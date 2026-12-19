@@ -19,6 +19,8 @@ public partial class ConfigurationExchangePage : UserControl
     private readonly List<(ImportRoute Route, CheckBox Check)> _importRouteChecks = [];
     private readonly List<(ServerEntry Server, CheckBox Check)> _serverChecks = [];
     private readonly List<(ExportRoute Route, CheckBox Check)> _routeChecks = [];
+    private readonly List<(CheckBox Group, CheckBox[] Rules)> _listChecks = [];
+    private readonly HashSet<CheckBox> _excludedLists = [];
     private ExchangeContext? _importContext;
     private UserPackage? _package;
     private UserPackage? _selectedPackage;
@@ -58,6 +60,8 @@ public partial class ConfigurationExchangePage : UserControl
         _importRevision++;
         ChooseImportFile.IsEnabled = SaveImport.IsEnabled = false;
         ImportContent.Visibility = Visibility.Collapsed;
+        ImportHint.Visibility = Visibility.Visible;
+        ImportSummary.Text = "";
         ImportSelection.IsEnabled = true;
         ImportFileName.Text = Path.GetFileName(path);
         ImportMatching.Children.Clear();
@@ -73,9 +77,17 @@ public partial class ConfigurationExchangePage : UserControl
         try
         {
             _package = MigaIncomingData.Decode(await ClientFileActivation.ReadFileAsync(path));
+            if (model.CanSaveFirstProfile && _package.Legacy && _package.Servers is [{ Invitation: { } invitation }] &&
+                Window.GetWindow(this) is MainWindow main)
+            {
+                await main.ConfirmFirstAsync(model, invitation, origin: "Файл .miga");
+                return;
+            }
             _importContext = await model.ReadExchangeAsync();
             ShowImportOptions(_package);
             ImportContent.Visibility = Visibility.Visible;
+            ImportHint.Visibility = Visibility.Collapsed;
+            ImportContent.ScrollToTop();
             await RefreshImportSelectionAsync();
         }
         catch (Exception error) { Notifications.Show("Импорт .miga", error.Message, NotificationKind.Error); }
@@ -138,6 +150,7 @@ public partial class ConfigurationExchangePage : UserControl
         ImportChanges.ItemsSource = null;
         var servers = _importServerChecks.Where(row => row.Check.IsChecked == true).Select(row => row.Id).ToHashSet(StringComparer.Ordinal);
         var routes = _importRouteChecks.Where(row => row.Check.IsChecked == true).Select(row => row.Route);
+        ImportSummary.Text = $"Выбрано: серверов — {servers.Count} · правил — {routes.Count()}";
         var selected = UserPackageExchange.SelectImport(_package, servers, routes, ImportRoutingMode.IsChecked == true, ImportSettings.IsChecked == true);
         _selectedPackage = null;
         if (selected.Servers.Count == 0 && selected.Settings == null)
@@ -277,15 +290,35 @@ public partial class ConfigurationExchangePage : UserControl
             _exportConfig = (await model.ReadExchangeAsync()).Current;
             _serverChecks.Clear();
             _routeChecks.Clear();
+            _listChecks.Clear();
+            _excludedLists.Clear();
+            ExportLists.Children.Clear();
             ExportServers.Children.Clear();
             ExportRoutes.Children.Clear();
             foreach (var server in _exportConfig.Servers)
             {
                 string name = UserPackageExchange.DisplayName(server);
-                var serverBox = AddExportOption(ExportServers, $"{name} · {server.ServerIp}");
+                var label = name == server.ServerIp ? name : $"{name} · {server.ServerIp}";
+                var suffix = server.RequiresInvitation ? " · без приглашения" : server.HiddenFromRoutes ? " · только управление" : "";
+                var serverBox = AddExportOption(ExportServers, label + suffix);
                 _serverChecks.Add((server, serverBox));
+                var options = new Dictionary<(RedirectKind, string), CheckBox>();
                 foreach (var route in UserPackageExchange.ListRoutes(server, _exportConfig))
+                {
                     _routeChecks.Add((route, AddExportOption(ExportRoutes, $"{route.Value} → {name}")));
+                    options[(route.Kind, route.Value)] = _routeChecks[^1].Check;
+                }
+                foreach (var list in _exportConfig.RuleLists.Where(item => item.Source == null && server.Binding.Lists.ContainsKey(item.Id)))
+                {
+                    var rules = list.Apps.Select(value => (RedirectKind.Process, value))
+                        .Concat(list.Ips.Select(value => (RedirectKind.Ip, value)))
+                        .Concat(list.Domains.Select(value => (RedirectKind.Domain, value)))
+                        .Where(options.ContainsKey).Select(key => options[key]).Distinct().ToArray();
+                    if (rules.Length == 0) continue;
+                    var group = AddOption(ExportLists, $"{list.Name} → {name} ({rules.Length})");
+                    group.Click += (_, _) => SelectExportList(group, rules);
+                    _listChecks.Add((group, rules));
+                }
             }
             ExportSettings.IsChecked = true;
             ExportRoutingMode.Visibility = UserPackageExchange.ExportPrimary(_exportConfig) != null ? Visibility.Visible : Visibility.Collapsed;
@@ -319,22 +352,47 @@ public partial class ConfigurationExchangePage : UserControl
         return option;
     }
 
-    private void ExportOptionChanged(object sender, RoutedEventArgs e) => UpdateExportControls();
+    private void SelectExportList(CheckBox group, CheckBox[] rules)
+    {
+        bool include = group.IsChecked == true;
+        if (include)
+        {
+            var adding = rules.ToHashSet();
+            foreach (var other in _listChecks.Where(row => row.Group != group && row.Group.IsChecked != true))
+                if (other.Rules.All(rule => rule.IsChecked == true || adding.Contains(rule))) _excludedLists.Add(other.Group);
+            _excludedLists.Remove(group);
+            SetExportGroup(rules, true);
+            return;
+        }
+        _excludedLists.Add(group);
+        var shared = _listChecks.Where(row => row.Group != group && row.Group.IsChecked == true)
+            .SelectMany(row => row.Rules).ToHashSet();
+        SetExportGroup(rules.Where(rule => !shared.Contains(rule)), false);
+    }
+
+    private void ExportOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (_updatingExport) return;
+        if (sender is CheckBox { IsChecked: true } rule)
+            foreach (var row in _listChecks.Where(row => row.Rules.Contains(rule))) _excludedLists.Remove(row.Group);
+        UpdateExportControls();
+    }
 
     private void ExportSelection_Click(object sender, RoutedEventArgs e) =>
-        SetExportGroup([ExportSettings, .. _serverChecks.Select(row => row.Check), .. RouteOptions()], sender == SelectAllExport);
+        SetExportGroup([ExportSettings, .. _serverChecks.Select(row => row.Check), .. RouteOptions()], sender == SelectAllExport, allRoutes: true);
 
     private void ExportAllServers_Click(object sender, RoutedEventArgs e) =>
         SetExportGroup(_serverChecks.Select(row => row.Check), ExportAllServers.IsChecked == true);
 
     private void ExportAllRoutes_Click(object sender, RoutedEventArgs e) =>
-        SetExportGroup(RouteOptions(), ExportAllRoutes.IsChecked == true);
+        SetExportGroup(RouteOptions(), ExportAllRoutes.IsChecked == true, allRoutes: true);
 
     private IEnumerable<CheckBox> RouteOptions() => _routeChecks.Select(row => row.Check)
         .Concat(ExportRoutingMode.Visibility == Visibility.Visible ? [ExportRoutingMode] : []);
 
-    private void SetExportGroup(IEnumerable<CheckBox> group, bool value)
+    private void SetExportGroup(IEnumerable<CheckBox> group, bool value, bool allRoutes = false)
     {
+        if (allRoutes) _excludedLists.Clear();
         _updatingExport = true;
         foreach (var check in group) check.IsChecked = value;
         _updatingExport = false;
@@ -343,11 +401,19 @@ public partial class ConfigurationExchangePage : UserControl
 
     private void UpdateExportControls()
     {
-        if (_updatingExport || ExportAllRoutes == null || ExportRoutingMode == null) return;
+        if (_updatingExport || ExportAllRoutes == null || ExportRoutingMode == null || ExportListsPanel == null) return;
         ExportSelectionActions.IsEnabled = _exportConfig != null;
         bool servers = SetGroupState(ExportAllServers, _serverChecks.Select(row => row.Check));
         bool routes = SetGroupState(ExportAllRoutes, RouteOptions());
+        ExportListsPanel.Visibility = _listChecks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var (group, rules) in _listChecks)
+        {
+            if (_excludedLists.Contains(group)) group.IsChecked = false;
+            else SetGroupState(group, rules);
+        }
         SaveExport.IsEnabled = _exportConfig != null && (ExportSettings.IsChecked == true || servers || routes);
+        ExportSummary.Text = $"Выбрано: серверов — {_serverChecks.Count(row => row.Check.IsChecked == true)}" +
+            $" · списков — {_listChecks.Count(row => row.Group.IsChecked == true)} · правил — {_routeChecks.Count(row => row.Check.IsChecked == true)}";
     }
 
     private static bool SetGroupState(CheckBox group, IEnumerable<CheckBox> options)
@@ -359,6 +425,15 @@ public partial class ConfigurationExchangePage : UserControl
         return selected > 0;
     }
 
+    internal Task<byte[]> SelectedExportAsync()
+    {
+        var servers = _serverChecks.Where(row => row.Check.IsChecked == true).Select(row => row.Server).ToHashSet();
+        var routes = _routeChecks.Where(row => row.Check.IsChecked == true).Select(row => row.Route);
+        return UserPackageExchange.ExportSelectionAsync(_exportConfig!, servers, routes,
+            ExportRoutingMode.IsChecked == true, ExportSettings.IsChecked == true, ThemePreference.Selected,
+            ((MainViewModel)DataContext).ReadExchangeAccessAsync);
+    }
+
     private async void SaveExport_Click(object sender, RoutedEventArgs e)
     {
         if (_exportConfig == null || Window.GetWindow(this) is not Window owner) return;
@@ -368,16 +443,15 @@ public partial class ConfigurationExchangePage : UserControl
         _updatingExport = true;
         try
         {
-            var servers = _serverChecks.Where(row => row.Check.IsChecked == true).Select(row => row.Server).ToHashSet();
-            var routes = _routeChecks.Where(row => row.Check.IsChecked == true).Select(row => row.Route);
-            var data = UserPackageExchange.ExportSelection(_exportConfig, servers, routes,
-                ExportRoutingMode.IsChecked == true, ExportSettings.IsChecked == true, ThemePreference.Selected);
+            ExportPage.IsEnabled = false;
+            var data = await SelectedExportAsync();
             await UserPackageExchange.SaveFileAsync(picker.FileName, data);
             Notifications.Show("Экспорт .miga", $"Сохранён файл «{Path.GetFileName(picker.FileName)}».", NotificationKind.Success);
         }
         catch (Exception error) { Notifications.Show("Экспорт .miga", error.Message, NotificationKind.Error); }
         finally
         {
+            ExportPage.IsEnabled = true;
             _updatingExport = false;
             UpdateExportControls();
         }

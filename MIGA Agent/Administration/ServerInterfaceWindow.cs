@@ -27,7 +27,9 @@ internal sealed class ServerInterfaceWindow : Window
         content.Children.Add(Paragraph("Для переноса старой конфигурации используйте «Обновить службу»."));
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var accept = new Button { Content = "OK", MinWidth = 75, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        var accept = new Button { Content = "Установить службу", MinWidth = 75, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        accept.SetResourceReference(BackgroundProperty, "MigaBrandBrush");
+        accept.Foreground = System.Windows.Media.Brushes.White;
         accept.Click += (_, _) => DialogResult = true;
         buttons.Children.Add(accept);
         buttons.Children.Add(new Button { Content = "Отмена", MinWidth = 75, IsCancel = true });

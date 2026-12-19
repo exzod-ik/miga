@@ -47,6 +47,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal val dirty = mutableDirty.asStateFlow()
     private val mutableTheme = MutableStateFlow(ThemeChoice.SYSTEM)
     internal val theme = mutableTheme.asStateFlow()
+    internal var splitOnFirstRule: String? = null
     private val mutableSplitPrompt = MutableStateFlow(false)
     internal val splitPrompt = mutableSplitPrompt.asStateFlow()
     private val directAvailable get() = DirectSupport.available(getApplication())
@@ -87,15 +88,36 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal fun administrationScreen(cardId: String) = administrationScreens.getOrPut(cardId, ::AdministrationScreenState)
     internal fun closeAdministration(cardId: String) { administrationScreens.remove(cardId) }
 
+    internal val adminHandoff: AdministrationHandoff = AdministrationHandoff(viewModelScope, { card ->
+        directAdministration.remove(card)?.transport?.close()
+    }) { saved, target ->
+        val selected = mutableSettings.value?.profiles?.singleOrNull {
+            it.id == saved.id && it.secretRef == saved.secretRef && !it.requiresInvitation
+        } ?: return@AdministrationHandoff false
+        if (vpsConnections.values.any { it.connected && it.identity == target.identity }) return@AdministrationHandoff false
+        try {
+            connectDirectAdministration(selected, target.identity, target)
+            true
+        } catch (ex: CancellationException) { throw ex }
+        catch (ex: Exception) {
+            mutableMessage.value = "Не удалось восстановить управление по MIGA. " + safeMessage(ex)
+            false
+        }
+    }
+
     override fun onCleared() {
+        if (VpnState.administration === adminHandoff) VpnState.administration = null
+        adminHandoff.clear()
         directAdministration.values.toList().forEach { it.transport.close() }
         super.onCleared()
     }
 
-    internal suspend fun connectHiddenAdministration(id: String, identity: VpnIdentity) {
-        val target = checkNotNull(persistent.administrationTarget(id)) { "VPN-профиль изменился" }
-        check(target.identity == identity) { "VPN-профиль изменился" }
-        val profile = persistent.hiddenAdministrationSession(id)
+    internal suspend fun connectDirectAdministration(selected: ServerProfile, identity: VpnIdentity,
+                                                     expected: VpnAdminTarget? = null) {
+        val profile = persistent.directAdministrationSession(selected)
+        val target = checkNotNull(profile.adminTarget(selected.id)) { "VPN-профиль изменился" }
+        check(target.identity == identity && (expected == null || target == expected)) { "VPN-профиль изменился" }
+        check(MigaVpnService.current?.usesProfile(selected.id) != true) { "Приглашение уже используется туннелем" }
         check(profile.transport != "2.0") { "Для управления сервером через MIGA нужна версия протокола не ниже 2.1." }
         val context = getApplication<Application>()
         val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
@@ -128,7 +150,10 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             finally {
                 transport.close()
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    if (directAdministration[identity.cardId] === route) directAdministration.remove(identity.cardId)
+                    if (directAdministration[identity.cardId] === route) {
+                        directAdministration.remove(identity.cardId)
+                        adminHandoff.forget(identity.cardId)
+                    }
                 }
             }
         }
@@ -143,11 +168,12 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             } == true) { "Сервер не ответил на подключение MIGA" }
             val reply = route.request(java.util.UUID.randomUUID(), JSONObject().put("operation", "capabilities")) { reader.isActive }
             check(reply.optInt("management") == 1) { "Сервер не подтвердил права администратора по этому приглашению" }
-            check(persistent.administrationTarget(id) == target && profile.transport == editor.original.protocolLimit.transport &&
-                mutableSettings.value?.profiles?.any {
-                it.id == id && it.hiddenFromRoutes
-            } == true && reader.isActive) { "Скрытый профиль изменился" }
+            check(persistent.administrationTarget(selected.id) == target && profile.transport == editor.original.protocolLimit.transport &&
+                mutableSettings.value?.profiles?.contains(selected) == true && reader.isActive) { "VPN-профиль изменился" }
+            currentCoroutineContext().ensureActive()
+            check(MigaVpnService.current?.usesProfile(selected.id) != true) { "Приглашение уже используется туннелем" }
             directAdministration.put(identity.cardId, route)?.transport?.close()
+            adminHandoff.connected(selected, target)
         } catch (error: Throwable) {
             reader.cancel()
             transport.close()
@@ -155,17 +181,32 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal fun disconnectHiddenAdministration(cardId: String) {
+    internal fun disconnectDirectAdministration(cardId: String) {
+        adminHandoff.forget(cardId)
         directAdministration.remove(cardId)?.transport?.close()
     }
+
+    init { VpnState.administration = adminHandoff }
 
     init { viewModelScope.launch {
         try {
             editLock.withLock {
                 val stored = savedStore.read()
-                editor.load(stored)
-                mutableTheme.value = stored.theme
-                publish(routingDefaults(stored.decode()))
+                val settings = stored.decode()
+                val directory = application.getSharedPreferences("vps_directory", 0)
+                val excluded = directory.removedAdministrationProfiles()
+                val targets = settings.profiles.filter { it.id in excluded && it.isHiddenInvitation() }
+                    .associate { it.id to it.secretRef }
+                val current = if (targets.isEmpty()) stored else {
+                    val kept = persistent.deleteAdministrationInvitations(targets) { MigaVpnService.current?.usesProfile(it) != true }
+                    val removed = targets.keys - kept.profiles.map { it.id }.toSet()
+                    if (removed.isNotEmpty()) directory.edit()
+                        .putStringSet("removed_administration_profiles", excluded - removed).apply()
+                    savedStore.read()
+                }
+                editor.load(current)
+                mutableTheme.value = current.theme
+                publish(routingDefaults(current.decode()))
             }
             deliverImports()
             mutableMessage.value = ""
@@ -180,6 +221,19 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             ex.message ?: "Operation failed"
         else -> "Settings could not be saved or loaded (${ex.javaClass.simpleName})"
     }
+
+    private suspend fun canCommitFirst() = editor.original.routeProfiles.isEmpty() && editor.read().decode().routeProfiles.isEmpty()
+
+    private suspend fun saveFirst(name: String, qr: ServerQr, request: String? = null): SavedSettings {
+        check(canCommitFirst()) { "Список серверов изменился. Откройте приглашение заново." }
+        val committed = persistent.saveProfile(null, name, qr.address, qr.firstPort.toString(),
+            qr.lastPort.toString(), InvitationSecret(qr.invitation), deviceRequest = request, commitFirst = true)
+        val profile = committed.routeProfiles.single()
+        return editor.addCommittedProfile(committed, profile.id)
+    }
+
+    internal fun acceptFirstInvitation(name: String, value: String, onSuccess: () -> Unit, onFailure: (String) -> Unit) =
+        change(onSuccess, onFailure, offerSplit = false) { saveFirst(name, parseServerQr(value)) }
 
     fun importInvitation(id: String?, name: String, value: String, onSuccess: () -> Unit, onFailure: (String) -> Unit) {
         change(onSuccess, onFailure) {
@@ -233,7 +287,8 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         val identity = VpnIdentity(qr.address, qr.publicKey)
         val request = checkNotNull(pendingDevice(identity))
         editLock.withLock {
-            publish(repository.saveProfile(null, name, qr.address, qr.firstPort.toString(),
+            if (canCommitFirst()) publish(saveFirst(name, qr, request))
+            else publish(repository.saveProfile(null, name, qr.address, qr.firstPort.toString(),
                 qr.lastPort.toString(), InvitationSecret(qr.invitation), firstInvitation = true, deviceRequest = request))
         }
     }
@@ -277,21 +332,23 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal suspend fun restoreRouteProfile(id: String, identity: VpnIdentity) {
         editLock.withLock {
             check(repository.administrationTarget(id)?.identity == identity) { "VPN-профиль изменился" }
-            publish(normalize(repository.setRouteVisibility(id, hidden = false)))
+            if (canCommitFirst()) {
+                check(persistent.administrationTarget(id) == repository.administrationTarget(id)) { "VPN-профиль изменился" }
+                val committed = persistent.setRouteVisibility(id, hidden = false, commitFirst = true)
+                publish(editor.addCommittedProfile(committed, id))
+            } else publish(normalize(repository.setRouteVisibility(id, hidden = false)))
         }
     }
 
     internal suspend fun removeAdministrationInvitations(profiles: List<ServerProfile>): Set<String> = editLock.withLock {
         val draft = editor.read().decode()
         val candidates = draft.profiles.filter {
-            it in profiles && draft.administrationOnly(it) && MigaVpnService.current?.usesProfile(it.id) != true
+            it in profiles && it.isHiddenInvitation()
         }.associate { it.id to it.secretRef }
         if (candidates.isEmpty()) return@withLock emptySet()
         val committed = persistent.deleteAdministrationInvitations(candidates) { MigaVpnService.current?.usesProfile(it) != true }
-        val retained = committed.profiles.mapTo(HashSet()) { it.id }
-        val deleted = candidates.keys - retained
-        publish(editor.removeCommittedProfiles(committed, deleted))
-        deleted
+        publish(editor.removeCommittedProfiles(committed, candidates))
+        candidates.keys - committed.profiles.map { it.id }.toSet()
     }
 
     internal suspend fun finishDevice(identity: VpnIdentity) {
@@ -341,6 +398,8 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
 
     internal suspend fun exportInvitation(id: String, expectedHiddenSecretRef: String? = null) =
         repository.exportInvitation(id, expectedHiddenSecretRef)
+    internal suspend fun exportSelection(saved: SavedSettings, selected: UserPackage) =
+        repository.exportSelection(saved, selected)
     internal var pendingPackageExport: ByteArray? = null
     internal suspend fun suggestPackageTargets(pack: UserPackage) = repository.suggestPackageTargets(pack)
     internal suspend fun previewPackage(pack: UserPackage, replace: Boolean, routing: Boolean,
@@ -366,12 +425,14 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 editLock.withLock {
                     val previous = checkNotNull(mutableSettings.value)
-                    val updated = normalize(action())
+                    val edited = action()
+                    val firstRule = edited.firstRuleAction(previous, directAvailable, offerSplit, splitOnFirstRule)
+                    val updated = normalize(edited, enableSplit = firstRule == FirstRuleAction.ENABLE)
                     currentCoroutineContext().ensureActive()
                     publish(updated)
-                    if (!updated.hasRoutingRules(directAvailable)) mutableSplitPrompt.value = false
-                    else if (offerSplit && !previous.hasRoutingRules(directAvailable) && updated.full.enabled)
-                        mutableSplitPrompt.value = true
+                    if (updated.hasRoutingRules(directAvailable)) splitOnFirstRule = null
+                    else mutableSplitPrompt.value = false
+                    if (firstRule == FirstRuleAction.ASK) mutableSplitPrompt.value = true
                 }
                 mutableMessage.value = ""
                 onSuccess()
@@ -388,12 +449,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun importLists(items: List<CatalogItem>, server: String?, active: Boolean) = change {
-        val updated = repository.changeLists { library ->
-            items.fold(library) { lib, item ->
-                val list = requireNotNull(item.list)
-                lib.store(list.copy(name = lib.uniqueName(list.name))).bind(list.id, server, active)
-            }
-        }
+        val updated = repository.changeLists { it.withCatalog(items, server, active) }
         items.forEach { item -> item.importKey?.let { catalogImports.stage(requireNotNull(item.list), it) } }
         updated
     }
@@ -406,17 +462,19 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         return settings.copy(full = settings.full.copy(enabled = enabled, profileId = primary))
     }
 
-    private suspend fun normalize(settings: SavedSettings): SavedSettings {
-        val updated = routingDefaults(settings.unified())
+    private suspend fun normalize(settings: SavedSettings, enableSplit: Boolean = false): SavedSettings {
+        val defaults = routingDefaults(settings.unified())
+        val updated = if (enableSplit) defaults.copy(full = defaults.full.copy(enabled = false)) else defaults
         if (updated != settings) editor.write(SettingsCodec.encode(updated), updated.full)
         return updated
     }
 
     private suspend fun publish(settings: SavedSettings) {
+        adminHandoff.retain(settings.profiles)
         directAdministration.filterValues { route ->
             val before = mutableSettings.value?.profiles?.find { it.id == route.target.profileId }
-            settings.profiles.none { it.id == route.target.profileId && it.hiddenFromRoutes && it == before }
-        }.keys.forEach(::disconnectHiddenAdministration)
+            before == null || before !in settings.profiles
+        }.keys.forEach(::disconnectDirectAdministration)
         mutableVpnDirectoryProfiles.value = mutableVpnDirectoryProfiles.value.refresh(settings.profiles) { id ->
             try { repository.invitationIdentity(id) }
             catch (_: SecretUnavailable) { null }
@@ -451,6 +509,7 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
             editLock.withLock {
                 editor.discard()
                 catalogImports.discard()
+                splitOnFirstRule = null
                 mutableSplitPrompt.value = false
                 publish(routingDefaults(editor.original))
             }
@@ -470,8 +529,10 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
                 rollback?.invoke()
                 throw e
             }
-            if (changes.before.protocolLimit.transport != changes.after.protocolLimit.transport)
-                directAdministration.keys.toList().forEach(::disconnectHiddenAdministration)
+            if (changes.before.protocolLimit.transport != changes.after.protocolLimit.transport) {
+                adminHandoff.clear()
+                directAdministration.keys.toList().forEach(::disconnectDirectAdministration)
+            }
             editor.load(StoredSettings(SettingsCodec.encode(changes.after), changes.after.full, editor.theme))
             publish(changes.after)
             val imports = catalogImports.committed(changes.after.library.lists)

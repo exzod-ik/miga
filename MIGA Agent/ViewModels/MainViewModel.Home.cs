@@ -33,11 +33,14 @@ public partial class MainViewModel
     public bool CanInteractWithConfiguration => !_homeBusy && !_exchangeBusy && !_applyingConfiguration;
     public IEnumerable<ServerTabViewModel> SavedClientProfiles => Servers.Where(tab => tab.RequiresInvitation || !string.IsNullOrWhiteSpace(tab.ProfileId));
     public IEnumerable<ServerTabViewModel> RouteClientProfiles => SavedClientProfiles.Where(tab => !tab.HiddenFromRoutes);
+    public bool IsApplyingConfiguration => _applyingConfiguration;
+    public bool ShowGettingStarted => !HasSavedClientProfiles;
+    public bool ShowAddDisabledProfile => HasSavedClientProfiles && HomeNeedsProfile;
     public bool HasSavedClientProfiles => RouteClientProfiles.Any();
     public bool HomeHasMultipleProfiles => HomeProfiles.Skip(1).Any();
     public bool HomeSplitEnabled => RoutingMode == "split" && HasRoutingRules && HomeHasProfiles;
     public bool CanToggleHomeSplit => CanInteractWithConfiguration && !_serviceTransitionInProgress &&
-        !Servers.Any(server => server.IsBusy) && HasRoutingRules && HomeHasProfiles;
+        !Servers.Any(server => server.IsBusy) && HomeHasProfiles;
     public bool CanAssignRoutes => HomeHasProfiles && CanEditRules;
     public bool HomeSessionConfirmed => _localState == ServiceControllerStatus.Running && !_exchangeNeedsReload &&
         !_applyingConfiguration && !HomeSelectionPending && !ReconnectRequired && _homeSessionState == "ready";
@@ -74,6 +77,7 @@ public partial class MainViewModel
     {
         get
         {
+            if (IsApplyingConfiguration) return HomeSessionText;
             if (HomeSessionConfirmed)
                 return _savedRoutingMode == "split" ? "Подключено · Трафик по правилам" : "Подключено · " + HomePrimary?.DisplayName;
             if (_localState == ServiceControllerStatus.Stopped && !_serviceTransitionInProgress) return "Не подключено";
@@ -157,6 +161,9 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(ReconnectRequired));
         OnPropertyChanged(nameof(HomeSplitEnabled));
         OnPropertyChanged(nameof(ExchangeNeedsReload));
+        OnPropertyChanged(nameof(IsApplyingConfiguration));
+        OnPropertyChanged(nameof(ShowGettingStarted));
+        OnPropertyChanged(nameof(ShowAddDisabledProfile));
         OnPropertyChanged(nameof(HomeNeedsProfile));
         OnPropertyChanged(nameof(HomeShowTunnelAction));
         OnPropertyChanged(nameof(HomeActionText));
@@ -282,7 +289,7 @@ public partial class MainViewModel
             ObserveNegotiatedProtocols(snapshot.Config);
             if (snapshot.Revision == null || _effectiveConfig is not { } effective || !SameConfig(effective, snapshot.Config))
                 throw new IOException("Конфигурация изменилась. Откройте MIGA заново перед подключением.");
-            if (!await StartLocalServiceAsync(snapshot.Revision)) return;
+            if (!await StartLocalServiceAsync(snapshot.Revision, snapshot.Config)) return;
             _runningRoutingMode = snapshot.Config.RoutingMode;
             await RefreshHomeSessionAsync();
         }
@@ -301,7 +308,7 @@ public partial class MainViewModel
         Task.FromResult(EditHomeRouting(profile, IsFullRouting));
 
     internal Task<bool> SetHomeSplitAsync(bool split) =>
-        Task.FromResult((!split || CanToggleHomeSplit) && EditHomeRouting(HomePrimary, full: !split));
+        Task.FromResult((!split || CanToggleHomeSplit && HasRoutingRules) && EditHomeRouting(HomePrimary, full: !split));
 
     private bool EditHomeRouting(ServerTabViewModel? profile, bool full)
     {
@@ -324,6 +331,12 @@ public partial class MainViewModel
         var invitation = ProtocolInvitation.Parse(value);
         if (!_dialogService.ShowYesNo($"Добавить сервер «{invitation.Host}» ({invitation.FirstPort}–{invitation.LastPort})?",
             "Импорт приглашения MIGA")) return;
+        if (CanSaveFirstProfile)
+        {
+            if (!await SaveFirstProfileAsync(value, invitation.Host))
+                throw new InvalidOperationException("Не удалось добавить сервер. Повторите попытку.");
+            return;
+        }
         var context = await ReadExchangeAsync();
         var plan = await UserPackageExchange.PlanDeviceInvitationAsync(context.Current, value, invitation.Host, ReadExchangeAccessAsync);
         if (plan != null)

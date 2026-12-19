@@ -12,6 +12,7 @@ internal sealed class MigaAddServerWindow : Window
     internal enum Method { Import, Ssh }
 
     private (Method Method, string? Payload)? selection;
+    internal string Origin { get; private set; } = "Файл .miga";
 
     internal MigaAddServerWindow(Window owner, Func<Window, string?>? pickFile = null, bool administration = false)
     {
@@ -22,26 +23,18 @@ internal sealed class MigaAddServerWindow : Window
         MaxHeight = SystemParameters.WorkArea.Height;
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        var body = new StackPanel { Margin = new Thickness(18) };
-        var actions = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left };
-        body.Children.Add(actions);
-        Button Add(string title, int spacing = 6)
+        var actions = new ConnectionChoices { Width = 440, Margin = new Thickness(22) };
+        actions.AttachBackButton(actions.GuideHeader);
+        var file = actions.FileChoice;
+        var paste = administration ? null : actions.PasteChoice;
+        var qr = actions.QrChoice;
+        var vps = administration ? null : actions.VpsChoice;
+        if (administration)
         {
-            var button = new Button
-            {
-                Content = title,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                Padding = new Thickness(20, 6, 20, 6),
-                Margin = new Thickness(0, 0, 0, spacing)
-            };
-            actions.Children.Add(button);
-            return button;
+            actions.OwnServer.Visibility = actions.PasteChoice.Visibility = Visibility.Collapsed;
+            ((System.Windows.Controls.Primitives.UniformGrid)file.Parent).Columns = 2;
         }
-        var vps = administration ? null : Add("Новый сервер");
-        var file = Add("Приглашение");
-        var qr = Add("Добавить по QR", 0);
-        Content = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        Content = new ScrollViewer { Content = actions, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         var notifications = NotificationHost.Attach(this);
         PreviewKeyDown += (_, e) =>
         {
@@ -50,12 +43,18 @@ internal sealed class MigaAddServerWindow : Window
             Close();
         };
 
-        void Finish(Method method, string? value = null)
+        void Finish(Method method, string? value = null, string origin = "Файл .miga")
         {
+            Origin = origin;
             selection = (method, value);
             DialogResult = true;
         }
 
+        if (paste != null) paste.Click += (_, _) =>
+        {
+            try { Finish(Method.Import, MigaIncomingData.ValidateQr(Clipboard.GetText()), "Из буфера"); }
+            catch (Exception) { notifications.Show("Приглашение", "В буфере нет действующего приглашения MIGA.", NotificationKind.Error); }
+        };
         if (vps != null) vps.Click += (_, _) => Finish(Method.Ssh);
         file.Click += async (_, _) =>
         {
@@ -65,7 +64,7 @@ internal sealed class MigaAddServerWindow : Window
             try
             {
                 string value = await ClientFileActivation.ReadSelectedFileAsync(path);
-                if (IsVisible) Finish(Method.Import, value);
+                if (IsVisible) Finish(Method.Import, value, System.IO.Path.GetExtension(path).Equals(".miga", StringComparison.OrdinalIgnoreCase) ? "Файл .miga" : "Файл");
             }
             catch (Exception error)
             {
@@ -76,11 +75,11 @@ internal sealed class MigaAddServerWindow : Window
         };
         qr.Click += (_, _) =>
         {
-            if (new MigaQrScanWindow(this).Read() is { } data) Finish(Method.Import, data);
+            if (new MigaQrScanWindow(this).Read() is { } data) Finish(Method.Import, data, "QR-код");
         };
     }
 
-    private static string? PickMigaFile(Window owner)
+    internal static string? PickMigaFile(Window owner)
     {
         var picker = new OpenFileDialog
         {

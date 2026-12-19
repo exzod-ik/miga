@@ -23,6 +23,56 @@ internal static class UserPackageTests
         await CheckRunningServiceImportAsync(confirmedEmpty: true, reloadFails: true, existingProfile: false);
         await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: true);
         await CheckStagedPortUpdateAsync();
+        await CheckStagedPrioritiesAsync();
+    }
+
+    private static async Task CheckStagedPrioritiesAsync()
+    {
+        await CheckStagedPrioritiesAsync(full: false);
+        await CheckStagedPrioritiesAsync(full: true);
+    }
+
+    private static async Task CheckStagedPrioritiesAsync(bool full)
+    {
+        using var temp = new TemporaryConfig();
+        var config = temp.Config;
+        var first = new ServerEntry { ProfileId = new string('a', 32), ServerIp = "8.8.4.4" };
+        var domains = Enumerable.Range(1, 21).Select(i => $"*.site{i}.example").ToArray();
+        var local = new RuleList(Guid.NewGuid().ToString(), "Local", ["work.exe"], domains, ["192.0.2.1-192.0.2.8"]);
+        first.Binding.Lists[local.Id] = true;
+        await config.SaveAsync(new ClientConfig { RoutingMode = "split", PrimaryProfileId = first.ProfileId,
+            Servers = [first], RuleLists = [local] });
+        var profiles = new TestAccess { ReadAccess = _ => Invitation("8.8.4.4", client: 2) };
+        var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(new OfflineService(), config, dialogs, profiles);
+        await model.Initialization;
+        var context = await model.ReadExchangeAsync();
+        var package = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation()));
+        var preview = await UserPackageExchange.PlanAsync(context.Current, package, false, false, profiles.ExportAccessAsync);
+        Assert(await model.StageExchangeAsync(context, preview), "second invitation not staged");
+        var copy = local with { Id = Guid.NewGuid().ToString(), Name = "Second", Ips = ["192.0.2.4-192.0.2.12"] };
+        model.RuleLists.Add(copy);
+        model.Servers.Single(tab => tab.ServerIp == "8.8.8.8").RuleBinding.Lists[copy.Id] = true;
+        model.ListsChanged();
+        var conflicts = model.PlanLists().Intersections;
+        Assert(conflicts.Count == 23 && conflicts.All(row => row.Winner == null) &&
+            !model.ApplyConfigurationCommand.CanExecute(null), "unresolved draft should block Apply");
+        foreach (var row in conflicts) model.RuleChoices[row.Key] = row.Kind == RedirectKind.Domain ? local.Id : copy.Id;
+        model.ListsChanged();
+        Assert(model.PlanLists().Warnings.Count == 0 && model.ApplyConfigurationCommand.CanExecute(null),
+            "resolved draft should allow Apply");
+        if (full) Assert(await model.SetHomeSplitAsync(false) && model.IsFullRouting, "could not switch to full mode");
+        bool applied = await model.SaveAndApplyConfigurationAsync();
+        Assert(applied, "resolved draft failed on Apply: " + model.ApplyPreparedError);
+        var saved = await config.LoadAsync();
+        var reopened = new MainViewModel(new OfflineService(), config, dialogs, profiles);
+        await reopened.Initialization;
+        foreach (var plan in new[] { model.PlanLists(), RulePlan.Create(saved), reopened.PlanLists() })
+            Assert(plan.Intersections.Count == 23 && plan.Intersections.All(row =>
+                row.Winner?.Id == (row.Kind == RedirectKind.Domain ? local.Id : copy.Id)), "lost saved priority");
+        Assert(!model.HasUnsavedChanges && saved.RuleChoices.Count == conflicts.Count &&
+            saved.Servers.Single(s => s.ServerIp == "8.8.8.8").ProfileId == new string('c', 32),
+            "resolved draft lost imported credential or stayed dirty");
     }
 
     private static async Task CheckStagedPortUpdateAsync()
@@ -49,8 +99,255 @@ internal static class UserPackageTests
             "port update did not use isolated access and publish the new ports on Apply");
     }
 
+    private static async Task CheckPriorityExportAsync()
+    {
+        var a = new ServerEntry { ProfileId = new string('a', 32), ServerIp = "8.8.8.8" };
+        var b = new ServerEntry { ProfileId = new string('b', 32), ServerIp = "9.9.9.9" };
+        var left = new RuleList(Guid.NewGuid().ToString(), "First", ["app.exe"], ["chat.example.org"],
+            ["9.9.9.1-9.9.9.10", "2001:4860::1-2001:4860::9"]);
+        var right = new RuleList(Guid.NewGuid().ToString(), "Second", ["app.exe"], ["chat.example.org"],
+            ["9.9.9.4-9.9.9.6", "2001:4860::4-2001:4860::6"]);
+        a.Binding.Lists[left.Id] = b.Binding.Lists[right.Id] = true;
+        var config = new ClientConfig { Servers = [a, b], RuleLists = [left, right] };
+        var all = config.Servers.SelectMany(s => UserPackageExchange.ListRoutes(s, config)).ToArray();
+        UserPackage Selected(IEnumerable<ExportRoute> rules) => UserPackageCodec.Decode(UserPackageExchange.ExportSelection(
+            config, config.Servers.ToHashSet(), rules, false, true, "System"));
+        Task<string> NoAccess(string _) => throw new InvalidOperationException();
+        await Reject(() => UserPackageExchange.ExportAsync(config, config.Servers, [], false, NoAccess), "unresolved export");
+        b.Binding.Lists[right.Id] = false;
+        foreach (var kind in new[] { RedirectKind.Process, RedirectKind.Domain, RedirectKind.Ip })
+        {
+            try { Selected(all.Where(r => r.Kind == kind)); throw new Exception("ambiguous inactive export"); }
+            catch (InvalidDataException ex) when (ex.Message.Contains("выберите один сервер")) { }
+        }
+        b.Binding.Lists[right.Id] = true;
+        Assert(Selected(all.Where(r => r.Server == a)).Servers[0].Domains.SequenceEqual(left.Domains), "selective export");
+        foreach (var intersection in RulePlan.Create(config).Intersections) config.RuleChoices[intersection.Key] = right.Id;
+        foreach (var package in new[] { Selected(all), UserPackageCodec.Decode(
+            await UserPackageExchange.ExportAsync(config, config.Servers, [], false, NoAccess)) })
+        {
+            var first = package.Servers[0];
+            var second = package.Servers[1];
+            Assert(first.Apps.Count == 0 && first.Domains.Count == 0 && second.Apps.SequenceEqual(right.Apps) &&
+                second.Domains.SequenceEqual(right.Domains) && second.Ipv4.SequenceEqual(right.Ips), "wrong priority on export");
+            Assert(first.Ipv4.SequenceEqual(["9.9.9.1-9.9.9.3", "9.9.9.7-9.9.9.10",
+                "2001:4860::1-2001:4860::3", "2001:4860::7-2001:4860::9"]), "lost unshared IP ranges");
+            var imported = await UserPackageExchange.PlanAsync(new(), package, false, false, NoAccess);
+            Assert(imported.Config.Servers.Count == 2 && imported.Skipped.Count == 0 &&
+                imported.Config.Servers.Sum(r => r.RedirectIps.Count) == 6, "resolved export could not be imported");
+        }
+        config.RuleLists[0] = left with { Domains = ["*.example.org"] };
+        var domains = config.Servers.SelectMany(s => UserPackageExchange.ListRoutes(s, config)).Where(r => r.Kind == RedirectKind.Domain);
+        var nested = Selected(domains);
+        var restored = (await UserPackageExchange.PlanAsync(new(), nested, false, false, NoAccess)).Config;
+        foreach (var row in restored.Servers)
+        {
+            row.RequiresInvitation = false;
+            row.Enabled = true;
+            row.ProfileId = Guid.NewGuid().ToString("N");
+        }
+        var after = RulePlan.Create(restored);
+        Assert(after.Warnings.Count == 0 && after.Routes[0].RedirectDomains.SequenceEqual(["*.example.org"]) &&
+            after.Routes[1].RedirectDomains.SequenceEqual(right.Domains), "domain exception lost on activation");
+        config.RuleChoices[RulePlan.Create(config).Intersections.Single(i => i.Kind == RedirectKind.Domain).Key] = left.Id;
+        Assert(Selected(domains).Servers.SelectMany(s => s.Domains).SequenceEqual(["*.example.org"]), "general domain priority lost");
+    }
+
+    private static async Task CheckOldAndroidDomainsAsync()
+    {
+        const string raw = """
+            {"format":"miga-user","version":2,"platform":"android","servers":[
+            {"id":"f6df5563-3961-43f2-914f-b36cddeb4fc4","name":"A","host":"1.1.1.1","ports":[5100,5101],"apps":[],"ipv4":[],"domains":["*.example.org"]},
+            {"id":"48f0197a-050e-4c82-8e90-5d9606169cfa","name":"B","host":"2.2.2.2","ports":[5100,5101],"apps":[],"ipv4":[],"domains":["chat.example.org","other.example.net"]}]}
+            """;
+        foreach (int version in new[] { 1, 2 })
+        {
+            var package = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(raw.Replace("\"version\":2", $"\"version\":{version}")));
+            var preview = await UserPackageExchange.PlanAsync(new(), package, false, true, _ => throw new InvalidOperationException());
+            Assert(preview.Skipped.Any(message => message.Contains("chat.example.org")), "old exception silently activated");
+            var domains = preview.Config.Servers.SelectMany(server => UserPackageExchange.ListRoutes(server, preview.Config));
+            Assert(domains.Select(r => r.Value).SequenceEqual(["*.example.org", "other.example.net"]), "old package changed routes");
+            var onlyB = package with { Servers = [package.Servers[1]] };
+            var single = await UserPackageExchange.PlanAsync(new(), onlyB, false, false, _ => throw new InvalidOperationException());
+            Assert(single.Config.Servers.Single().RedirectDomains.Contains("chat.example.org"), "selected old exception lost");
+        }
+    }
+
+    private static async Task CheckImportedDomainPrioritiesAsync()
+    {
+        var a = new ServerEntry { ProfileId = new string('a', 32), ServerIp = "1.1.1.1", ConnectionName = "A" };
+        var b = new ServerEntry { ProfileId = new string('b', 32), ServerIp = "2.2.2.2", ConnectionName = "B" };
+        var first = new RuleList(Guid.NewGuid().ToString(), "First", [], ["*.example.org"], []);
+        var second = new RuleList(Guid.NewGuid().ToString(), "Second", [], ["chat.example.org", "other.example.net"], []);
+        var source = new ClientConfig { Servers = [a, b], RuleLists = [first, second], RoutingMode = "split", PrimaryProfileId = a.ProfileId };
+        a.Binding.Lists[first.Id] = true;
+        b.Binding.Lists[second.Id] = false;
+        UserPackage Export() => UserPackageCodec.Decode(UserPackageExchange.ExportSelection(source, source.Servers.ToHashSet(),
+            source.Servers.SelectMany(s => UserPackageExchange.ListRoutes(s, source)), true, true, "System"));
+        static ClientConfig Reopen(ClientConfig c) => ClientConfigCodec.Decode(Encoding.UTF8.GetString(RulePlan.Encode(c, new())), out _);
+
+        async Task CheckTransfer(bool enabled)
+        {
+            var target = new ClientConfig { Servers = [new() { ProfileId = a.ProfileId, ServerIp = a.ServerIp, ConnectionName = a.ConnectionName }] };
+            var imported = (await UserPackageExchange.PlanAsync(target, Export(), false, true, _ => throw new InvalidOperationException())).Config;
+            RulePlan.Migrate(imported);
+            var restored = Reopen(imported);
+            var pending = restored.Servers.Single(s => s.RequiresInvitation);
+            pending.ProfileId = Guid.NewGuid().ToString("N");
+            pending.RequiresInvitation = false;
+            pending.Enabled = true;
+            UserPackageExchange.ApplyPending(restored);
+            var plan = RulePlan.Create(Reopen(restored));
+            Assert(plan.Warnings.Count == 0 && plan.Routes[0].RedirectDomains.Contains("*.example.org") &&
+                plan.Routes[1].RedirectDomains.Contains("other.example.net") &&
+                plan.Routes[1].RedirectDomains.Contains("chat.example.org") == enabled, $"wrong domain owner after import, B enabled={enabled}");
+        }
+
+        await CheckTransfer(false);
+        b.Binding.Lists[second.Id] = true;
+        source.RuleChoices[RulePlan.Create(source).Intersections.Single().Key] = second.Id;
+        await CheckTransfer(true);
+
+        var file = Export();
+        var existing = new ClientConfig { Servers = [new() { ProfileId = a.ProfileId, ServerIp = a.ServerIp, ConnectionName = "A" }] };
+        var firstImport = (await UserPackageExchange.PlanAsync(existing, file, false, false, _ => throw new InvalidOperationException())).Config;
+        RulePlan.Migrate(firstImport);
+        var mode = UserPackageExchange.SelectImport(file, new HashSet<string>(), [], true, false);
+        foreach (bool activateFirst in new[] { true, false })
+        {
+            var dest = Reopen(firstImport);
+            void Activate()
+            {
+                var pending = dest.Servers.Single(s => s.RequiresInvitation);
+                pending.ProfileId = Guid.NewGuid().ToString("N");
+                pending.Enabled = true;
+                pending.RequiresInvitation = false;
+                UserPackageExchange.ApplyPending(dest);
+            }
+            if (activateFirst) Activate();
+            dest = (await UserPackageExchange.PlanAsync(Reopen(dest), mode, false, true, _ => throw new InvalidOperationException())).Config;
+            if (!activateFirst) Activate();
+            var restored = Reopen(dest);
+            Assert(restored.RoutingMode == "split" && restored.PrimaryProfileId == a.ProfileId &&
+                RulePlan.Create(restored).Routes[1].RedirectDomains.Contains("chat.example.org"), "mode-only import lost priority");
+        }
+    }
+
+    private static async Task CheckNestedDomainsAsync()
+    {
+        const string root = "*.example.org", branch = "*.sub.example.org", host = "chat.sub.example.org";
+        var servers = Enumerable.Range(0, 3).Select(i => new ServerEntry
+        {
+            ConnectionName = "ABC"[i].ToString(), ProfileId = new string((char)('a' + i), 32), ServerIp = $"{i + 1}.1.1.1"
+        }).ToArray();
+        var lists = new[] { root, branch, host }.Select((domain, i) =>
+            new RuleList(Guid.NewGuid().ToString(), servers[i].ConnectionName, [], [domain], [])).ToArray();
+        for (int i = 0; i < servers.Length; i++) servers[i].Binding.Lists[lists[i].Id] = true;
+        var config = new ClientConfig { Servers = [.. servers], RuleLists = [.. lists] };
+
+        async Task CheckTransfer(int middle, int last, bool excludeLast = false)
+        {
+            foreach (var issue in RulePlan.Create(config).Intersections)
+                config.RuleChoices[issue.Key] = lists[issue.Value == host ? last : middle].Id;
+            var selected = config.Servers.Where(s => !excludeLast || s != servers[2])
+                .SelectMany(s => UserPackageExchange.ListRoutes(s, config));
+            var bytes = UserPackageExchange.ExportSelection(config, config.Servers.ToHashSet(), selected, false, true, "System");
+            var incoming = UserPackageCodec.Decode(bytes);
+            if (excludeLast) Assert(!incoming.Servers.Any(s => s.Domains.Contains(host)), "excluded domain exported");
+            var restored = (await UserPackageExchange.PlanAsync(new(), incoming, false, false, _ => throw new InvalidOperationException())).Config;
+            RulePlan.Migrate(restored);
+            foreach (var row in restored.Servers)
+            {
+                row.RequiresInvitation = false;
+                row.Enabled = true;
+                row.ProfileId = Guid.NewGuid().ToString("N");
+            }
+            if (restored.Servers.Count == 2)
+            {
+                var imported = restored.RuleLists.Single(l => restored.Servers[1].Binding.Lists.ContainsKey(l.Id));
+                Assert(imported.Apps.SequenceEqual(["app.exe"]) && imported.Ips.SequenceEqual(["9.9.9.9"]) &&
+                    imported.Domains.Contains(branch), "mixed import split across lists");
+            }
+            var after = RulePlan.Create(restored);
+            int Owner(string name) => after.Routes.SelectMany((row, i) => row.RedirectDomains.Select(pattern => (pattern, i)))
+                .Where(r => UserPackageCodec.DomainsOverlap(r.pattern, name))
+                .OrderByDescending(r => r.pattern == name).ThenByDescending(r => r.pattern.Length).First().i;
+            Assert(after.Warnings.Count == 0 && Owner("other.example.org") == 0 &&
+                Owner("other.sub.example.org") == middle && Owner(host) == (excludeLast ? middle : last),
+                $"lost nested domain priority: {middle}, {last}, excluded={excludeLast}");
+        }
+
+        await CheckTransfer(1, 2, excludeLast: true);
+        var file = UserPackageCodec.Decode(UserPackageExchange.ExportSelection(config, servers.ToHashSet(),
+            servers.SelectMany(s => UserPackageExchange.ListRoutes(s, config)), false, false, "System"));
+        foreach (int off in Enumerable.Range(0, 3))
+        {
+            var dest = (await UserPackageExchange.PlanAsync(new(), file, false, false, _ => throw new InvalidOperationException())).Config;
+            RulePlan.Migrate(dest);
+            dest.RoutingMode = "split";
+            foreach (int i in Enumerable.Range(0, 3).OrderBy(i => i == off))
+            {
+                var row = dest.Servers[i];
+                row.RequiresInvitation = false;
+                row.Enabled = true;
+                row.ProfileId = Guid.NewGuid().ToString("N");
+                dest = ClientConfigCodec.Decode(Encoding.UTF8.GetString(RulePlan.Encode(dest, new())), out _);
+                var plan = RulePlan.Create(dest);
+                Assert(plan.Warnings.Count == 0 && (!dest.Servers[2].Enabled || plan.Routes[2].RedirectDomains.Contains(host)),
+                    $"partial activation lost the exception, last={off}, activated={i}");
+                if (i != off && plan.Intersections.Any(issue => issue.Value == host))
+                {
+                    var key = plan.Intersections.Single(issue => issue.Value == host).Key;
+                    Assert(dest.RuleChoices.Remove(key, out var winner) && RulePlan.Create(dest).Warnings.Count > 0, "cannot reset imported priority");
+                    dest.RuleChoices[key] = winner!;
+                }
+            }
+        }
+        for (int middle = 0; middle < 2; middle++)
+            for (int last = 0; last < 3; last++) await CheckTransfer(middle, last);
+        config.Servers.RemoveAt(2);
+        config.RuleLists.RemoveAt(2);
+        config.RuleLists[1] = lists[1] with { Apps = ["app.exe"], Ips = ["9.9.9.9"], Domains = [branch, host] };
+        await CheckTransfer(1, 0);
+        await CheckTransfer(1, 1);
+    }
+
+    private static async Task CheckExportInvitationsAsync()
+    {
+        var first = new ServerEntry { ProfileId = new string('a', 32), ServerIp = "8.8.8.8", ControlPorts = new() { Start = 12000, End = 12005 } };
+        var second = new ServerEntry { ProfileId = new string('b', 32), ServerIp = "9.9.9.9", ControlPorts = new() { Start = 12000, End = 12005 },
+            RedirectDomains = ["second.example"] };
+        var config = new ClientConfig { Servers = [first, second], PrimaryProfileId = first.ProfileId };
+        var reads = new List<string>();
+        Task<string> Read(string id)
+        {
+            reads.Add(id);
+            return Task.FromResult(id == first.ProfileId ? Invitation() : Invitation(second.ServerIp, 2, 2));
+        }
+        async Task<UserPackage> Export(params ServerEntry[] servers) => UserPackageCodec.Decode(
+            await UserPackageExchange.ExportSelectionAsync(config, servers.ToHashSet(), UserPackageExchange.ListRoutes(second),
+                true, false, "Dark", Read));
+        var rules = await Export();
+        Assert(rules.Servers.All(row => row.RoutesOnly && row.Invitation == null) && reads.Count == 0,
+            "routes and routing mode read credentials");
+        var mixed = await Export(first);
+        Assert(mixed.Servers[0].Invitation == Invitation() && mixed.Servers[1].Invitation == null &&
+            reads.SequenceEqual([first.ProfileId!]), "wrong credential selection");
+        var both = await Export(first, second);
+        var plan = await UserPackageExchange.PlanAsync(new(), both, false, true, _ => throw new InvalidOperationException());
+        Assert(plan.Access.Count == 2 && both.Servers[1].Invitation == Invitation(second.ServerIp, 2, 2),
+            "both connections must import with their invitations");
+        await Reject(() => UserPackageExchange.ExportSelectionAsync(config, config.Servers.ToHashSet(), [], false, false,
+            "Dark", _ => throw new IOException()), "unavailable invitation silently omitted");
+    }
+
     internal static async Task CheckSelectiveExportAsync()
     {
+        await CheckExportInvitationsAsync();
+        await CheckPriorityExportAsync();
+        await CheckNestedDomainsAsync();
+        await CheckImportedDomainPrioritiesAsync();
+        await CheckOldAndroidDomainsAsync();
         var androidSettings = UserPackageCodec.Decode("""
             {"format":"miga-user","version":2,"platform":"android","servers":[],"settings":{"theme":"Dark","strict_full_mode":true}}
             """u8);
@@ -191,7 +488,7 @@ internal static class UserPackageTests
             await shell.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.DataBind);
             Assert(applyPanel.Visibility == Visibility.Visible && apply.Visibility == Visibility.Visible && !apply.IsEnabled,
                 "Apply must remain visible and disabled without changes");
-            var applyLabel = (TextBlock)apply.Content;
+            Assert(Equals(apply.Content, "Применить изменения"), "unexpected Apply button label");
             var compactRefresh = new Button { Style = (Style)shell.FindResource("CompactRefreshButtonStyle") };
             ButtonBase[] iconButtons = [compactRefresh, (Button)shell.FindName("RefreshDiagnosticsStatusButton"),
                 (ToggleButton)shell.FindName("MssHelpButton"), (ToggleButton)shell.FindName("DnsHelpButton")];
@@ -200,7 +497,7 @@ internal static class UserPackageTests
                 ThemePreference.Apply(Application.Current, theme);
                 apply.ApplyTemplate();
                 Assert(!Equals(apply.Background, shell.FindResource("MigaBrandBrush")) &&
-                    Equals(applyLabel.Foreground, shell.FindResource("TextFillColorDisabledBrush")),
+                    Equals(apply.Foreground, shell.FindResource("TextFillColorDisabledBrush")),
                     $"Apply does not use the disabled appearance in {theme} mode");
                 foreach (var icon in iconButtons)
                 {
@@ -271,7 +568,7 @@ internal static class UserPackageTests
                     Equals(navigation.Foreground, shell.FindResource(light ? "TextFillColorPrimaryBrush" : "TextOnAccentFillColorSelectedTextBrush")),
                     $"Unexpected active navigation colors in {theme} mode");
                 Assert(Equals(apply.Background, brandBrush) &&
-                    Equals(applyLabel.Foreground, shell.FindResource("TextOnAccentFillColorSelectedTextBrush")),
+                    Equals(apply.Foreground, shell.FindResource("TextOnAccentFillColorSelectedTextBrush")),
                     $"Enabled Apply does not use the brand fill and accent text in {theme} mode");
             }
             Assert(linkText.Parent is StackPanel footer && footer.Orientation == Orientation.Vertical &&
@@ -418,6 +715,7 @@ internal static class UserPackageTests
         await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: false);
         await CheckRunningServiceImportAsync(confirmedEmpty: false, reloadFails: false, existingProfile: true);
         await CheckApplyAsync(package);
+        await CheckStagedPrioritiesAsync();
         Console.WriteLine("User package: Android fixture, selective access, scoped replacement, dedup, deferred routing, strict schema passed");
     }
 
@@ -448,8 +746,8 @@ internal static class UserPackageTests
             "same pinned server key and client ID did not match after address change");
         await Reject(() => UserPackageExchange.PlanAsync(original, package, true, false, read, [0, 1]),
             "duplicate route assigned to different target profiles");
-        await Reject(() => UserPackageExchange.ExportAsync(original, original.Servers, original.Servers, false, read),
-            "multiple credentials exported to a file");
+        await Reject(() => UserPackageExchange.ExportAsync(original, [first], [outside], false, read),
+            "invitation exported for an unselected server");
 
         using var temp = new TemporaryConfig();
         var profiles = new TestAccess { ReadAccess = id => read(id).GetAwaiter().GetResult() };
@@ -465,6 +763,7 @@ internal static class UserPackageTests
             owner.Show();
             try
             {
+                if (!replace) CheckPendingInvitationPreview(owner, model, context, profiles);
                 Exception? failure = null;
                 async void DrivePreview()
                 {
@@ -475,12 +774,9 @@ internal static class UserPackageTests
                         var matchMode = selectors.Single(box => box.Name == "PackageMatchingMode");
                         var applyMode = selectors.Single(box => box.Name == "PackageApplyMode");
                         var buttons = Elements(dialog).OfType<Button>().ToArray();
-                        var review = buttons.Single(button => Equals(button.Content, "Предпросмотр"));
                         var confirm = buttons.Single(button => Equals(button.Content, "Импортировать"));
-                        Fire(review);
-                        var deadline = DateTime.UtcNow.AddSeconds(3);
-                        while (!review.IsEnabled && DateTime.UtcNow < deadline) await Task.Delay(10);
-                        Assert(review.IsEnabled, "automatic preview timed out");
+                        Assert(!buttons.Any(button => Equals(button.Content, "Предпросмотр")), "manual preview button still present");
+                        await WaitForPreviewAsync(() => Elements(dialog).OfType<ComboBox>().Count(box => box.IsVisible) == 3);
                         Assert(!confirm.IsEnabled && Elements(dialog).OfType<ComboBox>().Count(box => box.IsVisible) == 3,
                             "ambiguous auto match should show one manual choice and require resolution");
                         matchMode.SelectedIndex = 1;
@@ -489,9 +785,17 @@ internal static class UserPackageTests
                         var targets = Elements(dialog).OfType<ComboBox>().Where(box => box.IsVisible && string.IsNullOrEmpty(box.Name)).ToArray();
                         Assert(targets.Length == 2, "manual mode must allow mapping each source");
                         foreach (var target in targets) target.SelectedIndex = 0;
+                        await WaitForPreviewAsync(() => confirm.IsEnabled);
                         Elements(dialog).OfType<CheckBox>().Single(check => check.IsVisible).IsChecked = true;
-                        Fire(review);
-                        Assert(confirm.IsEnabled, "manual 2-to-1 mapping could not be confirmed");
+                        Assert(!confirm.IsEnabled, "routing changes left a stale preview enabled");
+                        await WaitForPreviewAsync(() => confirm.IsEnabled);
+                        targets[1].SelectedIndex = 1;
+                        Assert(!confirm.IsEnabled, "changing a target left a stale preview enabled");
+                        await WaitForPreviewAsync(() => Elements(dialog).OfType<ListBox>().Single().Items.Cast<string>()
+                            .Any(item => item.StartsWith("Не удалось подготовить импорт.")));
+                        Assert(!confirm.IsEnabled, "invalid mapping could be imported");
+                        targets[1].SelectedIndex = 0;
+                        await WaitForPreviewAsync(() => confirm.IsEnabled);
                         if (replace) Fire(confirm);
                         else dialog.Close();
                     }
@@ -630,7 +934,7 @@ internal static class UserPackageTests
             finally { dialog.Close(); }
 
             Exception? previewFailure = null;
-            _ = owner.Dispatcher.InvokeAsync(() =>
+            _ = owner.Dispatcher.InvokeAsync(async () =>
             {
                 var dialog = owner.OwnedWindows.Cast<Window>().Single();
                 try
@@ -640,13 +944,17 @@ internal static class UserPackageTests
                         "package mode labels");
                     Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("В файле: основной сервер")),
                         "package routing summary missing");
+                    var buttons = Elements(dialog).OfType<Button>().ToArray();
+                    var confirm = buttons.Single(button => Equals(button.Content, "Импортировать"));
+                    Assert(!buttons.Any(button => Equals(button.Content, "Предпросмотр")), "manual preview button still present");
+                    await WaitForPreviewAsync(() => confirm.IsEnabled);
                     mode.SelectedIndex = 1;
                     Assert(Elements(dialog).OfType<TextBlock>().Any(text => text.Text.Contains("остальные серверы сохранятся")),
                         "replace scope not explicit");
-                    var buttons = Elements(dialog).OfType<Button>().ToArray();
-                    var confirm = buttons.Single(button => Equals(button.Content, "Импортировать"));
-                    Assert(!confirm.IsEnabled, "file can apply without preview");
-                    Fire(buttons.Single(button => Equals(button.Content, "Предпросмотр")));
+                    Assert(!confirm.IsEnabled, "file can apply a stale preview");
+                    mode.SelectedIndex = 0;
+                    mode.SelectedIndex = 1;
+                    await WaitForPreviewAsync(() => confirm.IsEnabled);
                     Assert(confirm.IsEnabled && Elements(dialog).OfType<ListBox>().Single().Items.Cast<string>()
                         .Any(item => item.Contains("После применения: основной сервер") && item.Contains("режим")),
                         "package preview omitted the resulting routing selection");
@@ -670,6 +978,49 @@ internal static class UserPackageTests
             (await config.LoadAsync()).Servers.Single().ServerIp == host,
             "QR imports the current VPN access without local settings");
         Console.WriteLine("Package WPF: QR selection, disabled and unavailable access, long-host QR decode/import, file preview scope and confirmation passed");
+    }
+
+    private static void CheckPendingInvitationPreview(Window owner, MainViewModel model, ExchangeContext context, TestAccess profiles)
+    {
+        var package = UserPackageCodec.Decode(Encoding.UTF8.GetBytes(Invitation("1.0.0.1", client: 3, key: 3)));
+        var pending = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool started = false;
+        profiles.DelayedRead = _ => { started = true; return pending.Task; };
+        Exception? failure = null;
+        _ = owner.Dispatcher.InvokeAsync(async () =>
+        {
+            var dialog = owner.OwnedWindows.Cast<Window>().Single();
+            try
+            {
+                await WaitForPreviewAsync(() => started);
+                var buttons = Elements(dialog).OfType<Button>().ToArray();
+                Assert(!buttons.Single(button => Equals(button.Content, "Импортировать")).IsEnabled &&
+                    buttons.Single(button => button.IsCancel).IsEnabled, "pending invitation cannot be cancelled safely");
+                var mode = Elements(dialog).OfType<ComboBox>().Single(box => box.Name == "PackageApplyMode");
+                Assert(mode.IsEnabled, "preview blocked the import options");
+                mode.SelectedIndex = 1;
+            }
+            catch (Exception error) { failure = error; }
+            finally { dialog.Close(); }
+        }, DispatcherPriority.Background);
+        try
+        {
+            var result = PackageExchangeWindow.PreviewImport(owner, model, context, package);
+            if (failure != null) throw failure;
+            Assert(result == null && profiles.ImportCount == 0, "closing while matching imported the invitation");
+        }
+        finally
+        {
+            profiles.DelayedRead = null;
+            pending.SetResult(Invitation());
+        }
+    }
+
+    private static async Task WaitForPreviewAsync(Func<bool> ready)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!ready() && DateTime.UtcNow < deadline) await Task.Delay(10);
+        Assert(ready(), "automatic import preview timed out");
     }
 
     private static void Fire(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
@@ -703,7 +1054,7 @@ internal static class UserPackageTests
         Assert(first.RoutingMode == "full" && first.FullRoutingProfileId == id &&
             first.PrimaryProfileId == id && model.HomePrimary?.ProfileId == id && !model.HomeSplitEnabled,
             "first invitation did not save the real profile as the first full route");
-        Assert(!await model.SetHomeSplitAsync(true) && !model.CanToggleHomeSplit, "split mode was offered without rules");
+        Assert(!await model.SetHomeSplitAsync(true) && model.CanToggleHomeSplit, "allow adding the first rule but never enable empty split mode");
         var server = model.HomePrimary!;
         var local = new RuleList(Guid.NewGuid().ToString(), "Test", ["old.exe"], [], []);
         model.RuleLists.Add(local);
@@ -718,7 +1069,7 @@ internal static class UserPackageTests
         model.RuleLists.Remove(local);
         server.RuleBinding.Lists.Remove(local.Id);
         model.ListsChanged();
-        Assert(!model.HomeSplitEnabled && !model.CanToggleHomeSplit && (await config.LoadAsync()).RoutingMode == "split",
+        Assert(!model.HomeSplitEnabled && model.CanToggleHomeSplit && (await config.LoadAsync()).RoutingMode == "split",
             "removing the last rule did not stage disabling split mode");
         Assert(await model.SaveAndApplyConfigurationAsync() && (await config.LoadAsync()).RoutingMode == "full",
             "Apply did not save full routing after removing the last rule");
@@ -865,6 +1216,7 @@ internal static class UserPackageTests
     {
         public Func<Task>? AfterImport { get; set; }
         public Func<string, string>? ReadAccess { get; set; }
+        public Func<string, Task<string>>? DelayedRead { get; set; }
         public int ImportCount { get; private set; }
         public List<string> Removed { get; } = [];
         public List<string> UpdatedPorts { get; } = [];
@@ -875,7 +1227,7 @@ internal static class UserPackageTests
             if (AfterImport != null) await AfterImport();
             return new string('c', 32);
         }
-        public Task<string> ExportAccessAsync(string profileId) => Task.FromResult(
+        public Task<string> ExportAccessAsync(string profileId) => DelayedRead?.Invoke(profileId) ?? Task.FromResult(
             ReadAccess?.Invoke(profileId) ?? throw new InvalidOperationException("unexpected access export"));
         public Task RemoveUnreferencedAccessAsync(string profileId)
         {

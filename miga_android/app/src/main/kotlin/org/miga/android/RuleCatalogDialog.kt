@@ -38,8 +38,7 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, profiles: Li
     var selectedId by remember { mutableLongStateOf(0L) }
     var previewId by remember { mutableLongStateOf(before?.remoteId ?: 0L) }
     var server by remember { mutableStateOf(initial) }
-    var activation by remember { mutableStateOf<Boolean?>(null) }
-    val active = activation ?: (server != null)
+    var active by remember { mutableStateOf(true) }
     val picked = remember { mutableStateMapOf<Long, CatalogItem>() }
     var failure by remember { mutableStateOf("") }
     val next = picked.values.firstOrNull { it.list == null }
@@ -75,8 +74,7 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, profiles: Li
             page = 1
             reload++
         }
-        Surface(Modifier.imePadding().padding(8.dp).widthIn(max = 680.dp).heightIn(max = 720.dp).fillMaxWidth(),
-            shape = MaterialTheme.shapes.extraLarge) {
+        Surface(Modifier.imePadding().fillMaxSize()) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 Text(if (before == null) "Каталог правил" else "Обновление списка",
                     Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.titleLarge)
@@ -120,10 +118,10 @@ internal fun CatalogDialog(library: RuleLibrary, before: RuleList?, profiles: Li
                             }
                         }
                     }
-                    ListActivation(profiles, server, active, true, "Включить", { server = it }, { activation = it })
+                    ListActivation(profiles, server, active, true, "Включить", { server = it }, { active = it })
                     if (failure.isNotEmpty()) Text(failure, color = MaterialTheme.colorScheme.error)
                     Text(if (next != null) "Загрузка…" else "Выбрано списков: ${picked.size} · Правил: ${picked.values.sumOf { it.list?.count ?: 0 }}")
-                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically) {
                         Button({ batch(picked.values.toList(), server, active) }, enabled = picked.isNotEmpty() && next == null) {
                             Text("Импортировать (${picked.size})")
                         }

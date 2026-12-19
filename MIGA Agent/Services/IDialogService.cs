@@ -23,7 +23,7 @@ namespace MIGA_Agent.Services
         /// <summary>
         /// Показать диалог подтверждения (Yes/No)
         /// </summary>
-        bool ShowYesNo(string message, string title = "Подтверждение");
+        bool ShowYesNo(string message, string title = "Подтверждение", bool defaultYes = true);
 
         /// <summary>
         /// Показать диалог с выбором действия при несохранённых изменениях

@@ -81,11 +81,8 @@ class MigaVpnService : VpnService() {
     internal fun usesProfile(id: String) = installed?.profiles?.containsKey(id) == true
 
     internal fun adminTarget(profileId: String, expected: VpnIdentity): VpnAdminTarget? {
-        val profile = installed?.profiles?.get(profileId) ?: return null
-        val (_, key, client) = profile.loginKey.split('/').takeIf { it.size == 3 } ?: return null
-        val identity = VpnIdentity(profile.serverAddress, key)
-        if (identity != expected || transports[profileId]?.sessionReady() != true) return null
-        return VpnAdminTarget(profileId, identity, client)
+        val target = installed?.profiles?.get(profileId)?.adminTarget(profileId) ?: return null
+        return target.takeIf { it.identity == expected && transports[profileId]?.sessionReady() == true }
     }
 
     private fun administrationTransport(target: VpnAdminTarget): ProtocolTransport? =
@@ -263,6 +260,7 @@ class MigaVpnService : VpnService() {
         check(cleanup == null) { cleanup.orEmpty() }
         val session = ++generation
         captureMode = settings.captureMode
+        VpnState.administration?.switchTo(settings.profiles)
         VpnState.begin()
         val manager = getSystemService(ConnectivityManager::class.java)
         val delivery = ServerEventDispatcher(settings.profiles.keys, object : StatsTaskScheduler {
@@ -615,6 +613,7 @@ class MigaVpnService : VpnService() {
         val original = tun
         tun = null
         runCatching { original?.close() }.onFailure { problems.add("TUN ${it.javaClass.simpleName}") }
+        if (!keepForeground) VpnState.administration?.switchTo(emptyMap())
         if (!keepForeground) runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             .onFailure { problems.add("foreground ${it.javaClass.simpleName}") }
         return if (problems.isEmpty()) null else "Cleanup failed: ${problems.joinToString()}"

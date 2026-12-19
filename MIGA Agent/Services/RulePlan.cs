@@ -107,20 +107,45 @@ internal sealed class RulePlan
         return changed;
     }
 
+    internal void RebindChoices(ClientConfig config)
+    {
+        var chosen = Intersections.Where(row => row.Winner != null && row.Winner.Id == config.RuleChoices.GetValueOrDefault(row.Key))
+            .ToDictionary(row => (row.Kind, row.Value));
+        if (chosen.Count == 0) return;
+        foreach (var row in Create(config).Intersections)
+        {
+            if (!chosen.TryGetValue((row.Kind, row.Value), out var previous) || previous.Key == row.Key) continue;
+            var winner = previous.Winner!.Id;
+            if (!row.Candidates.Any(candidate => candidate.Id == winner)) continue;
+            config.RuleChoices.Remove(previous.Key);
+            config.RuleChoices[row.Key] = winner;
+        }
+    }
+
     internal static RulePlan Create(ClientConfig config)
     {
         var plan = new RulePlan();
         var apps = new Dictionary<string, List<Origin>>(StringComparer.OrdinalIgnoreCase);
         var domains = new Dictionary<string, List<Origin>>(StringComparer.OrdinalIgnoreCase);
+        var inactiveDomains = new Dictionary<string, List<Origin>>(StringComparer.OrdinalIgnoreCase);
         var bounds = new SortedDictionary<BigInteger, List<(Origin Rule, int Delta)>>();
         var byId = config.RuleLists.ToDictionary(l => l.Id);
         for (int i = 0; i < config.Servers.Count; i++)
         {
             var server = config.Servers[i];
             plan.Routes.Add(new());
-            if (!server.Enabled || server.HiddenFromRoutes) continue;
+            if (server.HiddenFromRoutes) continue;
             var label = string.IsNullOrEmpty(server.ConnectionName) ? $"Сервер {i + 1}" : server.ConnectionName;
             var identity = server.ProfileId ?? server.SharedId ?? label;
+            if (!server.Enabled)
+            {
+                if (config.RuleChoices.Count > 0)
+                    foreach (var (id, active) in server.Binding.Lists)
+                        if (active && byId.TryGetValue(id, out var list) && list.Source == null)
+                            foreach (var domain in list.Domains)
+                                Bucket(inactiveDomains, domain).Add(new(id, list.Name, i, identity, label, true, domain));
+                continue;
+            }
             if (server.Binding.Manual) Add("legacy:" + identity, label, true, server.RedirectProcesses, server.RedirectDomains, server.RedirectIps);
             foreach (var (id, active) in server.Binding.Lists)
                 if (active && byId.TryGetValue(id, out var list)) Add(id, list.Name, list.Source == null, list.Apps, list.Domains, list.Ips);
@@ -178,8 +203,29 @@ internal sealed class RulePlan
             var all = rules.OrderBy(r => r.Id, StringComparer.Ordinal).ThenBy(r => r.Value, StringComparer.Ordinal).ToArray();
             bool local = all.Any(r => r.Local);
             var top = all.Where(r => r.Local == local).DistinctBy(r => r.Id).ToArray();
-            var group = kind + ":" + string.Join("|", top.Select(r => r.Id + "@" + r.ServerId));
-            string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(group + ":" + value.ToLowerInvariant())));
+            string Group(Origin[] owners, Func<Origin, string> identity) =>
+                kind + ":" + string.Join("|", owners.Select(r => r.Id + "@" + identity(r)));
+            string ChoiceKey(string owners) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owners + ":" + value.ToLowerInvariant())));
+            string? ImportedKey(Origin[] owners)
+            {
+                var shared = ChoiceKey(Group(owners, r => config.Servers[r.Server].SharedId ?? r.ServerId));
+                return config.RuleChoices.ContainsKey(shared) ? shared : null;
+            }
+
+            var group = Group(top, r => r.ServerId);
+            string key = ChoiceKey(group);
+            if (kind == RedirectKind.Domain && config.RuleChoices.Count > 0 && !config.RuleChoices.ContainsKey(key))
+            {
+                key = ImportedKey(top) ?? key;
+                if (local && inactiveDomains.Count > 0 && !config.RuleChoices.ContainsKey(key))
+                {
+                    var extended = top.Concat(Wildcards(value).Where(pattern => pattern != value)
+                        .SelectMany(pattern => inactiveDomains.GetValueOrDefault(pattern) ?? []))
+                        .DistinctBy(r => r.Id).OrderBy(r => r.Id, StringComparer.Ordinal).ToArray();
+                    if (extended.Length > top.Length && ImportedKey(extended) is { } fullKey &&
+                        all.Any(r => r.Id == config.RuleChoices[fullKey] && r.Value == value)) key = fullKey;
+                }
+            }
             var winner = top.All(r => r.Server == top[0].Server) ? top[0] :
                 top.FirstOrDefault(r => r.Id == config.RuleChoices.GetValueOrDefault(key));
             plan.Intersections.Add(new(kind, value, key, group, all, top, winner));
@@ -200,7 +246,7 @@ internal sealed class RulePlan
         return (first, last);
     }
 
-    private static IEnumerable<string> Wildcards(string name)
+    internal static IEnumerable<string> Wildcards(string name)
     {
         var suffix = name.StartsWith("*.") ? name[2..] : name;
         while (suffix.IndexOf('.') is int dot && dot > 0)

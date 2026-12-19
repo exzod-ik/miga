@@ -74,7 +74,12 @@ internal static class RuleCatalog
         if (!Valid(source)) throw new InvalidDataException("Задайте источник правил в настройках.");
         var receipt = importing && id > 0 ? "&import_key=1" : "";
         var url = $"{source}/api.php?platform=windows&include_universal=1&q={Uri.EscapeDataString(query)}&id={id}&page={page}{receipt}";
-        var body = await ReadDocument(url);
+        var body = await ReadDocument(url).ConfigureAwait(false);
+        return await Task.Run(() => Parse(body, id)).ConfigureAwait(false);
+    }
+
+    private static Result[] Parse(string body, long id)
+    {
         var value = body.TrimStart();
         if (value.StartsWith('<')) throw new InvalidDataException("Источник вернул HTML вместо каталога. Проверьте компонент WebView2.");
         using var doc = JsonDocument.Parse(value);

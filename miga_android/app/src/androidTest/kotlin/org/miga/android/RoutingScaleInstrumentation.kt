@@ -2,6 +2,13 @@ package org.miga.android
 
 import android.app.Activity
 import android.app.Instrumentation
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
@@ -204,9 +211,301 @@ class RoutingScaleInstrumentation : Instrumentation() {
         await { VpnState.applied.value == null && MigaVpnService.current == null }
     }
 
+    private fun landscapeRuleEditor() {
+        fun id() = UUID.randomUUID().toString()
+        val a = ServerProfile(id(), "A", "1.1.1.1", 5100, 5101, id())
+        val b = ServerProfile(id(), "B", "2.2.2.2", 5100, 5101, id())
+        val first = RuleList(name = "First", apps = listOf("org.example.calls"),
+            domains = listOf("conflict.example.org", "test.example.org", "route.example.org"), ips = listOf("9.9.9.9"))
+        val second = RuleList(name = "Second", domains = first.domains.take(2))
+        val base = RuleLibrary(listOf(first, second)).bind(first.id, a.id, true).bind(second.id, b.id, true)
+        val saved = SavedSettings(profiles = listOf(a, b), activeProfileId = a.id, library = base)
+        val library = base.copy(choices = mapOf(RoutePlan(saved).intersections.first().key to second.id))
+        val plan = RoutePlan(saved.copy(library = library))
+        val activity = startActivitySync(Intent(targetContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val submitted = java.util.concurrent.LinkedBlockingQueue<RuleList>()
+        try {
+            val screen = activity.resources.configuration
+            check(screen.screenWidthDp > screen.screenHeightDp) { "Run in landscape" }
+            runOnMainSync {
+                activity.setContent {
+                    ListEditor(first, library, saved.profiles, a.id, AppCatalogState(loading = false), plan,
+                        RouteTab.DOMAINS, {}, {}, {}, {}) { updated, _, _, _ -> submitted.add(updated) }
+                }
+            }
+            val labels = listOf("⊗ Конфликт маршрутов", "⚠ Пересечения", first.domains.first(), "Отмена", "Сохранить")
+            val visible = mutableMapOf<String, android.view.accessibility.AccessibilityNodeInfo>()
+            fun collect(node: android.view.accessibility.AccessibilityNodeInfo?) {
+                if (node == null) return
+                if (node.isVisibleToUser && node.text != null) {
+                    labels.firstOrNull { node.text.toString().startsWith(it) }?.let { visible[it] = node }
+                }
+                for (i in 0 until node.childCount) collect(node.getChild(i))
+            }
+            val deadline = SystemClock.elapsedRealtime() + 12000
+            while (true) {
+                visible.clear()
+                collect(uiAutomation.rootInActiveWindow)
+                if (visible.keys.containsAll(labels)) break
+                check(SystemClock.elapsedRealtime() < deadline) { "Missing: ${labels - visible.keys}" }
+                Thread.sleep(100)
+            }
+            var button = visible["Сохранить"]
+            while (button != null && !button.isClickable) button = button.parent
+            check(button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+            check(submitted.poll(3, java.util.concurrent.TimeUnit.SECONDS)?.domains == first.domains)
+        } finally { runOnMainSync { activity.finish() } }
+    }
+
+    private fun emptyCatalogPreview() {
+        val list = RuleList(name = "Empty", source = "https://example.org", version = 1, remoteId = 1)
+        val saved = SavedSettings(library = RuleLibrary(listOf(list)))
+        val activity = startActivitySync(Intent(targetContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val invoked = java.util.concurrent.LinkedBlockingQueue<String>()
+        try {
+            runOnMainSync {
+                activity.setContent {
+                    ListEditor(list, saved.library, emptyList(), null, AppCatalogState(loading = false), RoutePlan(saved),
+                        null, {}, { invoked.add("Закрыть") }, { invoked.add("Обновить") }, { invoked.add("Сделать локальным") }) {
+                            _, _, _, _ -> error("Read-only list was saved")
+                        }
+                }
+            }
+            fun click(node: android.view.accessibility.AccessibilityNodeInfo?, label: String): Boolean {
+                if (node == null) return false
+                if (node.text?.toString() == label) {
+                    var button = node
+                    while (button != null && !button.isClickable) button = button.parent
+                    return button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true
+                }
+                return (0 until node.childCount).any { click(node.getChild(it), label) }
+            }
+            for (label in listOf("Обновить", "Сделать локальным", "Закрыть")) {
+                val deadline = SystemClock.elapsedRealtime() + 10000
+                while (!click(uiAutomation.rootInActiveWindow, label)) {
+                    check(SystemClock.elapsedRealtime() < deadline) { "Missing action: $label" }
+                    Thread.sleep(100)
+                }
+                check(invoked.poll(3, java.util.concurrent.TimeUnit.SECONDS) == label)
+            }
+        } finally { runOnMainSync { activity.finish() } }
+    }
+
+    private fun ruleLists() {
+        val activity = startActivitySync(Intent(targetContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        fun waitFor(message: String, ready: () -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 10000
+            while (!ready()) {
+                check(SystemClock.elapsedRealtime() < deadline) { message }
+                Thread.sleep(100)
+            }
+        }
+        fun find(node: android.view.accessibility.AccessibilityNodeInfo?, label: String): android.view.accessibility.AccessibilityNodeInfo? {
+            if (node == null) return null
+            if (node.text?.toString() == label || node.contentDescription?.toString() == label) return node
+            for (index in 0 until node.childCount) find(node.getChild(index), label)?.let { return it }
+            return null
+        }
+        fun click(label: String) = waitFor("Missing enabled action: $label") {
+            var node = find(uiAutomation.rootInActiveWindow, label)
+            while (node != null && !node.isClickable) node = node.parent
+            node?.isEnabled == true && node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        try {
+            lateinit var model: MigaViewModel
+            runOnMainSync { model = androidx.lifecycle.ViewModelProvider(activity)[MigaViewModel::class.java] }
+            waitFor("Settings not loaded") { model.settings.value != null }
+            val before = checkNotNull(model.settings.value)
+            check(before.profiles.isEmpty()) { "Run on an empty test installation" }
+            fun id() = UUID.randomUUID().toString()
+            val server = ServerProfile(id(), "Primary", "192.0.2.1", 5100, 5101, id())
+            val other = ServerProfile(id(), "Other", "192.0.2.2", 5100, 5101, id())
+            if (fixtureId == "rule-cards") {
+                val first = server.copy(name = "USA")
+                val second = other.copy(name = "192.0.2.2")
+                val local = RuleList(name = "YouTube - domains", domains = listOf("*.youtube.com") +
+                    (1..10).map { "video$it.example.org" })
+                val remote = RuleList(name = "YouTube - domains (2)", domains = local.domains,
+                    source = "https://example.org", remoteId = 1, version = 1)
+                val library = RuleLibrary(listOf(local, remote)).bind(local.id, first.id, true).bind(remote.id, second.id, true)
+                val saved = before.copy(profiles = listOf(first, second), activeProfileId = first.id, library = library)
+                val preview = PackagePreview(before, saved, emptyList(), emptyMap(), emptySet())
+                runOnMainSync { model.applyPackage(preview, {}, { error(it) }) }
+                waitFor("Missing test lists") { model.settings.value?.library?.lists?.size == 2 }
+                click("Правила")
+                waitFor("Missing rule list actions or warning") {
+                    val root = uiAutomation.rootInActiveWindow
+                    listOf("Редактировать", "Просмотр", "⚠ Пересечения с локальными правилами · 11",
+                        "Включить список ${local.name}", "Включить список ${remote.name}").all { find(root, it) != null }
+                }
+                waitForIdleSync()
+                val screen = checkNotNull(uiAutomation.takeScreenshot())
+                targetContext.filesDir.resolve("rule-cards.png").outputStream().use {
+                    check(screen.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                }
+                screen.recycle()
+                click("Включить список ${remote.name}")
+                waitFor("Switch did not disable the catalog list") {
+                    model.settings.value?.library?.assignments?.get(second.id)?.get(remote.id) == false
+                }
+                click("Включить список ${remote.name}")
+                waitFor("Missing restored intersections") {
+                    find(uiAutomation.rootInActiveWindow, "⚠ Пересечения с локальными правилами · 11") != null
+                }
+                click("Просмотр")
+                waitFor("Catalog preview did not open") { find(uiAutomation.rootInActiveWindow, "Из каталога · Только чтение") != null }
+                click("Закрыть")
+                click("Редактировать")
+                waitFor("Editor did not open") { find(uiAutomation.rootInActiveWindow, "Редактор списка") != null }
+                click("Отмена")
+                runOnMainSync { model.discardChanges() }
+                return
+            }
+            val full = before.copy(profiles = listOf(other, server), activeProfileId = other.id,
+                full = FullPreferences(true, server.id))
+            val preview = PackagePreview(before, full, emptyList(), emptyMap(), emptySet())
+            runOnMainSync { model.applyPackage(preview, {}, { error(it) }) }
+            waitFor("Missing primary server") { model.settings.value?.primaryVpnProfile?.id == server.id }
+            click("Раздельное туннелирование")
+            click("Отмена")
+            check(model.settings.value == full)
+            click("Раздельное туннелирование")
+            click("Создать список")
+            waitFor("New list editor did not open for the primary server") {
+                val root = uiAutomation.rootInActiveWindow
+                find(root, "Редактор списка") != null && find(root, server.name + " ▾") != null
+            }
+            click("Отмена")
+            waitFor("Wrong server filter") {
+                val root = uiAutomation.rootInActiveWindow
+                find(root, "Маршрутизация") != null && find(root, server.name + " ▾") != null
+            }
+            val empty = RuleList(name = "Local")
+            runOnMainSync { model.changeLists { it.store(empty).bind(empty.id, server.id, true) } }
+            waitFor("Missing empty list") { model.settings.value?.library?.lists?.contains(empty) == true }
+            check(model.settings.value?.full?.enabled == true && !model.splitPrompt.value)
+            val active = empty.copy(apps = listOf("org.example.calls"))
+            runOnMainSync { model.changeLists { it.store(active) } }
+            waitFor("First rule did not enable split") { model.settings.value?.full?.enabled == false }
+            check(!model.splitPrompt.value && model.dirty.value)
+            check(model.settings.value?.primaryVpnProfile?.id == server.id)
+            runOnMainSync { model.changeLists { it.store(empty) } }
+            waitFor("Lost full mode after removing last rule") { model.settings.value?.full?.enabled == true }
+            click("Туннель")
+            click("Раздельное туннелирование")
+            click("Загрузить из каталога")
+            waitFor("Catalog did not open") { find(uiAutomation.rootInActiveWindow, "Каталог правил") != null }
+            click("Отмена")
+            waitFor("Missing rule lists") { find(uiAutomation.rootInActiveWindow, "Маршрутизация") != null }
+            click("Туннель")
+            waitFor("Missing tunnel") { find(uiAutomation.rootInActiveWindow, "Раздельное туннелирование") != null }
+            click("Правила")
+            runOnMainSync { model.changeLists { it.store(active) } }
+            waitFor("Abandoned split request suppressed the normal prompt") { model.splitPrompt.value }
+            check(model.settings.value?.full?.enabled == true)
+            click("Отмена")
+            runOnMainSync { model.discardChanges() }
+            waitFor("Routing changes escaped the draft") { model.settings.value == before && !model.dirty.value }
+        } finally { runOnMainSync { activity.finish() } }
+    }
+
+    private fun vpsSetupButtons() {
+        val activity = startActivitySync(Intent(targetContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val clicks = java.util.concurrent.LinkedBlockingQueue<VpsSetupAction>()
+        val next = androidx.compose.runtime.mutableStateOf(VpsSetupAction.INSTALL)
+        val showKeys = androidx.compose.runtime.mutableStateOf(false)
+        val decisions = java.util.concurrent.LinkedBlockingQueue<Boolean>()
+        val previous = VpnIdentity("192.0.2.1", "A".repeat(43))
+        val observed = previous.copy(publicKey = "B".repeat(43))
+        fun find(node: android.view.accessibility.AccessibilityNodeInfo?, label: String): android.view.accessibility.AccessibilityNodeInfo? {
+            if (node == null) return null
+            if (node.isVisibleToUser && node.text?.toString() == label) return node
+            for (i in 0 until node.childCount) find(node.getChild(i), label)?.let { return it }
+            return null
+        }
+        try {
+            runOnMainSync {
+                activity.setContent {
+                    MaterialTheme(colorScheme = darkColorScheme().withMigaBrand(true)) {
+                        Surface(Modifier.fillMaxSize()) {
+                            Column(Modifier.systemBarsPadding().padding(horizontal = 15.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                val action = next.value
+                                val title = when (action) {
+                                    VpsSetupAction.INSTALL -> "Установка MIGA"
+                                    VpsSetupAction.RETRY -> "Действия службы"
+                                    else -> "Управление VPS"
+                                }
+                                VpsSetupHeader(title, {}, action, true) { clicks.add(action) }
+                                if (showKeys.value) VpsKeyDialog("VPS", previous, observed) {
+                                    showKeys.value = false
+                                    decisions.add(it)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            var anchor: android.graphics.Rect? = null
+            for (action in VpsSetupAction.entries) {
+                runOnMainSync { next.value = action }
+                val deadline = SystemClock.elapsedRealtime() + 10000
+                while (true) {
+                    var button = find(uiAutomation.rootInActiveWindow, action.label)
+                    while (button != null && !button.isClickable) button = button.parent
+                    if (button != null && button.isEnabled) {
+                        val bounds = android.graphics.Rect()
+                        button.getBoundsInScreen(bounds)
+                        if (anchor == null) anchor = bounds
+                        check(!bounds.isEmpty && bounds.top == anchor.top && bounds.left == anchor.left &&
+                            bounds.right == anchor.right) { "Moved ${action.label}: $bounds vs $anchor" }
+                        check(button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+                        check(clicks.poll(3, java.util.concurrent.TimeUnit.SECONDS) == action)
+                        break
+                    }
+                    check(SystemClock.elapsedRealtime() < deadline) { "Missing ${action.label}" }
+                    Thread.sleep(100)
+                }
+            }
+            for (accept in listOf(false, true)) {
+                runOnMainSync { showKeys.value = true }
+                val deadline = SystemClock.elapsedRealtime() + 10000
+                while (true) {
+                    val root = uiAutomation.rootInActiveWindow
+                    var button = find(root, if (accept) "Да" else "Нет")
+                    while (button != null && !button.isClickable) button = button.parent
+                    if (button != null && button.isEnabled && find(root, previous.serviceFingerprint()) != null &&
+                        find(root, observed.serviceFingerprint()) != null) {
+                        check(button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+                        check(decisions.poll(3, java.util.concurrent.TimeUnit.SECONDS) == accept)
+                        break
+                    }
+                    check(SystemClock.elapsedRealtime() < deadline) { "Missing key dialog or fingerprints" }
+                    Thread.sleep(100)
+                }
+                waitForIdleSync()
+            }
+        } finally { runOnMainSync { activity.finish() } }
+    }
+
     override fun onStart() {
         val result = Bundle()
         try {
+            if (fixtureId in setOf("first-rule", "rule-cards", "empty-catalog", "landscape-rules", "vps-setup")) {
+                when (fixtureId) {
+                    "vps-setup" -> vpsSetupButtons()
+                    "first-rule", "rule-cards" -> ruleLists()
+                    "empty-catalog" -> emptyCatalogPreview()
+                    else -> landscapeRuleEditor()
+                }
+                result.putString(fixtureId, "passed")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (fixtureId == "port-update-artifact") {
                 val file = targetContext.filesDir.resolve("qa-signed-ports.json")
                 val accepted = PortUpdate.parse(file.readText())

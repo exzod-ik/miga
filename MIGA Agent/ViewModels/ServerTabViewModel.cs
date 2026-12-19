@@ -40,10 +40,17 @@ namespace MIGA_Agent.ViewModels
         }
 
         [RelayCommand]
-        private async Task ImportInvitation()
+        private Task ImportInvitation() => ImportFileAsync(false);
+
+        [RelayCommand]
+        private Task ImportPorts() => ImportFileAsync(true);
+
+        private async Task ImportFileAsync(bool portsOnly)
         {
             if (IsBusy) return;
-            var dialog = new OpenFileDialog { Title = "Открыть файл MIGA", Filter = "Файлы MIGA (*.miga;*.miga-ports)|*.miga;*.miga-ports|Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*" };
+            var dialog = portsOnly
+                ? new OpenFileDialog { Title = "Загрузить .miga-ports", Filter = "Порты MIGA (*.miga-ports)|*.miga-ports" }
+                : new OpenFileDialog { Title = "Открыть файл MIGA", Filter = "Файлы MIGA (*.miga;*.miga-ports)|*.miga;*.miga-ports|Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*" };
             if (dialog.ShowDialog() != true) return;
             IsBusy = true;
             try
@@ -51,7 +58,7 @@ namespace MIGA_Agent.ViewModels
                 if (new FileInfo(dialog.FileName).Length > 16384)
                     throw new InvalidDataException("Файл приглашения слишком большой.");
                 var value = (await File.ReadAllTextAsync(dialog.FileName)).Trim();
-                if (Path.GetExtension(dialog.FileName).Equals(".miga-ports", StringComparison.OrdinalIgnoreCase))
+                if (portsOnly || Path.GetExtension(dialog.FileName).Equals(".miga-ports", StringComparison.OrdinalIgnoreCase))
                     await StageControlPortUpdateAsync(value);
                 else
                     await ApplyInvitationAsync(value);

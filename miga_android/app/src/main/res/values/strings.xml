@@ -68,8 +68,6 @@
     <string name="split_mode">По правилам</string>
     <string name="select_full_server">Выберите сервер для полного режима</string>
     <string name="full_strict">Блокировать локальные сети</string>
-    <string name="full_scope">Публичный IPv4 и IPv6 TCP/UDP и системный DNS идут через сервер. Локальная сеть доступна напрямую. Запрос приложения к локальному DNS также может идти напрямую. При обрыве туннельный трафик блокируется.</string>
-    <string name="full_scope_strict">Публичный IPv4 и IPv6 TCP/UDP и системный DNS идут через сервер. Локальная сеть заблокирована. При обрыве туннельный трафик блокируется.</string>
     <string name="await_server_reply">Ожидаем подтверждённый ответ сервера</string>
     <string name="split_traffic">Разделение трафика</string>
     <string name="disable_split">Выключить разделение трафика?</string>

@@ -121,7 +121,7 @@ public partial class MainViewModel
 
     private static bool HasVpnAccess(ServerEntry entry) => entry.Enabled && !entry.RequiresInvitation && entry.ProfileId is { Length: > 0 };
 
-    private static bool UsesProfile(ClientConfig config, ServerEntry entry)
+    internal static bool UsesProfile(ClientConfig config, ServerEntry entry)
     {
         if (!HasVpnAccess(entry)) return false;
         if (config.RoutingMode == "full") return config.FullRoutingProfileId == entry.ProfileId;

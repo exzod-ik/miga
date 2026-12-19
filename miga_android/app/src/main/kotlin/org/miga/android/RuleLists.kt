@@ -217,10 +217,10 @@ internal fun SavedSettings.activeLists(profile: ServerProfile): List<RuleList> {
         library.lists.filter { links[it.id] == true }
 }
 
-internal fun SavedSettings.unified(): SavedSettings {
-    if (assignments.isEmpty() && domainRules.isEmpty() && ipv4Rules.isEmpty()) return this
+internal fun SavedSettings.libraryWithManualRules(servers: List<ServerProfile>): RuleLibrary {
+    if (assignments.isEmpty() && domainRules.isEmpty() && ipv4Rules.isEmpty()) return library
     var lib = library
-    for (profile in profiles) {
+    for (profile in servers) {
         val old = manual(profile)
         if (old.count == 0) continue
         var i = 0
@@ -231,8 +231,13 @@ internal fun SavedSettings.unified(): SavedSettings {
         val list = old.copy(id = id, name = lib.uniqueName("Мои правила · " + profile.name)).normalized()
         lib = lib.store(list).bind(id, profile.id, profile.id !in library.muted)
     }
+    return lib
+}
+
+internal fun SavedSettings.unified(): SavedSettings {
+    if (assignments.isEmpty() && domainRules.isEmpty() && ipv4Rules.isEmpty()) return this
     return copy(assignments = emptyMap(), domainRules = emptyList(), ipv4Rules = emptyList(),
-        library = lib.copy(muted = emptySet()))
+        library = libraryWithManualRules(profiles).copy(muted = emptySet()))
 }
 
 internal class Origin(val list: RuleList, val profile: ServerProfile, val value: String)
@@ -240,6 +245,14 @@ internal data class Intersection(val tab: RouteTab, val value: String, val key: 
     val participants: List<Origin>, val candidates: List<Origin>, val winner: Origin?) {
     fun affects(id: String) = participants.any { it.list.id == id && it.profile.id != winner?.profile?.id }
     val message get() = if (winner == null) "Конфликт · $value" else "$value → ${winner.profile.name} · ${winner.list.name}"
+}
+
+internal inline fun forEachParentWildcard(name: String, visit: (String) -> Unit) {
+    var suffix = name.removePrefix("*.")
+    while ('.' in suffix) {
+        if (name != "*.$suffix") visit("*.$suffix")
+        suffix = suffix.substringAfter('.')
+    }
 }
 
 internal class RoutePlan(saved: SavedSettings) {
@@ -252,14 +265,33 @@ internal class RoutePlan(saved: SavedSettings) {
     init {
         val manualDomains = saved.domainRules.associateBy { it.profileId to it.pattern }
         val manualIps = saved.ipv4Rules.associateBy { it.profileId to Ipv4Interval.parse(it.expression) }
+        val inactiveDomains by lazy(LazyThreadSafetyMode.NONE) {
+            saved.routeProfiles.filterNot { it.enabled }.flatMap { profile ->
+                saved.activeLists(profile.copy(enabled = true)).filter { it.source.isEmpty() }.flatMap { list ->
+                    list.domains.map { Origin(list, profile, it) }
+                }
+            }.groupBy { it.value }
+        }
         fun resolve(tab: RouteTab, value: String, rules: Collection<Origin>): String? {
             val first = rules.first().profile.id
             if (rules.all { it.profile.id == first }) return first
             val local = rules.any { it.list.source.isEmpty() }
             val top = rules.filter { it.list.source.isEmpty() == local }.distinctBy { it.list.id }.sortedBy { it.list.id }
-            val group = tab.name + ":" + top.joinToString("|") { it.list.id + "@" + it.profile.id }
-            val key = java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256")
+            fun groupOf(owners: List<Origin>) = tab.name + ":" + owners.joinToString("|") { it.list.id + "@" + it.profile.id }
+            fun choiceKey(group: String) = java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256")
                 .digest("$group:$value".toByteArray())).toString(16).padStart(64, '0')
+            val group = groupOf(top)
+            var key = choiceKey(group)
+            if (tab == RouteTab.DOMAINS && local && saved.library.choices.isNotEmpty() &&
+                key !in saved.library.choices && inactiveDomains.isNotEmpty()) {
+                val owners = top.toMutableList()
+                forEachParentWildcard(value) { owners.addAll(inactiveDomains[it].orEmpty()) }
+                if (owners.size > top.size) {
+                    val fullKey = choiceKey(groupOf(owners.distinctBy { it.list.id }.sortedBy { it.list.id }))
+                    val selected = saved.library.choices[fullKey]
+                    if (rules.any { it.list.id == selected && it.value == value }) key = fullKey
+                }
+            }
             val winner = if (top.all { it.profile.id == top.first().profile.id }) top.first()
                 else top.find { it.list.id == saved.library.choices[key] }
             intersections.add(Intersection(tab, value, key, group, rules.toList(), top, winner))
@@ -282,11 +314,7 @@ internal class RoutePlan(saved: SavedSettings) {
         packages.forEach { (app, owners) -> resolve(RouteTab.APPS, app, owners)?.let { apps[app] = it } }
         patterns.forEach { (name, owners) ->
             val matches = owners.toMutableList()
-            var suffix = name.removePrefix("*.")
-            while ('.' in suffix) {
-                if (name != "*.$suffix") patterns["*.$suffix"]?.let(matches::addAll)
-                suffix = suffix.substringAfter('.')
-            }
+            forEachParentWildcard(name) { patterns[it]?.let(matches::addAll) }
             resolve(RouteTab.DOMAINS, name, matches)?.let {
                 domains.add(manualDomains[it to name] ?: SavedDomainRule("domain-" + domains.size, it, name))
             }
@@ -303,6 +331,35 @@ internal class RoutePlan(saved: SavedSettings) {
             }
             changes.forEach { (rule, delta) -> if (delta > 0) current.add(rule) else current.remove(rule) }
             start = point
+        }
+    }
+}
+
+internal fun RuleLibrary.withCatalog(items: List<CatalogItem>, server: String?, active: Boolean): RuleLibrary =
+    items.fold(this) { lib, item ->
+        val list = requireNotNull(item.list)
+        lib.store(list.copy(name = lib.uniqueName(list.name))).bind(list.id, server, active)
+    }
+
+internal fun SavedSettings.catalogWarning(library: RuleLibrary, ids: Set<String>): String? {
+    val affected = RoutePlan(copy(library = library)).intersections.filter { row ->
+        row.participants.any { it.list.id in ids }
+    }
+    if (affected.isEmpty()) return null
+    val conflicts = affected.count { it.winner == null }
+    return buildString {
+        append("Пересечений с приоритетом: ${affected.size - conflicts}. Конфликтов: $conflicts.")
+        if (conflicts > 0) append(" Выберите сервер для конфликтующих правил в «Списках правил».")
+        for (row in affected.sortedBy { it.winner != null }) {
+            append("\n\n")
+            append(when {
+                row.winner == null -> "⊗ "
+                row.winner.list.source.isEmpty() -> "⚠ Приоритет локального списка · "
+                else -> "⚠ Приоритет · "
+            })
+            append(row.message)
+            append("\n")
+            append(row.participants.map { "${it.list.name} → ${it.profile.name}" }.distinct().joinToString())
         }
     }
 }

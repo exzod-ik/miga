@@ -2,11 +2,18 @@ using System.IO;
 using System.Text.Json;
 using MIGA_Agent.Models;
 using MIGA_Agent.Services;
+using MIGA_Agent.ViewModels;
 
 internal static class RuleListTests
 {
     internal static void Run()
     {
+        var processes = RuleCatalog.Normalize(RedirectKind.Process,
+            ["BlackDesertLauncher.exe", "BlackDesertPatcher32.pae", "BLACKDESERTPATCHER32.PAE", "a.b", "app.v2.custom"]);
+        Check(processes.SequenceEqual(["blackdesertlauncher.exe", "blackdesertpatcher32.pae", "a.b", "app.v2.custom"]));
+        foreach (string invalid in new[] { "", "app", ".pae", "app.", @"dir\app.pae", "*.pae", "a:b.c", "a\nb.c", new string('x', 254) + ".a" })
+            Check(RoutingRuleInput.Normalize(RedirectKind.Process, invalid) == null);
+
         Check(RuleCatalog.ResolveSource(null) == "https://miga.exzod.dev");
         Check(RuleCatalog.ResolveSource("") == "https://miga.exzod.dev");
         Check(RuleCatalog.ResolveSource("  ") == "https://miga.exzod.dev");
@@ -92,6 +99,17 @@ internal static class RuleListTests
         var routes = RulePlan.Create(decided);
         Check(routes.Warnings.Count == 0 && routes.Routes[1].RedirectDomains.Single() == "chat.example.org");
         Check(routes.Routes[1].RedirectIps.Single() == "1.1.1.4-1.1.1.6" && routes.Routes[0].RedirectIps.Count == 2);
+        var exports = decided.Servers.SelectMany(s => UserPackageExchange.ListRoutes(s, decided)).ToArray();
+        UserPackage Export(IEnumerable<ExportRoute> selected) => UserPackageCodec.Decode(
+            UserPackageExchange.ExportSelection(decided, decided.Servers.ToHashSet(), selected, true, true, "System"));
+        var single = Export(exports.Where(r => r.Server == decided.Servers[0]));
+        Check(single.Servers[0].Ipv4.Contains("1.1.1.1-1.1.1.10") && single.Servers[0].Apps.Contains("one.exe"));
+        var portable = Export(exports);
+        Check(portable.Servers[0].Domains.SequenceEqual(["*.example.org"]) && portable.Servers[1].Domains.SequenceEqual(list.Domains));
+        Check(portable.Servers[0].Apps.SequenceEqual(["two.exe"]) && portable.Servers[1].Apps.SequenceEqual(["one.exe"]));
+        Check(portable.Servers[0].Ipv4.SequenceEqual(["1.1.1.1-1.1.1.3", "1.1.1.7-1.1.1.10"]) &&
+            portable.Servers[1].Ipv4.SequenceEqual(["1.1.1.4-1.1.1.6"]));
+        Check(decided.RuleLists.Any(l => l.Ips.Contains("1.1.1.1-1.1.1.10")));
         decided.Servers[1].Enabled = false;
         Check(RulePlan.Create(decided).Routes[0].RedirectProcesses.Contains("one.exe"));
         a.Binding.Lists[list.Id] = true;

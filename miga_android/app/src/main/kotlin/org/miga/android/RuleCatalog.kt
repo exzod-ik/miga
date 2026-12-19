@@ -14,6 +14,8 @@ internal object RuleCatalog {
 
     fun resolveSource(value: String?) = value.orEmpty().trim().ifEmpty { DEFAULT_SOURCE }
 
+    fun browserSource(value: String) = resolveSource(value).takeIf { RuleList.validSource(it) }
+
     suspend fun load(browser: CatalogBrowser, source: String, search: String = "", page: Int = 1, id: Long = 0, importing: Boolean = false): List<CatalogItem> {
         require(RuleList.validSource(source)) { "Укажите источник правил в настройках" }
         val q = URLEncoder.encode(search, "UTF-8")

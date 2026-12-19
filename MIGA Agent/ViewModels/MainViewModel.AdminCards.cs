@@ -8,10 +8,11 @@ namespace MIGA_Agent.ViewModels;
 
 public partial class MainViewModel
 {
-    internal async Task<IReadOnlyList<AdminCardProfile>> ReadAdminCardProfilesAsync()
+    internal async Task<IReadOnlyList<AdminCardProfile>> ReadAdminCardProfilesAsync(IReadOnlySet<string>? excludedIds = null)
     {
         var primary = HomePrimary;
-        var profiles = SavedClientProfiles.Where(tab => !tab.RequiresInvitation && tab.ProfileId is { Length: 32 })
+        var profiles = SavedClientProfiles.Where(tab => !tab.RequiresInvitation &&
+                tab.ProfileId is { Length: 32 } id && excludedIds?.Contains(id) != true)
             .OrderByDescending(tab => ReferenceEquals(tab, primary))
             .Select(tab => (Tab: tab, Id: tab.ProfileId!, Pending: _pendingInvitations.GetValueOrDefault(tab.ProfileId!)))
             .ToArray();
@@ -71,24 +72,23 @@ public partial class MainViewModel
             RebaseExternalOptions(previous.Config);
             var draft = CaptureClientConfig(validateMss: false);
             var candidates = profiles.Where(target => Servers.Contains(target.Profile) && target.Profile.ProfileId == target.Id &&
-                draft.Servers.Any(row => row.ProfileId == target.Id && AdministrationOnly(draft, row)) &&
-                previous.Config.Servers.Where(row => row.ProfileId == target.Id).All(row => AdministrationOnly(previous.Config, row) &&
+                draft.Servers.Any(row => row.ProfileId == target.Id && HiddenInvitation(draft, row)) &&
+                previous.Config.Servers.Where(row => row.ProfileId == target.Id).All(row =>
                     row.StoredCredentialId == target.Profile.StoredCredentialId && !_pendingInvitations.ContainsKey(target.Id))).ToArray();
             if (candidates.Length == 0) return ids;
             ids.UnionWith(candidates.Select(target => target.Id));
-            var deleted = previous.Config.Servers.Where(row => row.ProfileId is { } id && ids.Contains(id)).ToArray();
-            var desired = previous.Config;
-            if (deleted.Length > 0)
-            {
-                desired = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(previous.Config))!;
-                desired.Servers.RemoveAll(row => row.ProfileId is { } id && ids.Contains(id));
-                if (await _configService.TrySaveWithRevisionAsync(desired, previous) == null)
-                    throw new IOException("Конфигурация изменилась во время удаления приглашений.");
-            }
+            var deleted = previous.Config.Servers.Where(row => row.ProfileId is { } id && ids.Contains(id) &&
+                HiddenInvitation(previous.Config, row)).ToArray();
+            var desired = await SaveWithoutInvitationsAsync(previous, deleted);
+            ids.ExceptWith(desired.Servers.Select(row => row.ProfileId).OfType<string>());
             _restoringEdits = true;
             try
             {
-                foreach (var target in candidates) DiscardProfileTab(target.Profile);
+                foreach (var target in candidates)
+                {
+                    if (_pendingPackageRouting?.Primary == target.Profile.SharedId) _pendingPackageRouting = null;
+                    DiscardProfileTab(target.Profile);
+                }
                 DropUnusedPendingInvitations();
                 AcceptActiveConfig(desired);
             }
@@ -104,8 +104,49 @@ public partial class MainViewModel
         }
     }
 
-    private static bool AdministrationOnly(ClientConfig config, ServerEntry row) => row.HiddenFromRoutes && !row.Enabled &&
-        !row.RequiresInvitation && row.ProfileId != config.PrimaryProfileId && row.ProfileId != config.FullRoutingProfileId &&
+    private async Task<ClientConfig> RemoveExcludedProfilesAsync(ClientConfigSnapshot snapshot, AdminConfigService admin)
+    {
+        var config = snapshot.Config;
+        if (!config.Servers.Any(row => HiddenInvitation(config, row))) return config;
+        try
+        {
+            using var editor = admin.AcquireEditorLock();
+            var directory = await admin.ReadDirectoryAsync();
+            if (directory == null || directory.RemovedProfileIds.Length == 0) return config;
+            var removed = directory.RemovedProfileIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var deleted = config.Servers.Where(row => row.ProfileId is { } id && removed.Contains(id) &&
+                HiddenInvitation(config, row)).ToArray();
+            if (deleted.Length == 0) return config;
+            var desired = await SaveWithoutInvitationsAsync(snapshot, deleted);
+            await RemoveUnusedAccessAsync(desired, deleted.Select(row => row.StoredCredentialId).ToArray());
+            removed.ExceptWith(deleted.Select(row => row.ProfileId!));
+            await admin.SaveAsync(directory.Servers, removed);
+            return desired;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            _dialogService.ShowWarning("Не удалось завершить удаление сохранённых подключений.");
+            return (await _configService.ReadSnapshotAsync()).Config;
+        }
+    }
+
+    private async Task<ClientConfig> SaveWithoutInvitationsAsync(ClientConfigSnapshot previous, ServerEntry[] deleted)
+    {
+        if (deleted.Length == 0) return previous.Config;
+        var desired = JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(previous.Config))!;
+        var ids = deleted.Select(row => row.ProfileId).ToHashSet(StringComparer.Ordinal);
+        desired.Servers.RemoveAll(row => ids.Contains(row.ProfileId));
+        if (desired.PendingPackageRouting is { } pending && deleted.Any(row => row.SharedId == pending.Primary))
+            desired.PendingPackageRouting = null;
+        if (await _configService.TrySaveWithRevisionAsync(desired, previous) == null)
+            throw new IOException("Конфигурация изменилась во время удаления приглашений.");
+        return desired;
+    }
+
+    private static bool HiddenInvitation(ClientConfig config, ServerEntry row) => row.HiddenFromRoutes && !row.Enabled &&
+        !row.RequiresInvitation && row.ProfileId != config.PrimaryProfileId && row.ProfileId != config.FullRoutingProfileId;
+
+    private static bool AdministrationOnly(ClientConfig config, ServerEntry row) => HiddenInvitation(config, row) &&
         (config.PendingPackageRouting is not { } pending || row.SharedId != pending.Primary) &&
         row.Binding.Lists.Count == 0 && row.RedirectProcesses.Count == 0 && row.RedirectIps.Count == 0 && row.RedirectDomains.Count == 0;
 
@@ -232,7 +273,9 @@ public partial class MainViewModel
 
     internal bool DirectAdminAllowed => _savedMaxProtocolVersion != "2.0";
 
-    internal Task<DirectServerAdminSession> OpenDirectAdminSessionAsync(AdminCardProfile profile)
+    internal Func<ClientConfig?, bool, Task>? SyncAdminTunnelAsync { get; set; }
+
+    internal Task<IDirectServerAdminSession> OpenDirectAdminSessionAsync(AdminCardProfile profile)
     {
         if (!DirectAdminAllowed)
             throw new ServerAdminAccessException("Для управления сервером через MIGA нужна версия протокола не ниже 2.1.");

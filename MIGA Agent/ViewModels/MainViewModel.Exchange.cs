@@ -38,6 +38,94 @@ public partial class MainViewModel
         _pendingInvitations.TryGetValue(id, out var invitation) ? Task.FromResult(invitation) :
         _profileAccess.ExportAccessAsync(Servers.FirstOrDefault(tab => tab.ProfileId == id)?.StoredCredentialId ?? id);
 
+    internal bool CanSaveFirstProfile => !HasSavedClientProfiles &&
+        _effectiveConfig != null && !_effectiveConfig.Servers.Any(row => !row.HiddenFromRoutes);
+
+    internal async Task<bool> SaveFirstProfileAsync(string? invitation, string name, AdminCardProfile? restore = null)
+    {
+        if (!CanSaveFirstProfile || !CanInteractWithConfiguration || _serviceTransitionInProgress ||
+            ApplyConfigurationCommand.IsRunning || Servers.Any(tab => tab.IsBusy)) return false;
+        _exchangeBusy = true;
+        NotifyHomeStatus();
+        try
+        {
+            var previous = await _configService.ReadSnapshotAsync();
+            ObserveNegotiatedProtocols(previous.Config);
+            if (_effectiveConfig == null || !SameConfig(previous.Config, _effectiveConfig) || !CanSaveFirstProfile)
+                throw new IOException("Настройки изменились. Откройте приглашение заново.");
+            ClientConfig desired;
+            ServerEntry entry;
+            if (restore != null)
+            {
+                if (!Servers.Contains(restore.Profile) || !restore.Profile.HiddenFromRoutes ||
+                    restore.Profile.ProfileId != restore.Id || restore.Profile.RequiresInvitation ||
+                    _pendingInvitations.ContainsKey(restore.Id)) return false;
+                desired = ClientConfigCodec.Decode(JsonSerializer.Serialize(previous.Config), out _);
+                entry = desired.Servers.Single(row => row.ProfileId == restore.Id && row.HiddenFromRoutes);
+                entry.HiddenFromRoutes = false;
+                entry.Enabled = true;
+            }
+            else
+            {
+                var plan = await UserPackageExchange.PlanDeviceInvitationAsync(previous.Config,
+                    invitation!, name, ReadExchangeAccessAsync);
+                if (plan == null) throw new InvalidOperationException("Этот доступ уже сохранён. Подключите устройство в администрировании сервера.");
+                desired = plan.Config;
+                entry = plan.Access.Single().Target;
+            }
+            if (!CanSaveFirstProfile) return false;
+            string? credential = null;
+            try
+            {
+                if (restore == null)
+                {
+                    credential = await _profileAccess.ImportNewAsync(invitation!, []);
+                    UserPackageExchange.RemapProfileId(desired, entry.ProfileId!, credential);
+                    entry.ProfileId = credential;
+                }
+                desired.PrimaryProfileId = desired.FullRoutingProfileId = entry.ProfileId!;
+                desired.RoutingMode = "full";
+                desired.PendingPackageRouting = null;
+                ClientConfigCodec.Validate(desired);
+                if (await _configService.TrySaveWithRevisionAsync(desired, previous) == null)
+                    throw new IOException("Настройки изменились. Сервер не добавлен.");
+            }
+            catch
+            {
+                if (credential != null) await RemoveUnusedAccessAsync((await _configService.ReadSnapshotAsync()).Config, credential);
+                throw;
+            }
+            _restoringEdits = true;
+            _editingRoutingBatch = true;
+            try
+            {
+                var tab = restore?.Profile ?? CreateServerTab();
+                if (restore == null)
+                {
+                    foreach (var empty in Servers.Where(v => !v.IsDirty && !v.RequiresInvitation && string.IsNullOrEmpty(v.ProfileId)).ToArray())
+                        DiscardProfileTab(empty);
+                    tab.LoadFrom(entry);
+                    Servers.Add(tab);
+                }
+                else
+                {
+                    tab.HiddenFromRoutes = false;
+                    tab.Enabled = true;
+                }
+                SelectedServer = tab;
+                _pendingPackageRouting = null;
+                SetRoutingSelection(tab, true);
+                AcceptActiveConfig(desired);
+            }
+            finally { _restoringEdits = false; _editingRoutingBatch = false; }
+            RefreshEditedRouting(offerSplit: false);
+            RecalculateConflicts();
+            UpdatePendingEdits();
+            return true;
+        }
+        finally { _exchangeBusy = false; NotifyHomeStatus(); }
+    }
+
     internal async Task<bool> StageExchangeAsync(ExchangeContext context, ExchangePreview preview)
     {
         if (!CanInteractWithConfiguration || ApplyConfigurationCommand.IsRunning || _serviceTransitionInProgress ||

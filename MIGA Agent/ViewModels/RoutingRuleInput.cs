@@ -19,7 +19,7 @@ internal static class RoutingRuleInput
     }
 
     private static string? NormalizeProcess(string value) =>
-        value.Length is > 4 and <= 255 && value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+        value.Length <= 255 && value.LastIndexOf('.') > 0 && !value.EndsWith('.') &&
         !value.Any(c => char.IsControl(c) || "<>:\"/\\|?*".Contains(c))
             ? value.ToLowerInvariant() : null;
 

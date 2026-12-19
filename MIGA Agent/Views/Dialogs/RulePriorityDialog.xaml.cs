@@ -167,7 +167,7 @@ public partial class RulePriorityDialog : Window
     internal void OfferConversion(string name, Func<bool> convert)
     {
         MakeLocal.Visibility = Visibility.Visible;
-        _conversionHint = $"Сделать «{name}» локальным и открыть редактор";
+        _conversionHint = $"Сделать «{name}» локальным";
         System.Windows.Automation.AutomationProperties.SetName(MakeLocal, _conversionHint);
         MakeLocal.ToolTip = _conversionHint;
         MakeLocal.Click += (_, _) =>

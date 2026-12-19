@@ -302,10 +302,12 @@ class EndToEndInstrumentation : Instrumentation() {
         val expectedPin = config.getString("sshFingerprint")
         val address = config.getString("serverAddress")
 
-        stage = "first SSH connection reports the verified fingerprint"
-        val first = runCatching { VpsAccess.connect(host, port, user, "", password) {} }
-        first.getOrNull()?.close()
-        check((first.exceptionOrNull() as? VpsAccess.UnknownHostKey)?.fingerprint == expectedPin)
+        stage = "first SSH connection pins the fingerprint before authentication"
+        var pinned: String? = null
+        val first = VpsAccess.connect(host, port, user, "", password, { pinned = it }) {
+            check(pinned == expectedPin)
+        }
+        try { check(first.connected && pinned == expectedPin) } finally { first.close() }
 
         stage = "changed SSH fingerprint is rejected"
         val wrongPin = "SHA256:" + (if (expectedPin[7] == 'A') 'B' else 'A') + expectedPin.substring(8)

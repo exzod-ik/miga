@@ -32,7 +32,7 @@ public partial class RuleListPreviewDialog : Window
     {
         InitializeComponent();
         Title = list.Name;
-        SourceInfo.Text = $"Из каталога · v{list.Version}";
+        SourceInfo.Text = $"Просмотр · Из каталога · Только чтение · v{list.Version}";
         _listId = list.Id;
         _plan = plan;
         _resolve = resolve;
@@ -43,7 +43,7 @@ public partial class RuleListPreviewDialog : Window
             new Category(RedirectKind.Ip, "IP", list.Ips)
         }.Where(c => c.Values.Length > 0).ToArray();
         int longest = Math.Max(list.Apps.Length, Math.Max(list.Domains.Length, list.Ips.Length));
-        Height = Math.Min(SystemParameters.WorkArea.Height, 225 + 32 * Math.Min(12, longest));
+        Height = Math.Min(SystemParameters.WorkArea.Height, 270 + 32 * Math.Min(12, longest));
         if (categories.Length <= 1)
         {
             var only = categories.FirstOrDefault();
@@ -59,6 +59,12 @@ public partial class RuleListPreviewDialog : Window
         }
         Search.IsEnabled = list.Count > 0;
         ShowCategory(categories.FirstOrDefault());
+    }
+
+    internal void RefreshPlan(RulePlan plan)
+    {
+        _plan = plan;
+        ShowCategory(_category);
     }
 
     private void ShowCategory(Category? category)
@@ -80,6 +86,8 @@ public partial class RuleListPreviewDialog : Window
                 CommonLink.SetResourceReference(Hyperlink.ForegroundProperty,
                     winner == null ? "MigaRuleConflictBrush" : "SystemFillColorCautionBrush");
                 CommonLink.Tag = issues;
+                Summary.Background = (System.Windows.Media.Brush)new System.Windows.Media.BrushConverter()
+                    .ConvertFromString(winner == null ? "#26EB4242" : "#27EEAA19")!;
                 Summary.Visibility = Visibility.Visible;
             }
             _rows = category.Values.Select(value => new Row(value, common ? [] : byValue[value].DistinctBy(i => i.Key).ToArray())).ToArray();

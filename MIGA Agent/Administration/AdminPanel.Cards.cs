@@ -15,7 +15,18 @@ public partial class AdminPanel
     private Task? accessCheck;
     private long cardSelection;
     private bool directSessionsDisposed;
-    internal MainViewModel? AdminModel { get; set; }
+    private MainViewModel? adminModel;
+    internal MainViewModel? AdminModel
+    {
+        get => adminModel;
+        set
+        {
+            if (adminModel?.SyncAdminTunnelAsync == SyncAdminTunnelAsync) adminModel.SyncAdminTunnelAsync = null;
+            adminModel = value;
+            if (value != null) value.SyncAdminTunnelAsync = SyncAdminTunnelAsync;
+        }
+    }
+    internal Func<AdminCardProfile, Task<IDirectServerAdminSession>>? OpenDirectSession { get; set; }
     internal Func<string, int, string, bool>? CardPinCheck { get; set; }
 
     private ServerAdministrationCard GetSshCard(ManagedServerViewModel server)
@@ -56,6 +67,7 @@ public partial class AdminPanel
         foreach (var removed in cards.Except(next))
         {
             removed.VpnAtSameHost = null;
+            removed.PausedDirect = null;
             if (removed.DirectSession is not null) removed.SetDirectSession(null);
         }
         cards = next;
@@ -109,7 +121,7 @@ public partial class AdminPanel
             Matches(profile.Host) && Matches(profile.Profile.ServerIp)) ? vpn : null;
     }
 
-    internal async Task<bool> OpenProfileCardAsync(ServerTabViewModel profile)
+    internal async Task<bool> OpenProfileCardAsync(ServerTabViewModel profile, bool invitations = false)
     {
         if (!ready) return false;
         for (var attempt = 0; attempt < 2; attempt++)
@@ -117,7 +129,17 @@ public partial class AdminPanel
             var item = cardProfiles.FirstOrDefault(row => ReferenceEquals(row.Profile, profile) && row.Id == profile.ProfileId);
             if (item != null && identityCards.TryGetValue(item.Fingerprint, out var card) && cards.Contains(card))
             {
-                ShowDetails(card);
+                if (!invitations)
+                {
+                    ShowDetails(card);
+                    return true;
+                }
+                var ready = ShowDetailsAsync(card);
+                long selection = cardSelection;
+                await ready;
+                if (selection == cardSelection && VpsDetails.IsVisible && ReferenceEquals(VpsDetails.Content, card) &&
+                    card.IsAvailable && card.ShowOperations && card.Profiles.Contains(item) && profile.ProfileId == item.Id)
+                    await OpenAdminSectionAsync(card, "clients");
                 return true;
             }
             if (attempt == 0) await RefreshQuickProfilesAsync();
@@ -191,6 +213,11 @@ public partial class AdminPanel
                     continue;
                 var channel = new ServerAdminChannel($"M.I.G.A. {session.Protocol}", initiator, host, capabilities, request,
                     ProfileId: profileId, CheckPortTarget: () => model.CheckOnlineControlPortsTargetAsync(profileId, host));
+                if (!channel.Supports("management"))
+                {
+                    reasons.Add("недостаточно прав администратора");
+                    continue;
+                }
                 if (supported?.Invoke(channel) == false)
                 {
                     verified ??= candidate;
@@ -198,7 +225,7 @@ public partial class AdminPanel
                     continue;
                 }
                 card.ObserveVpnAccess(check, candidate,
-                    $"M.I.G.A. {session.Protocol} · сеанс готов · Администратор сервера ({candidate.Profile.DisplayName})");
+                    $"Администратор сервера · Управление доступно через туннель MIGA {session.Protocol} ({candidate.Profile.DisplayName})");
                 return channel;
             }
             catch (SshCommandFailure error) when (error.ServerErrorCode == "permission_denied")
@@ -217,7 +244,7 @@ public partial class AdminPanel
     }
 
     private static async Task<ServerAdminChannel> ReadDirectChannelAsync(ServerAdministrationCard card,
-        DirectServerAdminSession session, AdminCardProfile target, Func<bool> current)
+        IDirectServerAdminSession session, AdminCardProfile target, Func<bool> current)
     {
         var request = ServerAdministration.ViaVpn((id, command) => session.RequestAsync(id, command, current));
         JsonElement capabilities;
@@ -244,7 +271,7 @@ public partial class AdminPanel
             return;
         }
         if (!card.CanStartDirectSession) return;
-        var candidates = card.Profiles.Where(profile => profile.Profile.HiddenFromRoutes).ToArray();
+        var candidates = card.DirectProfiles.ToArray();
         if (candidates.Length == 1) await ConnectAsync(candidates[0]);
         else if (candidates.Length > 1)
         {
@@ -259,32 +286,68 @@ public partial class AdminPanel
             menu.IsOpen = true;
         }
 
-        async Task ConnectAsync(AdminCardProfile target) => await WithCardAsync(card, async () =>
+        async Task ConnectAsync(AdminCardProfile target) => await WithCardAsync(card, () =>
+            ConnectDirectAsync(card, target, model, () => ReferenceEquals(VpsDetails.Content, card)), viaMiga: true);
+    }
+
+    private async Task ConnectDirectAsync(ServerAdministrationCard card, AdminCardProfile target,
+        MainViewModel model, Func<bool> current)
+    {
+        var credential = target.Profile.StoredCredentialId;
+        bool Current() => !directSessionsDisposed && current() && model.DirectAdminAllowed &&
+            card.CanStartDirectSession && card.SshRecords.All(record => record.IsNotBusy) &&
+            card.DirectProfiles.Contains(target) && target.Profile.StoredCredentialId == credential;
+        if (!model.DirectAdminAllowed)
+            throw new ServerAdminAccessException("Для управления сервером через MIGA нужна версия протокола не ниже 2.1.");
+        if (!Current()) return;
+        var session = await (OpenDirectSession ?? model.OpenDirectAdminSessionAsync)(target);
+        try
         {
-            var credential = target.Profile.StoredCredentialId;
-            bool Current() => !directSessionsDisposed && ReferenceEquals(VpsDetails.Content, card) &&
-                card.CanStartDirectSession && card.SshRecords.All(record => record.IsNotBusy) &&
-                card.Profiles.Contains(target) && target.Profile.HiddenFromRoutes && target.Profile.ProfileId == target.Id &&
-                target.Profile.StoredCredentialId == credential;
+            await ReadDirectChannelAsync(card, session, target, Current);
             if (!Current()) return;
-            var session = await model.OpenDirectAdminSessionAsync(target);
+            card.SetDirectSession(session, target);
+            card.VpnStatus = "MIGA · Администратор сервера";
+        }
+        finally
+        {
+            if (!ReferenceEquals(card.DirectSession, session)) await session.DisconnectAsync();
+        }
+    }
+
+    private async Task SyncAdminTunnelAsync(ClientConfig? config, bool preparing)
+    {
+        if (directSessionsDisposed || AdminModel is not { } model) return;
+        var active = config?.Servers.Where(entry => MainViewModel.UsesProfile(config, entry))
+            .Select(entry => entry.StoredCredentialId).ToHashSet(StringComparer.Ordinal);
+        await Task.WhenAll(identityCards.Values.ToArray().Select(async card =>
+        {
+            if (card.IsDirectConnected && card.DirectSession is { } session && card.DirectProfile is { } profile &&
+                profile.Profile.StoredCredentialId is { } credential && active?.Contains(credential) == true)
+            {
+                card.PausedDirect = (profile, credential);
+                card.SetDirectSession(null);
+                card.ObserveVpnAccess(card.BeginVpnCheck(), null, "Проверяем управление через туннель MIGA…");
+                await session.DisconnectAsync();
+            }
+            if (preparing || card.PausedDirect is not { } paused || active?.Contains(paused.Credential) == true) return;
+            card.PausedDirect = null;
+            card.ObserveVpnAccess(card.BeginVpnCheck(), null, "Сеанс управления MIGA не открыт.");
+            if (!model.DirectAdminAllowed || !card.IsAvailable || !card.CanStartDirectSession ||
+                !model.SavedClientProfiles.Contains(paused.Profile.Profile) ||
+                paused.Profile.Profile.StoredCredentialId != paused.Credential || !card.DirectProfiles.Contains(paused.Profile)) return;
+            card.Busy = true;
             try
             {
-                await ReadDirectChannelAsync(card, session, target, () => model.DirectAdminAllowed && Current());
-                if (!model.DirectAdminAllowed || !Current())
-                {
-                    session.Dispose();
-                    return;
-                }
-                card.SetDirectSession(session, target);
-                card.VpnStatus = "MIGA · Администратор сервера";
+                await ConnectDirectAsync(card, paused.Profile, model, () =>
+                    cards.Contains(card) && model.SavedClientProfiles.Contains(paused.Profile.Profile));
             }
-            catch
+            catch (Exception error)
             {
-                session.Dispose();
-                throw;
+                card.VpnStatus = "Не удалось восстановить управление по MIGA. " +
+                    SshCommandErrors.UserMessage(error, useSshFallback: false);
             }
-        }, viaMiga: true);
+            finally { card.Busy = false; }
+        }));
     }
 
     private async Task<(ServerAdminChannel? Channel, string? Failure)> FindSshChannelAsync(ServerAdministrationCard card,
@@ -342,11 +405,13 @@ public partial class AdminPanel
         VpsDetails.Content = card;
     }
 
-    private async Task RefreshCardStatusAsync(ServerAdministrationCard card, bool vpnOnly = false)
+    private async Task RefreshCardStatusAsync(ServerAdministrationCard card, bool vpnOnly = false,
+        ManagedServerViewModel? connecting = null)
     {
         long selection = cardSelection;
         bool IsCurrent() => cardSelection == selection && VpsDetails.IsVisible &&
-            ReferenceEquals(VpsDetails.Content, card) && card.IsAvailable;
+            ReferenceEquals(VpsDetails.Content, card) && card.CanCheckAccess(connecting) &&
+            (connecting == null || connecting.IsSshConnected && card.SshActionServer == connecting);
         if (!IsCurrent()) return;
         if (accessCheck is { } active)
         {
@@ -370,7 +435,12 @@ public partial class AdminPanel
 
     internal async Task ProbeCardAccessAsync(ServerAdministrationCard card, Func<bool>? isCurrent = null, bool vpnOnly = false)
     {
-        if (!vpnOnly) await FindSshChannelAsync(card, isCurrent: isCurrent);
+        if (!vpnOnly)
+        {
+            await FindSshChannelAsync(card, isCurrent: isCurrent);
+            if (isCurrent?.Invoke() != false && card.Ssh is { CanIssueDevice: true } server)
+                await server.RefreshQuickProfilesAsync();
+        }
         try { await FindVpnChannelAsync(card, isCurrent: isCurrent); }
         catch (Exception error) when (IsChannelUnavailable(error))
         {
@@ -424,6 +494,15 @@ public partial class AdminPanel
         await ChooseHiddenInvitationAsync(button, card, async target =>
         {
             var current = await model.ReadAdminCardProfilesAsync();
+            if (current.Contains(target) && model.CanSaveFirstProfile)
+            {
+                if (await model.SaveFirstProfileAsync(null, target.Profile.DisplayName, target))
+                {
+                    await RefreshQuickProfilesAsync();
+                    (Window.GetWindow(this) as MainWindow)?.ShowTunnel();
+                }
+                return;
+            }
             if (current.Contains(target) && model.StageRouteVisibility(target, hidden: false))
             {
                 await RefreshQuickProfilesAsync();
@@ -499,6 +578,24 @@ public partial class AdminPanel
     private async void OpenAdminSection_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { DataContext: ServerAdministrationCard card, Tag: string section }) return;
+        if (card.LegacyActions)
+        {
+            if (card.Ssh is not { ShowVpsActions: true } server) return;
+            var command = section switch
+            {
+                "clients" => server.ManageClientsCommand,
+                "diagnostics" => server.OpenDiagnosticsCommand,
+                "ports" => server.OpenControlPortsCommand,
+                _ => null
+            };
+            if (command?.CanExecute(null) == true) await command.ExecuteAsync(null);
+            return;
+        }
+        if (card.ShowOperations) await OpenAdminSectionAsync(card, section);
+    }
+
+    private async Task OpenAdminSectionAsync(ServerAdministrationCard card, string section)
+    {
         await WithCardAsync(card, async () =>
         {
             var owner = Window.GetWindow(this);
@@ -580,18 +677,19 @@ public partial class AdminPanel
                 window.ShowDialog();
             }
 
-            async Task ImportAsync(string invitation)
-            {
-                if (card.Fingerprint is not { } fingerprint ||
-                    ProtocolInvitation.Parse(invitation).ServerKeyFingerprint != fingerprint)
-                    throw new InvalidDataException("Ключ службы в приглашении изменился.");
-                if (importNamedQuickProfile is { } import)
-                {
-                    if (!await import(invitation, card.DisplayName)) throw new OperationCanceledException();
-                }
-                else if (!await importInvitation(invitation)) throw new OperationCanceledException();
-            }
+            Task ImportAsync(string invitation) => ImportCardInvitationAsync(card, invitation);
         });
+    }
+
+    private async Task ImportCardInvitationAsync(ServerAdministrationCard card, string invitation)
+    {
+        if (card.Fingerprint is not { } fingerprint ||
+            ProtocolInvitation.Parse(invitation).ServerKeyFingerprint != fingerprint)
+            throw new InvalidDataException("Ключ службы в приглашении изменился.");
+        var imported = importNamedQuickProfile is { } import
+            ? await import(invitation, card.DisplayName)
+            : await importInvitation(invitation);
+        if (!imported) throw new OperationCanceledException();
     }
 
     internal static Task<bool> IsOnlinePortsAvailableAsync(ServerAdminChannel channel) =>
@@ -630,8 +728,6 @@ public partial class AdminPanel
             if (issued is null)
             {
                 bool recover = card.Operations.CanRecoverIssuance;
-                if (recover && !dialogs.ShowYesNo(
-                    "Запросить результат выдачи в исходном канале с прежним идентификатором?", "Проверить исход")) return;
                 var channel = await FindChannelAsync(card, requiredInitiator: card.Operations.RequiredCheckInitiator);
                 var result = await card.Operations.CheckAsync(channel, recover);
                 issued = result.Invitation;
@@ -647,10 +743,8 @@ public partial class AdminPanel
                 }
             }
             string value = ProtocolInvitation.ReadIssuedInvitation(issued.Result);
-            var invitation = new InvitationWindow(async payload =>
-            {
-                if (!await importInvitation(payload)) throw new OperationCanceledException();
-            }, true, value, true, issued.AdminRole) { Owner = Window.GetWindow(this) };
+            var invitation = new InvitationWindow(payload => ImportCardInvitationAsync(card, payload),
+                true, value, true, issued.AdminRole) { Owner = Window.GetWindow(this) };
             invitation.ContentRendered += (_, _) => card.Operations.AcknowledgeInvitation(issued.Id);
             invitation.ShowDialog();
         });

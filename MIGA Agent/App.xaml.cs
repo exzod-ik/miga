@@ -106,6 +106,7 @@ namespace MIGA_Agent
                     services.AddSingleton<IDialogService, DialogService>();
 
                     // Регистрация ViewModel и окон
+                    services.AddSingleton<AdminConfigService>();
                     services.AddSingleton<MainViewModel>();
                     services.AddSingleton<MainWindow>();
                 });

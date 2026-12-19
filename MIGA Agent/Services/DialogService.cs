@@ -35,8 +35,8 @@ namespace MIGA_Agent.Services
             ShowNotification(message, title, NotificationKind.Error);
         }
 
-        public bool ShowYesNo(string message, string title = "Подтверждение") =>
-            MessageDialog.Confirm(Application.Current.MainWindow, message, title);
+        public bool ShowYesNo(string message, string title = "Подтверждение", bool defaultYes = true) =>
+            MessageDialog.Confirm(Application.Current.MainWindow, message, title, defaultYes);
 
         public UnsavedChangesDecision ShowUnsavedChangesDialog(string message, string title = "Несохранённые изменения")
         {

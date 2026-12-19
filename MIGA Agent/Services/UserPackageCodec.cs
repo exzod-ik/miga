@@ -13,7 +13,7 @@ internal sealed record SharedServer(string Id, string Name, string Host, int Fir
 internal sealed record SharedRouting(string Primary, bool Split);
 internal sealed record SharedProgramSettings(int? Mss, string? Log, bool? Dns, string Theme, bool? AndroidStrictFull = null);
 internal sealed record UserPackage(string Platform, IReadOnlyList<SharedServer> Servers, SharedRouting? Routing, bool Legacy = false,
-    SharedProgramSettings? Settings = null);
+    SharedProgramSettings? Settings = null, bool FirstDomainWins = false);
 
 internal static class UserPackageCodec
 {
@@ -40,9 +40,14 @@ internal static class UserPackageCodec
             var root = document.RootElement;
             int version = Integer(root.GetProperty("version"));
             string platform = Text(root, "platform");
-            if (Text(root, "format") != "miga-user" || version is not (1 or 2) ||
+            if (Text(root, "format") != "miga-user" || version is not (1 or 2 or 3) ||
                 platform is not ("android" or "windows")) throw Invalid();
-            Fields(root, ["format", "version", "platform", "servers"], version == 2 ? ["routing", "settings"] : ["routing"]);
+            if (version == 3)
+            {
+                Fields(root, ["format", "version", "platform", "servers", "domain_priority"], "routing", "settings");
+                if (Text(root, "domain_priority") != "specific") throw Invalid();
+            }
+            else Fields(root, ["format", "version", "platform", "servers"], version == 2 ? ["routing", "settings"] : ["routing"]);
             SharedProgramSettings? settings = null;
             if (root.TryGetProperty("settings", out var values))
             {
@@ -73,7 +78,7 @@ internal static class UserPackageCodec
                 if (!servers.Any(server => server.Id == primary)) throw Invalid();
                 routing = new(primary, routingElement.GetProperty("split").GetBoolean());
             }
-            return new(platform, servers, routing, Settings: settings);
+            return new(platform, servers, routing, Settings: settings, FirstDomainWins: version < 3 && HasDomainExceptions(servers));
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException)
         {
@@ -88,10 +93,12 @@ internal static class UserPackageCodec
         {
             writer.WriteStartObject();
             writer.WriteString("format", "miga-user");
-            writer.WriteNumber("version", package.Settings != null || package.Servers.Any(server => server.RoutesOnly ||
+            bool exceptions = !package.FirstDomainWins && HasDomainExceptions(package.Servers);
+            writer.WriteNumber("version", exceptions ? 3 : package.Settings != null || package.Servers.Any(server => server.RoutesOnly ||
                 server.First < 1024 || package.Platform == "windows" && (!PublicHost(server.Host) ||
                 server.Ipv4.Any(value => Ipv4Range.TryParse(value, out var range) && !Ipv4Range.Public(range)))) ? 2 : 1);
             writer.WriteString("platform", package.Platform);
+            if (exceptions) writer.WriteString("domain_priority", "specific");
             if (package.Settings is { } settings)
             {
                 writer.WriteStartObject("settings");
@@ -148,7 +155,7 @@ internal static class UserPackageCodec
 
     private static SharedServer ReadServer(JsonElement row, string platform, int version)
     {
-        Fields(row, ["id", "name", "host", "ports", "apps", "ipv4", "domains"], version == 2 ? ["invitation", "routes_only"] : ["invitation"]);
+        Fields(row, ["id", "name", "host", "ports", "apps", "ipv4", "domains"], version >= 2 ? ["invitation", "routes_only"] : ["invitation"]);
         string id = Text(row, "id"), name = Text(row, "name"), host = Text(row, "host");
         if (!CanonicalId(id) || string.IsNullOrWhiteSpace(name) || name.Length > 80 || name.Any(char.IsControl) ||
             (version == 1 ? !PublicHost(host) : host.Length > 253 || host.Any(char.IsWhiteSpace) ||
@@ -189,24 +196,24 @@ internal static class UserPackageCodec
     {
         var apps = servers.SelectMany(server => server.Apps).ToArray();
         var ips = servers.SelectMany(server => server.Ipv4.Select(value => (Value: value, server.Id))).ToArray();
-        var domains = servers.SelectMany(server => server.Domains.Select(value => (Value: value, server.Id))).ToArray();
+        var domains = servers.SelectMany(server => server.Domains).ToArray();
         var appComparer = platform == "windows" ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         if (apps.Length > 1000 || ips.Length > 1000 || domains.Length > 1000 ||
             servers.Any(server => server.Apps.Distinct(appComparer).Count() != server.Apps.Count ||
                 server.Ipv4.Distinct().Count() != server.Ipv4.Count || server.Domains.Distinct().Count() != server.Domains.Count))
             throw Invalid();
         if (!exporting) return;
-        if (apps.Distinct(appComparer).Count() != apps.Length ||
-            ips.Select(ip => ip.Value).Distinct().Count() != ips.Length ||
-            domains.Select(domain => domain.Value).Distinct().Count() != domains.Length) throw Invalid();
+        var duplicate = apps.GroupBy(value => value, appComparer).Concat(domains.GroupBy(value => value))
+            .FirstOrDefault(group => group.Count() > 1);
+        if (duplicate != null) throw ExportConflict(duplicate.Key);
         var ranges = ips.Select(ip => { Ipv4Range.TryParse(ip.Value, out var range); return (Range: range, ip.Id); }).ToArray();
         for (int i = 0; i < ranges.Length; i++)
             for (int j = i + 1; j < ranges.Length; j++)
-                if (ranges[i].Id != ranges[j].Id && ranges[i].Range.Overlaps(ranges[j].Range)) throw Invalid();
-        for (int i = 0; i < domains.Length; i++)
-            for (int j = i + 1; j < domains.Length; j++)
-                if (domains[i].Id != domains[j].Id && DomainsOverlap(domains[i].Value, domains[j].Value)) throw Invalid();
+                if (ranges[i].Id != ranges[j].Id && ranges[i].Range.Overlaps(ranges[j].Range)) throw ExportConflict(ips[j].Value);
     }
+
+    internal static InvalidDataException ExportConflict(string value) =>
+        new($"Для «{value}» выберите один сервер в экспорте или разрешите конфликт в списках правил.");
 
     internal static string? Domain(string value)
     {
@@ -221,6 +228,13 @@ internal static class UserPackageCodec
         if (value.Length > 253 || labels.Length < 2 || labels.Any(label => label.Length is < 1 or > 63 ||
             label.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))) return null;
         return wildcard ? "*." + value : value;
+    }
+
+    private static bool HasDomainExceptions(IReadOnlyList<SharedServer> servers)
+    {
+        var owners = servers.SelectMany(s => s.Domains.Select(value => (s.Id, value))).ToLookup(r => r.value, r => r.Id);
+        return owners.Any(group => RulePlan.Wildcards(group.Key).Any(pattern =>
+            pattern != group.Key && owners[pattern].Any(id => id != group.First())));
     }
 
     internal static bool DomainsOverlap(string a, string b) => Covers(a, b) || Covers(b, a);

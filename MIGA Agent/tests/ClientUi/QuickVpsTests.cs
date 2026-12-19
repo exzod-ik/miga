@@ -49,6 +49,8 @@ internal static class QuickVpsTests
 
     internal static async Task RunAsync(string root)
     {
+        await CheckFirstDeviceAsync(root, false);
+        await CheckFirstDeviceAsync(root, true);
         await CheckIssueAsync(root, loseReply: true);
         await CheckIssueAsync(root, loseReply: false);
         await CheckIssueAsync(root, loseReply: false, revokePrior: true);
@@ -363,11 +365,57 @@ internal static class QuickVpsTests
                 { ServerIp = remote.Host, ServerSshUser = "root", ServerSshPassword = "synthetic" };
             server.ConfigureQuickDevice(path, () => Task.FromResult<IReadOnlyList<VpsQuickProfile>?>(profiles.ToArray()));
             await server.ToggleSshCommand.ExecuteAsync(null);
-            await server.DynamicDemoCommand.ExecuteAsync(null);
             await server.RefreshQuickProfilesAsync();
             Check(server.CanIssueDevice, "SSH fixture did not restore management");
             return server;
         }
+    }
+
+    private static async Task CheckFirstDeviceAsync(string root, bool loseReply)
+    {
+        string directory = Path.Combine(root, $"first-device-{loseReply}");
+        var config = new ClientConfigService(Path.Combine(directory, "client.json"));
+        var admin = new AdminConfigService(Path.Combine(directory, "admin.json"));
+        await config.SaveAsync(new ClientConfig());
+        await admin.SaveAsync([]);
+        var access = new Profiles { ImportedId = new string('b', 32) };
+        var dialogs = DispatchProxy.Create<IDialogService, ProfileRemovalTests.Decisions>();
+        var decisions = (ProfileRemovalTests.Decisions)(object)dialogs;
+        var model = new MainViewModel(new RunningService(), config, dialogs, access);
+        await model.Initialization;
+        var window = new MainWindow(model, new NotificationCenter(), dialogs, admin);
+        var remote = new Remote { Supports = true, LoseNextReply = loseReply };
+        var ssh = DispatchProxy.Create<ISshManager, TestSsh>();
+        ((TestSsh)(object)ssh).Remote = remote;
+        var server = new ManagedServerViewModel(dialogs, ssh, _ => throw new InvalidOperationException("unexpected external import"))
+        {
+            ConnectionName = "Saved VPS", ServerIp = Host, ServerSshUser = "root", ServerSshPassword = "synthetic"
+        };
+        server.ConfigureQuickDevice(admin.FilePath, async () =>
+        {
+            var profiles = await model.ReadAdminCardProfilesAsync();
+            return profiles.Select(row => new VpsQuickProfile(row.Profile.DisplayName, row.ClientId, () => { })).ToArray();
+        }, window.ImportDeviceInvitationAsync);
+        try
+        {
+            window.Show();
+            await server.ToggleSshCommand.ExecuteAsync(null);
+            await server.RefreshQuickProfilesAsync();
+            Check(server.ShowConnectThisDevice, "first device action unavailable");
+            decisions.Confirmations.Clear();
+            await server.ConnectThisDeviceCommand.ExecuteAsync(null);
+            if (loseReply)
+            {
+                Check(access.Imports == 0 && model.ShowGettingStarted, "lost reply changed the local profile");
+                await server.ConnectThisDeviceCommand.ExecuteAsync(null);
+            }
+            Check(decisions.Confirmations.Count == 0, $"device connection asked {decisions.Confirmations.Count} redundant questions");
+            var saved = await config.LoadAsync();
+            Check(remote.Created.Count == 1 && access.Imports == 1 && saved.Servers.Single().ConnectionName == "Saved VPS" &&
+                saved.FullRoutingProfileId == access.ImportedId && !model.HasUnsavedChanges && !server.ShowConnectThisDevice,
+                "device connection should persist one profile without Apply or a repeated request");
+        }
+        finally { server.DisconnectSsh(); window.Close(); }
     }
 
     private static async Task CheckResumedImportRemovalAsync(string root)
@@ -506,7 +554,6 @@ internal static class QuickVpsTests
                 return profiles?.Select(row => new VpsQuickProfile(row.Profile.DisplayName, row.ClientId, () => { })).ToArray();
             }, cancelImport ? (_, _) => Task.FromResult(false) : window.ImportDeviceInvitationAsync);
             await vm.ToggleSshCommand.ExecuteAsync(null);
-            await vm.DynamicDemoCommand.ExecuteAsync(null);
             return vm;
         }
     }

@@ -260,6 +260,39 @@ internal static class UserPackageExchange
         }
 
         int foreignApps = package.Platform == "windows" ? 0 : package.Servers.Sum(server => server.Apps.Count);
+        if (applyRouting && package.Routing is { } routing && destination.TryGetValue(routing.Primary, out var serverForRouting))
+        {
+            var server = serverForRouting;
+            string mode = routing.Split ? "split" : "full";
+            string routingDescription = $"Основной сервер «{DisplayName(server)}», режим {(routing.Split ? "раздельный" : "полный")}";
+            if (after.PendingPackageRouting == null && after.RoutingMode == mode && server.ProfileId is { Length: > 0 } id &&
+                after.PrimaryProfileId == id && (routing.Split || after.FullRoutingProfileId == id))
+                unchanged.Add(routingDescription);
+            else
+            {
+                if (ApplyRouting(after, server, routing.Split))
+                    changes.Add($"Установить: {routingDescription}.");
+                else
+                {
+                    server.SharedId ??= ExchangeId(server);
+                    after.PendingPackageRouting = new() { Primary = server.SharedId, Split = routing.Split };
+                    if (before.PendingPackageRouting is { } previous && previous.Primary == server.SharedId && previous.Split == routing.Split)
+                        unchanged.Add($"Выбор уже сохранён до подключения сервера: {routingDescription}.");
+                    else
+                        changes.Add($"Сохранить выбор: {routingDescription}. Он вступит в силу, когда сервер будет включён и получит приглашение.");
+                }
+            }
+        }
+        else if (applyPendingRouting && before.PendingPackageRouting != null && ApplyPending(after))
+        {
+            changes.Add("Применить ранее подтверждённый выбор основного сервера");
+        }
+
+        else if (applyPendingRouting && access.Count > 0 && SelectFirstVpnProfile(before, after, access[0].Target))
+        {
+            changes.Add($"Основной сервер «{DisplayName(access[0].Target)}», режим полный");
+        }
+
         if (!package.Legacy)
         {
             if (package.Platform == "windows")
@@ -272,36 +305,6 @@ internal static class UserPackageExchange
             ApplyRules(after, package, destination, RedirectKind.Domain, s => s.RedirectDomains, p => p.Domains,
                 value => UserPackageCodec.Domain(value) ?? value,
                 UserPackageCodec.DomainsOverlap, replace, changes, unchanged, skipped);
-        }
-
-        if (applyRouting && package.Routing is { } routing && destination.TryGetValue(routing.Primary, out var serverForRouting))
-        {
-            var server = serverForRouting;
-            string mode = routing.Split ? "split" : "full";
-            string routingDescription = $"Основной сервер «{DisplayName(server)}», режим {(routing.Split ? "раздельный" : "полный")}";
-            if (after.PendingPackageRouting == null && after.RoutingMode == mode && server.ProfileId is { Length: > 0 } id &&
-                after.PrimaryProfileId == id && (routing.Split || after.FullRoutingProfileId == id))
-                unchanged.Add(routingDescription);
-            else
-            {
-                server.SharedId ??= ExchangeId(server);
-                after.PendingPackageRouting = new() { Primary = server.SharedId, Split = routing.Split };
-                if (ApplyPending(after))
-                    changes.Add($"Установить: {routingDescription}.");
-                else if (before.PendingPackageRouting is { } previous && previous.Primary == server.SharedId && previous.Split == routing.Split)
-                    unchanged.Add($"Выбор уже сохранён до подключения сервера: {routingDescription}.");
-                else
-                    changes.Add($"Сохранить выбор: {routingDescription}. Он вступит в силу, когда сервер будет включён и получит приглашение.");
-            }
-        }
-        else if (applyPendingRouting && before.PendingPackageRouting != null && ApplyPending(after))
-        {
-            changes.Add("Применить ранее подтверждённый выбор основного сервера");
-        }
-
-        else if (applyPendingRouting && access.Count > 0 && SelectFirstVpnProfile(before, after, access[0].Target))
-        {
-            changes.Add($"Основной сервер «{DisplayName(access[0].Target)}», режим полный");
         }
 
         if (applyRouting && package.Routing is { } omitted && !destination.ContainsKey(omitted.Primary))
@@ -333,12 +336,17 @@ internal static class UserPackageExchange
         var routing = config.PendingPackageRouting;
         if (routing == null) return false;
         var server = config.Servers.FirstOrDefault(candidate => candidate.SharedId == routing.Primary);
-        if (server?.ProfileId is not { Length: > 0 } id || !server.Enabled || server.RequiresInvitation ||
-            !routing.Split && (config.Servers.Any(candidate => candidate.Enabled && candidate.RequiresInvitation) ||
+        return server != null && ApplyRouting(config, server, routing.Split);
+    }
+
+    private static bool ApplyRouting(ClientConfig config, ServerEntry server, bool split)
+    {
+        if (server.ProfileId is not { Length: > 0 } id || !server.Enabled || server.RequiresInvitation ||
+            !split && (config.Servers.Any(candidate => candidate.Enabled && candidate.RequiresInvitation) ||
                 config.Servers.Count(candidate => candidate.Enabled && candidate.ProfileId == id) != 1)) return false;
         config.PrimaryProfileId = id;
-        config.RoutingMode = routing.Split ? "split" : "full";
-        config.FullRoutingProfileId = routing.Split ? "" : id;
+        config.RoutingMode = split ? "split" : "full";
+        config.FullRoutingProfileId = split ? "" : id;
         config.PendingPackageRouting = null;
         return true;
     }
@@ -352,28 +360,46 @@ internal static class UserPackageExchange
     internal static async Task<byte[]> ExportAsync(ClientConfig config, IReadOnlyList<ServerEntry> selected,
         IReadOnlyCollection<ServerEntry> withAccess, bool includeRouting, Func<string, Task<string>> readAccess)
     {
-        if (withAccess.Count > 1 || withAccess.Count == 1 && (selected.Count != 1 || !withAccess.Contains(selected[0])))
-            throw new InvalidDataException("Для передачи VPN-доступа выберите один сервер.");
+        if (withAccess.Any(server => !selected.Contains(server)))
+            throw new InvalidDataException("Проверьте выбор серверов.");
         var primary = ExportPrimary(config);
         var routing = includeRouting && primary != null && selected.Contains(primary) ? ExportRouting(config, primary) : null;
 
         var rows = new List<SharedServer>();
+        var export = ExportRoutes(config, selected.SelectMany(server => ListRoutes(server, config)));
         foreach (var server in selected)
         {
-            var rules = ListRoutes(server, config).ToLookup(r => r.Kind, r => r.Value);
+            var rules = export[server].ToLookup(r => r.Kind, r => r.Value);
             rows.Add(new(ExchangeId(server), DisplayName(server), server.ServerIp,
                 server.ControlPorts.Start, server.ControlPorts.End, rules[RedirectKind.Process].ToArray(),
                 rules[RedirectKind.Ip].ToArray(), rules[RedirectKind.Domain].ToArray(), null));
         }
 
-        UserPackageCodec.Encode(new("windows", rows, routing));
-        for (int index = 0; index < selected.Count; index++)
+        return await EncodeWithAccessAsync(new("windows", rows, routing), withAccess, readAccess);
+    }
+
+    private static async Task<byte[]> EncodeWithAccessAsync(UserPackage package, IEnumerable<ServerEntry> selected,
+        Func<string, Task<string>> readAccess)
+    {
+        var servers = selected.Where(server => !server.RequiresInvitation).ToDictionary(ExchangeId);
+        var rows = package.Servers.ToArray();
+        for (int index = 0; index < rows.Length; index++)
         {
-            var server = selected[index];
-            if (withAccess.Contains(server) && server.ProfileId is { Length: > 0 } id && !server.RequiresInvitation)
-                rows[index] = rows[index] with { Invitation = await readAccess(id) };
+            var row = rows[index];
+            if (row.RoutesOnly || !servers.TryGetValue(row.Id, out var server)) continue;
+            try
+            {
+                if (string.IsNullOrEmpty(server.ProfileId)) throw new InvalidDataException();
+                var invitation = await readAccess(server.ProfileId);
+                if (string.IsNullOrWhiteSpace(invitation)) throw new InvalidDataException();
+                rows[index] = row with { Invitation = invitation };
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                throw new InvalidDataException($"Не удалось получить приглашение для сервера «{row.Name}».");
+            }
         }
-        return UserPackageCodec.Encode(new("windows", rows, routing));
+        return UserPackageCodec.Encode(package with { Servers = rows });
     }
 
     internal static IEnumerable<ExportRoute> ListRoutes(ServerEntry server, ClientConfig? config = null)
@@ -425,19 +451,99 @@ internal static class UserPackageExchange
     private static SharedRouting ExportRouting(ClientConfig config, ServerEntry primary) =>
         new(ExchangeId(primary), config.PendingPackageRouting?.Split ?? config.RoutingMode == "split");
 
+    internal static Task<byte[]> ExportSelectionAsync(ClientConfig config, IReadOnlySet<ServerEntry> servers,
+        IEnumerable<ExportRoute> routes, bool includeRouting, bool includeSettings, string theme, Func<string, Task<string>> readAccess) =>
+        EncodeWithAccessAsync(BuildSelection(config, servers, routes, includeRouting, includeSettings, theme), servers, readAccess);
+
     internal static byte[] ExportSelection(ClientConfig config, IReadOnlySet<ServerEntry> servers, IEnumerable<ExportRoute> routes,
+        bool includeRouting, bool includeSettings, string theme) =>
+        UserPackageCodec.Encode(BuildSelection(config, servers, routes, includeRouting, includeSettings, theme));
+
+    private static UserPackage BuildSelection(ClientConfig config, IReadOnlySet<ServerEntry> servers, IEnumerable<ExportRoute> routes,
         bool includeRouting, bool includeSettings, string theme)
     {
-        var rules = routes.ToLookup(route => route.Server);
+        var rules = ExportRoutes(config, routes);
         var primary = includeRouting ? ExportPrimary(config) : null;
         var rows = config.Servers.Where(server => servers.Contains(server) || rules.Contains(server) || server == primary)
             .Select(server => new SharedServer(ExchangeId(server), DisplayName(server), server.ServerIp,
                 server.ControlPorts.Start, server.ControlPorts.End, Values(server, RedirectKind.Process),
                 Values(server, RedirectKind.Ip), Values(server, RedirectKind.Domain), null, RoutesOnly: !servers.Contains(server))).ToArray();
         SharedProgramSettings? settings = includeSettings ? new(config.TunnelMaxMss, config.LogLevel, config.DnsResolverEnabled, theme) : null;
-        return UserPackageCodec.Encode(new("windows", rows, primary != null ? ExportRouting(config, primary) : null, Settings: settings));
+        return new("windows", rows, primary != null ? ExportRouting(config, primary) : null, Settings: settings);
 
         string[] Values(ServerEntry server, RedirectKind kind) => rules[server].Where(rule => rule.Kind == kind).Select(rule => rule.Value).ToArray();
+    }
+
+    private static ILookup<ServerEntry, ExportRoute> ExportRoutes(ClientConfig config, IEnumerable<ExportRoute> routes)
+    {
+        var selected = routes.ToHashSet();
+        if (selected.Select(r => r.Server).Distinct().Take(2).Count() < 2)
+            return selected.ToLookup(r => r.Server);
+
+        var activeDomains = config.Servers.Where(s => s.Enabled && !s.HiddenFromRoutes)
+            .SelectMany(s => config.RuleLists.Where(l => l.Source == null && s.Binding.Lists.GetValueOrDefault(l.Id))
+                .SelectMany(l => l.Domains).Concat(s.Binding.Manual ? s.RedirectDomains : [])
+                .Select(value => new ExportRoute(s, RedirectKind.Domain, value)))
+            .Where(selected.Contains).ToLookup(r => r.Value, r => r.Server);
+        var omitted = selected.Where(r => r.Kind == RedirectKind.Domain && !activeDomains.Contains(r.Value) &&
+            RulePlan.Wildcards(r.Value).Any(pattern => activeDomains[pattern].Any(server => server != r.Server))).ToHashSet();
+        var domainOwners = new Dictionary<string, ServerEntry>();
+        var exceptions = new List<(ExportRoute Target, ExportRoute Parent)>();
+        var cuts = new Dictionary<ServerEntry, List<Ipv4Range>>();
+        foreach (var issue in RulePlan.Create(config).Intersections)
+        {
+            var included = issue.Participants.Where(p => p.Local)
+                .Select(p => new ExportRoute(config.Servers[p.Server], issue.Kind, p.Value))
+                .Where(selected.Contains).Distinct().ToArray();
+            if (included.Length < 2 || included.All(r => r.Server == included[0].Server)) continue;
+            if (issue.Kind == RedirectKind.Domain && !included.Any(r => r.Value == issue.Value)) continue;
+            if (issue.Winner is not { } winner || !included.Any(r => r.Server == config.Servers[winner.Server]))
+                throw UserPackageCodec.ExportConflict(issue.Value);
+            var owner = config.Servers[winner.Server];
+            if (issue.Kind == RedirectKind.Domain)
+            {
+                domainOwners[issue.Value] = owner;
+                var target = new ExportRoute(owner, issue.Kind, issue.Value);
+                if (!selected.Contains(target))
+                {
+                    var parent = included.Where(r => r.Value != issue.Value).MaxBy(r => r.Value.Length)!;
+                    exceptions.Add((target, parent));
+                }
+            }
+            foreach (var rule in included.Where(r => r.Server != owner))
+            {
+                if (issue.Kind == RedirectKind.Ip)
+                {
+                    if (!Ipv4Range.TryParse(issue.Value, out var interval)) throw new InvalidDataException("Некорректный диапазон IP.");
+                    if (!cuts.TryGetValue(rule.Server, out var ranges)) cuts[rule.Server] = ranges = [];
+                    if (ranges.Count == 0 || ranges[^1] != interval) ranges.Add(interval);
+                }
+                else omitted.Add(rule with { Value = issue.Value });
+            }
+        }
+        foreach (var (target, parent) in exceptions)
+            if (domainOwners.GetValueOrDefault(parent.Value, parent.Server) != target.Server)
+                selected.Add(target);
+        return selected.Where(r => !omitted.Contains(r)).SelectMany(Parts).Distinct().ToLookup(r => r.Server);
+
+        IEnumerable<ExportRoute> Parts(ExportRoute route)
+        {
+            if (route.Kind != RedirectKind.Ip || !cuts.TryGetValue(route.Server, out var ranges) ||
+                !Ipv4Range.TryParse(route.Value, out var range))
+            {
+                yield return route;
+                yield break;
+            }
+            var start = range.First;
+            foreach (var cut in ranges)
+            {
+                if (cut.First > range.Last) break;
+                if (cut.Last < start) continue;
+                if (start < cut.First) yield return route with { Value = new Ipv4Range(start, cut.First - 1).ToString() };
+                start = cut.Last + 1;
+            }
+            if (start <= range.Last) yield return route with { Value = new Ipv4Range(start, range.Last).ToString() };
+        }
     }
 
     internal static async Task SaveFileAsync(string path, byte[] bytes)
@@ -483,7 +589,8 @@ internal static class UserPackageExchange
         var desiredRules = desiredByTarget.SelectMany(pair => pair.Value.Select(rule => (Owner: pair.Key, Rule: rule))).ToArray();
         for (int i = 0; i < desiredRules.Length; i++)
             for (int j = i + 1; j < desiredRules.Length; j++)
-                if (desiredRules[i].Owner != desiredRules[j].Owner && overlaps(desiredRules[i].Rule, desiredRules[j].Rule))
+                if (desiredRules[i].Owner != desiredRules[j].Owner && (kind == RedirectKind.Domain
+                    ? desiredRules[i].Rule == desiredRules[j].Rule : overlaps(desiredRules[i].Rule, desiredRules[j].Rule)))
                     throw new InvalidDataException($"Правило «{desiredRules[j].Rule}» назначено разным целям. Выберите одну цель для пересекающихся правил.");
 
         foreach (var (owner, desired) in desiredByTarget)
@@ -521,6 +628,8 @@ internal static class UserPackageExchange
 
         var localRules = config.Servers.SelectMany(server => ListRoutes(server, config)
             .Where(route => route.Kind == kind).Select(route => (Owner: server, Key: key(route.Value)))).ToList();
+        var addedDomains = new Dictionary<string, ServerEntry>();
+        bool nested = false;
         foreach (var (owner, desired) in desiredByTarget)
         {
             foreach (string incoming in desired)
@@ -531,17 +640,46 @@ internal static class UserPackageExchange
                     continue;
                 }
                 var conflict = localRules.FirstOrDefault(rule => rule.Owner != owner &&
-                    (rule.Key == incoming || overlaps(rule.Key, incoming)));
+                    (package.FirstDomainWins || !addedDomains.ContainsKey(rule.Key)) && (rule.Key == incoming || overlaps(rule.Key, incoming)));
                 if (conflict.Owner != null)
                 {
                     if (replace) throw new InvalidDataException($"Правило «{incoming}» пересекается с сохранённым назначением другого сервера. Выберите дополнение или другую цель.");
                     skipped.Add($"Маршрут {incoming} через «{DisplayName(owner)}»: пересекается с маршрутом {conflict.Key} через «{DisplayName(conflict.Owner)}».");
                     continue;
                 }
+                if (kind == RedirectKind.Domain)
+                {
+                    nested |= addedDomains.Any(pair => pair.Value != owner && overlaps(pair.Key, incoming));
+                    addedDomains.Add(incoming, owner);
+                }
                 existingRules(owner).Add(incoming);
                 localRules.Add((owner, incoming));
                 changes.Add($"Добавить маршрут {incoming} через «{DisplayName(owner)}».");
             }
+        }
+        if (!nested) return;
+        RulePlan.Migrate(config);
+        var preview = new ClientConfig
+        {
+            RuleLists = config.RuleLists,
+            Servers = config.Servers.Select(server => new ServerEntry
+            {
+                ProfileId = ExchangeId(server), Binding = server.Binding,
+                Enabled = server.Enabled || addedDomains.ContainsValue(server), HiddenFromRoutes = server.HiddenFromRoutes
+            }).ToList()
+        };
+        foreach (var issue in RulePlan.Create(preview).Intersections)
+        {
+            if (issue.Kind != RedirectKind.Domain || !addedDomains.TryGetValue(issue.Value, out var target)) continue;
+            var winner = issue.Participants.FirstOrDefault(p => p.Local && config.Servers[p.Server] == target && p.Value == issue.Value);
+            if (winner == null || issue.Candidates.Any(p => !addedDomains.ContainsKey(p.Value))) continue;
+            foreach (var participant in issue.Candidates)
+            {
+                var server = config.Servers[participant.Server];
+                server.SharedId ??= ExchangeId(server);
+            }
+            config.RuleChoices[issue.Key] = winner.Id;
+            changes.Add($"Приоритет для {issue.Value} у сервера «{DisplayName(target)}».");
         }
     }
 }

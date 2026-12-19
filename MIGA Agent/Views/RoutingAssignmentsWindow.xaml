@@ -26,24 +26,65 @@
             <WrapPanel Grid.Row="2" Margin="0,0,0,6">
                 <Button x:Name="SelectFoundButton" Content="Выбрать найденные" Click="SelectFound_Click"
                         Margin="0,0,6,4"/>
-                <Button x:Name="BrowseButton" Content="Выбрать .exe…" Click="Browse_Click" Margin="0,0,0,4"/>
+                <Button x:Name="BrowseButton" Content="Выбрать файл…" Click="Browse_Click" Margin="0,0,0,4"/>
             </WrapPanel>
-            <ListBox x:Name="ChoicesList" Grid.Row="3" MaxHeight="Infinity" FontSize="13"
-                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                     AutomationProperties.Name="Правила для выбора">
-                <ListBox.ItemTemplate>
-                    <DataTemplate>
-                        <CheckBox IsChecked="{Binding IsSelected}" Click="Choice_Changed"
-                                  Margin="0,2">
-                            <StackPanel>
-                                <TextBlock Text="{Binding Value}"/>
-                                <TextBlock Text="{Binding Servers}" FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
-                            </StackPanel>
-                        </CheckBox>
-                    </DataTemplate>
-                </ListBox.ItemTemplate>
-            </ListBox>
+            <DockPanel Grid.Row="3">
+                <Border x:Name="ProcessHeader" DockPanel.Dock="Top" Visibility="Collapsed"
+                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+                    <Grid Margin="32,3,4,3">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="45*"/>
+                            <ColumnDefinition Width="55*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Процесс"/>
+                        <TextBlock Grid.Column="1" Text="Другие списки" Margin="10,0,0,0"/>
+                    </Grid>
+                </Border>
+                <ListBox x:Name="ChoicesList" MaxHeight="Infinity" FontSize="13"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         AutomationProperties.Name="Правила для выбора">
+                    <ListBox.Resources>
+                        <Style x:Key="ProcessRow" TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                            <Setter Property="MinHeight" Value="28"/>
+                            <Setter Property="Padding" Value="2,0"/>
+                            <Setter Property="Margin" Value="0"/>
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="VerticalContentAlignment" Value="Center"/>
+                        </Style>
+                        <DataTemplate x:Key="ProcessChoice">
+                            <CheckBox IsChecked="{Binding IsSelected}" Click="Choice_Changed" MinHeight="26"
+                                      Padding="8,0,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                      VerticalContentAlignment="Center" AutomationProperties.Name="{Binding Value}"
+                                      AutomationProperties.HelpText="{Binding Servers}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="45*"/>
+                                        <ColumnDefinition Width="55*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Value}" ToolTip="{Binding Value}" Margin="0,0,8,0"
+                                               TextTrimming="CharacterEllipsis"/>
+                                    <Border Grid.Column="1" BorderThickness="1,0,0,0" Padding="9,0,4,0"
+                                            BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}">
+                                        <TextBlock Text="{Binding Servers}" ToolTip="{Binding ListHint}" TextTrimming="CharacterEllipsis"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                    </Border>
+                                </Grid>
+                            </CheckBox>
+                        </DataTemplate>
+                    </ListBox.Resources>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <CheckBox IsChecked="{Binding IsSelected}" Click="Choice_Changed" Margin="0,2">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Value}" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding Servers}" FontSize="11"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                </StackPanel>
+                            </CheckBox>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
         </Grid>
         <TextBlock x:Name="Status" Grid.Row="2" TextWrapping="Wrap" Margin="0,10,0,0"
                    AutomationProperties.LiveSetting="Polite"/>

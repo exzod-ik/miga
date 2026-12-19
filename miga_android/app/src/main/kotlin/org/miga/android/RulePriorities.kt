@@ -5,7 +5,6 @@ internal fun SavedSettings.blockingConflicts(): List<Intersection> =
 
 internal class RulePriorities(val rows: List<Intersection>, list: RuleList? = null) {
     val catalogList = list?.takeIf { it.source.isNotEmpty() && rows.any { row -> row.affects(it.id) } }
-    val affectedTab = catalogList?.let { source -> rows.first { it.affects(source.id) }.tab }
 }
 
 internal fun RuleList.asLocal(): RuleList = copy(source = "", remoteId = 0, version = 0)

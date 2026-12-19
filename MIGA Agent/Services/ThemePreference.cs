@@ -80,6 +80,10 @@ internal static class ThemePreference
             application.Resources[BrandBrushKey] = LightBrandBrush;
         else if (!light && lightBrandApplied)
             application.Resources.Remove(BrandBrushKey);
+        if (suffix == "Dark")
+            application.Resources.Remove("MigaServerRowHoverBrush");
+        else
+            application.Resources["MigaServerRowHoverBrush"] = application.Resources["MigaIconHoverBrush"];
         application.Resources["MigaNavigationSelectionBrush"] = light ? LightNavigationSelectionBrush : application.Resources[BrandBrushKey];
         application.Resources["MigaRuleConflictBrush"] = SystemParameters.HighContrast
             ? application.Resources["SystemFillColorCriticalBrush"] : light ? LightRuleConflictBrush : DarkRuleConflictBrush;

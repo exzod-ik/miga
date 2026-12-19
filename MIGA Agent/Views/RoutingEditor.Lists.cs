@@ -45,8 +45,50 @@ public partial class RoutingEditor
     private void Search_Changed(object sender, TextChangedEventArgs e) => RefreshLists();
     private void RouteServer_Changed(object sender, SelectionChangedEventArgs e) => RefreshLists();
 
+    private (Rules List, ComboBox Server, CheckBox Active)? _newList;
+
+    internal void OpenFirstRule(MessageDialog.FirstRuleSource source)
+    {
+        ListFilter.Clear();
+        if (source == MessageDialog.FirstRuleSource.Catalog)
+        {
+            Catalog(null);
+            return;
+        }
+        var name = "Мой список";
+        for (int i = 2; _model!.RuleLists.Any(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase)); i++)
+            name = $"Мой список {i}";
+        var list = new Rules(Guid.NewGuid().ToString(), name, [], [], []);
+        var picker = Picker(FilterServer);
+        var active = InitialActivation(picker, "Включить");
+        active.Margin = new Thickness(10, 0, 0, 0);
+        var fields = new StackPanel { Orientation = Orientation.Horizontal };
+        fields.Children.Add(ServerLabel());
+        fields.Children.Add(picker);
+        fields.Children.Add(active);
+        _newList = (list, picker, active);
+        EditorAssignment.Content = fields;
+        EditorListActions.Content = null;
+        ServerBox.Visibility = Visibility.Collapsed;
+        NewListFields.Visibility = Visibility.Visible;
+        NewListName.Text = name;
+        OpenLocal(list);
+        NewListName.Focus();
+        NewListName.SelectAll();
+    }
+
+    private void ClearNewList()
+    {
+        if (_newList == null) return;
+        _newList = null;
+        NewListFields.Visibility = Visibility.Collapsed;
+        ServerBox.Visibility = Visibility.Visible;
+        EditorAssignment.Content = null;
+    }
+
     private void Back_Click(object sender, RoutedEventArgs e)
     {
+        ClearNewList();
         ManualPanel.Visibility = Visibility.Collapsed;
         ListsPanel.Visibility = Visibility.Visible;
         RefreshLists();
@@ -67,7 +109,7 @@ public partial class RoutingEditor
         return button;
     }
 
-    private Button ListMenu(Rules list)
+    private Button ListMenu(Rules list, RuleListPreviewDialog? preview = null, bool editing = false)
     {
         var button = new Button { Content = "⋯", ToolTip = "Действия списка", Padding = new Thickness(0), FontSize = 16,
             Height = 32, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center };
@@ -88,18 +130,95 @@ public partial class RoutingEditor
             item.Click += (_, _) => action();
             menu.Items.Add(item);
         }
-        if (list.Source == null) Add("Переименовать…", () => NameList(list));
+        if (list.Source == null)
+        {
+            Add("Переименовать…", () => NameList(list));
+            if (!editing) Add("Редактировать", () => OpenLocal(list));
+        }
         else
         {
-            Add("Обновить…", () => Catalog(list));
-            Add("Сделать локальным…", () => ConvertList(list, Window.GetWindow(this)));
+            Add("Обновить…", () => { preview?.Close(); Catalog(list); });
+            Add("Сделать локальным…", () =>
+            {
+                if (ConvertList(list, preview ?? Window.GetWindow(this))) preview?.Close();
+            });
         }
         menu.Items.Add(new Separator());
-        Add("Удалить с устройства…", () => DeleteList(list, Window.GetWindow(this)));
+        Add("Удалить с устройства…", () =>
+        {
+            if (!DeleteList(list, preview ?? Window.GetWindow(this))) return;
+            preview?.Close();
+            if (editing) RefreshServers();
+        });
         button.ContextMenu = menu;
         button.Click += (_, _) => menu.IsOpen = true;
         return button;
     }
+
+    private void ListHeader(Rules list, ContentControl assignment, ContentControl actions, RuleListPreviewDialog? preview = null)
+    {
+        var owners = _model!.Servers.Where(t => t.RuleBinding.Lists.ContainsKey(list.Id)).ToArray();
+        var owner = owners.FirstOrDefault(t => t.Enabled && t.RuleBinding.Lists[list.Id]) ?? owners.FirstOrDefault();
+        var picker = Picker(owner);
+        var panel = new StackPanel { Orientation = Orientation.Horizontal };
+        panel.Children.Add(ServerLabel());
+        panel.Children.Add(picker);
+        assignment.Content = panel;
+        var menu = ListMenu(list, preview, editing: preview == null);
+        menu.Width = 36;
+        actions.Content = menu;
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (picker.SelectedItem is not ServerOption option) return;
+            if (owners.Length > 1 && !MessageDialog.Confirm(preview ?? Window.GetWindow(this),
+                    "Заменить все прежние назначения списка выбранным?", "Списки правил", defaultYes: false))
+            {
+                ListHeader(list, assignment, actions, preview);
+                return;
+            }
+            Bind(list, option.Server, owner?.RuleBinding.Lists[list.Id] ?? list.EnableWhenAssigned);
+            Changed();
+            if (preview != null)
+            {
+                ListHeader(_model.RuleLists.Single(x => x.Id == list.Id), assignment, actions, preview);
+                preview.RefreshPlan(_model.PlanLists());
+            }
+            else RefreshRules(keepItems: true);
+        };
+    }
+
+    private void ShowEditorAlerts(Rules? list, RulePlan.Intersection[] issues)
+    {
+        EditorAlerts.Children.Clear();
+        if (list == null) return;
+        foreach (var group in issues.GroupBy(x => x.Winner == null).OrderByDescending(x => x.Key))
+        {
+            var alert = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            var link = new Hyperlink(new Run(group.Key ? $"⊗ Конфликт маршрутов · {group.Count()} · Разрешить ›"
+                : OverlapLabel(group.ToArray()))) { FontWeight = FontWeights.SemiBold };
+            link.SetResourceReference(Hyperlink.ForegroundProperty, group.Key ? "MigaRuleConflictBrush" : "SystemFillColorCautionBrush");
+            link.Click += (_, _) => Resolve(group.ToArray(), list);
+            alert.Inlines.Add(link);
+            EditorAlerts.Children.Add(new Border
+            {
+                Child = alert, Margin = new Thickness(0, 4, 0, 0), Padding = new Thickness(8, 3, 8, 3),
+                CornerRadius = new CornerRadius(5), Background = (System.Windows.Media.Brush)new System.Windows.Media.BrushConverter()
+                    .ConvertFromString(group.Key ? "#26EB4242" : "#27EEAA19")!
+            });
+        }
+    }
+
+    private static string OverlapLabel(RulePlan.Intersection[] rows)
+    {
+        int local = rows.Count(row => row.Winner?.Local == true && row.Participants.Any(p => !p.Local));
+        return $"⚠ Пересечения с выбранным приоритетом · {rows.Length}" +
+            (local > 0 ? $" · Приоритет локального списка: {local}" : "") + " · Подробнее ›";
+    }
+
+    private static TextBlock ServerLabel() => new()
+    {
+        Text = "Сервер", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0)
+    };
 
     private static TextBlock LabelText(string value, bool bold = false) => new()
     {
@@ -117,6 +236,9 @@ public partial class RoutingEditor
             RouteServer.SelectedIndex = 0;
     }
 
+    private void Overlap_Click(object sender, RoutedEventArgs e) =>
+        Resolve(_model!.PlanLists().Intersections.Where(x => x.Winner != null).ToArray());
+
     private void ResolveConflicts() =>
         Resolve(_model!.PlanLists().Intersections.Where(x => x.Winner == null).ToArray());
 
@@ -127,10 +249,13 @@ public partial class RoutingEditor
         var plan = _model.PlanLists();
         int errors = plan.Intersections.Count(x => x.Winner == null);
         ListStatus.Text = _model.IsFullRouting ? "Правила действуют в раздельном режиме." : "";
+        int warnings = plan.Intersections.Count - errors;
+        OverlapStatus.Visibility = warnings == 0 ? Visibility.Collapsed : Visibility.Visible;
+        OverlapMessage.Text = OverlapLabel(plan.Intersections.Where(x => x.Winner != null).ToArray());
         ConflictStatus.Visibility = errors > 0 ? Visibility.Visible : Visibility.Collapsed;
         ConflictMessage.Text = errors == 0 ? "" : _model.IsFullRouting
             ? $"⊗ Конфликтов: {errors}. Выберите сервер до перехода в раздельный режим."
-            : $"⊗ Конфликтов: {errors}. Чтобы применить изменения, выберите сервер для каждого правила.";
+            : $"⊗ Конфликтов: {errors}. Чтобы применить изменения, выберите сервер для каждого правила. Разрешить ›";
         int shown = 0;
         var choices = Options(false).ToArray();
         foreach (var list in _model.RuleLists)
@@ -241,8 +366,8 @@ public partial class RoutingEditor
         var parent = owner ?? Window.GetWindow(this);
         var dialog = new RulePriorityDialog(entries) { Owner = parent, Icon = parent.Icon };
         bool converted = false;
-        if (list?.Source != null && entries.FirstOrDefault(e => e.Affects(list.Id)) is { } affected)
-            dialog.OfferConversion(list.Name, () => converted = ConvertList(list, dialog, affected.Kind));
+        if (list?.Source != null && entries.Any(e => e.Affects(list.Id)))
+            dialog.OfferConversion(list.Name, () => converted = ConvertList(list, dialog));
         if (dialog.ShowDialog() != true) return false;
         if (converted)
         {
@@ -252,29 +377,28 @@ public partial class RoutingEditor
         foreach (var key in dialog.Resets) _model!.RuleChoices.Remove(key);
         foreach (var pair in dialog.Choices) _model!.RuleChoices[pair.Key] = pair.Value;
         Changed();
+        if (ManualPanel.IsVisible) FilterRules();
         return true;
     }
 
-    private bool ConvertList(Rules list, Window owner, RedirectKind? category = null)
+    private bool ConvertList(Rules list, Window owner)
     {
-        var next = list with { Source = null, RemoteId = 0, Version = 0 };
         var config = _model!.PreviewLists();
+        int index = config.RuleLists.FindIndex(current => current.Id == list.Id);
+        if (index < 0 || config.RuleLists[index].Source == null) return false;
+        list = config.RuleLists[index];
+        var next = list with { Source = null, RemoteId = 0, Version = 0 };
         var before = RulePlan.Create(config).Intersections.ToDictionary(x => (x.Kind, x.Value));
-        config.RuleLists[config.RuleLists.IndexOf(list)] = next;
+        config.RuleLists[index] = next;
         var changes = RulePlan.Create(config).Intersections.Where(x =>
             before.GetValueOrDefault((x.Kind, x.Value))?.Winner?.Server != x.Winner?.Server)
             .Select(x => $"{x.Value}: {before.GetValueOrDefault((x.Kind, x.Value))?.Winner?.Label ?? "Конфликт"} → {x.Winner?.Label ?? "Конфликт"}").ToList();
-        string message = $"«{list.Name}» откроется для редактирования. Обновления из каталога прекратятся. Сервер и состояние списка сохранятся.";
+        string message = $"Сделать «{list.Name}» локальным? Обновления из каталога прекратятся. Сервер и состояние списка сохранятся.";
         if (changes.Count == 0 ? !MessageDialog.Confirm(owner, message, "Сделать локальным", defaultYes: false) :
             new IssuesDialog("Сделать локальным", message + " Изменения приоритета показаны ниже.", changes, "Сделать локальным")
             { Owner = owner }.ShowDialog() != true) return false;
         Store(next);
         Changed();
-        _kind = category ?? (next.Apps.Length > 0 ? RedirectKind.Process : next.Domains.Length > 0 ? RedirectKind.Domain : RedirectKind.Ip);
-        ApplicationTab.IsChecked = _kind == RedirectKind.Process;
-        DomainTab.IsChecked = _kind == RedirectKind.Domain;
-        AddressTab.IsChecked = _kind == RedirectKind.Ip;
-        OpenLocal(next);
         return true;
     }
 
@@ -283,6 +407,7 @@ public partial class RoutingEditor
         var parent = Window.GetWindow(this);
         var dialog = new RuleListPreviewDialog(list, plan, (owner, entries) =>
             Resolve(entries, list, owner) ? _model!.PlanLists() : null) { Owner = parent, Icon = parent.Icon };
+        ListHeader(list, dialog.PreviewAssignment, dialog.PreviewActions, dialog);
         dialog.ShowDialog();
     }
 
@@ -324,8 +449,7 @@ public partial class RoutingEditor
 
     private CheckBox InitialActivation(ComboBox picker, string title)
     {
-        var box = new CheckBox { IsChecked = picker.SelectedIndex > 0, VerticalAlignment = VerticalAlignment.Center };
-        bool edited = false;
+        var box = new CheckBox { IsChecked = true, VerticalAlignment = VerticalAlignment.Center };
         void Update()
         {
             bool pending = picker.SelectedIndex == 0 && box.IsChecked == true;
@@ -333,12 +457,8 @@ public partial class RoutingEditor
             if (pending) box.Template = (ControlTemplate)FindResource("PendingListCheck");
             else box.ClearValue(TemplateProperty);
         }
-        box.Click += (_, _) => { edited = true; Update(); };
-        picker.SelectionChanged += (_, _) =>
-        {
-            if (!edited && picker.SelectedIndex > 0) box.IsChecked = true;
-            Update();
-        };
+        box.Click += (_, _) => Update();
+        picker.SelectionChanged += (_, _) => Update();
         Update();
         return box;
     }
@@ -374,6 +494,7 @@ public partial class RoutingEditor
                 ListFilter.Clear();
                 Changed();
                 if (before == null) OpenLocal(list);
+                else if (ManualPanel.IsVisible) RefreshServers(keepItems: true);
             }
             catch (Exception ex) { error.Text = ex.Message; }
         }));
@@ -399,6 +520,36 @@ public partial class RoutingEditor
         public long Version => Item.Version;
     }
 
+    private bool ConfirmCatalog(Window owner, Rules[] lists, ServerTabViewModel? server, bool active, bool update)
+    {
+        var preview = _model!.PreviewLists();
+        var ids = lists.Select(list => list.Id).ToHashSet();
+        if (update)
+            preview.RuleLists[preview.RuleLists.FindIndex(list => list.Id == lists[0].Id)] = lists[0];
+        else
+        {
+            if (!active || server == null) return true;
+            var target = preview.Servers[_model.SavedClientProfiles.ToList().IndexOf(server)];
+            preview.RuleLists.AddRange(lists);
+            foreach (var list in lists) target.Binding.Lists[list.Id] = true;
+        }
+        var affected = RulePlan.Create(preview).Intersections
+            .Where(row => row.Participants.Any(p => ids.Contains(p.Id))).ToArray();
+        if (affected.Length == 0) return true;
+        int conflicts = affected.Count(row => row.Winner == null);
+        var details = affected.OrderBy(row => row.Winner != null).Select(row =>
+        {
+            string origin = string.Join(", ", row.Participants.Select(p => $"{p.Name} → {p.Label}").Distinct());
+            string result = row.Winner == null ? "⊗ Конфликт" :
+                row.Winner.Local ? "⚠ Приоритет локального списка" : "⚠ Приоритет";
+            return $"{result} · {row.Message} · {origin}";
+        });
+        string message = $"Пересечений с приоритетом: {affected.Length - conflicts}. Конфликтов: {conflicts}.";
+        if (conflicts > 0) message += " Выберите сервер для конфликтующих правил в «Списках правил».";
+        return new IssuesDialog("Пересечения правил", message, details, update ? "Обновить" : "Импортировать")
+            { Owner = owner }.ShowDialog() == true;
+    }
+
     private void Catalog(Rules? before)
     {
         string source;
@@ -406,8 +557,9 @@ public partial class RoutingEditor
         catch (Exception ex) { ListStatus.Text = ex.Message; return; }
         if (!RuleCatalog.Valid(source)) { ListStatus.Text = "Укажите источник правил в настройках."; return; }
         var dialog = Dialog(before == null ? "Каталог правил" : "Обновление списка", out var panel, out var buttons);
-        dialog.Width = 730;
-        dialog.Height = 570;
+        dialog.Width = Math.Clamp(dialog.Owner.ActualWidth - 32, 730, 1100);
+        dialog.Height = Math.Clamp(dialog.Owner.ActualHeight - 32, 480, 820);
+        dialog.SetResourceReference(BackgroundProperty, "SolidBackgroundFillColorBaseBrush");
         var selected = new Dictionary<long, (Rules List, string? Key)>();
         var picker = Picker(FilterServer);
         var active = InitialActivation(picker, "Включить после импорта");
@@ -415,6 +567,12 @@ public partial class RoutingEditor
         var header = new StackPanel();
         DockPanel.SetDock(header, Dock.Top);
         panel.Children.Add(header);
+        var heading = new DockPanel { Margin = new Thickness(0, 0, 0, 6), MinHeight = 32 };
+        var back = new Button { ToolTip = "К каталогу правил", Visibility = Visibility.Collapsed };
+        back.SetResourceReference(StyleProperty, "HeaderBackButton");
+        heading.Children.Add(back);
+        heading.Children.Add(new TextBlock { Text = dialog.Title, FontSize = 20, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        header.Children.Add(heading);
         header.Children.Add(LabelText(source));
         var tools = new DockPanel { Margin = new Thickness(0, 8, 0, 8) };
         if (before == null) header.Children.Add(tools);
@@ -425,18 +583,31 @@ public partial class RoutingEditor
         var summary = LabelText("");
         if (before == null)
         {
-            var defaults = new WrapPanel();
-            defaults.Children.Add(LabelText("Сервер"));
+            var defaults = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+            defaults.Children.Add(ServerLabel());
             defaults.Children.Add(picker);
             defaults.Children.Add(active);
-            header.Children.Add(defaults);
+            DockPanel.SetDock(defaults, Dock.Bottom);
+            panel.Children.Add(defaults);
             header.Children.Add(summary);
         }
         var results = (DataGrid)((DataTemplate)FindResource("CatalogTable")).LoadContent();
         results.IsReadOnly = true;
         var preview = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
             VerticalContentAlignment = VerticalAlignment.Top, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        panel.Children.Add(results);
+        var loading = (FrameworkElement)((DataTemplate)FindResource("CatalogLoading")).LoadContent();
+        var content = new Grid();
+        content.Children.Add(results);
+        content.Children.Add(preview);
+        content.Children.Add(loading);
+        panel.Children.Add(content);
+        FrameworkElement current = results;
+        void Show(FrameworkElement element)
+        {
+            foreach (UIElement child in content.Children)
+                child.Visibility = child == element ? Visibility.Visible : Visibility.Collapsed;
+        }
+        Show(loading);
         int page = 1;
         Rules? pending = null;
 
@@ -449,6 +620,7 @@ public partial class RoutingEditor
                     if (pending == null) return;
                     if (_model!.RuleLists.Any(l => l.Id != before.Id && l.Name.Equals(pending.Name, StringComparison.OrdinalIgnoreCase)))
                         pending = pending with { Name = before.Name };
+                    if (!ConfirmCatalog(dialog, [pending], null, false, true)) return;
                     Store(pending with { EnableWhenAssigned = before.EnableWhenAssigned });
                 }
                 else
@@ -466,6 +638,7 @@ public partial class RoutingEditor
                     }
                     RulePlan.Validate(new() { RuleLists = [.. _model.RuleLists, .. batch.Select(x => x.List)] });
                     var server = (picker.SelectedItem as ServerOption)?.Server;
+                    if (!ConfirmCatalog(dialog, batch.Select(item => item.List).ToArray(), server, active.IsChecked == true, false)) return;
                     foreach (var (list, key) in batch)
                     {
                         Store(list);
@@ -492,27 +665,39 @@ public partial class RoutingEditor
         {
             if (args.OriginalSource is not CheckBox { DataContext: CatalogRow item } check || !item.Available) return;
             args.Handled = true;
+            if (!tools.IsEnabled)
+            {
+                check.SetCurrentValue(ToggleButton.IsCheckedProperty, item.Picked);
+                return;
+            }
             if (check.IsChecked != true) selected.Remove(item.Item.Id);
             else
             {
-                results.IsEnabled = tools.IsEnabled = view.IsEnabled = accept.IsEnabled = false;
+                results.IsHitTestVisible = tools.IsEnabled = view.IsEnabled = accept.IsEnabled = false;
                 status.Text = "Загрузка…";
                 try
                 {
                     var row = (await RuleCatalog.Load(source, id: item.Item.Id, importing: true)).Single();
                     if (!dialog.IsVisible) return;
-                    selected[row.Id] = (row.ToList(source), row.ImportKey);
+                    var list = await Task.Run(() => row.ToList(source));
+                    if (!dialog.IsVisible) return;
+                    selected[row.Id] = (list, row.ImportKey);
                     status.Text = $"Страница {page}";
                 }
                 catch (Exception ex) { status.Text = ex.Message; }
-                finally { results.IsEnabled = tools.IsEnabled = view.IsEnabled = true; }
+                finally
+                {
+                    results.IsHitTestVisible = tools.IsEnabled = true;
+                    view.IsEnabled = results.SelectedItem != null;
+                }
             }
             results.ItemsSource = results.ItemsSource.Cast<CatalogRow>()
                 .Select(r => r with { Picked = selected.ContainsKey(r.Item.Id) }).ToArray();
             UpdateSummary();
         }));
         results.SelectionChanged += (_, _) => view.IsEnabled = tools.IsEnabled && results.SelectedItem != null;
-        view.Click += (_, _) => { if (preview.IsVisible) Load(); else if (results.SelectedItem is CatalogRow r) Load(r.Item.Id); };
+        back.Click += (_, _) => Load();
+        view.Click += (_, _) => { if (results.SelectedItem is CatalogRow r) Load(r.Item.Id); };
         results.MouseDoubleClick += (_, e) =>
         {
             if (!tools.IsEnabled || e.ChangedButton != MouseButton.Left || e.OriginalSource is not DependencyObject hit ||
@@ -527,40 +712,50 @@ public partial class RoutingEditor
             DockPanel.SetDock(b, Dock.Right);
             tools.Children.Add(b);
         }
-        tools.Children.Add(search);
+        var searchBox = new Grid();
+        var hint = new TextBlock { Text = "Поиск...", Margin = new Thickness(10, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        search.TextChanged += (_, _) => hint.Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        searchBox.Children.Add(search);
+        searchBox.Children.Add(hint);
+        tools.Children.Add(searchBox);
         async void Load(long id = 0)
         {
-            results.IsEnabled = tools.IsEnabled = view.IsEnabled = accept.IsEnabled = false;
+            tools.IsEnabled = view.IsEnabled = back.IsEnabled = accept.IsEnabled = false;
             pending = null;
-            status.Text = "Загрузка…";
+            status.Text = "";
+            UpdateSummary();
+            Show(loading);
             try
             {
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                if (!dialog.IsVisible) return;
                 var existing = before == null ? RuleCatalog.LocalCopy(_model!.RuleLists, source, id) : null;
                 var rows = await RuleCatalog.Load(source, id == 0 ? search.Text : "", id, page,
                     importing: false);
                 if (!dialog.IsVisible) return;
-                panel.Children.Remove(results);
-                panel.Children.Remove(preview);
                 if (id == 0)
                 {
-                    panel.Children.Add(results);
+                    current = results;
                     results.ItemsSource = rows.Select(r => new CatalogRow(r,
                         RuleCatalog.LocalCopy(_model!.RuleLists, source, r.Id) == null, selected.ContainsKey(r.Id))).ToArray();
                     status.Text = $"Страница {page} · Найдено {rows.Length}";
                 }
                 else
                 {
-                    panel.Children.Add(preview);
                     var row = rows.Single();
-                    var list = row.ToList(source, before?.Id);
+                    var list = await Task.Run(() => row.ToList(source, before?.Id));
+                    if (!dialog.IsVisible) return;
                     if (before != null && list.Version < before.Version) throw new InvalidDataException("Источник вернул более старую версию.");
                     status.Text = $"{list.Name} · {row.PlatformLabel} · v{list.Version}";
                     static IEnumerable<string> Lines(Rules l) => l.Apps.Select(x => "Приложение · " + x)
                         .Concat(l.Domains.Select(x => "Домен · " + x)).Concat(l.Ips.Select(x => "IP · " + x));
                     var old = before == null ? [] : Lines(before).ToArray();
-                    var current = Lines(list).ToArray();
-                    preview.Text = string.Join(Environment.NewLine, current.Except(old).Select(x => "+ " + x)
-                        .Concat(old.Except(current).Select(x => "− " + x)));
+                    var updated = Lines(list).ToArray();
+                    preview.Text = string.Join(Environment.NewLine, updated.Except(old).Select(x => "+ " + x)
+                        .Concat(old.Except(updated).Select(x => "− " + x)));
+                    current = preview;
                     if (preview.Text == "") preview.Text = "Состав правил не изменился.";
                     if (existing != null)
                     {
@@ -579,9 +774,11 @@ public partial class RoutingEditor
             catch (Exception ex) { status.Text = "Не удалось загрузить список. " + ex.Message; }
             finally
             {
-                results.IsEnabled = tools.IsEnabled = true;
-                view.Content = preview.IsVisible ? "Назад" : "Просмотр";
-                view.IsEnabled = preview.IsVisible || results.SelectedItem != null;
+                Show(current);
+                tools.IsEnabled = back.IsEnabled = true;
+                back.Visibility = before == null && preview.IsVisible ? Visibility.Visible : Visibility.Collapsed;
+                view.Visibility = preview.IsVisible ? Visibility.Collapsed : Visibility.Visible;
+                view.IsEnabled = results.SelectedItem != null;
                 UpdateSummary();
             }
         }

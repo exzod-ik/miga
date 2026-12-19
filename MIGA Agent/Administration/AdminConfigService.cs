@@ -14,7 +14,7 @@ public sealed record ManagedServerEntry(string Name, string Host, string User,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ManagementInspectionOnly = false)
 {
     internal bool HasManagementContext(string endpoint, Func<string, int, string, bool> verifyPin) =>
-        VerifiedManagement is { } proof && proof.SshHost == Host && proof.SshUser == User &&
+        !ManagementInspectionOnly && VerifiedManagement is { } proof && proof.SshHost == Host && proof.SshUser == User &&
         proof.SshPort == 22 && proof.VpnFingerprint is { Length: 64 } && proof.VpnFingerprint.All(char.IsAsciiHexDigit) &&
         proof.SshFingerprint is { Length: 64 } && proof.SshFingerprint.All(char.IsAsciiHexDigit) &&
         (SameHost(proof.VpnHost, endpoint) || SameHost(Host, endpoint)) && verifyPin(Host, proof.SshPort, proof.SshFingerprint);
@@ -90,8 +90,11 @@ public sealed class AdminConfigService
     }
 
     public async Task<List<ManagedServerEntry>> LoadAsync(string? legacyPath = null)
+        => (await LoadDirectoryAsync(legacyPath)).Servers;
+
+    internal async Task<AdminDirectory> LoadDirectoryAsync(string? legacyPath)
     {
-        if (await ReadExistingAsync() is { } entries) return entries;
+        if (await ReadDirectoryAsync() is { } directory) return directory;
         var result = new List<ManagedServerEntry>();
         if (legacyPath != null && File.Exists(legacyPath))
         {
@@ -114,7 +117,7 @@ public sealed class AdminConfigService
                     result.Add(new(Text("connection_name", "name"), host, user.Length > 0 ? user : "root"));
             }
         }
-        return result;
+        return new AdminDirectory(result, []);
     }
 
     public Task SaveAsync(IEnumerable<ManagedServerEntry> servers) => SaveAsync(servers, []);

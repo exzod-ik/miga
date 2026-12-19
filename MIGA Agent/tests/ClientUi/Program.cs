@@ -19,6 +19,15 @@ using MIGA_Agent.ViewModels;
 
 internal static class Program
 {
+    internal static void CheckHeaderBack(Button back, string title)
+    {
+        if (!back.IsVisible || !back.IsEnabled || System.Windows.Automation.AutomationProperties.GetName(back) != "Назад" ||
+            back.Parent is not DockPanel header || header.Children.OfType<TextBlock>().SingleOrDefault(t => t.Text == title) is not { } label ||
+            !label.IsVisible || back.TranslatePoint(new Point(back.ActualWidth, 0), label).X > 0 ||
+            Math.Abs(back.TranslatePoint(new Point(0, back.ActualHeight / 2), label).Y - label.ActualHeight / 2) > 1)
+            throw new InvalidOperationException($"Missing or misplaced header back button: {title}");
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -478,6 +487,48 @@ internal static class Program
         editor.UpdateLayout();
     }
 
+    private static async Task CheckLogCopyAsync(MainWindow window, Button button, string source)
+    {
+        string destination = Path.Combine(Path.GetDirectoryName(source)!, "Копия журнала.txt");
+        bool picked = false;
+        window.PickLogDestination = _ => { picked = true; return null; };
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (picked) throw new Exception("missing log opened the destination picker");
+
+        var data = new byte[131073];
+        new Random(7).NextBytes(data);
+        using var writer = new FileStream(source, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite);
+        writer.Write(data);
+        writer.Flush();
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (!picked || !button.IsEnabled) throw new Exception("cancelled log copy did not return to settings");
+
+        File.WriteAllText(destination, "previous file");
+        window.PickLogDestination = _ => destination;
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        for (int i = 0; i < 200 && !button.IsEnabled; i++) await Task.Delay(25);
+        if (!button.IsEnabled || !File.ReadAllBytes(destination).SequenceEqual(data))
+            throw new Exception("copying an active session log failed");
+        try
+        {
+            ClientLog.Copy(source, source.ToUpperInvariant());
+            throw new Exception("log copy accepted the source as its destination");
+        }
+        catch (InvalidDataException) { }
+        using var locked = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
+        writer.WriteByte(42);
+        writer.Flush();
+        try
+        {
+            ClientLog.Copy(source, destination);
+            throw new Exception("log copy replaced a locked destination");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        if (!File.ReadAllBytes(destination).SequenceEqual(data) || writer.Length != data.Length + 1)
+            throw new Exception("failed log copy changed the original or destination");
+        Console.WriteLine("Log copy: missing log, cancellation, live writer, replacement, same file and locked destination passed");
+    }
+
     private static async Task CheckRoutingWindowAsync(MainViewModel model, IDialogService dialogs, TestDialogs messages)
     {
         var resources = Application.Current.Resources.MergedDictionaries;
@@ -519,6 +570,24 @@ internal static class Program
                 settings.IsChecked != true || share.IsChecked != false)
                 throw new Exception("preferences should select Settings and clear the previous page");
 
+            var portal = (Hyperlink)main.FindName("PortalLink");
+            var address = (TextBox)main.FindName("RulesUrl");
+            var original = address.Text;
+            address.Text = "  https://example.org/catalog/  ";
+            if (portal.Parent is not TextBlock { IsVisible: true, ActualWidth: > 0 } ||
+                !portal.IsEnabled || portal.NavigateUri != new Uri("https://example.org/catalog/"))
+                throw new Exception("the portal link must follow the edited address without saving");
+            foreach (var invalid in new[] { "file:///C:/test", "http://example.org", "https://example.org/?q=1" })
+            {
+                address.Text = invalid;
+                if (portal.IsEnabled || portal.NavigateUri != null)
+                    throw new Exception("an invalid portal address left a usable link");
+            }
+            address.Clear();
+            if (!portal.IsEnabled || portal.NavigateUri != new Uri(RuleCatalog.ResolveSource("")))
+                throw new Exception("empty portal address must open the default portal");
+            address.Text = original;
+
             foreach (var control in new[] { "ThemeSelection", "ConnectionMssBox", "DnsResolverCheckBox", "DiagnosticsLogBox" })
                 if (!((FrameworkElement)main.FindName(control)).IsVisible)
                     throw new Exception($"{control} should be visible directly on Settings");
@@ -547,8 +616,21 @@ internal static class Program
             var logLevel = (ComboBox)main.FindName("DiagnosticsLogBox");
             var serviceStatus = (TextBlock)main.FindName("DiagnosticsServiceStatus");
             var refreshIcon = VisualDescendants(refreshStatus).OfType<Viewbox>().Single(frame => frame.Name == "RefreshIconFrame");
-            if (refreshStatus.Parent != serviceStatus.Parent || openLog.Parent != logLevel.Parent)
-                throw new Exception("the diagnostics actions are not next to their settings");
+            var copyLog = (Button)main.FindName("CopyDiagnosticsLogButton");
+            ((ScrollViewer)main.FindName("PreferencesPanel")).ScrollToEnd();
+            await main.Dispatcher.InvokeAsync(main.UpdateLayout, DispatcherPriority.Loaded);
+            var copyPosition = copyLog.TranslatePoint(new Point(), openLog);
+            if (refreshStatus.Parent != serviceStatus.Parent || !openLog.IsVisible || !copyLog.IsVisible ||
+                Math.Abs(copyPosition.Y) > 1 || Math.Abs(openLog.ActualWidth - copyLog.ActualWidth) > 1 ||
+                Math.Abs(copyPosition.X - openLog.ActualWidth - 8) > 1 ||
+                Math.Abs(logLevel.TranslatePoint(new Point(), copyLog).X) > 1 ||
+                Math.Abs(logLevel.ActualWidth - copyLog.ActualWidth) > 1 ||
+                Math.Abs(openDiagnostics.TranslatePoint(new Point(), copyLog).X) > 1 ||
+                Math.Abs(openDiagnostics.ActualWidth - copyLog.ActualWidth) > 1 ||
+                refreshStatus.TranslatePoint(new Point(refreshStatus.ActualWidth, 0), openDiagnostics).X > 0)
+                throw new Exception("diagnostics controls are not aligned or overlap");
+            UnifiedServersTests.Capture(main, "settings-diagnostics.png");
+            await CheckLogCopyAsync(main, copyLog, model.ClientLogPath);
             if (Math.Abs(refreshIcon.ActualWidth - 16) > .1 || Math.Abs(refreshIcon.ActualHeight - 16) > .1)
                 throw new Exception($"the refresh icon measured {refreshIcon.ActualWidth} by {refreshIcon.ActualHeight} instead of 16 by 16");
             if (refreshStatus.Command != model.RefreshServiceStatusCommand)
@@ -580,6 +662,16 @@ internal static class Program
                     button.IsVisible && Equals(button.Content, "⋯") && ReferenceEquals(button.DataContext, editableServer));
             }
             var rowMenuButton = FindServerRowMenu();
+            var serverRow = (Grid)rowMenuButton.Parent;
+            var openCard = serverRow.Children.OfType<Button>().Single(button =>
+                button.IsVisible && Grid.GetColumn(button) == 0 && Grid.GetColumnSpan(button) == serverRow.ColumnDefinitions.Count);
+            openCard.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            main.UpdateLayout();
+            var card = (ScrollViewer)main.FindName("VpnCard");
+            if (!card.IsVisible || card.DataContext != editableServer || ((Grid)main.FindName("HomePanel")).IsVisible)
+                throw new Exception("single click did not open the selected VPN card");
+            ((Button)main.FindName("ServersBack")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            rowMenuButton = FindServerRowMenu();
             var active = ((Grid)rowMenuButton.Parent).Children.OfType<CheckBox>().Single();
             if (!active.IsVisible || Grid.GetColumn(active) != 0 || active.IsChecked != true)
                 throw new Exception("the active checkbox must be the first cell in the server row");
@@ -805,16 +897,23 @@ internal static class Program
         var read = typeof(MainViewModel).Assembly.GetType("MIGA_Agent.Services.ClientFileActivation")!
             .GetMethod("ReadFileAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
         var value = await (Task<string>)read.Invoke(null, [file])!;
+        var defaultLog = model.LogLevel;
+        model.LogLevel = "debug";
         await model.AddInvitationAsync(value);
-        if ((await config.LoadAsync()).Servers.Count != 0 || !await model.SaveAndApplyConfigurationAsync())
-            throw new Exception("first invitation was not applied explicitly");
+        if (model.ShowGettingStarted || local.StartEntered.Task.IsCompleted)
+            throw new Exception("first invitation did not leave the start screen or started the tunnel");
         var firstImport = await config.LoadAsync();
+        if (firstImport.LogLevel != defaultLog || model.LogLevel != "debug" || !model.HasUnsavedChanges)
+            throw new Exception("saving the first invitation changed the unrelated draft");
+        model.LogLevel = defaultLog;
+        if (model.HasUnsavedChanges) throw new Exception("first invitation still requires Apply");
         if (firstImport.RoutingMode != "full" || firstImport.FullRoutingProfileId != firstImport.Servers.Single().ProfileId ||
             firstImport.PrimaryProfileId != firstImport.FullRoutingProfileId || model.HomeSplitEnabled || model.HomeSelectionPending)
             throw new Exception("direct first invitation did not select the first profile in full mode");
         await model.AddInvitationAsync(value);
         await model.AddInvitationAsync(BuildInvitation("two.example"));
         await model.AddInvitationAsync(BuildInvitation("two.example"));
+        if ((await config.LoadAsync()).Servers.Count != 1) throw new Exception("subsequent invitation bypassed Apply");
         if (model.Servers.Count(server => server.CanUseForFullRouting) != 2 || model.HomeNeedsProfile ||
             !model.HomeToggleCommand.CanExecute(null) || local.StartEntered.Task.IsCompleted)
             throw new Exception("import did not add two profiles without starting the stopped service");
@@ -978,6 +1077,10 @@ internal static class Program
 
         var application = Application.Current;
         var previousMainWindow = application.MainWindow;
+        var resources = application.Resources.MergedDictionaries;
+        var fallback = resources.SingleOrDefault(item => item.Source?.OriginalString ==
+            "pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml");
+        if (fallback != null) resources.Remove(fallback);
         ThemePreference.Apply(application, "Light");
         var window = new MainWindow(model, new NotificationCenter(), dialogs);
         try
@@ -1076,6 +1179,7 @@ internal static class Program
             window.Close();
             application.MainWindow = previousMainWindow;
             ThemePreference.Apply(application, "System");
+            if (fallback != null) resources.Add(fallback);
         }
     }
 

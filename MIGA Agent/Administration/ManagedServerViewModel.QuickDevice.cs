@@ -94,6 +94,7 @@ public partial class ManagedServerViewModel
         {
             var issue = ReadDeviceIssue(path);
             if (issue == null) return false;
+            bool resuming = result == null;
             result ??= await ServerLifecycle.ExecuteInstallAsync(_sshManager, issue.RequestId);
             if (InstallIssuePath() != path) return false;
             if (result.Receipt is "not_started" or "failed")
@@ -109,6 +110,7 @@ public partial class ManagedServerViewModel
             var installed = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
             if (InstallIssuePath() != path || installed.Status != "installed" || installed.Host != identity.Host ||
                 !string.Equals(installed.ServerFingerprint, key, StringComparison.OrdinalIgnoreCase)) return false;
+            if (resuming && (!CanManageInstalled || !SameManagementIdentity(AcceptedManagement, ObserveManagementIdentity(installed)))) return false;
             if (issue.VpnFingerprint == null) WriteDeviceIssue(path, issue with { VpnFingerprint = key });
             AdoptInstallation(installed);
             return await IssueDeviceAsync(path);
@@ -151,12 +153,6 @@ public partial class ManagedServerViewModel
             if (admin && (issue?.Name != "admin" || issue.VpnHost != host ||
                 issue.VpnFingerprint is { } bound && !string.Equals(bound, identity, StringComparison.OrdinalIgnoreCase))) return false;
             received = issue?.ClientId is not null;
-            if (!admin && issue is { ClientId: null } && !_dialogService.ShowYesNo(
-                "Исход операции не подтверждён. Запросить результат выдачи по SSH с прежним идентификатором?",
-                "Проверить исход")) return false;
-            if (!admin && issue is null && !_dialogService.ShowYesNo(
-                $"Выдать на «{DisplayName}» отдельное приглашение для этого устройства и добавить сервер на вкладку «Мои серверы»?",
-                "Подключить это устройство")) return false;
 
             string capabilities;
             try
@@ -259,7 +255,7 @@ public partial class ManagedServerViewModel
                 _dialogService.ShowWarning("Приглашение выдано, но добавление сервера пока не подтверждено. Проверьте вкладку «Мои серверы».");
                 return false;
             }
-            _dialogService.ShowInfo("Сервер добавлен в «Мои серверы». Чтобы сохранить подключение, нажмите «Применить изменения» в главном окне MIGA.");
+            if (importNamedQuickProfile == null) _dialogService.ShowInfo("Сервер добавлен в «Мои серверы».");
             return true;
         }
         catch

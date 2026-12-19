@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.ScrollState
@@ -45,6 +47,8 @@ private val activePhases = setOf(Phase.RUNNING, Phase.PARTIAL, Phase.NO_RESPONSE
 internal fun editsLocked(phase: Phase) = phase in activePhases || phase in
     setOf(Phase.PREPARING, Phase.STARTING, Phase.STOPPING)
 internal fun tunnelOn(phase: Phase) = phase in activePhases
+internal fun showConnectionChoices(settings: SavedSettings?, phase: Phase) =
+    settings?.routeProfiles?.isEmpty() == true && !editsLocked(phase)
 
 private enum class Page { TUNNEL, PRIMARY_SERVER, SERVERS, SERVER_DETAILS, VPS, TRANSFER, ROUTES, SETTINGS, DIAGNOSTICS, ABOUT }
 internal enum class RouteTab { APPS, DOMAINS, IP }
@@ -89,6 +93,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var serverDetailsId by rememberSaveable { mutableStateOf<String?>(null) }
     var routeProfile by rememberSaveable { mutableStateOf<String?>(null) }
+    var firstRuleSource by remember { mutableStateOf<FirstRuleSource?>(null) }
     val snack = remember { SnackbarHostState() }
     val conflicts = remember(saved) { saved?.blockingConflicts().orEmpty() }
     val blocked = conflicts.isNotEmpty()
@@ -114,6 +119,12 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
     val editor = Editor.entries.firstOrNull { it.name == editorName } ?: Editor.NONE
     val locked = editsLocked(status.phase)
     val selectedServer = saved?.routeProfiles?.firstOrNull { it.id == serverDetailsId }
+    LaunchedEffect(page) {
+        if (page != Page.ROUTES) {
+            model.splitOnFirstRule = null
+            firstRuleSource = null
+        }
+    }
     LaunchedEffect(page, selectedServer?.id, saved != null) {
         if (page == Page.SERVER_DETAILS && saved != null && selectedServer == null) pageName = Page.SERVERS.name
     }
@@ -186,21 +197,21 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                                 Text(if (applying) "Применяем…" else applyLabel)
                             }
                             navPages.chunked(perRow).forEach { row ->
-                                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp).height(IntrinsicSize.Min),
                                     horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                     row.forEach { item ->
                                         val selected = section == item
                                         val text = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
-                                        Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(10.dp))
+                                        Column(Modifier.weight(1f).fillMaxHeight().heightIn(min = 54.dp).clip(RoundedCornerShape(10.dp))
                                             .background(if (selected) colors.secondaryContainer else Color.Transparent)
                                             .selectable(selected = selected, role = Role.Tab, onClick = { pageName = item.name })
-                                            .padding(horizontal = 3.dp, vertical = 3.dp),
-                                            verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
+                                            .padding(horizontal = 3.dp, vertical = 6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.Top),
                                             horizontalAlignment = Alignment.CenterHorizontally) {
                                             Icon(painterResource(pageIcon(item)), null, tint = text, modifier = Modifier.size(18.dp))
                                             Text(if (item == Page.ROUTES) "Правила" else pageTitle(item),
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = text, textAlign = TextAlign.Center, maxLines = 2,
+                                                color = text, textAlign = TextAlign.Center,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
                                         }
                                     }
@@ -230,6 +241,7 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                             newSshServer = true
                             pageName = Page.VPS.name
                         }) else null,
+                        onFirstSaved = { leave(); pageName = Page.TUNNEL.name },
                         onFinish = {
                             leave()
                             if (target == null) pageName = if (administration) Page.VPS.name else Page.SERVERS.name
@@ -242,67 +254,85 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 Page.TUNNEL -> CenteredTunnelPage(base, onSettings = {
                     settingsReturnPage = Page.TUNNEL.name; pageName = Page.SETTINGS.name
                 }) {
-                    TunnelScreen(status.phase, saved, applying,
-                        onStart = {
-                            val settings = saved
-                            when {
-                                settings == null -> scope.launch { snack.showSnackbar(startFailed) }
-                                settings.routeProfiles.isEmpty() -> addConnection()
-                                settings.full.enabled -> {
-                                    val selected = settings.primaryVpnProfile
-                                    when {
-                                        selected == null -> scope.launch { snack.showSnackbar(selectFullServer) }
-                                        selected.requiresInvitation -> { pageName = Page.SERVERS.name; scope.launch { snack.showSnackbar(needInvitation) } }
-                                        else -> onStart()
-                                    }
-                                }
-                                blocked -> resolving = true
-                                !settings.hasRoutingRules(directAvailable) -> {
-                                    pageName = Page.ROUTES.name
-                                    scope.launch { snack.showSnackbar(if (directAvailable)
-                                        needPublicRules else needRoutes) }
-                                }
-                                settings.profiles.any { profile -> profile.requiresInvitation &&
-                                    settings.activeLists(profile).any { it.apps.isNotEmpty() || directAvailable &&
-                                        (it.ips.isNotEmpty() || it.domains.isNotEmpty()) } } -> {
-                                    pageName = Page.SERVERS.name
-                                    scope.launch { snack.showSnackbar(needInvitation) }
-                                }
-                                else -> onStart()
-                            }
-                        }, onStop = onStop, modifier = Modifier.fillMaxWidth())
-                    val shownSettings = applied ?: saved
-                    Text(if (applying) "Применяем изменения…" else when (status.phase) {
-                        Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
-                            else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
-                        Phase.RUNNING -> "Ожидаем ответа сервера"
-                        else -> phaseLabel(status.phase)
-                    },
-                        Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    saved?.routeProfiles?.find { it.id == openedProfile && it.id != saved?.primaryVpnProfile?.id }?.let {
-                        Text("Открыто подключение: " + it.name, Modifier.align(Alignment.CenterHorizontally))
-                    }
-                    if (saved?.profiles?.any { it.requiresInvitation } == true) Text(stringResource(R.string.migration_rules_kept))
-                    saved?.let { settings ->
-                        if (settings.routeProfiles.isEmpty()) {
-                            Text("Добавьте приглашение MIGA, чтобы подключиться к VPN.")
-                        } else {
-                            HomeRouting(settings, status.phase, applying, directAvailable, model::configureRouting,
-                                onPick = { pageName = Page.PRIMARY_SERVER.name }, onAdd = ::addConnection)
-
-                        }
-                    }
                     if (applyError.isNotEmpty()) Text(applyError, color = MaterialTheme.colorScheme.error)
                     if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if (shownSettings?.let { it.enabledVpnProfiles.isNotEmpty() && !it.full.enabled } == true) {
-                        TextButton(onClick = { pageName = Page.ROUTES.name }) {
-                            Text("Выбрать, что направить через VPN")
+                    if (showConnectionChoices(saved, status.phase)) {
+                        PackageActions(saved!!, applying, model, adding = true,
+                            onResumeVps = { id ->
+                                sshVpsId = id
+                                newSshServer = false
+                                pageName = Page.VPS.name
+                            },
+                            onNewServer = {
+                                sshVpsId = null
+                                newSshServer = true
+                                pageName = Page.VPS.name
+                            }, onFinish = { pageName = Page.SERVERS.name })
+                    } else {
+                        TunnelScreen(status.phase, saved, applying,
+                            onStart = {
+                                val settings = saved
+                                when {
+                                    settings == null -> scope.launch { snack.showSnackbar(startFailed) }
+                                    settings.routeProfiles.isEmpty() -> addConnection()
+                                    settings.full.enabled -> {
+                                        val selected = settings.primaryVpnProfile
+                                        when {
+                                            selected == null -> scope.launch { snack.showSnackbar(selectFullServer) }
+                                            selected.requiresInvitation -> { pageName = Page.SERVERS.name; scope.launch { snack.showSnackbar(needInvitation) } }
+                                            else -> onStart()
+                                        }
+                                    }
+                                    blocked -> resolving = true
+                                    !settings.hasRoutingRules(directAvailable) -> {
+                                        pageName = Page.ROUTES.name
+                                        scope.launch { snack.showSnackbar(if (directAvailable)
+                                            needPublicRules else needRoutes) }
+                                    }
+                                    settings.profiles.any { profile -> profile.requiresInvitation &&
+                                        settings.activeLists(profile).any { it.apps.isNotEmpty() || directAvailable &&
+                                            (it.ips.isNotEmpty() || it.domains.isNotEmpty()) } } -> {
+                                        pageName = Page.SERVERS.name
+                                        scope.launch { snack.showSnackbar(needInvitation) }
+                                    }
+                                    else -> onStart()
+                                }
+                            }, onStop = onStop, modifier = Modifier.fillMaxWidth())
+                        val shownSettings = applied ?: saved
+                        Text(if (applying) "Применяем изменения…" else when (status.phase) {
+                            Phase.IDLE, Phase.STOPPED -> "Не подключено"
+                            Phase.REPLIED -> if (applied?.full?.enabled == false) "Подключено · Трафик по правилам"
+                                else applied?.primaryVpnProfile?.name?.let { "Подключено · " + it } ?: phaseLabel(status.phase)
+                            Phase.RUNNING -> "Ожидаем ответа сервера"
+                            else -> phaseLabel(status.phase)
+                        },
+                            Modifier.align(Alignment.CenterHorizontally), textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        saved?.routeProfiles?.find { it.id == openedProfile && it.id != saved?.primaryVpnProfile?.id }?.let {
+                            Text("Открыто подключение: " + it.name, Modifier.align(Alignment.CenterHorizontally))
                         }
-                    }
-                    shownSettings?.full?.takeIf { it.enabled }?.let { full ->
-                        Text(stringResource(if (full.strict) R.string.full_scope_strict else R.string.full_scope))
+                        if (saved?.profiles?.any { it.requiresInvitation } == true) Text(stringResource(R.string.migration_rules_kept))
+                        saved?.let { settings ->
+                            if (settings.routeProfiles.isEmpty()) {
+                                Text("Добавьте приглашение MIGA, чтобы подключиться к VPN.")
+                            } else {
+                                HomeRouting(settings, status.phase, applying, directAvailable, model::configureRouting,
+                                    onFirstRule = { id, source ->
+                                        firstRuleSource = source
+                                        model.splitOnFirstRule = id
+                                        routeProfile = id
+                                        pageName = Page.ROUTES.name
+                                    },
+                                    onPick = { pageName = Page.PRIMARY_SERVER.name }, onAdd = ::addConnection)
+
+                            }
+                        }
+                        if (shownSettings?.let { it.enabledVpnProfiles.isNotEmpty() && !it.full.enabled } == true) {
+                            TextButton(onClick = { pageName = Page.ROUTES.name }) {
+                                Text("Выбрать, что направить через VPN")
+                            }
+                        }
                     }
                 }
                 Page.PRIMARY_SERVER -> PageColumn(base) {
@@ -317,7 +347,8 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                 }
                 Page.TRANSFER -> PageColumn(base) {
                     Header(pageTitle(page), onSettings = { settingsReturnPage = page.name; pageName = Page.SETTINGS.name })
-                    saved?.let { PackageActions(it, applying, model) }
+                    saved?.let { PackageActions(it, applying, model,
+                        onFirstSaved = { pageName = Page.TUNNEL.name }) }
                 }
                 Page.SERVERS -> PageColumn(base, serverScroll) {
                     Header(pageTitle(page), onSettings = {
@@ -372,10 +403,14 @@ internal fun MigaApp(model: MigaViewModel, catalog: AppCatalogState, directAvail
                     }
                 }
                 Page.ROUTES -> Column(base.imePadding().padding(horizontal = 15.dp, vertical = 12.dp)) {
-                    Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
-                    if (saved == null) Text(stringResource(R.string.settings_unavailable))
-                    else RuleListsScreen(saved!!, model, applying, directAvailable, catalog, routeProfile,
-                        { routeProfile = it }, ::addConnection)
+                    @Composable fun RoutesHeader() {
+                        Header(pageTitle(page), onSettings = { settingsReturnPage = Page.ROUTES.name; pageName = Page.SETTINGS.name })
+                    }
+                    if (saved == null) {
+                        RoutesHeader()
+                        Text(stringResource(R.string.settings_unavailable))
+                    } else RuleListsScreen(saved!!, model, applying, directAvailable, catalog, routeProfile,
+                        { routeProfile = it }, ::addConnection, firstRuleSource) { RoutesHeader() }
                 }
                 Page.SETTINGS -> PageColumn(base) {
                     Header(pageTitle(page), onBack = { pageName = settingsReturnPage })
@@ -594,15 +629,47 @@ private fun pageIcon(page: Page) = when (page) {
         dismissButton = { TextButton(onClick = close) { Text("Отмена") } })
 }
 
-@Composable private fun ServerPages(administration: Boolean, select: (Boolean) -> Unit) {
-    val selected = if (administration) 1 else 0
-    PrimaryTabRow(selectedTabIndex = selected, indicator = {
-        TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(selected, matchContentSize = true),
-            color = MaterialTheme.colorScheme.primary)
-    }) {
-        Tab(selected = !administration, onClick = { select(false) }, text = { Text("Мои серверы") })
-        Tab(selected = administration, onClick = { select(true) }, text = { Text("Администрирование", maxLines = 2) })
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SectionTabs(labels: List<String>, selected: Int, enabled: (Int) -> Boolean = { true }, select: (Int) -> Unit) {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = MaterialTheme.typography.titleSmall
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        fun measure(size: Int) = labels.map { label ->
+            val pixels = measurer.measure(label, style.copy(fontSize = size.sp), softWrap = false).size.width
+            with(density) { (pixels.toDp() + 8.dp).coerceAtLeast(48.dp) }
+        }
+        val sizes = (14 downTo 12).asSequence().map { it to measure(it) }
+        val fitted = sizes.firstOrNull { (_, widths) -> widths.reduce { a, b -> a + b } <= maxWidth }
+        val (size, widths) = fitted ?: (14 to measure(14))
+        val total = widths.reduce { a, b -> a + b }
+        val equal = widths.max() * labels.size <= maxWidth
+        val stacked = fitted == null
+        val gap = ((maxWidth - total) / labels.size).coerceAtLeast(0.dp)
+        @Composable fun Item(index: Int, modifier: Modifier) {
+            Tab(index == selected, { select(index) }, modifier, enabled = enabled(index)) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                    Text(labels[index], style = style, fontSize = size.sp, textAlign = TextAlign.Center,
+                        color = if (enabled(index)) LocalContentColor.current else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+                    if (index == selected) TabRowDefaults.PrimaryIndicator(Modifier.align(Alignment.BottomCenter))
+                }
+            }
+        }
+        Column(Modifier.selectableGroup()) {
+            if (stacked) labels.indices.forEach { Item(it, Modifier.fillMaxWidth()) }
+            else Row(Modifier.fillMaxWidth()) {
+                labels.indices.forEach { index ->
+                    Item(index, Modifier.weight(if (equal) 1f else (widths[index] + gap).value))
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
     }
+}
+
+@Composable private fun ServerPages(administration: Boolean, select: (Boolean) -> Unit) {
+    SectionTabs(listOf("Мои серверы", "Администрирование"), if (administration) 1 else 0) { select(it == 1) }
 }
 
 @Composable private fun ServersScreen(saved: SavedSettings, status: VpnStatus, onOpen: (String) -> Unit) {
@@ -714,17 +781,8 @@ private fun pageIcon(page: Page) = when (page) {
         if (!directAvailable) Text(stringResource(R.string.direct_unavailable), color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (directAvailable)
             Text(stringResource(R.string.route_priority), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        PrimaryTabRow(selectedTabIndex = tab.ordinal, indicator = {
-            TabRowDefaults.PrimaryIndicator(Modifier.tabIndicatorOffset(tab.ordinal, matchContentSize = true),
-                color = MaterialTheme.colorScheme.primary)
-        }) {
-            RouteTab.entries.forEach { item -> Tab(selected = item == tab, onClick = { onTab(item) },
-                enabled = directAvailable || item == RouteTab.APPS,
-                text = { Text(when (item) { RouteTab.APPS -> stringResource(R.string.applications)
-                    RouteTab.IP -> stringResource(R.string.ip_rules); RouteTab.DOMAINS -> stringResource(R.string.domains) },
-                    color = if (!directAvailable && item != RouteTab.APPS)
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f) else Color.Unspecified) }) }
-        }
+        SectionTabs(RouteTab.entries.map { it.title }, tab.ordinal,
+            enabled = { directAvailable || RouteTab.entries[it] == RouteTab.APPS }) { onTab(RouteTab.entries[it]) }
         Surface(
             modifier = Modifier.fillMaxWidth().weight(1f),
             shape = RoundedCornerShape(12.dp),

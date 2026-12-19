@@ -45,7 +45,9 @@ internal static class RoutingEditTests
         var window = new MainWindow(model, new NotificationCenter(), dialogs);
         try
         {
+            await CheckOfflineOverlapsAsync(directory);
             window.Show();
+            await CheckProcessRowsAsync(model, window);
             window.Activate();
             await Layout(window);
             var apply = (Button)window.FindName("ApplyChangesButton");
@@ -69,6 +71,23 @@ internal static class RoutingEditTests
             find.Clear();
             await Layout(window);
             await CheckPriorityAsync(window);
+            var localDefaults = window.Dispatcher.InvokeAsync(() =>
+            {
+                var dialog = window.OwnedWindows.Cast<Window>().Single(w => w.IsVisible);
+                try
+                {
+                    var activation = Program.VisualDescendants(dialog).OfType<CheckBox>().Single();
+                    var picker = Program.VisualDescendants(dialog).OfType<ComboBox>().Single();
+                    Check(picker.SelectedIndex == 0 && activation.IsChecked == true &&
+                        activation.Template == editor.FindResource("PendingListCheck"), "New local list must default to enabled without a server");
+                    ClickToggle(activation, false);
+                    picker.SelectedIndex = 1;
+                    Check(activation.IsChecked == false, "Picking a server overrode explicit opt-out");
+                }
+                finally { dialog.Close(); }
+            }, DispatcherPriority.ApplicationIdle);
+            Click(Program.VisualDescendants(editor).OfType<Button>().Single(b => Equals(b.Content, "＋ Создать")));
+            await localDefaults;
             await CheckCatalogAsync(window, editor, model);
             var firstRow = rows.Children.OfType<DockPanel>().First();
             var check = Program.VisualDescendants(firstRow).OfType<CheckBox>().Single();
@@ -143,6 +162,46 @@ internal static class RoutingEditTests
             }
             Check(!summary.IsVisible && model.RuleChoices[issue.Key] == other.Id && apply.IsEnabled && apply.Command == model.ApplyConfigurationCommand &&
                 Equals(apply.Content, "Применить изменения"), "Resolved rules still blocked");
+            foreach (bool sidebar in new[] { true, false })
+            {
+                model.RuleChoices.Clear();
+                model.ListsChanged();
+                await Layout(window);
+                Click(Program.VisualDescendants(rows).OfType<Button>().First(b => Equals(b.Content, "Редактировать")));
+                await Layout(window);
+                var marks = (CheckBox)editor.FindName("SelectAllBox");
+                var draft = (TextBox)editor.FindName("AddRuleBox");
+                var alerts = (StackPanel)editor.FindName("EditorAlerts");
+                Hyperlink Alert() => Program.VisualDescendants(alerts).OfType<TextBlock>()
+                    .SelectMany(t => t.Inlines.OfType<Hyperlink>()).Single();
+                Click(marks);
+                draft.Text = "pending.exe";
+                Check(marks.IsChecked == true && Equals(Alert().Foreground, editor.FindResource("MigaRuleConflictBrush")),
+                    "expected a checked rule with an unresolved conflict");
+                var resolve = window.Dispatcher.InvokeAsync(() =>
+                {
+                    var dialog = window.OwnedWindows.OfType<RulePriorityDialog>().Single();
+                    try
+                    {
+                        Click(Program.VisualDescendants((DataGrid)dialog.FindName("Rules")).OfType<RadioButton>().Last());
+                        Click((Button)dialog.FindName("Save"));
+                    }
+                    finally { if (dialog.IsVisible) dialog.Close(); }
+                }, DispatcherPriority.ApplicationIdle);
+                if (sidebar) apply.Command!.Execute(null);
+                else Alert().RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
+                await resolve;
+                await Layout(window);
+                Check(model.RuleChoices[issue.Key] == other.Id && apply.Command == model.ApplyConfigurationCommand &&
+                    Equals(Alert().Foreground, editor.FindResource("SystemFillColorCautionBrush")) &&
+                    Program.VisualDescendants((ListBox)editor.FindName("RuleList")).OfType<CheckBox>().Single()
+                        .Content is TextBlock display && !display.Text.Contains("Конфликт"),
+                    $"priority left stale conflict indicators (sidebar={sidebar})");
+                Check(marks.IsChecked == true && draft.Text == "pending.exe", $"priority cleared selection or draft (sidebar={sidebar})");
+                draft.Clear();
+                Click((Button)editor.FindName("BackToLists"));
+                await Layout(window);
+            }
             model.RuleChoices.Clear();
             model.Servers[1].RuleBinding.Lists.Remove(other.Id);
             model.RuleLists.Remove(other);
@@ -152,10 +211,44 @@ internal static class RoutingEditTests
             await Layout(window);
             var source = (ComboBox)editor.FindName("ServerBox");
             Check(editor.IsVisible && source.Items.Count == 2 && source.SelectedIndex == 0, "routing did not immediately show the primary server editor");
-            var add = (Button)editor.FindName("AddButton");
-            var input = (TextBox)editor.FindName("AddRuleBox");
-            var list = (ListBox)editor.FindName("RuleList");
+            Check(RoutingAssignmentsWindow.ProcessFileName(null, "company.app") == "company.app.exe" &&
+                RoutingAssignmentsWindow.ProcessFileName("game.pae", "game") == "game.pae", "incorrect process name fallback");
+            var originalList = (RuleList)source.SelectedItem;
+            async Task Rename(string name)
+            {
+                var menu = ((Button)((ContentControl)editor.FindName("EditorListActions")).Content).ContextMenu!;
+                var rename = menu.Items.OfType<MenuItem>().Single(i => Equals(i.Header, "Переименовать…"));
+                var fill = window.Dispatcher.InvokeAsync(() =>
+                {
+                    var popup = Application.Current.Windows.OfType<Window>().Single(w => w.Title == "Переименовать список");
+                    Program.VisualDescendants(popup).OfType<TextBox>().First().Text = name;
+                    Click(Program.VisualDescendants(popup).OfType<Button>().Single(b => Equals(b.Content, "Готово")));
+                }, DispatcherPriority.ApplicationIdle);
+                rename.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                await fill;
+                await Layout(window);
+                Check(source.Text == name, "renamed list did not refresh in the editor");
+            }
+            ComboBox Assignment() => Program.VisualDescendants((ContentControl)editor.FindName("EditorAssignment")).OfType<ComboBox>().Single();
+            var assignedIndex = Assignment().SelectedIndex;
             var select = (CheckBox)editor.FindName("SelectAllBox");
+            var input = (TextBox)editor.FindName("AddRuleBox");
+            Click(select);
+            input.Text = "new.example.exe";
+            await Rename("Новое название");
+            Check(select.IsChecked == true && input.Text == "new.example.exe", "rename cleared selection or draft");
+            Assignment().SelectedIndex = 0;
+            await Layout(window);
+            Check(model.RuleLists.Single(l => l.Id == originalList.Id).Name == "Новое название" &&
+                !model.Servers.Any(s => s.RuleBinding.Lists.ContainsKey(originalList.Id)), "unassign lost the new list name");
+            Check(select.IsChecked == true && input.Text == "new.example.exe", "unassign cleared selection or draft");
+            Assignment().SelectedIndex = assignedIndex;
+            await Layout(window);
+            await Rename(originalList.Name);
+            var add = (Button)editor.FindName("AddButton");
+            Check(select.IsChecked == true && input.Text == "new.example.exe", "reassign cleared selection or draft");
+            input.Clear();
+            var list = (ListBox)editor.FindName("RuleList");
             var search = (TextBox)editor.FindName("FindRuleBox");
             var menuButton = (Button)editor.FindName("ListMenuButton");
             var header = (Border)editor.FindName("RuleListHeader");
@@ -172,6 +265,7 @@ internal static class RoutingEditTests
                 Check(Math.Abs(checkOffset) <= 1 && Math.Abs(labelOffset) <= 1,
                     $"rule and header columns on {name} are offset by {checkOffset} and {labelOffset} DIPs");
             }
+            Check(select.IsChecked == false, "selection leaked to another category");
             Check(list.Items.Count == 1 && Keyboard.Focus(input) == input, "initial rule is hidden or input not focusable");
             Click(menuButton);
             Check(menuButton.ContextMenu.IsOpen && menuButton.ContextMenu.PlacementTarget == menuButton, "the list menu did not open next to the ellipsis");
@@ -325,6 +419,105 @@ internal static class RoutingEditTests
         Check(!reopened.ApplyConfigurationCommand.CanExecute(null) && reopened.RuleLists.Any(l => l.Id == library.Id) &&
             reopened.PlanLists().Routes.Any(r => r.RedirectProcesses.Contains("calls.exe")), "list lost after reopen");
         Console.WriteLine("Routing edits: embedded editor, mode isolation, rollback, discard on close, concurrent edits and start passed");
+    }
+
+    private static async Task CheckProcessRowsAsync(MainViewModel model, Window owner)
+    {
+        string longProcess = "sample-long-" + new string('a', 110) + ".exe";
+        string longList = "Рабочие приложения " + new string('Я', 60);
+        var current = new RuleList(Guid.NewGuid().ToString(), "Текущий",
+            Enumerable.Range(1, 77).Select(i => $"sample-{i:00}.exe").ToArray(), [], []);
+        var work = new RuleList(Guid.NewGuid().ToString(), "Работа", ["SAMPLE-01.EXE", "sample-06.exe"], [], []);
+        var calls = new RuleList(Guid.NewGuid().ToString(), "Видеосвязь", ["sample-01.exe", "sample-03.exe"], [], [],
+            "https://example.org", 1, 1);
+        var other = new RuleList(Guid.NewGuid().ToString(), longList, [longProcess], [], []);
+        var choices = RoutingEditor.ProcessChoices([current, work, calls, other], current.Id).ToArray();
+        Check(choices.Length == 78 && choices.Single(c => c.Value == "sample-01.exe").Servers == "Работа, Видеосвязь" &&
+            choices.Single(c => c.Value == "sample-02.exe").Servers == "" && choices.Single(c => c.Value == longProcess).Servers == longList,
+            "Process list membership lost another list, repeated the current one or duplicated a process");
+        var dialog = new RoutingAssignmentsWindow(model, RedirectKind.Process, null, false, choices) { Owner = owner };
+        dialog.SetResourceReference(Control.BackgroundProperty, "SolidBackgroundFillColorBaseBrush");
+        try
+        {
+            var search = (TextBox)dialog.FindName("SearchBox");
+            var list = (ListBox)dialog.FindName("ChoicesList");
+            search.Text = "sample-";
+            dialog.Show();
+            await Layout(dialog);
+            foreach (var theme in new[] { "Light", "Dark" })
+            {
+                ThemePreference.Apply(Application.Current, theme);
+                await Layout(dialog);
+                var row = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+                var check = Program.VisualDescendants(row).OfType<CheckBox>().Single();
+                Capture((FrameworkElement)dialog, $"windows-process-list-{theme}.png");
+                Check(row.ActualHeight is >= 24 and <= 30 && check.ActualHeight >= 20,
+                    $"Process row height {row.ActualHeight}, checkbox height {check.ActualHeight}");
+                var name = Program.VisualDescendants(row).OfType<TextBlock>().Single(t => t.Text == "sample-01.exe");
+                var names = Program.VisualDescendants(row).OfType<TextBlock>().Single(t => t.Text == "Работа, Видеосвязь");
+                var header = Program.VisualDescendants((Border)dialog.FindName("ProcessHeader"))
+                    .OfType<TextBlock>().Single(t => t.Text == "Другие списки");
+                Check(Math.Abs(header.TranslatePoint(new Point(), names).X) < 2, "List names are misaligned with their heading");
+                var offset = names.TranslatePoint(new Point(), name);
+                Check(offset.X > list.ActualWidth * 0.35 && Math.Abs(offset.Y) < 2,
+                    "Other lists must appear in a second column beside the process");
+                var ninth = list.ItemContainerGenerator.ContainerFromIndex(8) as ListBoxItem;
+                Check(ninth != null && ninth.TranslatePoint(new Point(0, ninth.ActualHeight), list).Y <= list.ActualHeight,
+                    "Fewer than nine process rows fit in the default window");
+            }
+            search.Text = "sample-long-";
+            dialog.Width = dialog.MinWidth;
+            await Layout(dialog);
+            Capture((FrameworkElement)dialog, "windows-process-list-long.png");
+            var longRow = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+            var labels = Program.VisualDescendants(longRow).OfType<TextBlock>().Where(t => t.Text == longProcess || t.Text == longList).ToArray();
+            Check(longRow.ActualHeight <= 30 && labels.Length == 2 && labels.All(t => t.IsVisible &&
+                t.TextTrimming == TextTrimming.CharacterEllipsis && Equals(t.ToolTip, t.Text)),
+                "Long names must remain available without increasing the row height");
+        }
+        finally { dialog.Close(); }
+    }
+
+    private static async Task CheckOfflineOverlapsAsync(string directory)
+    {
+        var settings = new ClientConfigService(Path.Combine(directory, "offline-lists.json"));
+        var local = new RuleList(Guid.NewGuid().ToString(), "Работа", ["work.exe"], ["work.example"], ["192.0.2.1-192.0.2.8"]);
+        var catalog = local with { Id = Guid.NewGuid().ToString(), Name = "Работа (2)", Source = "https://example.org",
+            RemoteId = 1, Version = 1, Ips = ["192.0.2.4-192.0.2.12"] };
+        var first = new ServerEntry { ProfileId = FirstId, ServerIp = "first.example.net", ConnectionName = "Стокгольм" };
+        var second = new ServerEntry { ProfileId = SecondId, ServerIp = "second.example.net", ConnectionName = "Хельсинки" };
+        first.Binding.Lists[local.Id] = second.Binding.Lists[catalog.Id] = false;
+        await settings.SaveAsync(new ClientConfig { RoutingMode = "full", FullRoutingProfileId = FirstId, PrimaryProfileId = FirstId,
+            Servers = [first, second], RuleLists = [local, catalog] });
+        var service = new Runtime(ServiceControllerStatus.Stopped, settings);
+        var dialogs = DispatchProxy.Create<IDialogService, Dialogs>();
+        var model = await OpenAsync(service, settings, dialogs);
+        var window = new MainWindow(model, new NotificationCenter(), dialogs);
+        try
+        {
+            window.Show();
+            await Layout(window);
+            Click((RadioButton)window.FindName("NavRoutes"));
+            await Layout(window);
+            var editor = (RoutingEditor)window.FindName("RoutesPanel");
+            var rows = (StackPanel)editor.FindName("ListRows");
+            Check(model.IsFullRouting && !model.HasRoutingRules && !model.NeedsCloseConfirmation && service.StartedConfig == null &&
+                !((TextBlock)editor.FindName("OverlapStatus")).IsVisible && !((TextBlock)editor.FindName("ConflictStatus")).IsVisible &&
+                !Program.VisualDescendants(rows).OfType<TextBlock>().Any(t => t.Inlines.OfType<Hyperlink>().Any()),
+                "Unchecked lists must not raise warnings when the tunnel is stopped");
+            foreach (var list in model.RuleLists)
+            {
+                var row = rows.Children.OfType<DockPanel>().Single(line =>
+                    Program.VisualDescendants(line).OfType<TextBlock>().Any(text => text.Text == list.Name));
+                ClickToggle(Program.VisualDescendants(row).OfType<CheckBox>().Single(), true);
+                await Layout(window);
+            }
+            Check(((TextBlock)editor.FindName("OverlapStatus")).IsVisible && model.PlanLists().Intersections.Count == 3 &&
+                service.StartedConfig == null, "Active overlaps must be visible even with the tunnel stopped");
+            Capture(window, "windows-offline-overlap.png");
+
+        }
+        finally { window.Close(); }
     }
 
     private static void CheckToggle(ToggleButton toggle, bool active)
@@ -575,44 +768,132 @@ internal static class RoutingEditTests
     {
         var items = new[] { 1, 2 }.Select(i => new RuleCatalog.Result(i, $"Pack {i}", 1, "windows",
             "Test", [], ["shared.example", "video.example"], [])).ToArray();
+        var firstPage = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstPick = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? request = null;
         var previous = RuleCatalog.UseWebView(url =>
         {
+            if (request == null)
+            {
+                request = url;
+                return firstPage.Task;
+            }
+            request = url;
+            if (url.Contains("&id=1&") && url.Contains("&import_key=1")) return firstPick.Task;
+            if (url.Contains("&q=error&")) return Task.FromException<string>(new IOException("Test offline"));
             var lists = items.Where(item => url.Contains("&id=0&") || url.Contains($"&id={item.Id}&"));
             return Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new { lists }));
         });
         try
         {
-            var drive = window.Dispatcher.InvokeAsync(() =>
+            var drive = window.Dispatcher.InvokeAsync(async () =>
             {
                 var dialog = window.OwnedWindows.OfType<Window>().Single(w => w.IsVisible);
                 Button ButtonByName(string name) => Program.VisualDescendants(dialog).OfType<Button>().Single(b => Equals(b.Content, name));
                 try
                 {
                     var grid = Program.VisualDescendants(dialog).OfType<DataGrid>().Single();
-                    var activation = Program.VisualDescendants(dialog).OfType<CheckBox>().Single(c => Equals(c.Content, "Включить после импорта"));
-                    ClickToggle(activation, true);
-                    dialog.UpdateLayout();
-                    Check(activation.IsEnabled && Equals(activation.Content, "Включить после выбора сервера") &&
-                        activation.Template == editor.FindResource("PendingListCheck"), "Missing pending state on import");
-                    ClickToggle(activation, false);
+                    var search = Program.VisualDescendants(dialog).OfType<TextBox>().Single(t =>
+                        System.Windows.Automation.AutomationProperties.GetName(t) == "Поиск по каталогу");
+                    var find = ButtonByName("Найти");
+                    async Task Ready()
+                    {
+                        await Wait(() => find.IsEnabled);
+                        await Layout(dialog);
+                    }
+                    await Wait(() => request != null);
+                    await Layout(dialog);
+                    Check(!grid.IsVisible && !find.IsEnabled && Program.VisualDescendants(dialog).OfType<ProgressBar>()
+                        .Any(p => p.IsVisible && p.IsIndeterminate), "Empty table visible while the catalog is loading");
+                    var hint = Program.VisualDescendants(dialog).OfType<TextBlock>().Single(t => t.Text == "Поиск...");
+                    Check(hint.IsVisible && !hint.IsHitTestVisible && search.Text.Length == 0 && request!.Contains("&q=&"),
+                        "Catalog search hint was missing or sent to the repository");
+                    Capture((FrameworkElement)dialog, "catalog-loading.png");
+                    ThemePreference.Apply(Application.Current, "Light");
+                    await Layout(dialog);
+                    Capture((FrameworkElement)dialog, "catalog-loading-light.png");
+                    ThemePreference.Apply(Application.Current, "Dark");
+                    firstPage.SetResult(System.Text.Json.JsonSerializer.Serialize(new { lists = items }));
+                    await Ready();
+                    var picker = Program.VisualDescendants(dialog).OfType<ComboBox>().Single(c => c.IsVisible);
+                    Check(grid.IsVisible && grid.Items.Count == 2 && picker.TranslatePoint(new Point(), grid).Y - grid.ActualHeight >= 8,
+                        "Missing gap between the catalog and server picker");
+                    void CheckSelectionColumn()
+                    {
+                        dialog.UpdateLayout();
+                        var header = Program.VisualDescendants(grid).OfType<DataGridColumnHeader>().Single(h => h.Column == grid.Columns[0]);
+                        var mark = Program.VisualDescendants(header).OfType<TextBlock>().Single(t => t.Text == "✓");
+                        double Center(FrameworkElement element) => element.TranslatePoint(new Point(element.ActualWidth / 2, 0), grid).X;
+                        var boxes = Program.VisualDescendants(grid).OfType<CheckBox>().Where(box => box.IsVisible).ToArray();
+                        Check(boxes.Length == 2, "Missing catalog selection boxes");
+                        foreach (var box in boxes)
+                        {
+                            var square = Program.VisualDescendants(box).OfType<Border>().First(b => b.ActualWidth == b.ActualHeight && b.ActualWidth > 10);
+                            Check(Math.Abs(Center(mark) - Center(header)) <= 1 && Math.Abs(Center(mark) - Center(square)) <= 1,
+                                $"Catalog selection centers: column {Center(header)}, mark {Center(mark)}, square {Center(square)}, checkbox {Center(box)}");
+                        }
+                    }
+                    Capture((FrameworkElement)dialog, "catalog-dark.png");
+                    CheckSelectionColumn();
+                    ThemePreference.Apply(Application.Current, "Light");
+                    await Layout(dialog);
+                    Capture((FrameworkElement)dialog, "catalog-light.png");
+                    CheckSelectionColumn();
+                    ThemePreference.Apply(Application.Current, "Dark");
+                    search.Text = "error";
+                    Check(!hint.IsVisible, "Search hint covered typed input");
+                    Click(find);
+                    await Ready();
+                    Check(Program.VisualDescendants(dialog).OfType<TextBlock>().Any(t => t.IsVisible && t.Text.Contains("Test offline")) &&
+                        !Program.VisualDescendants(dialog).OfType<ProgressBar>().Any(p => p.IsVisible), "Stuck loading after failed search");
+                    search.Clear();
+                    Check(hint.IsVisible, "Search hint did not return");
+                    Click(find);
+                    await Ready();
+                    var activation = Program.VisualDescendants(dialog).OfType<CheckBox>()
+                        .Single(c => c.Content is string label && label.StartsWith("Включить"));
+                    Check(activation.IsChecked == true && activation.IsEnabled && Equals(activation.Content, "Включить после выбора сервера") &&
+                        activation.Template == editor.FindResource("PendingListCheck"), "Catalog import must default to enabled without a server");
                     CheckBox[] Options() { dialog.UpdateLayout(); return Program.VisualDescendants(grid).OfType<CheckBox>().ToArray(); }
                     ClickToggle(Options().First(), true);
+                    await Layout(dialog);
+                    Check(grid.IsVisible && grid.IsEnabled && !grid.IsHitTestVisible && grid.Items.Count == 2 &&
+                        Options().Length == 2 && !find.IsEnabled, "Picking a list disabled or cleared the catalog");
+                    ClickToggle(Options().Last(), true);
+                    Check(Options().Last().IsChecked == false && request!.Contains("&id=1&"),
+                        "A second toggle replaced the pending request");
+                    Capture((FrameworkElement)dialog, "catalog-picking.png");
+                    CheckSelectionColumn();
+                    firstPick.SetResult(System.Text.Json.JsonSerializer.Serialize(new { lists = items.Take(1) }));
+                    await Ready();
                     Click(ButtonByName("→"));
+                    await Ready();
                     Check(Options().First().IsChecked == true, "Paging reset catalog selection");
                     grid.SelectedIndex = 1;
                     Click(ButtonByName("Просмотр"));
+                    await Ready();
                     dialog.UpdateLayout();
-                    Click(ButtonByName("Назад"));
+                    var back = Program.VisualDescendants(dialog).OfType<Button>().Single(b => Equals(b.ToolTip, "К каталогу правил"));
+                    Program.CheckHeaderBack(back, dialog.Title);
+                    Click(back);
+                    await Ready();
                     Check(Options().First().IsChecked == true, "Preview reset catalog selection");
                     ClickToggle(Options().Last(), true);
+                    await Ready();
                     Click(ButtonByName("Импортировать (2)"));
                 }
-                finally { if (dialog.IsVisible) dialog.Close(); }
-            }, DispatcherPriority.ApplicationIdle);
+                finally
+                {
+                    if (dialog.IsVisible) dialog.Close();
+                    firstPage.TrySetResult("""{"lists":[]}""");
+                    firstPick.TrySetResult("""{"lists":[]}""");
+                    ThemePreference.Apply(Application.Current, "Dark");
+                }
+            }, DispatcherPriority.ApplicationIdle).Task.Unwrap();
             Click(Program.VisualDescendants(editor).OfType<Button>().Single(b => Equals(b.Content, "Из каталога…")));
             await drive;
             var added = model.RuleLists.Where(l => l.Source != null).ToArray();
-            Check(added.Length == 2 && added.All(l => l.Count == 2 && model.Servers.All(s => !s.RuleBinding.Lists.ContainsKey(l.Id))),
+            Check(added.Length == 2 && added.All(l => l.Count == 2 && l.EnableWhenAssigned && model.Servers.All(s => !s.RuleBinding.Lists.ContainsKey(l.Id))),
                 "Batch import did not preserve two unassigned lists");
             var rows = (StackPanel)editor.FindName("ListRows");
             var originalWidth = window.Width;
@@ -622,7 +903,7 @@ internal static class RoutingEditTests
                 await Layout(window);
                 var lines = rows.Children.OfType<DockPanel>().ToArray();
                 var pickers = lines.Select(line => Program.VisualDescendants(line).OfType<ComboBox>().Single()).ToArray();
-                Check(lines.Length == 4 && lines.All(line => line.ActualHeight <= 48) &&
+                Check(lines.Length == 4 && lines.Take(2).All(line => line.ActualHeight <= 48) && lines.Skip(2).All(line => line.ActualHeight <= 70) &&
                     pickers.All(picker => Math.Abs(picker.TranslatePoint(new Point(), rows).X -
                         pickers[0].TranslatePoint(new Point(), rows).X) < 1), "List rows or server columns misaligned");
                 foreach (var line in lines)
@@ -647,8 +928,7 @@ internal static class RoutingEditTests
             CheckBox Toggle(int index) => Program.VisualDescendants(CatalogRow(index)).OfType<CheckBox>().Single();
             ComboBox Server(int index) => Program.VisualDescendants(CatalogRow(index)).OfType<ComboBox>().Single();
             var unassigned = Toggle(0);
-            Check(unassigned.IsEnabled, "Unassigned list cannot be enabled");
-            ClickToggle(unassigned, true);
+            Check(unassigned.IsEnabled && unassigned.IsChecked == true, "New list should await assignment by default");
             await Layout(window);
             Capture(window, "windows-list-pending.png");
             var mark = Program.VisualDescendants(Toggle(0)).OfType<Border>().Single(b => b.Name == "Box");
@@ -666,8 +946,6 @@ internal static class RoutingEditTests
             await Layout(window);
             Check(!model.Servers[0].RuleBinding.Lists[added[0].Id], "Unchecked list was activated on assignment");
             ClickToggle(Toggle(0), true);
-            await Layout(window);
-            ClickToggle(Toggle(1), true);
             await Layout(window);
             Server(1).SelectedIndex = 2;
             await Layout(window);
@@ -792,6 +1070,7 @@ internal static class RoutingEditTests
             Check(menu.PointToScreen(new Point(menu.ActualWidth, 0)).X <= more.PointToScreen(new Point(more.ActualWidth, 0)).X + 2,
                 "List menu extended beyond the right edge of its button");
             menu.IsOpen = false;
+            var previousFilter = filter.SelectedIndex;
             var convert = window.Dispatcher.InvokeAsync(() =>
             {
                 var dialog = window.OwnedWindows.OfType<IssuesDialog>().Single();
@@ -802,9 +1081,27 @@ internal static class RoutingEditTests
             Check(model.RuleLists.Single(l => l.Id == added[1].Id).Source == null &&
                 model.PlanLists().Intersections.All(i => i.Winner?.Server == 1 && i.Affects(added[0].Id) && !i.Affects(added[1].Id)),
                 "Conversion did not reverse the warning or preserve the list identity");
-            void BackToLists() => Click(Program.VisualDescendants(editor).OfType<Button>().Single(b => Equals(b.Content, "← Назад к спискам")));
-            BackToLists();
+            void BackToLists()
+            {
+                window.UpdateLayout();
+                var back = (Button)editor.FindName("BackToLists");
+                Program.CheckHeaderBack(back, "Редактор · Локальный список");
+                Click(back);
+            }
+            await Layout(window);
+            Check(rows.IsVisible && !((FrameworkElement)editor.FindName("ManualPanel")).IsVisible &&
+                filter.SelectedIndex == previousFilter && Program.VisualDescendants(CatalogRow(1)).OfType<Button>()
+                    .Any(button => Equals(button.Content, "Редактировать")),
+                "Conversion from the row menu must preserve the list view and server filter");
             filter.SelectedIndex = 0;
+            await Layout(window);
+            ClickToggle(Toggle(0), false);
+            await Layout(window);
+            Check(!((TextBlock)editor.FindName("OverlapStatus")).IsVisible &&
+                !((TextBlock)editor.FindName("ConflictStatus")).IsVisible && model.PlanLists().Intersections.Count == 0 &&
+                !Program.VisualDescendants(rows).OfType<TextBlock>().Any(t => t.Inlines.OfType<Hyperlink>().Any()),
+                "An unchecked catalog list must not warn about an enabled local list");
+            ClickToggle(Toggle(0), true);
             await Layout(window);
             void ConvertFromPriority(Window parent, bool accept)
             {
@@ -844,11 +1141,16 @@ internal static class RoutingEditTests
                 .RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
             await cancel;
             Check(model.RuleLists.Single(l => l.Id == added[0].Id).Source != null, "Cancellation converted the catalog list");
+            Server(0).SelectedIndex = 0;
+            await Layout(window);
+            Check(model.RuleLists.Single(l => l.Id == added[0].Id).EnableWhenAssigned, "catalog list not pending");
             var edit = window.Dispatcher.InvokeAsync(() =>
             {
                 var preview = window.OwnedWindows.OfType<RuleListPreviewDialog>().Single();
                 try
                 {
+                    Program.VisualDescendants((ContentControl)preview.FindName("PreviewAssignment")).OfType<ComboBox>().Single().SelectedIndex = 1;
+                    preview.UpdateLayout();
                     var choose = window.Dispatcher.InvokeAsync(() => ConvertFromPriority(preview, true), DispatcherPriority.ApplicationIdle);
                     ((Hyperlink)preview.FindName("CommonLink")).RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
                     choose.Task.GetAwaiter().GetResult();
@@ -859,11 +1161,17 @@ internal static class RoutingEditTests
             Click(Program.VisualDescendants(CatalogRow(0)).OfType<Button>().Single(b => Equals(b.Content, "Просмотр")));
             await edit;
             await Layout(window);
+            Check(rows.IsVisible && !((FrameworkElement)editor.FindName("ManualPanel")).IsVisible &&
+                model.HasBlockingRuleConflicts, "Conversion from priorities must return to the lists with conflicts visible");
+            Click(Program.VisualDescendants(CatalogRow(0)).OfType<Button>().Single(b => Equals(b.Content, "Редактировать")));
+            await Layout(window);
+            Click((RadioButton)editor.FindName("DomainTab"));
+            await Layout(window);
             var selected = (RuleList)((ComboBox)editor.FindName("ServerBox")).SelectedItem;
-            Check(selected.Id == added[0].Id && selected.Source == null && model.Servers[0].RuleBinding.Lists[selected.Id] &&
+            Check(selected.Id == added[0].Id && selected.Source == null && !selected.EnableWhenAssigned && model.Servers[0].RuleBinding.Lists[selected.Id] &&
                 ((RadioButton)editor.FindName("DomainTab")).IsChecked == true && ((ListBox)editor.FindName("RuleList")).Items.Count == 2 &&
                 ((FrameworkElement)editor.FindName("ManualPanel")).IsVisible && model.HasBlockingRuleConflicts,
-                "Conversion did not open the affected rules or preserve their assignment");
+                "Explicit editing after conversion lost the affected rules or their assignment");
             Click((RadioButton)editor.FindName("ApplicationTab"));
             BackToLists();
             foreach (var entry in added)

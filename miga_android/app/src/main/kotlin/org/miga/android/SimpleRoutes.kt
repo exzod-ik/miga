@@ -14,7 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 
-private val RouteTab.title get() = when (this) {
+internal val RouteTab.title get() = when (this) {
     RouteTab.APPS -> "Приложения"
     RouteTab.IP -> "IP"
     RouteTab.DOMAINS -> "Домены"
@@ -279,11 +279,7 @@ internal fun SimpleRoutes(saved: SavedSettings, catalog: AppCatalogState, locked
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun RouteCategories(type: RouteTab, directAvailable: Boolean, onSelect: (RouteTab) -> Unit) {
     val tabs = if (directAvailable) RouteTab.entries else listOf(RouteTab.APPS)
-    PrimaryTabRow(selectedTabIndex = tabs.indexOf(type).coerceAtLeast(0)) {
-        tabs.forEach { tab ->
-            Tab(selected = type == tab, onClick = { onSelect(tab) }, text = { Text(tab.title, maxLines = 2) })
-        }
-    }
+    SectionTabs(tabs.map { it.title }, tabs.indexOf(type).coerceAtLeast(0)) { onSelect(tabs[it]) }
 }
 
 @Composable private fun AllProfileRules(saved: SavedSettings, catalog: AppCatalogState, type: RouteTab,

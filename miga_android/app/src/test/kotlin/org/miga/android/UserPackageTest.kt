@@ -85,6 +85,31 @@ class UserPackageTest {
         assertEquals(listOf("*.example.org"), row.domains)
     }
 
+    @Test fun selectedServersCarryInvitationsButRouteReferencesDoNot() = runBlocking {
+        val src = Fixture()
+        val a = src.add("A", "8.8.8.8")
+        val b = src.add("B", "9.9.9.9")
+        src.repo.saveDomainRule(null, b, "second.example")
+        val saved = src.repo.load()
+        val pack = saved.exportablePackage(ThemeChoice.SYSTEM)
+        suspend fun export(ids: Set<String>) = decode(src.repo.exportSelection(saved,
+            pack.select(pack.allSelected().copy(servers = ids))))
+        val initial = src.secrets.reads
+        assertTrue(export(emptySet()).servers.all { it.routesOnly && it.invitation == null })
+        assertEquals(initial, src.secrets.reads)
+        val mixed = export(setOf(a)).servers.associateBy { it.id }
+        assertEquals(testInvitation("8.8.8.8"), mixed.getValue(a).invitation)
+        assertNull(mixed.getValue(b).invitation)
+        assertEquals(initial + 1, src.secrets.reads)
+        val both = export(setOf(a, b))
+        val target = Fixture()
+        val imported = target.repo.applyPackage(target.repo.previewPackage(both, false, true))
+        assertEquals(2, imported.profiles.size)
+        imported.profiles.forEach { assertEquals(testInvitation(it.address), target.repo.exportInvitation(it.id)) }
+        src.secrets.rows.clear()
+        assertTrue(runCatching { export(setOf(a, b)) }.isFailure)
+    }
+
     @Test fun roundTripSubsetAndIdempotence() = runBlocking {
         val src = Fixture()
         val a = src.add("A", "8.8.8.8")
@@ -94,9 +119,6 @@ class UserPackageTest {
         src.repo.saveDomainRule(null, a, "*.example.org")
         src.repo.saveDomainRule(null, b, "second.example")
         src.repo.setFullMode(true)
-        assertThrows(IllegalArgumentException::class.java) {
-            runBlocking { src.repo.exportPackage(setOf(a, b), setOf(a, b)) }
-        }
         val settingsOnly = src.repo.exportPackage(setOf(a), emptySet())
         assertEquals(0, src.secrets.reads)
         assertFalse(settingsOnly.decodeToString().contains("miga2:"))

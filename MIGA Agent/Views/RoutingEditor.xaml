@@ -63,6 +63,15 @@
                 </TextBlock.Style>
             </TextBlock>
         </DataTemplate>
+        <DataTemplate x:Key="CatalogLoading">
+            <Border Margin="0,6,0,0" CornerRadius="4" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Width="180">
+                    <TextBlock Text="Загрузка…" HorizontalAlignment="Center" Margin="0,0,0,10"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                    <ProgressBar IsIndeterminate="True" Height="4"/>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
         <DataTemplate x:Key="CatalogTable">
             <DataGrid AutomationProperties.Name="Списки из каталога" Margin="0,6,0,0"
                       AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionUnit="FullRow"
@@ -71,10 +80,16 @@
                       GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="{DynamicResource DividerStrokeColorDefaultBrush}">
                 <DataGrid.Columns>
                     <DataGridTemplateColumn Width="42" Header="✓">
+                        <DataGridTemplateColumn.HeaderStyle>
+                            <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
+                                <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                                <Setter Property="Padding" Value="14,0,0,0"/>
+                            </Style>
+                        </DataGridTemplateColumn.HeaderStyle>
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <CheckBox IsChecked="{Binding Picked, Mode=OneWay}" IsEnabled="{Binding Available}"
-                                          HorizontalAlignment="Center" AutomationProperties.Name="{Binding Name}"/>
+                                          HorizontalAlignment="Center" Margin="8,0,0,0" AutomationProperties.Name="{Binding Name}"/>
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
@@ -86,9 +101,11 @@
             </DataGrid>
         </DataTemplate>
     </UserControl.Resources>
-    <Grid Margin="24,20,24,12">
+    <Grid Margin="24,24,24,12">
         <DockPanel x:Name="ListsPanel">
-            <TextBlock DockPanel.Dock="Top" Text="Списки правил" FontSize="22" FontWeight="Bold" Margin="0,0,0,12"/>
+            <Grid DockPanel.Dock="Top" MinHeight="32" Margin="0,0,0,12">
+                <TextBlock Text="Списки правил" Style="{StaticResource PageHeading}"/>
+            </Grid>
             <Border Style="{StaticResource TabPageFrame}" Padding="12">
                 <DockPanel>
                     <DockPanel x:Name="LibraryTools" DockPanel.Dock="Top" Margin="0,0,0,10">
@@ -112,13 +129,22 @@
                                 </Style>
                             </TextBlock.Style>
                         </TextBlock>
-                        <TextBlock x:Name="ConflictStatus" TextWrapping="Wrap" Margin="0,0,0,10" Visibility="Collapsed"
+                    <Border Background="#26EB4242" Padding="9,6" Margin="0,0,0,6" CornerRadius="5" Visibility="{Binding Visibility, ElementName=ConflictStatus}">
+                        <TextBlock x:Name="ConflictStatus" TextWrapping="Wrap" Visibility="Collapsed"
                                    AutomationProperties.LiveSetting="Polite">
                             <Hyperlink x:Name="ResolveAll" Foreground="{DynamicResource MigaRuleConflictBrush}" FontWeight="SemiBold"
                                        ToolTip="Разрешить все конфликты" Command="{Binding ResolveConflictsCommand, RelativeSource={RelativeSource AncestorType=UserControl}}">
                                 <Run x:Name="ConflictMessage"/>
                             </Hyperlink>
                         </TextBlock>
+                    </Border>
+                    <Border Background="#27EEAA19" Padding="9,6" Margin="0,0,0,6" CornerRadius="5" Visibility="{Binding Visibility, ElementName=OverlapStatus}">
+                        <TextBlock x:Name="OverlapStatus" TextWrapping="Wrap" Visibility="Collapsed">
+                            <Hyperlink Foreground="{DynamicResource SystemFillColorCautionBrush}" Click="Overlap_Click">
+                                <Run x:Name="OverlapMessage"/>
+                            </Hyperlink>
+                        </TextBlock>
+                    </Border>
                     </StackPanel>
                     <Border DockPanel.Dock="Top" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" CornerRadius="4">
                         <Grid x:Name="LibraryHeader" Margin="0,7,12,7" TextElement.Foreground="{DynamicResource TextFillColorSecondaryBrush}">
@@ -143,18 +169,31 @@
             </Border>
         </DockPanel>
         <DockPanel x:Name="ManualPanel" Visibility="Collapsed">
-        <Button DockPanel.Dock="Top" Content="← Назад к спискам" Click="Back_Click" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                <Button x:Name="BackToLists" Style="{StaticResource HeaderBackButton}" ToolTip="К спискам правил" Click="Back_Click"/>
+                <ContentControl x:Name="EditorListActions" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+                <TextBlock Text="Редактор · Локальный список" Style="{StaticResource PageHeading}"/>
+            </DockPanel>
         <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <DockPanel Margin="0,0,0,12" LastChildFill="False">
-            <TextBlock Text="Локальный список" FontSize="20" FontWeight="Bold" VerticalAlignment="Center"/>
-            <ComboBox x:Name="ServerBox" DockPanel.Dock="Right" DisplayMemberPath="Name" Width="245"
-                      SelectionChanged="ServerBox_SelectionChanged" AutomationProperties.Name="Локальный список"/>
-        </DockPanel>
+                <StackPanel Margin="0,0,0,6">
+                    <DockPanel>
+                        <ContentControl x:Name="EditorAssignment" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+                        <Grid Margin="0,0,12,0">
+                            <ComboBox x:Name="ServerBox" DisplayMemberPath="Name"
+                                      SelectionChanged="ServerBox_SelectionChanged" AutomationProperties.Name="Локальный список"/>
+                            <DockPanel x:Name="NewListFields" Visibility="Collapsed">
+                                <TextBlock Text="Название" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <TextBox x:Name="NewListName" MaxLength="100" AutomationProperties.Name="Название списка"/>
+                            </DockPanel>
+                        </Grid>
+                    </DockPanel>
+                    <StackPanel x:Name="EditorAlerts"/>
+                </StackPanel>
         <WrapPanel Grid.Row="1">
             <RadioButton x:Name="ApplicationTab" GroupName="RoutingKinds" Style="{StaticResource MigaPageChoice}" Content="Приложения (0)" Tag="Process" IsChecked="True" Click="Category_Click" Margin="0,0,16,0"/>
             <RadioButton x:Name="DomainTab" GroupName="RoutingKinds" Style="{StaticResource MigaPageChoice}" Content="Домены (0)" Tag="Domain" Click="Category_Click" Margin="0,0,16,0"/>
@@ -286,7 +325,7 @@
                             <Button x:Name="PickButton" Content="Процессы…" Click="Pick_Click"
                                     Style="{StaticResource RuleAction}" HorizontalAlignment="Stretch"/>
                             <Button x:Name="BrowseExeButton" Content="Из файла…" Click="BrowseExe_Click"
-                                    ToolTip="Выбрать исполняемый файл (.exe)" Style="{StaticResource RuleAction}" HorizontalAlignment="Stretch" Margin="3,6,0,0"/>
+                                    ToolTip="Выбрать исполняемый файл" Style="{StaticResource RuleAction}" HorizontalAlignment="Stretch" Margin="3,6,0,0"/>
                         </UniformGrid>
                         <Button x:Name="TransferButton" Grid.Row="5" Content="Перенести из списка…" Click="Transfer_Click"
                                 Style="{StaticResource RuleAction}" HorizontalAlignment="Stretch" Margin="0,6,0,0"/>

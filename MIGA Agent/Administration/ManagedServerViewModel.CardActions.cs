@@ -78,7 +78,7 @@ public partial class ManagedServerViewModel
         }
     }
 
-    public bool CanReinstallFound => IsSshConnected && serverState == ServerState.Recoverable;
+    public bool CanReinstallFound => CanManageInstalled && serverState is ServerState.Running or ServerState.Stopped;
 
     [CommunityToolkit.Mvvm.Input.RelayCommand]
     private async Task ReinstallFound()
@@ -96,7 +96,7 @@ public partial class ManagedServerViewModel
                 _dialogService.ShowWarning("Не удалось подтвердить прежнюю установку и права. Переустановка отменена.");
                 return;
             }
-            await UpdateServerInternalAsync(adoptAfterUpdate: true);
+            await UpdateServerInternalAsync();
         }
         catch { _dialogService.ShowError("Не удалось подтвердить состояние сервера. Переустановка отменена."); }
     }

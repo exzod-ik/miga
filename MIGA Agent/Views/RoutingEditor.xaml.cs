@@ -50,6 +50,7 @@ public partial class RoutingEditor : UserControl
 
     internal void ShowProfile(string profileKey)
     {
+        ClearNewList();
         ManualPanel.Visibility = Visibility.Collapsed;
         ListsPanel.Visibility = Visibility.Visible;
         _requestedProfile = profileKey;
@@ -57,7 +58,7 @@ public partial class RoutingEditor : UserControl
         if (IsVisible) RefreshServers();
     }
 
-    private void RefreshServers(string? listId = null)
+    private void RefreshServers(string? listId = null, bool keepItems = false)
     {
         if (ServerBox == null || RuleList == null || _model == null) return;
         var id = listId ?? SelectedList?.Id;
@@ -80,10 +81,11 @@ public partial class RoutingEditor : UserControl
         }
         RefreshLists();
         if (listId != null) ResetInput();
-        RefreshRules();
+        RefreshRules(keepItems);
     }
 
-    private Rules? SelectedList => ServerBox.SelectedItem is Rules list ? _model?.RuleLists.Find(l => l.Id == list.Id) : null;
+    private Rules? SelectedList => _newList?.List ??
+        (ServerBox.SelectedItem is Rules list ? _model?.RuleLists.Find(l => l.Id == list.Id) : null);
 
     private static string[] Values(Rules list, RedirectKind kind) => kind switch
     {
@@ -99,16 +101,42 @@ public partial class RoutingEditor : UserControl
         _ => list with { Ips = values }
     };
 
-    private bool UpdateRules(Rules list, string[] values)
+    private bool UpdateRules(Rules list, string[] values, Rules? transferSource = null)
     {
         if (values.Length > ClientConfigCodec.MaxRuleCount)
         {
             Notify("Слишком много правил.", NotificationKind.Warning);
             return false;
         }
-        Store(Replace(list, values));
+        var updated = Replace(list, values);
+        if (_newList is { } draft)
+        {
+            if (updated.Count == 0) return false;
+            updated = updated with { Name = NewListName.Text.Trim() };
+            if (updated.Name.Length == 0)
+            {
+                Notify("Введите название списка.", NotificationKind.Warning);
+                NewListName.Focus();
+                return false;
+            }
+            try
+            {
+                RulePlan.Validate(new() { RuleLists = [updated] });
+                Store(updated);
+            }
+            catch (InvalidDataException error)
+            {
+                Notify(error.Message, NotificationKind.Warning);
+                return false;
+            }
+            Bind(updated, (draft.Server.SelectedItem as ServerOption)?.Server, draft.Active.IsChecked == true);
+            ClearNewList();
+        }
+        else Store(updated);
+        if (transferSource != null) Store(transferSource);
         Changed();
-        RefreshRules();
+        if (ServerBox.SelectedItem is not Rules current || current.Id != updated.Id) RefreshServers(updated.Id);
+        else RefreshRules();
         return true;
     }
 
@@ -134,10 +162,12 @@ public partial class RoutingEditor : UserControl
         EditorStatus.Text = "";
     }
 
-    private void RefreshRules()
+    private void RefreshRules(bool keepItems = false)
     {
         var server = SelectedList;
-        _all = server == null ? [] : Values(server, _kind).Select(v => new RedirectItemViewModel(v)).ToArray();
+        if (server != null && _newList == null) ListHeader(server, EditorAssignment, EditorListActions);
+        if (!keepItems || server == null)
+            _all = server == null ? [] : Values(server, _kind).Select(v => new RedirectItemViewModel(v)).ToArray();
         ApplicationTab.Content = $"Приложения ({server?.Apps.Length ?? 0})";
         DomainTab.Content = $"Домены ({server?.Domains.Length ?? 0})";
         AddressTab.Content = $"IP ({server?.Ips.Length ?? 0})";
@@ -162,8 +192,10 @@ public partial class RoutingEditor : UserControl
     {
         var selected = _visible.Where(row => row.Selected).Select(row => row.Item).ToHashSet();
         var list = SelectedList;
-        var matches = list == null ? null : _model!.PlanLists().Intersections.Where(x => x.Kind == _kind && x.Affects(list.Id))
-            .SelectMany(x => x.Participants.Where(p => p.Id == list.Id).Select(p => (p.Value, Entry: x)))
+        var issues = list == null ? [] : _model!.PlanLists().Intersections.Where(x => x.Affects(list.Id)).ToArray();
+        ShowEditorAlerts(list, issues);
+        var matches = issues.Where(x => x.Kind == _kind)
+            .SelectMany(x => x.Participants.Where(p => p.Id == list?.Id).Select(p => (p.Value, Entry: x)))
             .ToLookup(x => x.Value, x => x.Entry);
         _visible = _all.Where(item => item.Value.Contains(FindRuleBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
             .Select(item => new RuleRow(item, matches?[item.Value].ToArray() ?? []) { Selected = selected.Contains(item) }).ToArray();
@@ -189,7 +221,7 @@ public partial class RoutingEditor : UserControl
 
     private string RuleInputHelp => _kind switch
     {
-        RedirectKind.Process => "Одно имя EXE на строку, например browser.exe.",
+        RedirectKind.Process => "Одно имя процесса с расширением на строку, например browser.exe или game.pae.",
         RedirectKind.Domain => "Домен или маска поддоменов, например *.example.org.",
         _ => "IPv4/IPv6, CIDR или диапазон, по одному на строку."
     };
@@ -302,7 +334,7 @@ public partial class RoutingEditor : UserControl
 
     private void BrowseExe_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFileDialog { Title = "Выбрать приложения Windows", Filter = "Программы Windows (*.exe)|*.exe", Multiselect = true };
+        var dialog = new OpenFileDialog { Title = "Выбрать приложения Windows", Filter = "Все файлы (*.*)|*.*|Программы Windows (*.exe)|*.exe", Multiselect = true };
         if (dialog.ShowDialog(Window.GetWindow(this)) == true)
             AddRules(dialog.FileNames.Select(Path.GetFileName).OfType<string>(), string.Empty);
     }
@@ -329,6 +361,13 @@ public partial class RoutingEditor : UserControl
 
     private void Transfer_Click(object sender, RoutedEventArgs e) => ShowRulePicker(transferOnly: true);
 
+    internal static IEnumerable<RoutingAssignment> ProcessChoices(IEnumerable<Rules> lists, string currentId) =>
+        lists.SelectMany(list => list.Apps, (list, process) => (list, process))
+            .GroupBy(item => item.process, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new RoutingAssignment(group.Key, string.Join(", ", group
+                .Where(item => item.list.Id != currentId)
+                .Select(item => item.list.Name).Distinct(StringComparer.OrdinalIgnoreCase))));
+
     private void ShowRulePicker(bool transferOnly)
     {
         if (SelectedList is not { } server) return;
@@ -349,14 +388,13 @@ public partial class RoutingEditor : UserControl
             }
         }
         var picker = new RoutingAssignmentsWindow(_model!, _kind, null, transferOnly,
-            from == null ? _model!.RuleLists.SelectMany(l => l.Apps).Distinct().Select(v => new RoutingAssignment(v, "")) :
+            from == null ? ProcessChoices(_model!.RuleLists, server.Id) :
                 Values(from, _kind).Select(v => new RoutingAssignment(v, from.Name)), from == null ? null : server.Name) { Owner = Window.GetWindow(this) };
         if (picker.ShowDialog() != true) return;
         if (from == null) { AddRules(picker.Picked, ""); return; }
         var values = Values(server, _kind).Union(picker.Picked).ToArray();
         if (values.Length > ClientConfigCodec.MaxRuleCount) { Notify("Слишком много правил.", NotificationKind.Warning); return; }
-        Store(Replace(from, Values(from, _kind).Except(picker.Picked).ToArray()));
-        UpdateRules(server, values);
+        UpdateRules(server, values, Replace(from, Values(from, _kind).Except(picker.Picked).ToArray()));
     }
 
     private void Notify(string message, NotificationKind kind)

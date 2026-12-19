@@ -5,17 +5,24 @@ using System.Text.Json;
 
 namespace MIGA_Agent.Services;
 
-internal sealed class DirectServerAdminSession : IDisposable
+internal interface IDirectServerAdminSession : IDisposable
+{
+    bool IsAlive { get; }
+    Task<JsonElement> RequestAsync(Guid requestId, JsonElement command, Func<bool> isCurrent);
+    Task DisconnectAsync();
+}
+
+internal sealed class DirectServerAdminSession : IDirectServerAdminSession
 {
     private readonly Process process;
     private readonly SemaphoreSlim commands = new(1);
-    private int disposed;
+    private volatile Task? closing;
 
     private DirectServerAdminSession(Process process) => this.process = process;
 
-    internal bool IsAlive => Volatile.Read(ref disposed) == 0 && !process.HasExited;
+    public bool IsAlive => closing == null && !process.HasExited;
 
-    internal static async Task<DirectServerAdminSession> OpenAsync(string configPath, string credentialId,
+    internal static async Task<IDirectServerAdminSession> OpenAsync(string configPath, string credentialId,
         string fingerprint, string clientId)
     {
         string folder = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
@@ -48,7 +55,7 @@ internal sealed class DirectServerAdminSession : IDisposable
         }
         catch
         {
-            session.Dispose();
+            await session.DisconnectAsync();
             throw;
         }
     }
@@ -70,7 +77,7 @@ internal sealed class DirectServerAdminSession : IDisposable
         }
     }
 
-    internal async Task<JsonElement> RequestAsync(Guid requestId, JsonElement command, Func<bool> isCurrent)
+    public async Task<JsonElement> RequestAsync(Guid requestId, JsonElement command, Func<bool> isCurrent)
     {
         await commands.WaitAsync();
         bool submitted = false;
@@ -96,15 +103,18 @@ internal sealed class DirectServerAdminSession : IDisposable
         finally { commands.Release(); }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = DisconnectAsync();
+
+    public Task DisconnectAsync()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        _ = CloseAsync(process);
+        lock (commands) return closing ??= CloseAsync();
     }
 
-    private static async Task CloseAsync(Process owned)
+    private async Task CloseAsync()
     {
-        using (owned)
+        await commands.WaitAsync();
+        commands.Release();
+        using (var owned = process)
         {
             try { owned.StandardInput.Close(); }
             catch (IOException) { }
@@ -112,7 +122,11 @@ internal sealed class DirectServerAdminSession : IDisposable
             try { await owned.WaitForExitAsync(timeout.Token); }
             catch (OperationCanceledException)
             {
-                try { owned.Kill(); }
+                try
+                {
+                    owned.Kill();
+                    await owned.WaitForExitAsync();
+                }
                 catch (InvalidOperationException) { }
                 catch (System.ComponentModel.Win32Exception) { }
             }

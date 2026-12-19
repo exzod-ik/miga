@@ -111,26 +111,48 @@ internal static class HomeRoutingTests
     private static async Task CheckCardAsync(string directory, int count)
     {
         var storage = new ClientConfigService(Path.Combine(directory, $"home-card-{count}.json"));
-        await storage.SaveAsync(new ClientConfig { Servers = count == 0 ? [] : [Profile('a', "First")] });
+        var first = new ServerEntry { ProfileId = new string('a', 32), ServerIp = "first.example.org", ConnectionName = "First" };
+        await storage.SaveAsync(count == 0 ? new ClientConfig() : new ClientConfig
+        {
+            Servers = [first], RoutingMode = "full", FullRoutingProfileId = first.ProfileId!, PrimaryProfileId = first.ProfileId!
+        });
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
         var service = new SimulatedRuntime(count == 0 ? ServiceControllerStatus.Running : ServiceControllerStatus.Stopped);
         var model = new MainViewModel(service, storage, dialogs, new Profiles());
         await model.Initialization;
-        var window = new MainWindow(model, new NotificationCenter(), dialogs);
+        var admin = new AdminConfigService(Path.Combine(directory, $"home-admin-{count}.json"));
+        await admin.SaveAsync([]);
+        var window = new MainWindow(model, new NotificationCenter(), dialogs, admin);
         try
         {
             window.Show();
             window.Activate();
             await LayoutAsync(window);
-            var circle = FindButton(window, count == 0 ? "Добавить сервер" : "Подключиться");
-            Check(circle.Cursor == Cursors.Hand && circle.Focusable, "circle is not interactive");
-            foreach (var point in new[] { new Point(104, 28), new(28, 104), new(176, 104), new(104, 176) })
-                Check(HitWithin(window, circle, point), "circle only responds near its label");
-            Check(Keyboard.Focus(circle) == circle, "circle cannot receive keyboard focus");
-            await LayoutAsync(window);
-            Check(circle.Template.FindName("ActionFocus", circle) is null &&
-                ReferenceEquals(circle.FocusVisualStyle, window.FindResource("KeyboardFocusMarker")),
-                "circle should use the shared focus marker without adding a focus ring");
+            if (count == 0)
+            {
+                foreach (var text in new[] { "Файл .miga", "Из буфера", "QR-код", "У меня есть VPS", "Где взять сервер?" })
+                {
+                    var choice = FindButton(window, text);
+                    Check(choice.Focusable && Keyboard.Focus(choice) == choice &&
+                        HitWithin(window, choice, new Point(choice.ActualWidth / 2, choice.ActualHeight / 2)), $"inaccessible start action {text}");
+                }
+                var tiles = new[] { "Файл .miga", "Из буфера", "QR-код" }.Select(text => FindButton(window, text)).ToArray();
+                Check(tiles.All(tile => Math.Abs(tile.ActualWidth - tiles[0].ActualWidth) <= 1 &&
+                    tile.TranslatePoint(new Point(), window).Y == tiles[0].TranslatePoint(new Point(), window).Y),
+                    "invitation sources must be an equal-width row");
+            }
+            else
+            {
+                var circle = FindButton(window, "Подключиться");
+                Check(circle.Cursor == Cursors.Hand && circle.Focusable, "circle is not interactive");
+                foreach (var point in new[] { new Point(104, 28), new(28, 104), new(176, 104), new(104, 176) })
+                    Check(HitWithin(window, circle, point), "circle only responds near its label");
+                Check(Keyboard.Focus(circle) == circle, "circle cannot receive keyboard focus");
+                await LayoutAsync(window);
+                Check(circle.Template.FindName("ActionFocus", circle) is null &&
+                    ReferenceEquals(circle.FocusVisualStyle, window.FindResource("KeyboardFocusMarker")),
+                    "circle should use the shared focus marker without adding a focus ring");
+            }
             var card = (ComboBox)window.FindName("HomeProfileBox");
             if (count == 0) Check(!card.IsVisible, "empty home has a profile card");
             else
@@ -140,6 +162,130 @@ internal static class HomeRoutingTests
                 Check(Visuals(card).OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "First"), "single profile has no name");
             }
             Capture(window, count == 0 ? "home-empty.png" : "home-single.png");
+            if (count == 1)
+            {
+                var toggle = (ToggleButton)window.FindName("HomeSplitSwitch");
+                var messages = (TestDialogs)(object)dialogs;
+                var routes = (RoutingEditor)window.FindName("RoutesPanel");
+                Check(toggle.IsEnabled && toggle.IsChecked == false, "No way to add the first rule from the split switch");
+                async Task Choose(string label)
+                {
+                    Task? catalog = null;
+                    var choice = window.Dispatcher.InvokeAsync(() =>
+                    {
+                        var dialog = window.OwnedWindows.OfType<Window>().Single(w => w.IsVisible);
+                        try
+                        {
+                            dialog.UpdateLayout();
+                            var buttons = Visuals(dialog).OfType<Button>().Where(b => b.IsVisible).ToArray();
+                            Check(buttons.Select(b => b.Content).SequenceEqual(new[] { "Создать список", "Загрузить из каталога", "Отмена" }),
+                                "Unexpected first rule choices");
+                            Capture(dialog, "first-rule-choice.png");
+                            if (label == "Загрузить из каталога")
+                                catalog = window.Dispatcher.InvokeAsync(() =>
+                                {
+                                    var browser = window.OwnedWindows.OfType<Window>().Single(w => w.IsVisible);
+                                    try
+                                    {
+                                        browser.UpdateLayout();
+                                        Check(browser.Title == "Каталог правил" &&
+                                            Visuals(browser).OfType<ComboBox>().Any(b => b.IsVisible && b.SelectedIndex > 0),
+                                            "Catalog did not open directly for the selected server");
+                                    }
+                                    finally { browser.Close(); }
+                                }, DispatcherPriority.ApplicationIdle).Task;
+                            var selected = buttons.Single(b => Equals(b.Content, label));
+                            if (label == "Отмена") Check(selected.IsCancel, "Escape must cancel the choice");
+                            Click(selected);
+                        }
+                        finally { if (dialog.IsVisible) dialog.Close(); }
+                    }, DispatcherPriority.ApplicationIdle);
+                    ClickToggle(toggle, true);
+                    await choice;
+                    if (catalog != null) await catalog;
+                    await LayoutAsync(window);
+                }
+
+                await Choose("Отмена");
+                Check(toggle.IsVisible && toggle.IsChecked == false && !model.HasUnsavedChanges && !model.SplitOnFirstRule,
+                    "Declining first rule changed the mode or left the tunnel");
+                window.Width = 855;
+                window.Height = 570;
+                await Choose("Создать список");
+                var name = (TextBox)routes.FindName("NewListName");
+                var input = (TextBox)routes.FindName("AddRuleBox");
+                var add = (Button)routes.FindName("AddButton");
+                Check(name.IsVisible && input.IsVisible && !model.HomeSplitEnabled && !model.HasUnsavedChanges &&
+                    ((ComboBox)routes.FindName("RouteServer")).SelectedIndex > 0, "Missing first rule editor for the primary server");
+                Capture(window, "first-rule-editor.png");
+                Click((Button)routes.FindName("BackToLists"));
+                Check(model.RuleLists.Count == 0 && !model.HasUnsavedChanges, "Abandoned editor created an empty list");
+                window.ShowTunnel();
+                await LayoutAsync(window);
+                await Choose("Создать список");
+                name.Text = " ";
+                input.Text = "first.exe";
+                Click(add);
+                Check(!model.HomeSplitEnabled && model.RuleLists.Count == 0, "Invalid name created a list");
+                name.Text = "First";
+                Click(add);
+                await LayoutAsync(window);
+                var list = model.RuleLists.Single();
+                Check(list.Name == "First" && list.Apps.SequenceEqual(["first.exe"]) && model.HomePrimary!.RuleBinding.Lists[list.Id] &&
+                    !name.IsVisible && messages.Questions == 0 && model.HomeSplitEnabled && (await storage.LoadAsync()).RoutingMode == "full",
+                    "First active rule did not stage split exactly once");
+                Check(await model.SaveAndApplyConfigurationAsync(), "Could not apply first rule");
+                model.RuleLists.Clear();
+                model.HomePrimary!.RuleBinding.Lists.Remove(list.Id);
+                model.ListsChanged();
+                window.ShowTunnel();
+                await LayoutAsync(window);
+                var previousLoader = RuleCatalog.UseWebView(_ => Task.FromResult("""{"lists":[]}"""));
+                try { await Choose("Загрузить из каталога"); }
+                finally { RuleCatalog.UseWebView(previousLoader); }
+                Check(routes.IsVisible && !model.HomeSplitEnabled && model.RuleLists.Count == 0,
+                    "Closing the catalog changed the mode or created a list");
+                window.ShowTunnel();
+                Click((RadioButton)window.FindName("NavRoutes"));
+                model.RuleLists.Add(list with { Domains = ["first.example"] });
+                model.HomePrimary!.RuleBinding.Lists[list.Id] = true;
+                messages.Accept = false;
+                model.ListsChanged();
+                Check(messages.Questions == 1 && !model.HomeSplitEnabled, "Abandoned split request changed a later edit");
+                Check(await model.SaveAndApplyConfigurationAsync(), "Could not save the full mode");
+            }
+            if (count == 0)
+            {
+                var applying = typeof(MainViewModel).GetField("_applyingConfiguration", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var notify = typeof(MainViewModel).GetMethod("NotifyHomeStatus", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var progress = (TextBlock)window.FindName("StartProgress");
+                foreach (bool busy in new[] { true, false })
+                {
+                    applying.SetValue(model, busy);
+                    notify.Invoke(model, null);
+                    await LayoutAsync(window);
+                    Check(progress.IsVisible == busy && (!busy || progress.Text == "Применяем изменения…"),
+                        "empty tunnel page lost apply status");
+                }
+                FindButton(window, "Где взять сервер?").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await LayoutAsync(window);
+                Capture(window, "help.png");
+                var details = Visuals(window).OfType<Button>().Single(button => button.IsVisible &&
+                    Visuals(button).OfType<TextBlock>().Any(text => text.Text == "Арендовать свой VPS"));
+                details.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await LayoutAsync(window);
+                Check(FindButton(window, "У меня есть VPS").IsEnabled, "VPS requirements have no setup action");
+                Capture(window, "details.png");
+                var choices = (MIGA_Agent.Views.ConnectionChoices)window.FindName("StartChoices");
+                Program.CheckHeaderBack(choices.BackButton, "Туннель");
+                choices.BackButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await LayoutAsync(window);
+                Check(choices.Help.IsVisible, "Back from VPS details skipped the guide");
+                Program.CheckHeaderBack(choices.BackButton, "Туннель");
+                choices.BackButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await LayoutAsync(window);
+                Check(choices.Sources.IsVisible && !choices.BackButton.IsVisible, "Back from guide did not restore sources");
+            }
         }
         finally { window.Close(); }
     }
@@ -239,7 +385,8 @@ internal static class HomeRoutingTests
     }
 
     private static Button FindButton(Window window, string text) =>
-        Visuals(window).OfType<Button>().Single(button => button.IsVisible && Equals(button.Content, text));
+        Visuals(window).OfType<Button>().SingleOrDefault(button => button.IsVisible && Equals(button.Content, text))
+            ?? throw new InvalidOperationException($"Missing home button: {text}");
 
     private static IEnumerable<DependencyObject> Visuals(DependencyObject item)
     {
@@ -292,11 +439,16 @@ internal static class HomeRoutingTests
         public List<string> Warnings { get; } = [];
         public List<string> Errors { get; } = [];
         public int Questions { get; private set; }
+        public bool Accept { get; set; } = true;
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             if (method?.Name == nameof(IDialogService.ShowError)) Errors.Add((string)args![0]!);
             if (method?.Name == nameof(IDialogService.ShowWarning)) Warnings.Add((string)args![0]!);
-            if (method?.Name == nameof(IDialogService.ShowYesNo)) Questions++;
+            if (method?.Name == nameof(IDialogService.ShowYesNo))
+            {
+                Questions++;
+                return Accept;
+            }
             return method?.ReturnType == typeof(bool) ? true : null;
         }
     }

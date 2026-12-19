@@ -16,10 +16,15 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto" Margin="0,0,0,20">
+                <StackPanel>
+                <TextBlock x:Name="InvitationTitle" FontWeight="SemiBold" FontSize="20" Visibility="Collapsed" Margin="0,0,0,8"/>
             <TextBlock x:Name="MessageTextBlock" TextWrapping="Wrap"/>
+            </StackPanel>
         </ScrollViewer>
         <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="AcceptButton" Padding="10,5" MinWidth="75" Click="AcceptButton_Click"/>
+            <Button x:Name="CatalogButton" Content="Загрузить из каталога" Visibility="Collapsed"
+                    Padding="10,5" Margin="10,0,0,0" Click="CatalogButton_Click"/>
             <Button x:Name="DeclineButton" Content="Нет" Padding="10,5" MinWidth="75" Margin="10,0,0,0"/>
         </StackPanel>
     </Grid>

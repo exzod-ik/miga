@@ -75,11 +75,23 @@ internal fun SavedSettings.hasRoutingRules(directAvailable: Boolean): Boolean {
     } }
 }
 
-internal fun SavedSettings.administrationOnly(profile: ServerProfile): Boolean =
-    profile.hiddenFromRoutes && !profile.enabled && !profile.requiresInvitation &&
-        profile.id != activeProfileId && profile.id != full.profileId && profile.id != dnsProfileId &&
-        profile.id !in assignments.values && ipv4Rules.none { it.profileId == profile.id } &&
-        domainRules.none { it.profileId == profile.id } && library.assignments[profile.id].isNullOrEmpty()
+internal enum class FirstRuleAction { NONE, ASK, ENABLE }
+
+internal fun SavedSettings.firstRuleAction(previous: SavedSettings, directAvailable: Boolean,
+    offerSplit: Boolean, requestedProfile: String?): FirstRuleAction {
+    if (!offerSplit || !full.enabled || !hasRoutingRules(directAvailable) || previous.hasRoutingRules(directAvailable))
+        return FirstRuleAction.NONE
+    return if (requestedProfile != null && requestedProfile == primaryVpnProfile?.id) FirstRuleAction.ENABLE
+    else FirstRuleAction.ASK
+}
+
+internal fun ServerProfile.isHiddenInvitation() = hiddenFromRoutes && !enabled && !requiresInvitation
+
+internal fun SavedSettings.removeConnections(ids: Set<String>): SavedSettings {
+    if (ids.isEmpty()) return this
+    val rules = libraryWithManualRules(profiles.filter { it.id in ids })
+    return ids.fold(copy(library = rules)) { settings, id -> settings.withoutProfile(id) }
+}
 
 internal fun SavedSettings.withRoutesFrom(other: SavedSettings) = copy(library = other.library, assignments = other.assignments,
     ipv4Rules = other.ipv4Rules, domainRules = other.domainRules, dnsProfileId = other.dnsProfileId)
@@ -306,12 +318,21 @@ class SettingsRepository(
     suspend fun saveProfile(id: String?, name: String, address: String, first: String, last: String,
                             replacement: InvitationSecret?, firstInvitation: Boolean = false,
                             deviceRequest: String? = null, expectedSecretRef: String? = null,
-                            allowDuringSession: Boolean = false, hiddenAdmin: Boolean = false): SavedSettings = mutex.withLock {
+                            allowDuringSession: Boolean = false, hiddenAdmin: Boolean = false,
+                            commitFirst: Boolean = false): SavedSettings = mutex.withLock {
         require(!hiddenAdmin || deviceRequest != null)
         if (deviceRequest == null && !allowDuringSession) requireDisconnected()
         if (deviceRequest != null) require(id == null && replacement != null && UUID.fromString(deviceRequest).toString() == deviceRequest)
         val stored = settingsStore.read()
         val old = stored.decode()
+        if (commitFirst) {
+            require(id == null && !hiddenAdmin && old.routeProfiles.isEmpty()) { "Список серверов изменился" }
+            val qr = parseServerQr(checkNotNull(replacement).invitation)
+            require(old.vpnProfiles.filter { it.address == qr.address }.none {
+                val saved = parseServerQr(secretStore.get(it.secretRef).invitation)
+                saved.publicKey == qr.publicKey && saved.clientId == qr.clientId
+            }) { "Этот доступ уже сохранён. Выберите «Подключить это устройство» в администрировании сервера." }
+        }
         if (deviceRequest != null) {
             val incoming = parseServerQr(checkNotNull(replacement).invitation)
             val installed = old.profiles.filter { !it.requiresInvitation && it.address == incoming.address }
@@ -340,9 +361,10 @@ class SettingsRepository(
             !hiddenAdmin && existing?.enabled != false, hiddenAdmin || existing?.hiddenFromRoutes == true)
         val profiles = if (existing == null) old.profiles + profile else old.profiles.map { if (it.id == id) profile else it }
         val updated = old.copy(profiles = profiles,
-            activeProfileId = old.activeProfileId ?: profile.id.takeUnless { profile.hiddenFromRoutes },
+            activeProfileId = if (commitFirst) profile.id else old.activeProfileId ?: profile.id.takeUnless { profile.hiddenFromRoutes },
             full = when {
                 profile.hiddenFromRoutes -> old.full
+                commitFirst -> old.full.copy(enabled = true, profileId = profile.id)
                 firstInvitation && replacement != null && stored.document == null -> old.full.copy(enabled = true, profileId = profile.id)
                 old.full.enabled && old.profiles.isEmpty() -> old.full.copy(profileId = profile.id)
                 else -> old.full
@@ -422,9 +444,10 @@ class SettingsRepository(
     internal suspend fun invitationIdentity(id: String): VpnIdentity? =
         administrationTarget(id)?.identity
 
-    internal suspend fun hiddenAdministrationSession(id: String): ServerSession = mutex.withLock {
+    internal suspend fun directAdministrationSession(selected: ServerProfile): ServerSession = mutex.withLock {
         val saved = settingsStore.read().decode()
-        val profile = saved.profiles.single { it.id == id && it.hiddenFromRoutes }
+        val profile = saved.profiles.singleOrNull { it.id == selected.id && it.secretRef == selected.secretRef }
+            ?: error("VPN-профиль изменился")
         SessionValidator.server(profile, secretStore.get(profile.secretRef), saved.protocolLimit.transport)
     }
 
@@ -442,9 +465,9 @@ class SettingsRepository(
     internal suspend fun deleteAdministrationInvitations(targets: Map<String, String>,
                                                            unusedBySession: (String) -> Boolean): SavedSettings = mutex.withLock {
         val old = settingsStore.read().decode()
-        val removed = old.profiles.filter { targets[it.id] == it.secretRef && old.administrationOnly(it) && unusedBySession(it.id) }
+        val removed = old.profiles.filter { targets[it.id] == it.secretRef && it.isHiddenInvitation() && unusedBySession(it.id) }
         if (removed.isEmpty()) return@withLock old
-        val updated = old.copy(profiles = old.profiles - removed.toSet())
+        val updated = old.removeConnections(removed.mapTo(mutableSetOf()) { it.id })
         val encoded = SettingsCodec.encode(updated)
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable) {
@@ -496,12 +519,14 @@ class SettingsRepository(
         old.copy(full = old.full.copy(enabled = full, profileId = profileId))
     }
 
-    internal suspend fun setRouteVisibility(id: String, hidden: Boolean) = mutate { old ->
+    internal suspend fun setRouteVisibility(id: String, hidden: Boolean, commitFirst: Boolean = false) = mutate { old ->
         val profile = old.vpnProfiles.single { it.id == id }
+        if (commitFirst) require(!hidden && old.routeProfiles.isEmpty() && profile.hiddenFromRoutes) { "Список серверов изменился" }
         if (profile.hiddenFromRoutes == hidden) return@mutate old
         val next = old.copy(profiles = old.profiles.map {
             if (it.id == id) it.copy(hiddenFromRoutes = hidden, enabled = !hidden) else it
         })
+        if (commitFirst) return@mutate next.copy(activeProfileId = id, full = next.full.copy(enabled = true, profileId = id))
         val fallback = next.primaryVpnProfile?.id
         next.copy(activeProfileId = if (hidden && old.activeProfileId == id) fallback else old.activeProfileId,
             full = next.full.copy(
@@ -679,21 +704,30 @@ class SettingsRepository(
         return SessionValidator.server(profile, secretStore.get(profile.secretRef)).invitation
     }
 
+    internal suspend fun exportSelection(expected: SavedSettings, selected: UserPackage): ByteArray = mutex.withLock {
+        val saved = settingsStore.read().decode()
+        check(saved.profiles == expected.profiles) { "Список серверов изменился" }
+        encodeExport(saved, selected, selected.servers.filterNot { it.routesOnly }.mapTo(hashSetOf()) { it.id })
+    }
+
+    private suspend fun encodeExport(saved: SavedSettings, selected: UserPackage, withAccess: Set<String>): ByteArray {
+        val profiles = saved.profiles.associateBy { it.id }
+        val pack = selected.withExportPriorities(saved)
+        val rows = pack.servers.map { row ->
+            val profile = profiles.getValue(row.id)
+            val include = !row.routesOnly && row.id in withAccess && !profile.requiresInvitation
+            row.copy(invitation = if (include) invitationForShare(profile) else null)
+        }
+        return UserPackageCodec.encode(pack.copy(servers = rows)).also { UserPackageCodec.read(it.inputStream()) }
+    }
+
     internal suspend fun exportPackage(ids: Set<String>, withAccess: Set<String>): ByteArray = mutex.withLock {
         val saved = settingsStore.read().decode()
-        val profiles = saved.profiles.filter { it.id in ids }
-        require(withAccess.size <= 1) { "Разрешена копия доступа только для одного профиля" }
-        require(profiles.isNotEmpty() && profiles.size == ids.size && ids.containsAll(withAccess)) { "Проверьте выбор серверов" }
-        val exported = saved.exportablePackage(ThemeChoice.SYSTEM).servers.associateBy { it.id }
-        val rows = profiles.map { profile ->
-            val invitation = if (profile.id in withAccess) invitationForShare(profile) else null
-            exported.getValue(profile.id).copy(invitation = invitation)
-        }
+        val rows = saved.exportablePackage(ThemeChoice.SYSTEM).servers.filter { it.id in ids }
+        require(rows.isNotEmpty() && rows.size == ids.size && ids.containsAll(withAccess)) { "Проверьте выбор серверов" }
         val primary = saved.full.profileId ?: saved.activeProfileId
         val routing = primary?.takeIf { it in ids }?.let { SharedRouting(it, !saved.full.enabled) }
-        val bytes = UserPackageCodec.encode(UserPackage(rows, "android", routing))
-        UserPackageCodec.read(bytes.inputStream())
-        bytes
+        encodeExport(saved, UserPackage(rows, "android", routing), withAccess)
     }
 
     internal suspend fun suggestPackageTargets(pack: UserPackage): Map<String, ImportTarget?> = mutex.withLock {

@@ -7,8 +7,13 @@ import android.net.NetworkCapabilities
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -22,10 +27,74 @@ internal data class VpnIdentity(val host: String, val publicKey: String) {
 
 internal fun vpsPortDraft(saved: Int?): String = saved?.toString() ?: "22"
 
+internal fun validVpsUser(user: String) = user.matches(Regex("[a-zA-Z0-9._-]{1,64}"))
+
 @Suppress("DEPRECATION")
 internal fun ConnectivityManager.availableNetworks(): Array<Network> = allNetworks
 
 internal data class VpnAdminTarget(val profileId: String, val identity: VpnIdentity, val clientId: String)
+
+internal fun ServerSession.adminTarget(id: String): VpnAdminTarget? {
+    val (profile, key, client) = loginKey.split('/').takeIf { it.size == 3 } ?: return null
+    if (id != profile) return null
+    return VpnAdminTarget(id, VpnIdentity(serverAddress, key), client)
+}
+
+internal class AdministrationHandoff(
+    private val scope: CoroutineScope,
+    private val close: (String) -> Unit,
+    private val resume: suspend (ServerProfile, VpnAdminTarget) -> Boolean,
+) {
+    private data class Request(val profile: ServerProfile, val target: VpnAdminTarget)
+    private val requested = mutableMapOf<String, Request>()
+    private val paused = mutableStateMapOf<String, Request>()
+    private val restoring = mutableMapOf<String, Job>()
+
+    fun pending(card: String) = card in paused
+
+    fun connected(profile: ServerProfile, target: VpnAdminTarget) {
+        requested[target.identity.cardId] = Request(profile, target)
+    }
+
+    fun forget(card: String) {
+        requested.remove(card)
+        paused.remove(card)
+        restoring.remove(card)?.cancel()
+    }
+
+    fun retain(profiles: List<ServerProfile>) {
+        requested.filterValues { request -> profiles.none {
+            it.id == request.profile.id && it.secretRef == request.profile.secretRef && !it.requiresInvitation
+        } }.keys.forEach(::forget)
+    }
+
+    fun clear() = requested.keys.toList().forEach(::forget)
+
+    fun switchTo(profiles: Map<String, ServerSession>) {
+        for ((card, request) in requested.toMap()) {
+            val target = request.target
+            if (profiles[target.profileId]?.adminTarget(target.profileId) == target) {
+                restoring.remove(card)?.cancel()
+                if (paused.put(card, request) == null) close(card)
+            } else if (card in paused && card !in restoring) {
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    var restored = false
+                    try {
+                        restored = resume(request.profile, target)
+                    } finally {
+                        if (restoring[card] === coroutineContext[Job]) {
+                            restoring.remove(card)
+                            paused.remove(card)
+                            if (!restored) requested.remove(card)
+                        }
+                    }
+                }
+                restoring[card] = job
+                job.start()
+            }
+        }
+    }
+}
 
 internal data class VpnDirectoryProfiles(val profiles: List<ServerProfile> = emptyList(),
                                          val identities: Map<String, VpnIdentity> = emptyMap()) {
@@ -84,6 +153,7 @@ internal data class AdministrationCard(
     val id: String, val identity: VpnIdentity?, val ssh: List<Vps>, val profiles: List<ServerProfile>,
 ) {
     val profile get() = profiles.firstOrNull()
+    val directProfiles get() = profiles.filter { identity != null && !it.requiresInvitation && it.address == identity.host }
     val name get() = ssh.firstOrNull()?.name ?: checkNotNull(profile).name
     val address get() = identity?.host ?: ssh.firstOrNull()?.host ?: checkNotNull(profile).address
 }
@@ -106,6 +176,9 @@ internal fun administrationCards(rows: List<Vps>, profiles: List<ServerProfile>,
         card.ssh.isNotEmpty() || card.profiles.any { it.id !in removedProfileIds }
     }
 }
+
+internal fun VpnDirectoryProfiles.hasAdministrationCard(profileId: String, rows: List<Vps>, removed: Set<String>) =
+    administrationCards(rows, profiles, identities, removed).any { card -> card.profiles.any { it.id == profileId } }
 
 internal fun requireAdministrationRoute(isCurrent: () -> Boolean) {
     if (!isCurrent()) throw AdministrationPreflightError("admin_route_changed")
@@ -153,7 +226,7 @@ internal sealed interface AdministrationRoute {
 
     data class Vpn(val service: MigaVpnService, val target: VpnAdminTarget) : AdministrationRoute {
         override val initiator = "vpn:${target.clientId}"
-        override val label = "MIGA"
+        override val label = "Туннель MIGA"
         override suspend fun request(id: UUID, command: JSONObject, isCurrent: () -> Boolean) =
             service.requestSessionAdmin(target, id, command, isCurrent)
         override suspend fun checkUdp(context: Context, ticket: JSONObject, confirmEntry: Boolean, isCurrent: () -> Boolean) =
@@ -180,9 +253,21 @@ internal data class AdministrationAccess(
     val role: String = "Не подтверждена",
     val reason: String = "",
     val ports: Boolean = false,
+    val checkingTunnel: Boolean = false,
 ) {
     val description get() = listOf(channel, role, reason).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    fun overview(serviceState: String? = null) = when {
+        route is AdministrationRoute.Vpn -> listOf("Подключение" to channel, "Роль" to role, "Управление" to "Доступно")
+        serviceState != null -> listOf("Служба MIGA" to serviceState, "Канал управления" to channel, "Роль" to role)
+        else -> listOf("Канал" to channel, "Роль" to role)
+    }
 }
+
+internal fun AdministrationCard.pendingTunnelAccess(activeProfiles: Set<String>) =
+    if (identity != null && profiles.any { it.id in activeProfiles })
+        AdministrationAccess(channel = "Туннель MIGA", reason = "Проверяем права управления", checkingTunnel = true)
+    else AdministrationAccess()
 
 internal data class AdministrationProbe<K, T>(private val source: K, private val result: T) {
     fun forSource(current: K): T? = result.takeIf { source == current }
@@ -192,6 +277,8 @@ internal data class AdministrationProbe<K, T>(private val source: K, private val
 internal fun rememberAdministrationAccess(card: AdministrationCard, ssh: AdministrationSsh<VpsAccess.Connection>,
                                           status: VpnStatus, direct: AdministrationRoute.Direct?,
                                           isCurrent: (AdministrationRoute) -> Boolean): AdministrationAccess {
+    if (ssh.endpoint?.serviceKeyChanged(ssh.connection?.identity) == true)
+        return AdministrationAccess(channel = "SSH", reason = "Ключ сервера изменился")
     val source = Triple(ssh, status.phase to status.servers.keys, direct)
     val cached by produceState<AdministrationProbe<Triple<AdministrationSsh<VpsAccess.Connection>, Pair<Phase, Set<String>>, AdministrationRoute.Direct?>,
         AdministrationAccess>?>(null, source, card) {
@@ -202,7 +289,7 @@ internal fun rememberAdministrationAccess(card: AdministrationCard, ssh: Adminis
     }
     return cached?.forSource(source) ?: if (ssh.checking || ssh.connection != null)
         AdministrationAccess(channel = "SSH", reason = "Проверяем права управления")
-    else AdministrationAccess()
+    else card.pendingTunnelAccess(status.servers.keys)
 }
 
 private suspend fun resolveAdministrationAccess(card: AdministrationCard,
@@ -230,7 +317,11 @@ private suspend fun resolveAdministrationAccess(card: AdministrationCard,
         catch (_: Exception) { JSONObject().put("error", "admin_connection_unavailable") }
         if (reply.optInt("management") == 1)
             return AdministrationAccess(route, route.label,
-                if (route is AdministrationRoute.Ssh) "Администратор по SSH" else "Администратор",
+                when (route) {
+                    is AdministrationRoute.Ssh -> "Администратор по SSH"
+                    is AdministrationRoute.Vpn -> "Администратор сервера"
+                    is AdministrationRoute.Direct -> "Администратор"
+                },
                 ports = reply.optInt("control_ports") == 1)
         val code = reply.optString("error")
         val reason = when (code) {

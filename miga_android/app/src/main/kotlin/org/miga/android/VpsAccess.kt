@@ -79,8 +79,16 @@ internal object VpsAccess {
         print(json.dumps(dict(host=config["host"], public=public)))
     """.trimIndent()
 
-    class Connection internal constructor(private val session: Session, val identity: VpnIdentity?, val ready: Boolean, val status: String,
+    enum class Probe(val status: String) {
+        DENIED("SSH подключён · Недостаточно прав"),
+        CLEAN("SSH подключён · MIGA не установлена · Есть права на установку"),
+        MANAGED("SSH подключён · Управление доступно"),
+        FAILED("SSH подключён · Не удалось проверить состояние службы MIGA")
+    }
+
+    class Connection internal constructor(private val session: Session, val identity: VpnIdentity?, val ready: Boolean, val probe: Probe,
                                           val serviceActive: Boolean? = null) {
+        val status get() = probe.status
         val connected get() = session.isConnected
         fun close() = session.disconnect()
 
@@ -278,7 +286,25 @@ internal object VpsAccess {
         }
     }
 
-    suspend fun connect(host: String, port: Int, user: String, pin: String, password: String, onAuthenticated: suspend () -> Unit): Connection = withContext(Dispatchers.IO) {
+    internal suspend fun <T> withHostKey(pin: String, remember: (String) -> Unit, open: suspend (String) -> T): T {
+        if (pin.isNotEmpty()) return open(pin)
+        return try {
+            open("")
+        } catch (first: UnknownHostKey) {
+            remember(first.fingerprint)
+            open(first.fingerprint)
+        }
+    }
+
+    suspend fun connect(host: String, port: Int, user: String, pin: String, password: String,
+                        rememberHostKey: (String) -> Unit = { error("Отпечаток SSH-хоста не сохранён") },
+                        onAuthenticated: suspend () -> Unit): Connection =
+        withHostKey(pin, rememberHostKey) { expected ->
+            connectPinned(host, port, user, expected, password, onAuthenticated)
+        }
+
+    private suspend fun connectPinned(host: String, port: Int, user: String, pin: String, password: String,
+                                      onAuthenticated: suspend () -> Unit): Connection = withContext(Dispatchers.IO) {
         val digest = pin.trim().removePrefix("SHA256:")
         require(pin.isEmpty() || digest.matches(Regex("[A-Za-z0-9+/]{43}"))) { "Введите отпечаток SSH-хоста в формате SHA256" }
         require(user.isNotBlank() && password.isNotEmpty()) { "Введите пользователя и пароль SSH" }
@@ -348,19 +374,19 @@ internal object VpsAccess {
             """.trimIndent()
             val obj = execute(session, script, probeRights = true)
             when (obj.getString("state")) {
-                "denied" -> Connection(session, null, false, "SSH подключён · Недостаточно прав")
-                "clean" -> Connection(session, null, false, "SSH подключён · MIGA не установлена · Есть права на установку")
+                "denied" -> Connection(session, null, false, Probe.DENIED)
+                "clean" -> Connection(session, null, false, Probe.CLEAN)
                 "managed" -> {
                     val address = SessionValidator.endpoint(obj.getString("host"), "1024", "1024").first
                     val key = obj.getString("public")
                     require(key.matches(Regex("[A-Za-z0-9_-]{43}")))
                     Connection(session, VpnIdentity(address, key), obj.getBoolean("ready"),
-                        "SSH подключён · Управление доступно", obj.getBoolean("active"))
+                        Probe.MANAGED, obj.getBoolean("active"))
                 }
                 else -> error("Неизвестный ответ VPS")
             }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) { Connection(session, null, false, "SSH подключён · Не удалось проверить состояние службы MIGA") }
+        catch (_: Exception) { Connection(session, null, false, Probe.FAILED) }
     }
 
     private fun encodedArguments(arguments: List<String>): String =
