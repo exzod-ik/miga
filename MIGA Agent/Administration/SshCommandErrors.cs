@@ -38,6 +38,7 @@ public sealed class SshCommandFailure : IOException
     private static readonly HashSet<string> KnownReasons = new(StringComparer.Ordinal)
     {
         "invalid_server_configuration", "invalid_interface", "invalid_log_level", "invalid_dns_server",
+        "server_ipv4_not_assigned", "server_ipv4_ambiguous",
         "unsupported_state_directory", "unsupported_existing_protocol", "unknown_legacy_configuration",
         "invalid_legacy_ports", "invalid_legacy_keys", "automatic_interface_unavailable", "invalid_outgoing_interface",
         "unsafe_backup_symlink", "persistent_firewall_conflict", "rollback_temporary_exists", "rollback_displaced_exists",
@@ -81,7 +82,9 @@ public sealed class SshCommandFailure : IOException
             {
                 "root_required" => "Для установки нужны права root.",
                 "invalid_outgoing_interface" => "Выходной интерфейс не найден или его имя недопустимо. Проверьте имя командой ip -4 route show default.",
-                "automatic_interface_unavailable" => "Не удалось определить выходной интерфейс по маршруту IPv4. Укажите его вручную.",
+                "server_ipv4_not_assigned" => "Выбранный IPv4-адрес не назначен серверу. Откройте список адресов заново.",
+                "server_ipv4_ambiguous" => "Этот IPv4-адрес назначен нескольким интерфейсам. Выберите другой адрес.",
+                "automatic_interface_unavailable" => "Не удалось определить выходной интерфейс по маршруту IPv4. Проверьте маршруты сервера.",
                 "server_binary_execution_failed" => "На сервере не запускается загруженный miga_server. Проверьте архитектуру и совместимость пакета с системой.",
                 "unexpected_candidate_version" => "Версия загруженного miga_server не совпадает с версией из ServerVersion.inc. Проверьте комплект установщика.",
                 "server_binary_checksum_failed" => "Не удалось подтвердить контрольную сумму загруженного miga_server.",

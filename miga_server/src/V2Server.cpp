@@ -1,10 +1,28 @@
 #include "V2ServerInternal.h"
 #include "DatagramLoop.h"
+#include <ifaddrs.h>
 
 namespace miga::v2
 {
 namespace server_detail
 {
+static bool AssignedIPv4(const std::string &interface, uint32_t address)
+{
+    ifaddrs *entries = nullptr;
+    if (!address || getifaddrs(&entries) != 0)
+        return false;
+    bool found = false;
+    for (auto *entry = entries; entry; entry = entry->ifa_next)
+        if (entry->ifa_addr && entry->ifa_addr->sa_family == AF_INET && !(entry->ifa_flags & IFF_LOOPBACK) &&
+            interface == entry->ifa_name && reinterpret_cast<sockaddr_in *>(entry->ifa_addr)->sin_addr.s_addr == address)
+        {
+            found = true;
+            break;
+        }
+    freeifaddrs(entries);
+    return found;
+}
+
 int LogLevel(std::string_view level)
 {
     if (level == "debug") return LOGGER_LEVEL_DEBUG;
@@ -754,11 +772,15 @@ bool V2Server::Impl::Initialize(const std::string &path)
             return false;
         controlRevision = settings.value("control_ports_revision", uint64_t{0});
         host = settings.at("host").get<std::string>();
+        interface = settings.at("interface").get<std::string>();
+        snatToHost = settings.value("snat_to_host", false);
         in_addr listenAddressParsed{};
         if (inet_pton(AF_INET, host.c_str(), &listenAddressParsed) == 1)
             listenAddress = listenAddressParsed.s_addr;
         else
         {
+            if (snatToHost)
+                return false;
             addrinfo hints{};
             hints.ai_family = AF_INET;
             hints.ai_socktype = SOCK_DGRAM;
@@ -768,11 +790,12 @@ bool V2Server::Impl::Initialize(const std::string &path)
             listenAddress = reinterpret_cast<const sockaddr_in *>(resolved->ai_addr)->sin_addr.s_addr;
             freeaddrinfo(resolved);
         }
+        if (snatToHost && (host != TextIp(ntohl(listenAddress)) || !AssignedIPv4(interface, listenAddress)))
+            return false;
         if (settings.value("enable_transport_3", true)) {
             realm3 = settings.value("turn_realm", host);
             Start3();
         }
-        interface = settings.at("interface").get<std::string>();
         cidr = settings.at("virtual_subnet").get<std::string>();
         maxSessions = settings.value("max_sessions", 64u);
         const auto ports = settings.value("control_ports", Json::array({10000, 15000}));
@@ -866,7 +889,7 @@ bool V2Server::Impl::Initialize(const std::string &path)
             if (port < 1024 || (port >= portStart && port <= portEnd) || !RestoreRetiredPort(port))
                 return false;
         }
-        if (!interfaceIp.Start(interface) || !diagnostics.Configure(settings.value("diagnostics", Json())))
+        if ((!snatToHost && !interfaceIp.Start(interface)) || !diagnostics.Configure(settings.value("diagnostics", Json())))
             return false;
         diagnostics.SetNetworkSource([this](uint32_t identity) -> std::shared_ptr<const int> {
             const auto snapshot = std::atomic_load(&dataSnapshot);
@@ -874,7 +897,7 @@ bool V2Server::Impl::Initialize(const std::string &path)
                 if (socket->diagnosticIdentity == identity && socket->enabled.load())
                     return std::shared_ptr<const int>(socket, &socket->fd);
             return {};
-        }, [this] { return interfaceIp.Get(); });
+        }, [this] { return snatToHost ? listenAddress : interfaceIp.Get(); });
         diagnostics.load.firewall = [this](uint16_t port, bool add) {
             return RunCommand({"iptables", "-w", add ? "-I" : "-D", "MIGA_V2_UDP", "-i", "tun_miga",
                 "-p", "udp", "--dport", std::to_string(port), "-j", "ACCEPT"});

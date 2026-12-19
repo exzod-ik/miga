@@ -159,7 +159,7 @@
                                     </DockPanel>
                                 </StackPanel>
                             </Border>
-                            <TextBlock Text="Перед установкой выберите выходной сетевой интерфейс сервера." TextWrapping="Wrap"/>
+                            <TextBlock Text="Перед установкой выберите IPv4-адрес службы MIGA." TextWrapping="Wrap"/>
                             <Button Content="Открыть управление сервером" Click="ShowManagement_Click" HorizontalAlignment="Left" Margin="0,12,0,0"/>
                         </StackPanel>
                         <StackPanel>
@@ -350,6 +350,18 @@
                       </Ellipse>
                       <TextBlock Text="{Binding SshRowStatus}" TextWrapping="Wrap" FontWeight="SemiBold"/>
                     </StackPanel>
+                    <TextBlock Text="{Binding ServiceAddress}" TextWrapping="Wrap" VerticalAlignment="Center"
+                               ToolTip="Адрес из конфигурации службы MIGA" Margin="0,0,12,0">
+                      <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                          <Style.Triggers>
+                            <DataTrigger Binding="{Binding ServiceAddress}" Value="{x:Null}">
+                              <Setter Property="Visibility" Value="Collapsed"/>
+                            </DataTrigger>
+                          </Style.Triggers>
+                        </Style>
+                      </TextBlock.Style>
+                    </TextBlock>
                     <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center">
                       <Run Text="{Binding CardStatus, Mode=OneWay}"/><InlineUIContainer BaselineAlignment="Center">
                         <Button Command="{Binding CheckCardStatusCommand}" ToolTip="Проверить состояние"

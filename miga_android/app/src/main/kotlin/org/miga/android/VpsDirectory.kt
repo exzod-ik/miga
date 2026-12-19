@@ -447,7 +447,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
         var menu by remember { mutableStateOf(false) }
         var sshDetails by rememberSaveable(selectedId) { mutableStateOf(false) }
         var serviceDetails by rememberSaveable(selectedId) { mutableStateOf(false) }
-        var install by rememberSaveable { mutableStateOf(false) }
+        var install by rememberSaveable(row.id, connection) { mutableStateOf(false) }
         var serviceAction by rememberSaveable { mutableStateOf<String?>(null) }
         var removalPlan by remember { mutableStateOf<JSONObject?>(null) }
         val matches = visibleProfiles
@@ -564,6 +564,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             }
         }
         fun recoverLifecycle(attempt: VpsLifecycleAttempt) {
+            install = false
             val target = card.ssh.firstOrNull(attempt::canRecover) ?: return
             val session = connections[target.id]
             if (session?.connected != true) {
@@ -629,7 +630,6 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                 finally { opening = null }
             }
         }
-        var publicHost by rememberSaveable(row.id, row.host) { mutableStateOf(row.host) }
         val setup = setupId == row.id && !serviceDetails && !sshDetails && pendingLifecycle == null
         val installing = setup && clean && kitAvailable
         if (expanded) {
@@ -642,7 +642,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             val canCheck = idle && !migaConnected && !directConnecting && (!sshHasConnection || sshConnected)
             val enabled = when (primary) {
                 VpsSetupAction.CONFIRM_KEY -> canCheck
-                VpsSetupAction.INSTALL -> idle && (!installing || publicHost.isNotBlank())
+                VpsSetupAction.INSTALL -> idle
                 VpsSetupAction.CHECK_OUTCOME -> idle && origin != null
                 VpsSetupAction.RETRY -> canCheck
                 VpsSetupAction.CONNECT, VpsSetupAction.RESUME -> canConnect
@@ -687,9 +687,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                 Text("Шаг 2 из 2 · ${row.name}")
                 VariantIdentity(card.name, card.address, details = listOf("Подключение по SSH" to sshState, "Права на установку" to "Есть"))
                 rowOutcome?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                OutlinedTextField(publicHost, { publicHost = it }, Modifier.fillMaxWidth(), enabled = opening == null,
-                    label = { Text("Публичный IPv4 VPS") }, singleLine = true)
-                Text("На VPS будет установлена и запущена служба MIGA.", style = MaterialTheme.typography.bodySmall)
+                Text("Перед установкой выберите IPv4-адрес службы MIGA.", style = MaterialTheme.typography.bodySmall)
                 TextButton({ setupId = null }) { Text("Открыть управление сервером") }
             } else {
             VariantIdentity(row.name, if (sshDetails) row.host + ":" + row.port else card.address, details = overview)
@@ -805,30 +803,25 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             }
             }
         }
-        if (install && connection != null) {
-            AlertDialog(onDismissRequest = { if (opening == null) install = false },
-                title = { Text("Установка MIGA") },
-                text = {
-                    if (installing) Text("Установить и запустить службу на ${row.name} · $publicHost?")
-                    else OutlinedTextField(publicHost, { publicHost = it }, enabled = opening == null,
-                        label = { Text("Публичный IPv4 VPS") })
-                },
-                confirmButton = { Button(enabled = pendingLifecycle == null && opening == null && publicHost.isNotBlank(), onClick = {
-                    opening = row.id
-                    scope.launch {
-                        try {
-                            val attempt = lifecycleJournal.begin(card.id, row, "install")
-                            val reply = connection.installVpn(context, publicHost, id = attempt.id)
-                            finishLifecycle(row, connection, attempt, VpsLifecycleResult.read(reply))
-                            install = false
-                        } catch (error: CancellationException) { throw error }
-                        catch (_: Exception) {
-                            outcomes[row.id] = "Установка не подтверждена. Проверьте исход действия."
-                            install = false
-                        } finally { opening = null }
+        if (install && expanded && clean && (pendingLifecycle == null || opening == row.id)) {
+            VpsInstallDialog(row, connection, opening != null, dismiss = { install = false }) { address ->
+                if (opening != null || pendingLifecycle != null || connections[row.id] !== connection ||
+                    !connection.connected) return@VpsInstallDialog
+                opening = row.id
+                scope.launch {
+                    try {
+                        val attempt = lifecycleJournal.begin(card.id, row, "install", address)
+                        val reply = connection.installVpn(context, address, id = attempt.id)
+                        finishLifecycle(row, connection, attempt, VpsLifecycleResult.read(reply))
+                    } catch (error: CancellationException) { throw error }
+                    catch (_: Exception) {
+                        outcomes[row.id] = "Установка не подтверждена. Проверьте исход действия."
+                    } finally {
+                        install = false
+                        opening = null
                     }
-                }) { Text("Установить службу") } },
-                dismissButton = { TextButton(enabled = opening == null, onClick = { install = false }) { Text("Отмена") } })
+                }
+            }
         }
         serviceAction?.let { action ->
             val title = when (action) {

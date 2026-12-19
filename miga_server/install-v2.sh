@@ -7,7 +7,7 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 if [ "$#" -ne 2 ] && [ "$#" -ne 3 ]; then
-    printf '%s\n' 'Usage: install.sh --protocol-v2 HOST OUTGOING_INTERFACE [--install-receipt]' >&2
+    printf '%s\n' 'Usage: install.sh --install IPV4 --bind-ipv4 | HOST OUTGOING_INTERFACE [--install-receipt]' >&2
     exit 1
 fi
 host=$1
@@ -50,7 +50,9 @@ if [ -z "$interface" ]; then
         exit 1
     fi
 fi
-if ! [[ "$interface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || ! ip link show dev "$interface" >/dev/null; then
+if [ "$interface" = --bind-ipv4 ] && [ -z "$update_mode" ]; then
+    :
+elif ! [[ "$interface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || ! ip link show dev "$interface" >/dev/null; then
     printf '%s\n' 'invalid_outgoing_interface' >&2
     exit 1
 fi
@@ -71,16 +73,27 @@ import sys
 host, interface, temporary, update_mode, source_dir = sys.argv[1:]
 if len(host) > 253 or not host or re.fullmatch(r'[A-Za-z0-9.-]+', host) is None:
     raise SystemExit('invalid_server_host')
+addresses = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show']))
+bind_ipv4 = not update_mode and interface == '--bind-ipv4'
 if not update_mode:
     try:
         numeric_host = ipaddress.IPv4Address(host)
     except ipaddress.AddressValueError:
         numeric_host = None
+    if bind_ipv4 and (numeric_host is None or numeric_host.is_loopback or numeric_host.is_unspecified
+                      or numeric_host.is_multicast or numeric_host.is_link_local or numeric_host.is_reserved):
+        raise SystemExit('invalid_server_host')
     if numeric_host is not None:
-        addresses = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show']))
-        if not any(info.get('local') == str(numeric_host)
-                   for device in addresses for info in device.get('addr_info', [])):
+        owners = {device.get('ifname') for device in addresses for info in device.get('addr_info', [])
+                  if info.get('local') == str(numeric_host)}
+        if not owners:
             raise SystemExit('server_ipv4_not_assigned')
+        if bind_ipv4:
+            if len(owners) != 1:
+                raise SystemExit('server_ipv4_ambiguous')
+            interface = owners.pop()
+            if not interface or interface == 'lo' or interface.startswith('tun'):
+                raise SystemExit('invalid_outgoing_interface')
 if re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', interface) is None:
     raise SystemExit('invalid_interface')
 path = Path('/etc/miga/config.json')
@@ -114,7 +127,7 @@ for route in routes:
     if current.get('protocol') == 2 and route.get('dev') == 'tun_miga':
         continue
     networks.append(ipaddress.IPv4Network(destination, strict=False))
-for adapter in json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show'])):
+for adapter in addresses:
     if current.get('protocol') == 2 and adapter.get('ifname') == 'tun_miga':
         continue
     for address in adapter.get('addr_info', []):
@@ -151,6 +164,10 @@ for table in ('/proc/net/udp', '/proc/net/udp6'):
             raise SystemExit('control_port_conflict')
 result = dict(current)
 result.update(protocol=2, host=host, interface=interface, virtual_subnet=str(subnet), control_ports=ports)
+if bind_ipv4:
+    result['snat_to_host'] = True
+elif not update_mode:
+    result.pop('snat_to_host', None)
 result.setdefault('max_sessions', 64)
 result.setdefault('log_level', 'none')
 result.setdefault('dns_server', '8.8.8.8')

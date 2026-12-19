@@ -82,14 +82,14 @@ namespace MIGA_Agent.ViewModels
                 var request = ServerAdministration.ViaSsh(_sshManager);
                 if (await SupportsUnifiedManagementAsync(request))
                 {
-                    new ServerManagementWindow(request, ConnectedHost(), DisplayName, ImportClientInvitationAsync)
+                    new ServerManagementWindow(request, ServiceHost(), DisplayName, ImportClientInvitationAsync)
                     {
                         Owner = Application.Current.MainWindow
                     }.ShowDialog();
                     await UpdateServerDemoStatusAsync();
                     return;
                 }
-                new ServerDiagnosticsWindow(_sshManager, ConnectedHost()) { Owner = Application.Current.MainWindow }.ShowDialog();
+                new ServerDiagnosticsWindow(_sshManager, ServiceHost()) { Owner = Application.Current.MainWindow }.ShowDialog();
             }
         }
 
@@ -113,14 +113,14 @@ namespace MIGA_Agent.ViewModels
             var request = ServerAdministration.ViaSsh(_sshManager);
             if (await OnlineControlPortsSupported(request))
             {
-                new OnlineControlPortsWindow(request, ConnectedHost(), null)
+                new OnlineControlPortsWindow(request, ServiceHost(), null)
                 {
                     Owner = Application.Current.MainWindow
                 }.ShowDialog();
                 if (_sshManager.IsConnected) await UpdateServerDemoStatusAsync();
                 return;
             }
-            var window = new ServerControlPortsWindow(_sshManager, $"{DisplayName} · {ConnectedHost()}")
+            var window = new ServerControlPortsWindow(_sshManager, $"{DisplayName} · {ServiceHost()}")
             {
                 Owner = Application.Current.MainWindow
             };
@@ -601,6 +601,12 @@ namespace MIGA_Agent.ViewModels
             return false;
         }
 
+        private string ServiceHost()
+        {
+            string sshHost = ConnectedHost();
+            return installation is { Status: "installed", Host: { Length: > 0 } host } ? host : sshHost;
+        }
+
         private string ConnectedHost()
         {
             if (!_sshManager.IsConnected || connectedHost != ServerIp || connectedUser != ServerSshUser)
@@ -695,40 +701,38 @@ namespace MIGA_Agent.ViewModels
             IsBusy = true;
             try
             {
-                var interfaces = await ReadOutgoingInterfacesAsync();
+                var addresses = await ReadServerAddressesAsync();
                 if (IsCardCurrent?.Invoke() == false || !CheckConnectedIdentity()) return;
 
-                var dialog = new ServerInterfaceWindow(interfaces);
+                var dialog = new ServerInterfaceWindow(addresses, ConnectedHost());
                 if (dialog.ShowDialog() == true && IsCardCurrent?.Invoke() != false && CheckConnectedIdentity())
-                    await InstallServerAsync(dialog.SelectedInterface);
+                    await InstallServerAsync(dialog.SelectedAddress);
             }
             finally { IsBusy = false; }
         }
 
-        private async Task<string[]> ReadOutgoingInterfacesAsync()
+        private async Task<ServerIPv4[]> ReadServerAddressesAsync()
         {
             try
             {
-                string output = await _sshManager.ExecuteCheckedAsync("LC_ALL=C ls -1 /sys/class/net", TimeSpan.FromSeconds(8));
-                return output.Split('\n').Select(line => line.TrimEnd('\r'))
-                    .Where(name => name is not "lo" && name.Length is > 0 and <= 15 &&
-                        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or ':'))
-                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+                string output = await _sshManager.ExecuteCheckedAsync(ServerIPv4.Query, TimeSpan.FromSeconds(8));
+                return ServerIPv4.Parse(output);
             }
-            catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException
+            catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException or JsonException
                 or OperationCanceledException or Renci.SshNet.Common.SshException)
             {
                 return [];
             }
         }
 
-        private async Task InstallServerAsync(string outgoingInterface)
+        private async Task InstallServerAsync(string host)
         {
             const string title = "Установка службы";
             var notification = _dialogService.ShowPersistent(title);
 
             try
             {
+                if (!ServerIPv4.IsValid(host)) throw new InvalidDataException("Укажите IPv4-адрес службы.");
                 string appDirectory = AppContext.BaseDirectory;
                 var scripts = ServerBundle.InstallFiles;
                 foreach (var name in scripts)
@@ -738,7 +742,6 @@ namespace MIGA_Agent.ViewModels
                     throw new FileNotFoundException($"miga_server не найден в {appDirectory}");
 
                 _dialogService.UpdatePersistent(notification, title, "Подготовка временной папки на VPS…");
-                string host = ConnectedHost();
                 string staging = "/usr/local/.miga-install-" + Guid.NewGuid().ToString("N");
                 await _sshManager.ExecuteCheckedAsync($"mkdir -m 700 {staging}");
                 string cleanup = ServerBundle.Cleanup(staging, scripts);
@@ -755,7 +758,7 @@ namespace MIGA_Agent.ViewModels
                         await _sshManager.UploadFileAsync(stream, staging + "/" + script);
                     }
                     _dialogService.UpdatePersistent(notification, title, "Установка и запуск службы на VPS…");
-                    string install = $"cd {staging} && bash install.sh --install {QuoteShell(host)} {QuoteShell(outgoingInterface)}";
+                    string install = $"cd {staging} && bash install.sh --install {QuoteShell(host)} --bind-ipv4";
                     if (SaveHiddenAdminInvitation != null)
                     {
                         string request = BeginInstallAdminIssue(host);

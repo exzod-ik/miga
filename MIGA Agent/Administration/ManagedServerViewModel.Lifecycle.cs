@@ -26,9 +26,12 @@ public partial class ManagedServerViewModel
 
     public bool CanManageInstalled => IsSshConnected && managementRestored && installation?.Status == "installed";
     public bool CanIssueDevice => CanManageInstalled && installation?.PendingPorts == false;
+    public string? ServiceAddress => IsSshConnected && installation is { Status: "installed", Host: { Length: > 0 } host }
+        ? $"Адрес службы · {host}" : null;
 
     private void NotifyLifecycle()
     {
+        OnPropertyChanged(nameof(ServiceAddress));
         OnPropertyChanged(nameof(CanManageInstalled));
         OnPropertyChanged(nameof(ShowVpsActions));
         OnPropertyChanged(nameof(CanIssueDevice));

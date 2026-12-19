@@ -160,6 +160,20 @@ class LifecycleTests(unittest.TestCase):
         calls = self.read_state()["calls"]
         self.assertTrue(all(args[1] in ("show", "--version") for args in calls))
 
+    def test_snat_removal_requires_exact_service_ipv4(self):
+        config = dict(CONFIG, snat_to_host=True)
+        data = self.read_state()
+        data["rules"]["nat"][3] = "-A MIGA_V2_NAT -s 172.26.0.0/16 -o eth0 -j SNAT --to-source 198.51.100.12"
+        data["rules"]["filter"].append("-A MIGA_V2_FORWARD -s 172.26.0.0/16 -i tun_miga -j DROP")
+        self.save_state(data)
+        for other in (CONFIG, dict(config, host="198.51.100.13")):
+            with self.assertRaisesRegex(lifecycle.Rejected, "foreign_firewall"):
+                lifecycle.firewall_plan(other)
+        self.write(lifecycle.CONFIG, json.dumps(config).encode())
+        preview = lifecycle.run("preview")
+        self.assertEqual(lifecycle.run("remove", preview["token"]), {"status": "removed"})
+        self.assertEqual(self.read_state()["rules"], {"filter": [FOREIGN], "nat": []})
+
     def test_real_file_removal_and_scoped_firewall_deletes(self):
         preview = lifecycle.run("preview")
         self.assertIn(lifecycle.CONFIG, preview["files"])

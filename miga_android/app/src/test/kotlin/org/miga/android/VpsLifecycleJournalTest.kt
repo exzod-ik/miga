@@ -15,10 +15,18 @@ class VpsLifecycleJournalTest {
             if (attempt == null) storage.remove(endpoint) else storage[endpoint] = attempt.encode()
         }
         val endpoint = Vps("endpoint", "VPS", "192.0.2.1", 22, "operator", pin = "pinned")
-        val original = VpnIdentity(endpoint.host, "A".repeat(43))
-        val replacement = VpnIdentity(endpoint.host, "B".repeat(43))
-        val first = journal().begin("server", endpoint, "install")
+        val original = VpnIdentity("192.0.2.45", "A".repeat(43))
+        val replacement = original.copy(publicKey = "B".repeat(43))
+        val first = journal().begin("server", endpoint, "install", original.host)
         val afterLoss = journal()
+        assertEquals(original.host, afterLoss.atEndpoint(endpoint.id)?.installAddress)
+        assertEquals(VpsSetupAction.CHECK_OUTCOME,
+            vpsSetupAction(VpsAccess.Probe.CLEAN, true, afterLoss.pending("server", listOf(endpoint)) != null, null))
+        assertThrows(IllegalStateException::class.java) {
+            afterLoss.begin("server", endpoint, "install", endpoint.host)
+        }
+        val legacy = JSONObject(first.encode()).apply { remove("install_address") }
+        assertEquals(null, VpsLifecycleAttempt.decode(legacy.toString()).installAddress)
         val receipt = VpsLifecycleResult.read(JSONObject().put("receipt", "succeeded")
             .put("vpn_identity", JSONObject().put("host", original.host).put("key", original.publicKey)))
         var issued = 0
@@ -28,6 +36,10 @@ class VpsLifecycleJournalTest {
             return afterLoss.confirmInstallation(current, result, observed).also { issued++ }
         }
         assertThrows(IllegalStateException::class.java) { obtainAdmin(replacement) }
+        val wrongAddress = original.copy(host = endpoint.host)
+        assertThrows(IllegalStateException::class.java) {
+            obtainAdmin(wrongAddress, VpsLifecycleResult(VpsLifecycleReceipt.SUCCEEDED, wrongAddress))
+        }
         assertThrows(IllegalStateException::class.java) {
             obtainAdmin(original, VpsLifecycleResult(VpsLifecycleReceipt.SUCCEEDED))
         }

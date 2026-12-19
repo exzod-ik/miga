@@ -217,6 +217,7 @@ class V2Server::Impl
     uint64_t controlRevision = 0;
     uint32_t maxSessions = 64, subnet = 0;
     uint32_t listenAddress = INADDR_ANY;
+    bool snatToHost = false;
     int (*bindSessionPort)(uint16_t, int, uint32_t) = BindPort;
     std::string directory, host, interface, cidr, adminPath;
     server::TunDevice tun;
@@ -560,14 +561,19 @@ class V2Server::Impl
         if (!RemoveHooks("filter", "INPUT", "MIGA_V2_UDP") || !RemoveHooks("filter", "FORWARD", "MIGA_V2_FORWARD") ||
             !RemoveHooks("nat", "POSTROUTING", "MIGA_V2_NAT") || !RemoveHooks("nat", "PREROUTING", "MIGA_V2_DNS"))
             return false;
+        std::vector<std::string> nat{"iptables", "-w", "-t", "nat", "-A", "MIGA_V2_NAT", "-s", cidr, "-o", interface, "-j"};
+        if (snatToHost)
+            nat.insert(nat.end(), {"SNAT", "--to-source", host});
+        else
+            nat.push_back("MASQUERADE");
         if (!RunCommand({"iptables", "-w", "-I", "INPUT", "1", "-p", "udp", "-j", "MIGA_V2_UDP"}) ||
             !SetControlRangeDrop({portStart, portEnd}, true) ||
-            !RunCommand({"iptables", "-w", "-t", "nat", "-A", "POSTROUTING", "-j", "MIGA_V2_NAT"}) ||
-            !RunCommand({"iptables", "-w", "-t", "nat", "-A", "MIGA_V2_NAT", "-s", cidr, "-o", interface, "-j",
-                         "MASQUERADE"}) ||
+            !RunCommand(nat) ||
+            !RunCommand({"iptables", "-w", "-t", "nat", snatToHost ? "-I" : "-A", "POSTROUTING", "-j", "MIGA_V2_NAT"}) ||
             !RunCommand({"iptables", "-w", "-t", "nat", "-A", "PREROUTING", "-j", "MIGA_V2_DNS"}) ||
             !RunCommand({"iptables", "-w", "-A", "MIGA_V2_FORWARD", "-i", "tun_miga", "-s", cidr, "-o", interface, "-j",
                          "ACCEPT"}) ||
+            (snatToHost && !RunCommand({"iptables", "-w", "-A", "MIGA_V2_FORWARD", "-i", "tun_miga", "-s", cidr, "-j", "DROP"})) ||
             !RunCommand({"iptables", "-w", "-A", "MIGA_V2_FORWARD", "-i", interface, "-d", cidr, "-o", "tun_miga", "-m",
                          "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}) ||
             !RunCommand({"iptables", "-w", "-I", "FORWARD", "1", "-j", "MIGA_V2_FORWARD"}))

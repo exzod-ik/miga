@@ -102,6 +102,16 @@ internal object VpsAccess {
 
         suspend fun refreshService(): Connection = inspectService(session)
 
+        suspend fun installAddresses(): List<VpsInstallAddress> = withContext(Dispatchers.IO) {
+            check(connected && probe == Probe.CLEAN)
+            val reply = execute(session, """
+                import json, subprocess
+                links = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show"], timeout=6))
+                print(json.dumps(dict(links=links)))
+            """.trimIndent(), maxReplyBytes = 262144)
+            VpsInstallAddress.parse(reply.getJSONArray("links"))
+        }
+
         private fun requireIdentity(expected: VpnIdentity): String {
             check(connected)
             val arguments = encodedArguments(listOf(expected.host, expected.publicKey))
@@ -194,6 +204,10 @@ internal object VpsAccess {
 
         suspend fun installVpn(context: Context, host: String, update: VpnIdentity? = null,
                                id: UUID = UUID.randomUUID()): JSONObject = withContext(Dispatchers.IO) {
+            if (update == null) {
+                check(connected && probe == Probe.CLEAN)
+                require(VpsInstallAddress.valid(host)) { "Укажите IPv4-адрес службы MIGA." }
+            }
             val prefix = "vpn-server/"
             val filename = "server-bundle.dat"
             val archive = context.assets.open(prefix + filename).use { it.readBytes() }
@@ -232,7 +246,7 @@ internal object VpsAccess {
                                    stdout=subprocess.DEVNULL)
                     result = dict(state="installed")
                 """.trimIndent() else """
-                    installed = subprocess.check_output(["bash", private + "/install.sh", "--install", clean, "",
+                    installed = subprocess.check_output(["bash", private + "/install.sh", "--install", clean, "--bind-ipv4",
                                                          "--install-receipt"])
                     marker = b"miga_install_receipt="
                     proof, = [line[len(marker):] for line in installed.splitlines() if line.startswith(marker)]

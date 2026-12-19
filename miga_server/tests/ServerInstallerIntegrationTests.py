@@ -31,7 +31,13 @@ def adapter(root, arguments):
     code = 0
     failure = state.get('failure')
     if command == 'ip':
-        if args in (['-j', '-4', 'route', 'show', 'table', 'all'], ['-j', '-4', 'addr', 'show']):
+        if args == ['-j', '-4', 'addr', 'show']:
+            devices = [{'ifname': 'eth1', 'addr_info': [
+                {'family': 'inet', 'local': ip, 'prefixlen': 24} for ip in ('192.0.2.44', '192.0.2.45')]}]
+            if failure == 'ambiguous':
+                devices.append(dict(devices[0], ifname='eth2'))
+            output = json.dumps(devices)
+        elif args == ['-j', '-4', 'route', 'show', 'table', 'all']:
             output = json.dumps([{'dst': '10.0.0.0/8'}, {'dst': '172.16.0.0/12'}, {'dst': '192.168.0.0/16'}]) if failure == 'subnet' and 'route' in args else '[]'
         elif args == ['-o', '-4', 'route', 'get', '1.1.1.1']:
             output = '' if failure == 'route' else '1.1.1.1 via 192.0.2.1 dev ens3 src 192.0.2.2\n'
@@ -200,6 +206,41 @@ class IntegratedEnvironment(migration.Environment):
 
 
 class InstallerIntegrationTests(unittest.TestCase):
+    def test_bind_secondary_ipv4_and_preserve_on_update(self):
+        for update in (False, True):
+            with self.subTest(update=update), tempfile.TemporaryDirectory() as directory:
+                env = IntegratedEnvironment(Path(directory), active=False)
+                for name in env.initial_files:
+                    env.path(name).unlink()
+                path = env.path('/etc/miga/config.json')
+                if update:
+                    path.write_text(json.dumps(dict(protocol=2, host='192.0.2.45', interface='eth1',
+                                                    snat_to_host=True, virtual_subnet='10.64.0.0/16')))
+                    env.install(('bash', 'install-v2.sh', '192.0.2.45', 'eth1', '--update-v2'))
+                else:
+                    response = env.install(('bash', 'install-v2.sh', '192.0.2.45', '--bind-ipv4', '--install-receipt'))
+                    proof, = [json.loads(line.removeprefix('miga_install_receipt='))
+                              for line in response.stdout.splitlines() if line.startswith('miga_install_receipt=')]
+                    self.assertEqual(proof['host'], '192.0.2.45')
+                config = json.loads(path.read_text())
+                self.assertEqual((config['host'], config['interface']), ('192.0.2.45', 'eth1'))
+                self.assertIs(config['snat_to_host'], True)
+
+    def test_bind_rejects_invalid_missing_or_ambiguous_ipv4(self):
+        for host, failure, reason in [('server.example', None, 'invalid_server_host'),
+                                      ('127.0.0.1', None, 'invalid_server_host'),
+                                      ('192.0.2.46', None, 'server_ipv4_not_assigned'),
+                                      ('192.0.2.45', 'ambiguous', 'server_ipv4_ambiguous')]:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                env = IntegratedEnvironment(Path(directory), active=False, failure=failure)
+                for name in env.initial_files:
+                    env.path(name).unlink()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    env.install(('bash', 'install-v2.sh', host, '--bind-ipv4'))
+                self.assertIn(reason, env.installer_stderr.splitlines())
+                self.assertFalse(env.path('/etc/miga/config.json').exists())
+                self.assertFalse(any(command[0] == 'systemctl' for command in env.installer_commands))
+
     def test_fresh_install_rejects_unassigned_numeric_host(self):
         with tempfile.TemporaryDirectory() as directory:
             env = IntegratedEnvironment(Path(directory), active=False)
@@ -246,6 +287,7 @@ class InstallerIntegrationTests(unittest.TestCase):
                     env.install(arguments)
                     installed = json.loads(config.read_text())
                     self.assertEqual(installed['interface'], 'ens3')
+                    self.assertNotIn('snat_to_host', installed)
                     self.assertEqual(installed['log_level'], 'none')
                     self.assertIn(['ip', 'link', 'show', 'dev', 'ens3'], env.installer_commands)
 

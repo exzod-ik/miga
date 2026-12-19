@@ -211,7 +211,7 @@ internal static class QuickVpsTests
         {
             var vm = new ManagedServerViewModel(dialogs, ssh, _ => Task.FromResult(false))
             {
-                ServerIp = Host, ServerSshUser = "root", ServerSshPassword = "synthetic",
+                ServerIp = "ssh.example", ServerSshUser = "root", ServerSshPassword = "synthetic",
                 VerifyCardPin = (_, _, _) => true, SaveHiddenAdminInvitation = model.SaveHiddenAdminInvitationAsync
             };
             vm.ConfigureQuickDevice(Path.Combine(directory, "admin.json"), null);

@@ -892,6 +892,31 @@ struct V2ServerTests
             assert(unlink(file.c_str()) == 0);
     }
 
+    static void VerifySourceNat(const std::string &path)
+    {
+        const auto log = path + "/nat-rules";
+        assert(setenv("MIGA_TEST_NAT_RULES", log.c_str(), 1) == 0);
+        for (const bool selected : {false, true})
+        {
+            V2Server::Impl impl;
+            impl.settings = Json{{"diagnostics", {{"port", 0}}}};
+            impl.host = "192.0.2.45";
+            impl.interface = "ens3";
+            impl.cidr = "10.64.0.0/16";
+            impl.snatToHost = selected;
+            assert(impl.SetupFirewall());
+            std::ifstream input(log);
+            const std::string rules((std::istreambuf_iterator<char>(input)), {});
+            const auto has = [&](const std::string &rule) { return rules.find(rule + "\n") != std::string::npos; };
+            assert(has("-A MIGA_V2_NAT -s 10.64.0.0/16 -o ens3 -j SNAT --to-source 192.0.2.45") == selected);
+            assert(has("-A MIGA_V2_NAT -s 10.64.0.0/16 -o ens3 -j MASQUERADE") == !selected);
+            assert(has("-I POSTROUTING -j MIGA_V2_NAT") == selected);
+            assert(has("-A MIGA_V2_FORWARD -i tun_miga -s 10.64.0.0/16 -j DROP") == selected);
+            assert(unlink(log.c_str()) == 0);
+        }
+        assert(unsetenv("MIGA_TEST_NAT_RULES") == 0);
+    }
+
     static void Run(bool managementOnly)
     {
         assert(miga::v2::Initialize());
@@ -908,6 +933,9 @@ struct V2ServerTests
             std::ofstream file(command);
             if (std::string(name) == "iptables")
                 file << R"FAKE(#!/bin/sh
+if [ -n "$MIGA_TEST_NAT_RULES" ]; then
+    printf '%s\n' "$*" >> "$MIGA_TEST_NAT_RULES"
+fi
 if [ "$MIGA_TEST_IPTABLES_FAIL" = hang ]; then
     sleep 20
 fi
@@ -941,6 +969,7 @@ exit 0
             assert(chmod(command.c_str(), 0700) == 0);
         }
         assert(setenv("PATH", (path + ":" + original).c_str(), 1) == 0);
+        VerifySourceNat(path);
         assert(setenv("MIGA_TEST_IPTABLES_PORT_FILE", iptablesPortFile.c_str(), 1) == 0);
         VerifyManagement(path);
         VerifySlowManagement(path);

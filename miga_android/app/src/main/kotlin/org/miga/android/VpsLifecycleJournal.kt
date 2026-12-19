@@ -5,9 +5,10 @@ import org.json.JSONObject
 import java.util.UUID
 
 internal data class VpsLifecycleAttempt(val id: UUID, val cardId: String, val endpointId: String, val binding: String,
-                                        val action: String, val installedIdentity: VpnIdentity? = null) {
+                                        val action: String, val installedIdentity: VpnIdentity? = null,
+                                        val installAddress: String? = null) {
     fun encode() = JSONObject().put("id", id.toString()).put("card", cardId).put("ssh", endpointId)
-        .put("binding", binding).put("action", action)
+        .put("binding", binding).put("action", action).put("install_address", installAddress)
         .put("vpn_identity", installedIdentity?.let { JSONObject().put("host", it.host).put("key", it.publicKey) }).toString()
 
     fun canRecover(endpoint: Vps) = endpoint.id == endpointId && endpoint.credentialContext(endpoint.pin) == binding
@@ -16,7 +17,8 @@ internal data class VpsLifecycleAttempt(val id: UUID, val cardId: String, val en
         fun decode(value: String): VpsLifecycleAttempt {
             val entry = JSONObject(value)
             return VpsLifecycleAttempt(UUID.fromString(entry.getString("id")), entry.getString("card"),
-                entry.getString("ssh"), entry.getString("binding"), entry.getString("action"), entry.installationIdentity())
+                entry.getString("ssh"), entry.getString("binding"), entry.getString("action"), entry.installationIdentity(),
+                if (entry.has("install_address")) entry.getString("install_address") else null)
         }
     }
 }
@@ -56,9 +58,11 @@ internal class VpsLifecycleJournal(restore: List<VpsLifecycleAttempt>,
 
     fun atEndpoint(endpointId: String) = attempts[endpointId]
 
-    fun begin(cardId: String, endpoint: Vps, action: String): VpsLifecycleAttempt {
+    fun begin(cardId: String, endpoint: Vps, action: String, installAddress: String? = null): VpsLifecycleAttempt {
         check(endpoint.pin.isNotBlank() && pending(cardId, listOf(endpoint)) == null)
-        val attempt = VpsLifecycleAttempt(UUID.randomUUID(), cardId, endpoint.id, endpoint.credentialContext(endpoint.pin), action)
+        if (action == "install") require(installAddress != null && VpsInstallAddress.valid(installAddress))
+        val attempt = VpsLifecycleAttempt(UUID.randomUUID(), cardId, endpoint.id, endpoint.credentialContext(endpoint.pin),
+            action, installAddress = installAddress)
         save(endpoint.id, attempt)
         attempts[endpoint.id] = attempt
         return attempt
@@ -69,6 +73,9 @@ internal class VpsLifecycleJournal(restore: List<VpsLifecycleAttempt>,
         check(attempt.action == "install" && attempts[attempt.endpointId] == attempt &&
             result.receipt == VpsLifecycleReceipt.SUCCEEDED)
         val identity = checkNotNull(result.installedIdentity) { "Сервер не подтвердил ключ завершённой установки." }
+        check(attempt.installAddress == null || attempt.installAddress == identity.host) {
+            "Адрес установленной службы не совпадает с выбранным IPv4."
+        }
         check(observed == identity && (attempt.installedIdentity == null || attempt.installedIdentity == identity)) {
             "Ключ завершённой установки не совпадает с текущим VPS."
         }

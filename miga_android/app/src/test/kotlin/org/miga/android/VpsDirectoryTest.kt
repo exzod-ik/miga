@@ -5,10 +5,34 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
 class VpsDirectoryTest {
+    @Test fun installOffersSeparateIpv4AddressesWithoutAmbiguousOrInternalInterfaces() {
+        val choices = VpsInstallAddress.parse(JSONArray("""
+            [{"ifname":"lo","addr_info":[{"local":"127.0.0.1"}]},
+             {"ifname":"tun_miga","addr_info":[{"local":"10.64.0.1"}]},
+             {"ifname":"bad name","addr_info":[{"local":"192.0.2.50"}]},
+             {"ifname":"eth0","addr_info":[{"local":"192.0.2.44"},{"local":"192.0.2.45"},
+                {"local":"192.0.2.45"},{"local":"192.0.2.46"},{"local":"2001:db8::1"}]},
+             {"ifname":"eth1","addr_info":[{"local":"192.0.2.46"}]},{"ifname":"eth2"}]
+        """))
+        assertEquals(listOf("192.0.2.44 · eth0", "192.0.2.45 · eth0"), choices.map { it.label })
+        assertEquals("192.0.2.45", VpsInstallAddress.initial(choices, "192.0.2.45"))
+        assertEquals("", VpsInstallAddress.initial(choices, "ssh.example"))
+        assertEquals("192.0.2.44", VpsInstallAddress.initial(choices.take(1), "ssh.example"))
+        assertEquals("", VpsInstallAddress.initial(emptyList(), "192.0.2.45"))
+    }
+
+    @Test fun manualInstallAddressRequiresUnicastIpv4() {
+        for (ip in listOf("", "localhost", "127.0.0.1", "0.0.0.0", "169.254.1.2", "224.0.0.1",
+            "255.255.255.255", "192.0.2.256", "192.0.2.01", "::1", "192.0.2.1;id"))
+            assertEquals(ip, false, VpsInstallAddress.valid(ip))
+        assertEquals(true, VpsInstallAddress.valid("192.0.2.45"))
+    }
+
     @Test fun changedServiceKeyKeepsTheOldKeyAndCannotGrantManagementOnRetry() {
         val identity = VpnIdentity("192.0.2.1", "old")
         val original = Vps("ssh", "VPS", identity.host, 22, "root", identity, "SHA256:pinned")

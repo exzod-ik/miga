@@ -200,7 +200,13 @@ def firewall_plan(config):
     dns_port = ["-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination"]
     dns_default = [dns + ["-d", network] + dns_port + ["8.8.8.8"]
                    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
-    content = {"MIGA_V2_NAT": [["-s", subnet, "-o", external, "-j", "MASQUERADE"]],
+    nat = ["-s", subnet, "-o", external, "-j"]
+    if config.get("snat_to_host") is True:
+        nat.extend(["SNAT", "--to-source", str(ipaddress.IPv4Address(config["host"]))])
+        forward.append(["-i", "tun_miga", "-s", subnet, "-j", "DROP"])
+    else:
+        nat.append("MASQUERADE")
+    content = {"MIGA_V2_NAT": [nat],
                "MIGA_V2_FORWARD": forward,
                "MIGA_V2_DNS": dns_default + [dns + dns_port + [config.get("dns_server", "")]]}
     port_start, port_end = config.get("control_ports", [10000, 15000])

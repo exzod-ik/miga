@@ -101,7 +101,7 @@ case "${1:-}" in
         exec python3 "$directory/update-v2.py" "$@"
         ;;
     *)
-        printf '%s\n' 'Usage: install.sh --install HOST OUTGOING_INTERFACE | --update HOST' >&2
+        printf '%s\n' 'Usage: install.sh --install IPV4 --bind-ipv4 | --install HOST OUTGOING_INTERFACE | --update HOST' >&2
         exit 1
         ;;
 esac

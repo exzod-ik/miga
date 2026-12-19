@@ -442,7 +442,7 @@ internal static class UnifiedServersTests
             }
             await server.ToggleSshCommand.ExecuteAsync(null);
             var install = typeof(ManagedServerViewModel).GetMethod("InstallServerAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            var operation = (Task)install.Invoke(server, ["eth0"])!;
+            var operation = (Task)install.Invoke(server, ["192.0.2.45"])!;
             try
             {
                 await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -1110,6 +1110,7 @@ internal static class UnifiedServersTests
             var transport = DispatchProxy.Create<ISshManager, SimulatedSsh>();
             var fake = (SimulatedSsh)(object)transport;
             fake.Outcome = outcome;
+            if (outcome == "installed") fake.ServiceHost = "192.0.2.45";
             if (outcome == "clean") installTransport = fake;
             var server = new ManagedServerViewModel(dialogs, transport, _ => Task.FromResult(false))
                 { ServerIp = outcome + ".example", ServerSshUser = "test", ServerSshPassword = "synthetic" };
@@ -1197,6 +1198,8 @@ internal static class UnifiedServersTests
                 details.Content = cards[server];
                 await LayoutAsync(window);
                 var labels = Descendants(details).OfType<TextBlock>().Where(block => block.IsVisible).ToArray();
+                Check(labels.Any(block => block.Text == "Адрес службы · 192.0.2.45") == (server == connected),
+                    "the card should show the configured service address only for the inspected installation");
                 var status = labels.Single(block => block.Inlines.OfType<Run>().Any(run =>
                     run.GetBindingExpression(Run.TextProperty)?.ParentBinding.Path?.Path == nameof(ManagedServerViewModel.CardStatus)));
                 Check(labels.Any(block => block.Text == server.SshRowStatus) &&
@@ -1219,17 +1222,29 @@ internal static class UnifiedServersTests
             }
             details.Content = cards[clean];
             await LayoutAsync(window);
+            var addresses = new[] { new ServerIPv4("192.0.2.44", "eth0"), new ServerIPv4("192.0.2.45", "eth0") };
+            var matched = new ServerInterfaceWindow(addresses, "192.0.2.45");
+            var single = new ServerInterfaceWindow([addresses[0]], "ssh.example");
+            Check(matched.SelectedAddress == "192.0.2.45" && single.SelectedAddress == "192.0.2.44",
+                "the SSH address or the only available IPv4 should be preselected");
+            matched.Close();
+            single.Close();
             var inspectSelection = window.Dispatcher.InvokeAsync(() =>
             {
                 var dialog = Application.Current.Windows.OfType<ServerInterfaceWindow>().Single();
                 try
                 {
                     var options = Descendants(dialog).OfType<ComboBox>().Single();
-                    Check(!options.IsEditable && options.Items.Cast<string>().SequenceEqual(["Автоматически", "ens3", "eth0"]) &&
-                        Equals(options.SelectedItem, "Автоматически") && dialog.SelectedInterface == string.Empty,
-                        "interface selection did not use the server choices and automatic default");
-                    options.SelectedItem = "eth0";
-                    Check(dialog.SelectedInterface == "eth0", "the selected interface was not passed to the installer");
+                    var install = Descendants(dialog).OfType<Button>().Single(button => button.IsDefault);
+                    Check(!options.IsEditable && options.Items.Cast<ServerIPv4>().SequenceEqual(addresses) &&
+                        options.SelectedIndex == -1 && dialog.SelectedAddress == "" && !install.IsEnabled,
+                        "multiple IPv4 addresses require a choice when the SSH host is different");
+                    options.SelectedIndex = 1;
+                    dialog.UpdateLayout();
+                    Check(install.IsEnabled && dialog.SelectedAddress == "192.0.2.45" &&
+                        Descendants(options).OfType<TextBlock>().Any(block => block.IsVisible && block.Text == "192.0.2.45  ·  eth0"),
+                        "the selected IPv4 and its interface should be visible and only the address passed to setup");
+                    Capture(dialog, "servers-interface-selection.png");
                 }
                 finally { dialog.Close(); }
             }, DispatcherPriority.ApplicationIdle);
@@ -1245,9 +1260,15 @@ internal static class UnifiedServersTests
                 try
                 {
                     var options = Descendants(dialog).OfType<ComboBox>().Single();
-                    Check(options.Items.Cast<string>().SequenceEqual(["Автоматически"]) &&
-                        options.SelectedIndex == 0 && dialog.SelectedInterface == string.Empty,
-                        "automatic selection should remain available when the interface request fails");
+                    var install = Descendants(dialog).OfType<Button>().Single(button => button.IsDefault);
+                    Check(options.IsEditable && !install.IsEnabled, "a failed query should require manual IPv4 input");
+                    foreach (var invalid in new[] { "127.0.0.1", "0.0.0.0", "::1", "1.2.3", "192.0.2.45;id" })
+                    {
+                        options.Text = invalid;
+                        Check(!install.IsEnabled, "invalid IPv4 accepted");
+                    }
+                    options.Text = "192.0.2.45";
+                    Check(install.IsEnabled && dialog.SelectedAddress == options.Text, "manual IPv4 input unavailable");
                 }
                 finally { dialog.Close(); }
             }, DispatcherPriority.ApplicationIdle);
@@ -1268,7 +1289,7 @@ internal static class UnifiedServersTests
             {
                 server.DisconnectSsh();
                 Check(server.SshRowStatus == "SSH отключён" && server.ManagementCheckStatus == "Права на управление не проверены" &&
-                    server.CardStatus == "Права на управление не проверены",
+                    server.CardStatus == "Права на управление не проверены" && server.ServiceAddress == null,
                     "disconnect kept an old rights result");
             }
             await LayoutAsync(window);
@@ -1507,6 +1528,7 @@ internal static class UnifiedServersTests
         public int InspectCalls { get; private set; }
         public int RecoverCalls { get; private set; }
         public int InterfaceRequests { get; private set; }
+        public string ServiceHost { get; set; } = "owned.example.org";
         public string? InvitationPage { get; set; }
         public Func<string, string>? InvitationListReply { get; set; }
         public string? Capabilities { get; set; }
@@ -1603,10 +1625,18 @@ internal static class UnifiedServersTests
                 case nameof(ISshManager.ExecuteCheckedAsync) when InvitationPage != null &&
                     args is [string command, ..] && command == "miga-server settings get --json":
                     return Task.FromResult("""{"max_sessions":64}""");
-                case nameof(ISshManager.ExecuteCheckedAsync) when args is [string command, ..] && command == "LC_ALL=C ls -1 /sys/class/net":
+                case nameof(ISshManager.ExecuteCheckedAsync) when args is [ServerIPv4.Query, ..]:
                     InterfaceRequests++;
                     return FailInterfaceList ? Task.FromException<string>(new IOException("synthetic interface request failure")) :
-                        Task.FromResult("lo\r\neth0\r\nens3\r\neth0\r\nbad name\r\n");
+                        Task.FromResult("""
+                            [{"ifname":"lo","addr_info":[{"local":"127.0.0.1"}]},
+                             {"ifname":"eth0","addr_info":[{"local":"2001:db8:1234:abcd:5678:90ab:cdef:1234"},{"local":"192.0.2.44"},
+                                 {"local":"192.0.2.45"},{"local":"192.0.2.44"},{"local":"bad"}]},
+                             {"ifname":"ens3","addr_info":[]},{"ifname":"bad name","addr_info":[{"local":"192.0.2.46"}]},
+                             {"ifname":"tun_miga","addr_info":[{"local":"10.64.0.1"}]},
+                             {"ifname":"eth1","addr_info":[{"local":"192.0.2.47"}]},
+                             {"ifname":"eth2","addr_info":[{"local":"192.0.2.47"}]}]
+                            """);
                 case nameof(ISshManager.ExecuteCheckedAsync) when args is [string command, ..] &&
                     (command.Contains("python3 - inspect", StringComparison.Ordinal) || command.Contains("python3 - recover", StringComparison.Ordinal)):
                     if (command.Contains("python3 - inspect", StringComparison.Ordinal)) InspectCalls++;
@@ -1617,7 +1647,7 @@ internal static class UnifiedServersTests
                     if (Denied || Outcome == "denied") return Task.FromResult("{\"status\":\"error\",\"reason\":\"root_required\"}");
                     return Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new
                     {
-                        status = "installed", host = "owned.example.org", server_fingerprint = ServiceKey,
+                        status = "installed", host = ServiceHost, server_fingerprint = ServiceKey,
                         version = "1.3.0.1", active = ServerRunning, ports = new[] { 41000, 41010 }, invitations = 2,
                         dns = ManagedDns, log = ManagedLog
                     }));

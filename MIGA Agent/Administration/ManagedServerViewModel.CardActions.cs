@@ -39,7 +39,7 @@ public partial class ManagedServerViewModel
             features = JsonSerializer.SerializeToElement(new { });
         }
         if (!HasLiveCardBinding(fingerprint) || features.ValueKind != JsonValueKind.Object) return null;
-        return new("SSH", "ssh", ConnectedHost(), features, request, this, SshServiceActive: inspection.Active);
+        return new("SSH", "ssh", inspection.Host ?? ConnectedHost(), features, request, this, SshServiceActive: inspection.Active);
     }
 
     internal ISshManager CardSshManager => _sshManager;
