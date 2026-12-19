@@ -151,7 +151,7 @@ public sealed partial class DiagnosticRunner
     private async Task Ping(TimeSpan duration, CancellationToken token)
     {
         using var socket = await Bind(17);
-        var endpoint = new IPEndPoint(IPAddress.Parse(Text(prepared, "echo_ip")), prepared["echo_port"]!.GetValue<int>());
+        var endpoint = new IPEndPoint(ProbeAddress(IPAddress.Parse(Text(prepared, "echo_ip"))), prepared["echo_port"]!.GetValue<int>());
         var secret = Convert.FromHexString(Text(prepared, "token"));
         var clock = Stopwatch.StartNew();
         var gate = new object();

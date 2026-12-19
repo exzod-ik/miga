@@ -2,15 +2,46 @@
 
 #include "RuntimeConfig.h"
 #include "InternetChecksum.h"
+#include <algorithm>
+#include <string>
+#include <vector>
 
 namespace miga::runtime {
 class DirectIp {
 public:
     static constexpr auto Filter =
-        "(ip and (tcp or (udp.SrcPort != 67 and udp.DstPort != 67 and udp.SrcPort != 68 and udp.DstPort != 68)))"
-        " or (ipv6 and (tcp or udp))"
+        "(ip and (tcp or (udp and udp.SrcPort != 67 and udp.DstPort != 67 and udp.SrcPort != 68 and udp.DstPort != 68))"
+        " and ((inbound and ip.DstAddr != 255.255.255.255 and (ip.DstAddr < 224.0.0.0 or ip.DstAddr >= 240.0.0.0))"
+        " or udp.DstPort == 53 or udp.SrcPort == 53"
+        " or ((remoteAddr < 10.0.0.0 or remoteAddr >= 11.0.0.0)"
+        " and (remoteAddr < 127.0.0.0 or remoteAddr >= 128.0.0.0)"
+        " and (remoteAddr < 169.254.0.0 or remoteAddr >= 169.255.0.0)"
+        " and (remoteAddr < 172.16.0.0 or remoteAddr >= 172.32.0.0)"
+        " and (remoteAddr < 192.168.0.0 or remoteAddr >= 192.169.0.0)"
+        " and (remoteAddr < 224.0.0.0 or remoteAddr >= 240.0.0.0) and remoteAddr != 255.255.255.255)))"
+        " or (ipv6 and (tcp or udp) and ((remoteAddr >= 2000:: and remoteAddr < 4000::)"
+        " or udp.SrcPort == 53 or udp.DstPort == 53))"
         " or (ip and ip.Protocol != 6 and ip.Protocol != 17 and (inbound or"
         " (ip.DstAddr >= 198.18.0.0 and ip.DstAddr <= 198.19.255.255)))";
+
+    static std::string NetworkFilter(const Configuration& config) {
+        if (config.dnsResolverEnabled || config.fullRoutingServerId) return Filter;
+        std::string filter = "(outbound or tcp.Fin or tcp.Rst or udp.SrcPort == 53";
+        if (config.inboundPorts.size() > 128) {
+            filter += " or (ip and udp)";
+        } else if (!config.inboundPorts.empty()) {
+            std::vector<uint16_t> ports;
+            for (const auto& entry : config.inboundPorts) ports.push_back(entry.first);
+            std::sort(ports.begin(), ports.end());
+            filter += " or (ip and (";
+            for (auto port : ports) {
+                if (port != ports.front()) filter += " or ";
+                filter += "udp.DstPort == " + std::to_string(port);
+            }
+            filter += "))";
+        }
+        return filter + ") and (" + Filter + ")";
+    }
 
     static bool Other(uint8_t protocol) { return protocol != 6 && protocol != 17; }
 

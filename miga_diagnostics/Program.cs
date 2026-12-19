@@ -61,6 +61,21 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
     }
 
     private static string Text(JsonNode? node, string key) => node?[key]?.GetValue<string>() ?? "";
+
+    internal static void CheckTunnelDestination(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork ||
+            address.GetAddressBytes() is [10 or 127 or >= 224 and < 240, ..] or [169, 254, ..] or
+                [172, >= 16 and < 32, ..] or [192, 168, ..] or [255, 255, 255, 255])
+            throw new IOException("Для проверки туннеля требуется нелокальный IPv4-адрес.");
+    }
+
+    private IPAddress ProbeAddress(IPAddress address)
+    {
+        if (routeReady && !rules && !localOnly) CheckTunnelDestination(address);
+        return address;
+    }
+
     private void Result(string step, string status, string detail)
     {
         report.Add($"{step}: {status}\n{detail}");
@@ -327,6 +342,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
 
     private async Task<(bool success, double ms)> Datagram(Socket socket, IPEndPoint endpoint, byte[] payload, Func<ReadOnlyMemory<byte>, bool> validate)
     {
+        ProbeAddress(endpoint.Address);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation); timeout.CancelAfter(2500);
         var clock = Stopwatch.StartNew();
         try
@@ -350,7 +366,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
         using var socket = await Bind(6); await Watch(socket, ip, 443, 6);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation); timeout.CancelAfter(8000);
         var clock = Stopwatch.StartNew();
-        try {await socket.ConnectAsync(IPAddress.Parse(ip), 443, timeout.Token); Result("tcp_connect", "ok", $"{host} ({ip}:443), {clock.Elapsed.TotalMilliseconds:F1} мс");}
+        try {await socket.ConnectAsync(ProbeAddress(IPAddress.Parse(ip)), 443, timeout.Token); Result("tcp_connect", "ok", $"{host} ({ip}:443), {clock.Elapsed.TotalMilliseconds:F1} мс");}
         catch (Exception error) {Result("tcp_connect", "failed", $"{ip}:443: {error.Message}"); Result("tls", "skipped", "TCP не установлен."); return;}
         using var stream = new NetworkStream(socket, false); using var tls = new SslStream(stream, false);
         clock.Restart();
@@ -422,7 +438,7 @@ public sealed partial class DiagnosticRunner : IAsyncDisposable
         var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, AddressFamily.InterNetwork, token);
         if (addresses.Length == 0) throw new IOException("Нет IPv4 для узла NDT7.");
         var socket = await Bind(6);
-        try {await socket.ConnectAsync(addresses[0], context.DnsEndPoint.Port, token); return new NetworkStream(socket, true);}
+        try {await socket.ConnectAsync(ProbeAddress(addresses[0]), context.DnsEndPoint.Port, token); return new NetworkStream(socket, true);}
         catch {socket.Dispose(); throw;}
     }
 

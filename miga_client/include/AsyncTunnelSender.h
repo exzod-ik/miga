@@ -61,13 +61,13 @@ public:
     void Drain();
 private:
     bool Submit(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses,
-        size_t count, size_t directCount, std::vector<uint8_t>* owned, std::span<const Timing> timing,
+        size_t count, size_t directCount, bool fromBatch, std::span<const Timing> timing,
         Completion* completion = nullptr);
     bool Flush();
     std::atomic<bool> batching_{false};
     std::atomic<uint64_t> batchEnds_{0};
     std::vector<uint8_t> batchData_;
-    std::array<WINDIVERT_ADDRESS, 64> batchAddresses_{};
+    std::vector<WINDIVERT_ADDRESS> batchAddresses_ = std::vector<WINDIVERT_ADDRESS>(64);
     size_t batchCount_ = 0;
     size_t batchDirectCount_ = 0;
     std::array<Timing, 64> batchTiming_{};
@@ -76,7 +76,7 @@ private:
     struct Slot {
         OVERLAPPED operation{};
         std::vector<uint8_t> data;
-        std::array<WINDIVERT_ADDRESS, 64> addresses{};
+        std::vector<WINDIVERT_ADDRESS> addresses = std::vector<WINDIVERT_ADDRESS>(64);
         HANDLE handle = INVALID_HANDLE_VALUE;
         DWORD sent = 0;
         UINT submitted = 0;
@@ -89,6 +89,7 @@ private:
     size_t next_ = 0;
     Counters counters_;
     HANDLE stop_;
+    std::atomic<bool> stopRequested_{false};
     Api api_;
     ErrorHandler error_;
     Submission submitted_;

@@ -3,6 +3,7 @@
 #include <sodium/randombytes.h>
 #include "runtime/SyntheticDnsWire.h"
 #include <fstream>
+#include <utility>
 
 namespace {
 std::string InheritedRule(const Configuration& config, const ProcessOwner& process, bool& pending) {
@@ -1610,19 +1611,49 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, c
     Defer(bytes, view.length, address, view, {capturedAt, waitedForRoute || result.action != FlowTable::Action::Send});
 }
 
+bool NetworkRuntime::Impl::SwitchNetworkFilter(const Configuration& next) {
+    if (network == INVALID_HANDLE_VALUE) return true;
+    auto filter = DirectIp::NetworkFilter(next);
+    if (networkFilter == filter) return true;
+    const INT16 priority = networkPriority == 0 ? 1 : 0;
+    const auto replacement = api.open(filter.c_str(), WINDIVERT_LAYER_NETWORK, priority, 0);
+    if (replacement == INVALID_HANDLE_VALUE) {
+        Error("network_filter_open_failed", GetLastError());
+        return false;
+    }
+    if (!api.shutdown(network, WINDIVERT_SHUTDOWN_RECV)) {
+        const auto error = GetLastError();
+        api.close(replacement);
+        Error("network_filter_shutdown_failed", error);
+        return false;
+    }
+    retiringNetwork = std::exchange(network, replacement);
+    networkPriority = priority;
+    networkFilter = std::move(filter);
+    return true;
+}
+
+bool NetworkRuntime::Impl::FinishRetiredReceive(const Receive& receive, DWORD error) {
+    if (error != ERROR_NO_DATA || retiringNetwork == INVALID_HANDLE_VALUE || receive.handle != retiringNetwork)
+        return false;
+    api.close(std::exchange(retiringNetwork, INVALID_HANDLE_VALUE));
+    return true;
+}
+
 bool NetworkRuntime::Impl::Issue(Receive& receive) {
     receive.api = &api;
-    receive.handle = network;
+    receive.handle = retiringNetwork != INVALID_HANDLE_VALUE ? retiringNetwork : network;
     if (!receive.operation.hEvent) return false;
     ResetEvent(receive.operation.hEvent);
     receive.addressLength = static_cast<UINT>(sizeof(receive.addresses));
     receive.length = 0; receive.ready = receive.pending = false;
-    if (api.receive(network, receive.data.data(), static_cast<UINT>(receive.data.size()), &receive.length,
+    if (api.receive(receive.handle, receive.data.data(), static_cast<UINT>(receive.data.size()), &receive.length,
         0, receive.addresses.data(), &receive.addressLength, &receive.operation)) {
         receive.observed = Clock::now();
         receive.ready = true;
     }
     else if (GetLastError() == ERROR_IO_PENDING) receive.pending = true;
+    else if (FinishRetiredReceive(receive, GetLastError())) return Issue(receive);
     else {ReceiveError("network_receive_failed"); return false;}
     return true;
 }
@@ -1683,9 +1714,17 @@ std::string NetworkRuntime::Impl::RequestProfileAdmin(const std::string& profile
 }
 
 void NetworkRuntime::Impl::ApplyPrepared() {
-    if (!prepared) return;
+    if (!prepared || retiringNetwork != INVALID_HANDLE_VALUE) return;
     tunnel.Reap(); reinject.Reap();
     if (tunnel.Busy() || reinject.Busy()) return;
+    if (!SwitchNetworkFilter(*prepared->config)) {
+        preparingSessions.store({});
+        if (prepared->completion) prepared->completion->set_value(std::nullopt);
+        prepared.reset();
+        ResumeRoutes();
+        for (auto& entry : waiting) {entry.second.outstanding = false; Request(entry.first);}
+        return;
+    }
     if (!prepared->config->dnsResolverEnabled) {
         auto& next = *prepared->config;
         next.dnsResolverReservedThrough = (std::max)(next.dnsResolverReservedThrough, syntheticDns.LastAllocated());
@@ -1757,7 +1796,7 @@ void NetworkRuntime::Impl::NetworkLoop() {
         auto& current = receive[index];
         if (current.pending && WaitForSingleObject(current.operation.hEvent, 0) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
-            if (!api.result(network, &current.operation, &bytes, FALSE)) {
+            if (!api.result(current.handle, &current.operation, &bytes, FALSE)) {
                 const auto error = GetLastError();
                 if (error == ERROR_IO_INCOMPLETE) {
                     ResetEvent(current.operation.hEvent);
@@ -1766,20 +1805,20 @@ void NetworkRuntime::Impl::NetworkLoop() {
                     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT &&
                         (error == ERROR_OPERATION_ABORTED || error == ERROR_NO_DATA)) {
                         break;
-                    } else if (error == ERROR_INSUFFICIENT_BUFFER) {
-                        Error("network_receive_failed", error);
-                        break;
-                    } else {
-                        Error("network_receive_failed", error);
-                        break;
                     }
+                    if (FinishRetiredReceive(current, error)) {
+                        if (!Issue(current)) break;
+                        continue;
+                    }
+                    Error("network_receive_failed", error);
+                    break;
                 }
             } else {
                 current.observed = Clock::now();
                 current.length = bytes; current.pending = false; current.ready = true;
             }
         }
-        if (current.ready && !prepared) {
+        if (current.ready && (!prepared || retiringNetwork != INVALID_HANDLE_VALUE)) {
             const auto filled = index;
             index ^= 1;
             if (!Issue(receive[index])) break;
@@ -1855,8 +1894,9 @@ void NetworkRuntime::Impl::NetworkLoop() {
         else WaitForMultipleObjects(3, events, FALSE, wait);
     }
     Halt();
+    api.shutdown(network, WINDIVERT_SHUTDOWN_RECV);
     for (auto& item : receive) if (item.pending) {
-        api.cancel(network, &item.operation); DWORD bytes = 0; api.result(network, &item.operation, &bytes, TRUE); item.pending = false;
+        api.cancel(item.handle, &item.operation); DWORD bytes = 0; api.result(item.handle, &item.operation, &bytes, TRUE); item.pending = false;
     }
     tunnel.RequestStop(); reinject.RequestStop(); tunnel.Drain(); reinject.Drain();
 }
@@ -1895,7 +1935,9 @@ bool NetworkRuntime::Impl::Start() {
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
-    network = api.open(DirectIp::Filter, WINDIVERT_LAYER_NETWORK, 0, 0);
+    networkFilter = DirectIp::NetworkFilter(*config);
+    networkPriority = 0;
+    network = api.open(networkFilter.c_str(), WINDIVERT_LAYER_NETWORK, networkPriority, 0);
     if (network == INVALID_HANDLE_VALUE) {Error("network_open_failed", GetLastError()); api.close(socket); socket = INVALID_HANDLE_VALUE; return false;}
     reinject.SetErrorHandler([this](DWORD code) {Error("reinject_send_failed", code);});
     tunnel.SetErrorHandler([this](DWORD code) {Error("tunnel_send_failed", code);});
@@ -1990,19 +2032,19 @@ bool NetworkRuntime::Impl::Start() {
 }
 
 void NetworkRuntime::Impl::Stop() {
-    const bool active = running.load() || network != INVALID_HANDLE_VALUE || socket != INVALID_HANDLE_VALUE;
+    const bool active = running.load() || networkThread.joinable() || network != INVALID_HANDLE_VALUE || socket != INVALID_HANDLE_VALUE;
     running.store(false);
     SetEvent(stop);
     PublishConfiguration({});
     profiles.Stop();
     networkCommands.Close(); classifierCommands.Close(); windowsCommands.Close(); socketCommands.Close();
-    if (network != INVALID_HANDLE_VALUE) api.shutdown(network, WINDIVERT_SHUTDOWN_RECV);
     if (socket != INVALID_HANDLE_VALUE) api.shutdown(socket, WINDIVERT_SHUTDOWN_RECV);
     for (auto* thread : {&networkThread, &socketThread, &classifierThread, &windowsThread, &maintenanceThread})
         if (thread->joinable()) thread->join();
     diagnostics.Stop();
     if (active) {lastSummary = Clock::now() - std::chrono::seconds(5); Summary();}
     windowsRoutes.Stop();
+    if (retiringNetwork != INVALID_HANDLE_VALUE) api.close(std::exchange(retiringNetwork, INVALID_HANDLE_VALUE));
     if (network != INVALID_HANDLE_VALUE) api.close(network);
     if (socket != INVALID_HANDLE_VALUE) api.close(socket);
     network = socket = INVALID_HANDLE_VALUE;

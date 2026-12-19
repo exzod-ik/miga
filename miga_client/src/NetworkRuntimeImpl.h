@@ -86,6 +86,9 @@ struct NetworkRuntime::Impl {
     std::atomic<bool> running{false};
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE network = INVALID_HANDLE_VALUE, socket = INVALID_HANDLE_VALUE;
+    HANDLE retiringNetwork = INVALID_HANDLE_VALUE;
+    INT16 networkPriority = 0;
+    std::string networkFilter;
     std::thread networkThread, socketThread, classifierThread, windowsThread, maintenanceThread;
     const std::function<bool()> measureDelay = [this] {return logger->isEnabled(LOGGER_LEVEL_WARNING);};
     Mailbox<std::function<void()>, 2048> networkCommands{measureDelay};
@@ -220,6 +223,8 @@ struct NetworkRuntime::Impl {
         return SyntheticDnsResolver::Contains(*config, ip);
     }
     bool Issue(Receive& receive);
+    bool SwitchNetworkFilter(const Configuration& next);
+    bool FinishRetiredReceive(const Receive& receive, DWORD error);
     void ApplyPrepared();
     void PublishConfiguration(std::shared_ptr<const Configuration> next);
     std::shared_ptr<Transport> FindAdminTransport(const std::string& profile) const;

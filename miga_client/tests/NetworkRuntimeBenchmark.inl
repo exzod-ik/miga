@@ -76,6 +76,7 @@
             if (i >= 64) samples.push_back(std::chrono::duration<double, std::nano>(Clock::now() - start).count() / batch);
         }
         assert(benchmarkSubmitted == groups * batch);
+        assert(benchmarkSendCalls == groups);
         std::sort(samples.begin(), samples.end());
         std::cout << (tcp ? "TCP " : "UDP ") << (tunnelled ? "tunnel" : "direct") << (inbound ? " inbound" : " outbound")
             << " bytes=" << packetSize << " resolver=" << resolverEnabled << " batch_p50_ns_per_packet=" << samples[samples.size()/2]

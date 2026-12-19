@@ -23,16 +23,21 @@ bool AsyncTunnelSender::Reset() {
     counters_ = {};
     batchData_.reserve(256 * 1024);
     for (auto& slot : slots_) slot.data.reserve(256 * 1024);
-    return stop_ && ResetEvent(stop_);
+    if (!stop_ || !ResetEvent(stop_)) return false;
+    stopRequested_.store(false);
+    return true;
 }
 
-void AsyncTunnelSender::RequestStop() { if (stop_) SetEvent(stop_); }
+void AsyncTunnelSender::RequestStop() {
+    stopRequested_.store(true);
+    if (stop_) SetEvent(stop_);
+}
 
 bool AsyncTunnelSender::Send(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses, size_t count,
     const Timing* timing, bool direct) {
     const auto directCount = direct ? count : 0;
     counters_.directSelected += directCount;
-    if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return Fail(count);
+    if (!stop_ || stopRequested_.load()) return Fail(count);
     if (size == 0 || size > 256 * 1024 || count == 0 || count > 64) return Fail(count, ERROR_INVALID_PARAMETER);
     if (batching_.load(std::memory_order_relaxed)) {
         if (batchCount_ && (batchHandle_ != handle || batchCount_ + count > 64 ||
@@ -47,12 +52,12 @@ bool AsyncTunnelSender::Send(HANDLE handle, const uint8_t* data, size_t size, co
         if (batchCount_ == 64) return Flush();
         return true;
     }
-    return Submit(handle, data, size, addresses, count, directCount, nullptr, {timing, timing ? size_t{1} : size_t{0}});
+    return Submit(handle, data, size, addresses, count, directCount, false, {timing, timing ? size_t{1} : size_t{0}});
 }
 
 bool AsyncTunnelSender::SendDirect(HANDLE handle, const uint8_t* data, size_t size,
     const WINDIVERT_ADDRESS& address, const Timing* timing) {
-    return Send(handle, data, size, &address, 1, timing, true) && Flush();
+    return Send(handle, data, size, &address, 1, timing, true);
 }
 
 bool AsyncTunnelSender::SendObserved(HANDLE handle, const uint8_t* data, size_t size,
@@ -60,7 +65,7 @@ bool AsyncTunnelSender::SendObserved(HANDLE handle, const uint8_t* data, size_t 
     const auto directCount = direct ? count : 0;
     counters_.directSelected += directCount;
     const bool success = Flush()
-        ? Submit(handle, data, size, addresses, count, directCount, nullptr, {timing, timing ? size_t{1} : size_t{0}}, &completion)
+        ? Submit(handle, data, size, addresses, count, directCount, false, {timing, timing ? size_t{1} : size_t{0}}, &completion)
         : Fail(count);
     if (completion) completion(success);
     return success;
@@ -93,8 +98,8 @@ void AsyncTunnelSender::Drain() {
 }
 
 bool AsyncTunnelSender::Submit(HANDLE handle, const uint8_t* data, size_t size, const WINDIVERT_ADDRESS* addresses,
-    size_t count, size_t directCount, std::vector<uint8_t>* owned, std::span<const Timing> timing, Completion* completion) {
-    if (!stop_ || WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return Fail(count);
+    size_t count, size_t directCount, bool fromBatch, std::span<const Timing> timing, Completion* completion) {
+    if (!stop_ || stopRequested_.load()) return Fail(count);
     if (size == 0 || size > 256 * 1024 || count == 0 || count > 64) return Fail(count, ERROR_INVALID_PARAMETER);
     size_t available = slots_.size();
     for (size_t i = 0; i < slots_.size(); ++i) {
@@ -108,18 +113,20 @@ bool AsyncTunnelSender::Submit(HANDLE handle, const uint8_t* data, size_t size, 
         return Fail(count);
     }
     auto& slot = slots_[available];
-    if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return Fail(count);
+    if (stopRequested_.load()) return Fail(count);
     if (!slot.operation.hEvent) slot.operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!slot.operation.hEvent) return Fail(count, GetLastError());
     const auto event = slot.operation.hEvent;
     slot.operation = {};
     slot.operation.hEvent = event;
     ResetEvent(event);
-    if (owned) {
-        slot.data.swap(*owned);
-        owned->clear();
-    } else slot.data.assign(data, data + size);
-    std::copy_n(addresses, count, slot.addresses.begin());
+    if (fromBatch) {
+        slot.data.swap(batchData_);
+        slot.addresses.swap(batchAddresses_);
+    } else {
+        slot.data.assign(data, data + size);
+        std::copy_n(addresses, count, slot.addresses.begin());
+    }
     slot.handle = handle;
     slot.sent = 0;
     slot.submitted = 0;
@@ -146,7 +153,7 @@ bool AsyncTunnelSender::Flush() {
     if (batchCount_ == 0) return true;
     const auto count = std::exchange(batchCount_, 0);
     const auto directCount = std::exchange(batchDirectCount_, 0);
-    return Submit(batchHandle_, nullptr, batchData_.size(), batchAddresses_.data(), count, directCount, &batchData_,
+    return Submit(batchHandle_, nullptr, batchData_.size(), nullptr, count, directCount, true,
         {batchTiming_.data(), std::exchange(batchTimingCount_, 0)});
 }
 

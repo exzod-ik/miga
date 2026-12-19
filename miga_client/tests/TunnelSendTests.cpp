@@ -175,14 +175,41 @@ static void BatchTests() {
     address.Timestamp = 1;
     Check(sender.Send(handle, data.data(), data.size(), &address, 1), "mixed batch accepts first packet");
     address.Timestamp = 2;
-    Check(sender.SendDirect(handle, data.data(), data.size(), address), "direct submits immediately");
-    Check(pending.size() == 1 && pending.begin()->second.expectedAddresses.size() == 2 &&
+    Check(sender.SendDirect(handle, data.data(), data.size(), address), "direct joins current receive batch");
+    Check(pending.empty(), "direct does not split a mixed batch");
+    Check(sender.EndBatch() && pending.size() == 1 && pending.begin()->second.expectedAddresses.size() == 2 &&
         pending.begin()->second.expectedAddresses[0].Timestamp == 1 &&
-        pending.begin()->second.expectedAddresses[1].Timestamp == 2, "direct preserves order before batch end");
+        pending.begin()->second.expectedAddresses[1].Timestamp == 2, "mixed batch preserves order");
     SetEvent(pending.begin()->first->hEvent);
     sender.Drain();
+    Check(sender.SendDirect(handle, data.data(), data.size(), address) && pending.size() == 1,
+        "direct outside a receive batch submits immediately");
     sender.BeginBatch();
-    sender.Send(handle, data.data(), data.size(), &address, 1);
+    Check(sender.SendDirect(handle, data.data(), data.size(), address) && sender.EndBatch() && pending.size() == 2,
+        "single direct packet submits without waiting for another receive");
+    sender.BeginBatch();
+    for (int i = 0; i < 64; ++i) {
+        address.Timestamp = i;
+        address.Outbound = i % 2;
+        data[0] = static_cast<uint8_t>(i);
+        Check(sender.SendDirect(handle, data.data(), data.size(), address), "direct burst accepted");
+    }
+    Check(sender.EndBatch() && pending.size() == 3, "64 direct packets use one operation");
+    for (const auto& [operation, item] : pending) {
+        if (item.expectedAddresses.size() == 64) {
+            Check(item.size == 64 * data.size(), "direct burst size");
+            for (size_t i = 0; i < 64; ++i)
+                Check(item.data[i * data.size()] == i && item.address[i].Timestamp == static_cast<INT64>(i) &&
+                    item.address[i].Outbound == i % 2, "direct payload and address order");
+        }
+        SetEvent(operation->hEvent);
+    }
+    sender.Drain();
+    const auto counters = sender.TakeCounters();
+    Check(counters.directSelected == 67 && counters.directSubmitted == 67 && counters.directCompleted == 67 &&
+        !counters.failedPackets, "direct counter totals across receive boundaries");
+    sender.BeginBatch();
+    Check(sender.SendDirect(handle, data.data(), data.size(), address), "direct accepted before stop");
     sender.RequestStop();
     Check(!sender.EndBatch() && pending.empty(), "stop discards unsent batch");
     Check(sender.Reset(), "batch sender restarts");

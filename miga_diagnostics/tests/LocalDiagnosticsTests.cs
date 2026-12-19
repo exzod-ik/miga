@@ -10,6 +10,15 @@ internal static class LocalDiagnosticsTests
     {
         CheckStunReplies();
         CheckObservedRoutes();
+        foreach (var ip in new[] {"10.0.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255",
+            "192.168.0.1", "224.0.0.251", "239.255.255.250", "255.255.255.255", "::1"})
+        {
+            try { DiagnosticRunner.CheckTunnelDestination(System.Net.IPAddress.Parse(ip)); }
+            catch (IOException) { continue; }
+            throw new Exception("Tunnel probe allowed a local destination " + ip);
+        }
+        foreach (var ip in new[] {"172.15.255.255", "172.32.0.0", "192.0.2.1", "198.18.0.1", "203.0.113.2"})
+            DiagnosticRunner.CheckTunnelDestination(System.Net.IPAddress.Parse(ip));
         foreach (bool localOnly in new[] {true, false})
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
