@@ -20,6 +20,7 @@ struct Server {
     ServerConfig rules;
     std::shared_ptr<Transport> transport;
 };
+class ProcessHistory;
 struct Configuration {
     uint64_t version = 0;
     uint16_t mss = 1400;
@@ -31,6 +32,8 @@ struct Configuration {
     bool dnsResolverEnabled = false;
     bool dnsResolverReserveRange = false;
     uint32_t dnsResolverReservedThrough = 0xc613ffff;
+    std::unordered_set<std::string> childProcesses;
+    std::shared_ptr<ProcessHistory> history;
     bool hasDomainRules = false;
     size_t fullRoutingServerId = 0;
     void Index();

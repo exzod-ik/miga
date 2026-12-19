@@ -26,7 +26,10 @@ ProcessOwner LoadIdentity(uint32_t processId, const std::shared_ptr<void>& handl
             utf8.data(), bytes, nullptr, nullptr)) return "unknown";
         return utf8;
     };
-    return std::make_shared<const ProcessIdentity>(processId, std::move(alive), std::move(readName));
+    FILETIME start{}, end{}, kernel{}, user{};
+    if (handle && !GetProcessTimes(handle.get(), &start, &end, &kernel, &user)) start = {};
+    const auto created = (static_cast<uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
+    return std::make_shared<const ProcessIdentity>(processId, std::move(alive), std::move(readName), created);
 }
 }
 

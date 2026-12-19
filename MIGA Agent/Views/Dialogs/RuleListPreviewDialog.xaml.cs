@@ -12,8 +12,9 @@ public partial class RuleListPreviewDialog : Window
 {
     private sealed record Category(RedirectKind Kind, string Title, string[] Values);
 
-    private sealed record Row(string Value, Intersection[] Issues)
+    private sealed record Row(string Value, bool Children, Intersection[] Issues)
     {
+        public string Display => Children ? Value + " · с дочерними процессами" : Value;
         public Visibility DetailVisibility => Issues.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         public bool HasError => Issues.Any(i => i.Winner == null);
         public string Message => Issues.Length == 0 ? "" : HasError ? "⊗ Разрешить конфликт" :
@@ -23,6 +24,7 @@ public partial class RuleListPreviewDialog : Window
     }
 
     private readonly string _listId;
+    private readonly RuleList _list;
     private readonly Func<Window, Intersection[], RulePlan?> _resolve;
     private Category? _category;
     private RulePlan _plan;
@@ -34,6 +36,7 @@ public partial class RuleListPreviewDialog : Window
         Title = list.Name;
         SourceInfo.Text = $"Просмотр · Из каталога · Только чтение · v{list.Version}";
         _listId = list.Id;
+        _list = list;
         _plan = plan;
         _resolve = resolve;
         var categories = new[]
@@ -90,7 +93,7 @@ public partial class RuleListPreviewDialog : Window
                     .ConvertFromString(winner == null ? "#26EB4242" : "#27EEAA19")!;
                 Summary.Visibility = Visibility.Visible;
             }
-            _rows = category.Values.Select(value => new Row(value, common ? [] : byValue[value].DistinctBy(i => i.Key).ToArray())).ToArray();
+            _rows = category.Values.Select(value => new Row(value, category.Kind == RedirectKind.Process && _list.IncludesChildren(value), common ? [] : byValue[value].DistinctBy(i => i.Key).ToArray())).ToArray();
         }
         Filter();
         if (Rows.Items.Count > 0) Rows.ScrollIntoView(Rows.Items[0]);

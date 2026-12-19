@@ -1,7 +1,7 @@
 #include "ProcessIdentityCache.h"
 
-ProcessIdentity::ProcessIdentity(uint32_t id, std::function<bool()> alive, std::function<std::string()> readName)
-    : pid(id), isAlive(std::move(alive)), readName_(std::move(readName)) {}
+ProcessIdentity::ProcessIdentity(uint32_t id, std::function<bool()> alive, std::function<std::string()> readName, uint64_t start)
+    : pid(id), created(start), isAlive(std::move(alive)), readName_(std::move(readName)) {}
 
 std::string ProcessIdentity::Name() const {
     std::lock_guard lock(mutex_);

@@ -1,11 +1,11 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "schema": 7,
-  "changes": "Обновление портала из панели управления и публикация версий клиентов Windows и Android.",
+  "changes": "Наследование маршрута дочерними процессами для отдельных приложений Windows в списках каталога.",
   "files": {
     "public/api.php": "91b58af16dac2da45014317d167c23e3127e079c105dad83124afcfd2254d986",
     "public/favicon.ico": "784c15aee172a597d86b0a5a6f6006a6d31d49af222ae623b388828e863fe3e4",
-    "public/index.php": "02e892e1cb430a0a0122587e8ca8820e8cd068f4c3076dc91653451c364a9af1",
+    "public/index.php": "388686561a77da6e3ca39b625f4bf29aef3dcc8b128dc557148e8b8e68f40234",
     "public/style.css": "d08e4c992371c0d506d50a9505ce351b751ea8550cfb6aed048f7647ad4ca9f6",
     "src/account.php": "63c1d3c29106c074d1e80c5584b4dde98dcd22d2b1f76c111a0b56830c1e339c",
     "src/admin.php": "34d9217f8b5a56d1a45326a99f1399655de81a975e02aa329e46a9d587a50aac",
@@ -16,10 +16,10 @@
     "src/portal.php": "8666f0e421cb4d8047bd0facf9703235a31e2969d1ee871a5dd48d552bf5505b",
     "src/recovery-views.php": "e04525777284f956487ef4653727eabf0acb5b3214cd6418090a24c97da7c514",
     "src/recovery.php": "00235d3d8983e8129a9be46bce80087113144032ea9ec70ddc56d8aff82a0244",
-    "src/repository.php": "4ff133953cc2e1bde810c80310c04a5cbc8245dcb104ac25f6e45eb3085343ee",
+    "src/repository.php": "b548cd1ffdbe083f2519351e03a45da32491c10b94211c4e6958d01c95a05821",
     "src/security.php": "16dd7e77f0dec6e60352aab590417aa274ed009595120553a8c1d5bed38ed07c",
     "src/smtp.php": "c4f02c7c534e52eacc26b1aa8c315d6dc480158ff7df9db3d2e74edca5ab5af6",
     "src/updates.php": "ea1c37282dac048ad21b75d5da282118106e2ecf1eb97eb465b46f86306f8c68",
-    "src/views.php": "12cd780f56d2f932c3320215eb3e9087349f2e6f60b782b52f3a1b4e0c9a7eb6"
+    "src/views.php": "b189b4d3e5247c3701b51c51016bb84c86514cc6c992e9e010073a4c431cfc77"
   }
 }

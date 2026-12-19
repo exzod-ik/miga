@@ -14,9 +14,10 @@
 class ProcessIdentity {
 public:
     const uint32_t pid;
+    const uint64_t created;
     const std::function<bool()> isAlive;
 
-    ProcessIdentity(uint32_t id, std::function<bool()> alive, std::function<std::string()> readName);
+    ProcessIdentity(uint32_t id, std::function<bool()> alive, std::function<std::string()> readName, uint64_t start = 0);
 
     std::string Name() const;
 

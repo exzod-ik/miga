@@ -5,13 +5,18 @@ namespace miga::runtime {
 Transport::~Transport() { if (session) session->Stop(); if (reservation != INVALID_SOCKET) closesocket(reservation); }
 
 void Configuration::Index() {
-    processes.clear(); transports.clear(); inboundPorts.clear();
+    childProcesses.clear(); processes.clear(); transports.clear(); inboundPorts.clear();
     hasDomainRules = false;
     for (size_t i = 0; i < servers.size(); ++i) {
         hasDomainRules |= !servers[i].rules.domainRules.empty() || !servers[i].rules.wildcardDomainSuffixes.empty();
         transports.emplace(servers[i].transport->id, i);
         inboundPorts.emplace(servers[i].transport->localPort, i);
         for (const auto& process : servers[i].rules.processRules) processes.emplace(Lower(process), i);
+        for (const auto& process : servers[i].rules.childProcesses) {
+            auto name = Lower(process);
+            auto rule = processes.find(name);
+            if (rule != processes.end() && rule->second == i) childProcesses.insert(std::move(name));
+        }
     }
 }
 

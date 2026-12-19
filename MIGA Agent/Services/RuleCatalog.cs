@@ -47,7 +47,7 @@ internal static class RuleCatalog
     }
 
     internal sealed record Result(long Id, string Name, long Version, string Platform, string Author,
-        string[]? Apps, string[]? Domains, string[]? Ips, string? ImportKey = null)
+        string[]? Apps, string[]? Domains, string[]? Ips, string? ImportKey = null, string[]? ChildApps = null)
     {
         public string PlatformLabel => Platform == "universal" ? "Универсальный" : "Windows";
         internal bool Compatible => Platform == "windows" || Platform == "universal" && Apps is not { Length: > 0 };
@@ -57,7 +57,10 @@ internal static class RuleCatalog
             if (!Compatible) throw new InvalidDataException("Список несовместим с Windows.");
             var list = new RuleList(id ?? Guid.NewGuid().ToString(), Name,
                 Normalize(RedirectKind.Process, Apps), Normalize(RedirectKind.Domain, Domains),
-                Normalize(RedirectKind.Ip, Ips), source, Id, Version);
+                Normalize(RedirectKind.Ip, Ips), source, Id, Version)
+            {
+                ChildApps = Normalize(RedirectKind.Process, ChildApps ?? [])
+            };
             RulePlan.Validate(new() { RuleLists = [list] });
             return list;
         }

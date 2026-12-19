@@ -273,6 +273,11 @@ function universalIp(string $value): bool {
     return true;
 }
 
+function applicationLines(array $rules): array {
+    $children = array_fill_keys($rules['childApps'] ?? [], true);
+    return array_map(static fn(string $app): string => $app.(isset($children[$app]) ? ' /children' : ''), $rules['apps'] ?? []);
+}
+
 function rules(string $platform, array $input): array {
     ensure(isset(PLATFORMS[$platform]));
     if ($platform === 'universal') {
@@ -281,12 +286,22 @@ function rules(string $platform, array $input): array {
     }
     $result = [];
     $total = 0;
+    $children = [];
+    $seenApps = [];
     foreach (['apps','domains','ips'] as $kind) {
         ensure(is_string($input[$kind] ?? null) && strlen($input[$kind]) <= 300000);
         $values = [];
         foreach (preg_split('/\R/u', $input[$kind]) ?: [] as $line) {
             $value = trim($line);
             if ($value === '') continue;
+            if ($kind === 'apps' && $platform === 'windows') {
+                $inherit = str_ends_with($value, ' /children');
+                if ($inherit) $value = rtrim(substr($value, 0, -10));
+                $key = strtolower($value);
+                ensure(!isset($seenApps[$key]) || $seenApps[$key] === $inherit, 'Укажите один вариант наследования для приложения');
+                $seenApps[$key] = $inherit;
+                if ($inherit) $children[$value] = true;
+            }
             ensure(strlen($value) <= 255 && ++$total <= 1000, 'До 1000 правил, каждое до 255 байт');
             if ($kind === 'domains') {
                 $value = strtolower(rtrim($value, '.'));
@@ -305,6 +320,7 @@ function rules(string $platform, array $input): array {
         }
         $result[$kind] = array_keys($values);
     }
+    if ($children) $result['childApps'] = array_keys($children);
     ensure($total > 0, 'Добавьте хотя бы одно правило');
     return $result;
 }

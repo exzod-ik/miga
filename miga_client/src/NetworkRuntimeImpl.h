@@ -47,6 +47,7 @@ struct NetworkRuntime::Impl {
         uint64_t request = 0;
         size_t candidate = 0, synCount = 0;
         bool outstanding = false;
+        bool historyChecked = false;
         uint64_t readyGeneration = 0;
         bool readyQueued = false;
         bool retryQueued = false;
@@ -195,7 +196,7 @@ struct NetworkRuntime::Impl {
     void Inbound(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, PacketView view, Clock::time_point capturedAt);
     void PacketReceived(uint8_t* bytes, size_t size, WINDIVERT_ADDRESS address, Clock::time_point capturedAt = Clock::now());
     void Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view, bool allowSyntheticDns,
-        Clock::time_point capturedAt, bool waitedForRoute = false);
+        Clock::time_point capturedAt, bool waitedForRoute = false, bool historyChecked = false);
     void SyntheticResponse(uint8_t* bytes, const WINDIVERT_ADDRESS& address, const PacketView& view,
         size_t server, Clock::time_point capturedAt);
     void RetrySynthetic(uint32_t ip, size_t failedServer = 0);

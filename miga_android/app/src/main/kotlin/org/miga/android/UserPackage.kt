@@ -76,7 +76,8 @@ internal object UserPackageCodec {
             val servers = rows.map { item ->
                 val row = item.asJsonObject
                 row.fields(setOf("id","name","host","ports","apps","ipv4","domains"),
-                    if (version >= 2) setOf("invitation", "routes_only") else setOf("invitation"))
+                    (if (version >= 2) setOf("invitation", "routes_only") else setOf("invitation")) +
+                        (if (platform == "windows") setOf("child_apps") else emptySet()))
                 val id = row.string("id")
                 require(UUID.fromString(id).toString() == id)
                 val name = row.string("name")

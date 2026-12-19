@@ -1,9 +1,18 @@
 #include "NetworkRuntimeImpl.h"
+#include "runtime/ProcessHistory.h"
 #include <sodium/randombytes.h>
 #include "runtime/SyntheticDnsWire.h"
 #include <fstream>
 
 namespace {
+std::string InheritedRule(const Configuration& config, const ProcessOwner& process, bool& pending) {
+    if (!config.history || config.fullRoutingServerId || !process || process->pid == 4 ||
+        process->pid == GetCurrentProcessId()) return {};
+    const auto& name = process->Name();
+    if (_stricmp(name.c_str(), "MIGA Agent.exe") == 0 || config.Process(name)) return {};
+    return config.history->Match(*process, config.childProcesses, pending);
+}
+
 void TranslateDirect(uint8_t* bytes, const PacketView& view, WINDIVERT_ADDRESS& address,
     uint32_t translatedIp, bool source, bool dirty = false) {
     const auto original = source ? view.tuple.localIp : view.tuple.remoteIp;
@@ -508,6 +517,13 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
     for (const auto& transport : newTransports)
         if (!transport->session->Start(ntohl(ready.at(transport->id).path.source))) return {};
     result->Index();
+    if (!result->fullRoutingServerId && !result->childProcesses.empty()) {
+        result->history = previous && previous->history ? previous->history : ProcessHistory::Start();
+        if (!result->history) {
+            logger->log(LOGGER_LEVEL_ERROR, "process_history_start_failed");
+            return {};
+        }
+    }
     return result;
 }
 
@@ -799,7 +815,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
     const auto packet = candidate;
     auto current = config;
     const auto request = ++nextRequest;
-    if (!classifierCommands.TryPush([this, packet, current, request, key, failedServer] {
+    if (!classifierCommands.TryPush([this, packet, current, request, key, failedServer, checked = group.historyChecked] {
         auto active = published.load();
         if (!active || active->version != current->version) {
             networkCommands.Push([this, key, request, version = current->version] {
@@ -814,6 +830,18 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
         RouteDecision decision;
         decision.request = request; decision.configVersion = current->version;
         decision.owner = owner;
+        bool pending = false;
+        const auto inherited = owner ? InheritedRule(*current, owner->owner->process, pending) : std::string{};
+        if (pending && !checked && windowsCommands.TryPush([this, current, key, request, failedServer, process = owner->owner->process] {
+            current->history->Flush(*process);
+            networkCommands.Push([this, key, request, failedServer] {
+                auto it = waiting.find(key);
+                if (it == waiting.end() || it->second.request != request) return;
+                it->second.outstanding = false;
+                it->second.historyChecked = true;
+                Request(key, failedServer);
+            });
+        })) return;
         std::vector<DnsClassifier::Output> dnsOutput;
         std::string processName;
         bool dnsQuery = false;
@@ -830,7 +858,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
                     serverOverride = 0;
                 else if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(process, forcedRoute))
                     serverOverride = forcedRoute.serverId;
-                syntheticDns.Route(packet, *current, processName, buffers, now, decision, dnsOutput, serverOverride, failedServer);
+                syntheticDns.Route(packet, *current, inherited.empty() ? processName : inherited, buffers, now, decision, dnsOutput, serverOverride, failedServer);
                 if (decision.route.translatedIp && serverOverride)
                     decision.reason = *serverOverride ? "diagnostic_override" : "synthetic_direct_bypass";
             } else {
@@ -847,12 +875,13 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
                 if (forced) decision.reason = "diagnostic_override";
                 if (bypass) decision.reason = "agent_control";
                 dnsQuery = !bypass && !forced && packet.view.tuple.protocol == 17 && packet.view.tuple.remotePort == 53;
-                if (dnsQuery) dnsOutput = dns.Query(packet, *current, processName, buffers, now);
+                const auto& rule = inherited.empty() ? processName : inherited;
+                if (dnsQuery) dnsOutput = dns.Query(packet, *current, rule, buffers, now);
                 else if (!bypass && !forced && !(packet.view.tuple.protocol == 6 && !packet.view.syn)) {
                     if (packet.view.tuple.ipv6) {
-                        if (const auto* server = dns.Select6(*current, processName, packet.view.tuple.remote6, now, &decision.reason))
+                        if (const auto* server = dns.Select6(*current, rule, packet.view.tuple.remote6, now, &decision.reason))
                             decision.route = {FlowRoute::Kind::Tunnel, server->transport->id};
-                    } else if (const auto* server = dns.Select(*current, processName, packet.view.tuple.remoteIp, now, &decision.reason))
+                    } else if (const auto* server = dns.Select(*current, rule, packet.view.tuple.remoteIp, now, &decision.reason))
                         decision.route = {FlowRoute::Kind::Tunnel, server->transport->id,
                             dns.Translate(packet.view.tuple.remoteIp, server->transport->id, now)};
                 }
@@ -894,7 +923,7 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
     Clock::time_point started, Clock::time_point finished) {
     auto found = waiting.find(key);
     if (found == waiting.end() || found->second.request != decision.request) return;
-    auto& group = found->second; group.outstanding = false;
+    auto& group = found->second; group.outstanding = false; group.historyChecked = false;
     if (prepared) return;
     if (decision.configVersion != config->version) {Request(key); return;}
     auto& first = group.packets[group.candidate];
@@ -1467,19 +1496,28 @@ void NetworkRuntime::Impl::RetrySynthetic(uint32_t ip, size_t failedServer) {
 }
 
 void NetworkRuntime::Impl::Outbound(uint8_t* bytes, WINDIVERT_ADDRESS address, const PacketView& view,
-    bool allowSyntheticDns, Clock::time_point capturedAt, bool waitedForRoute) {
+    bool allowSyntheticDns, Clock::time_point capturedAt, bool waitedForRoute, bool historyChecked) {
     const bool synthetic = SyntheticAddress(view.tuple.remoteIp);
     if (synthetic && !config->dnsResolverEnabled) {Drop("synthetic_dns_disabled"); return;}
     if (!view.tuple.ipv6 && allowSyntheticDns && config->dnsResolverEnabled && !synthetic && view.tuple.protocol == 17 && view.tuple.remotePort == 53) {
         auto current = config;
         Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now(), capturedAt, !config->fullRoutingServerId};
-        if (!classifierCommands.TryPush([this, packet = std::move(packet), current] {
+        if (!classifierCommands.TryPush([this, packet = std::move(packet), current, historyChecked] {
             const auto active = published.load();
             if (active != current) return;
             SyntheticDnsResolver::Outputs output;
             const auto now = Clock::now();
             const auto owner = directory.Find(packet.view.tuple, packet.address.Timestamp, false, now);
-            const auto* server = owner ? current->Process(owner->owner->process->Name()) : nullptr;
+            bool pending = false;
+            const auto inherited = owner ? InheritedRule(*current, owner->owner->process, pending) : std::string{};
+            if (pending && !historyChecked && windowsCommands.TryPush([this, current, packet, process = owner->owner->process] {
+                current->history->Flush(*process);
+                networkCommands.Push([this, current, packet] {
+                    if (!prepared && config == current)
+                        Outbound(packet.bytes->data(), packet.address, packet.view, true, packet.captured, packet.waitedForRoute, true);
+                });
+            })) return;
+            const auto* server = owner ? current->Process(inherited.empty() ? owner->owner->process->Name() : inherited) : nullptr;
             const auto handled = syntheticDns.Query(packet, *current, buffers, now, output,
                 server ? server->transport->id : 0);
             if (handled && output.empty()) return;

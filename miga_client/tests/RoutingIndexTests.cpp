@@ -41,7 +41,7 @@ int main() {
     const std::string path = "Build/tests/routing-index-fixture.json";
     auto writeFixture = [&](bool revised) {
         std::ofstream file(path);
-        file << R"({"protocol":2,"log_level":"warning","servers":[{"protocol":2,"profile_id":"first","redirect_processes":[")"
+        file << R"({"protocol":2,"log_level":"warning","servers":[{"protocol":2,"profile_id":"first","child_processes":["app.exe"],"redirect_processes":[")"
             << (revised ? "new.exe" : "App.EXE")
             << R"("],"redirect_ips":["203.0.113.20-203.0.113.30","203.0.113.1-203.0.113.22","2001:db8::7/126","2001:db8::a-2001:db8::f"]},{"protocol":2,"profile_id":"second","redirect_processes":["app.exe","other.exe"],"redirect_ips":["203.0.113.10-203.0.113.40"]}]})";
     };
@@ -62,6 +62,7 @@ int main() {
         Require(first.staticIPRule.matches6(address) == ((suffix >= 4 && suffix <= 7) || (suffix >= 10 && suffix <= 15)),
             "IPv6 CIDR and interval boundaries");
     }
+    Require(first.childProcesses == std::vector<std::string>{"app.exe"} && config.GetServers()[1].childProcesses.empty(), "per-app inheritance");
     Require(first.processRules[0] == "app.exe", "process names normalized while loading");
     Require(first.staticIPRule.ipRanges.size() == 1 && first.staticIPRule.matches(0xCB00710Au), "loaded static range normalization");
     writeFixture(true);

@@ -41,6 +41,20 @@ internal static class RuleListTests
         Check(migrated.Servers[0].Binding.Manual && migrated.Servers[0].RedirectProcesses.Count == 2);
         var list = new RuleCatalog.Result(1, "Test", 2, "windows", "Author", ["ONE.EXE"], ["chat.example.org"],
             ["1.1.1.4-1.1.1.6"]).ToList("https://example.org");
+        var childList = new RuleCatalog.Result(7, "Children", 1, "windows", "Author",
+            ["Launcher.exe", "plain.exe"], [], [], ChildApps: ["Launcher.exe"]).ToList("https://example.org");
+        var flags = new ClientConfig { Servers = [new ServerEntry { ServerIp = "example.org" }], RuleLists = [childList] };
+        flags.Servers[0].Binding.Lists[childList.Id] = true;
+        Check(RulePlan.Create(flags).Routes.Single().ChildProcesses.SequenceEqual(["launcher.exe"]));
+        Check(!childList.WithApps(["plain.exe"]).IncludesChildren("launcher.exe"));
+        flags.RuleLists[0] = childList with { Version = 2, ChildApps = [] };
+        Check(RulePlan.Create(flags).Routes.Single().ChildProcesses.Count == 0);
+        flags.RuleLists[0] = childList;
+        flags.Servers[0].RedirectProcesses.Add("launcher.exe");
+        Check(RulePlan.Create(flags).Routes.Single().ChildProcesses.Count == 0);
+        var package38 = new UserPackage("windows", [new SharedServer(Guid.NewGuid().ToString(), "Test", "example.org",
+            1234, 1235, childList.Apps, [], [], null) { ChildApps = childList.ChildApps }], null);
+        Check(UserPackageCodec.Decode(UserPackageCodec.Encode(package38)).Servers.Single().ChildApps.SequenceEqual(["launcher.exe"]));
         var renamed = list with { Name = "Renamed", Source = "https://example.org/rules", Version = 4 };
         Check(RuleCatalog.LocalCopy([renamed], "https://EXAMPLE.org:443/rules/", 1) == renamed);
         Check(RuleCatalog.LocalCopy([renamed], "https://example.org/rules", 2) == null);
@@ -90,13 +104,16 @@ internal static class RuleListTests
         Check(restored.RuleLists.Single().Version == 2 && restored.Servers[1].Binding.Lists[list.Id]);
         Check(RulePlan.Migrate(restored) && !RulePlan.Migrate(restored));
         Check(restored.RuleLists.Count == 2 && restored.Servers[0].RedirectProcesses.Count == 0);
-        restored.RuleLists[0] = list with { Source = null, Version = 0, RemoteId = 0 };
+        restored.RuleLists[0] = list with { Source = null, Version = 0, RemoteId = 0, ChildApps = ["one.exe"] };
         var conflict = RulePlan.Create(restored);
         Check(conflict.Warnings.Count == 3);
         try { RulePlan.Encode(restored, new()); throw new Exception("Conflict bypass"); } catch (InvalidDataException) { }
         foreach (var entry in conflict.Intersections) restored.RuleChoices[entry.Key] = list.Id;
         var decided = ClientConfigCodec.Decode(System.Text.Encoding.UTF8.GetString(RulePlan.Encode(restored, new())), out _);
         var routes = RulePlan.Create(decided);
+        Check(routes.Routes[0].ChildProcesses.Count == 0 && routes.Routes[1].ChildProcesses.SequenceEqual(["one.exe"]));
+        using (var data = JsonDocument.Parse(RulePlan.Encode(decided, new())))
+            Check(data.RootElement.GetProperty("servers")[1].GetProperty("child_processes")[0].GetString() == "one.exe");
         Check(routes.Warnings.Count == 0 && routes.Routes[1].RedirectDomains.Single() == "chat.example.org");
         Check(routes.Routes[1].RedirectIps.Single() == "1.1.1.4-1.1.1.6" && routes.Routes[0].RedirectIps.Count == 2);
         var exports = decided.Servers.SelectMany(s => UserPackageExchange.ListRoutes(s, decided)).ToArray();
@@ -105,6 +122,7 @@ internal static class RuleListTests
         var single = Export(exports.Where(r => r.Server == decided.Servers[0]));
         Check(single.Servers[0].Ipv4.Contains("1.1.1.1-1.1.1.10") && single.Servers[0].Apps.Contains("one.exe"));
         var portable = Export(exports);
+        Check(portable.Servers[0].ChildApps.Length == 0 && portable.Servers[1].ChildApps.SequenceEqual(["one.exe"]));
         Check(portable.Servers[0].Domains.SequenceEqual(["*.example.org"]) && portable.Servers[1].Domains.SequenceEqual(list.Domains));
         Check(portable.Servers[0].Apps.SequenceEqual(["two.exe"]) && portable.Servers[1].Apps.SequenceEqual(["one.exe"]));
         Check(portable.Servers[0].Ipv4.SequenceEqual(["1.1.1.1-1.1.1.3", "1.1.1.7-1.1.1.10"]) &&

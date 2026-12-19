@@ -25,12 +25,14 @@ internal sealed class RulePlan
                 ids.Count > 2000 || string.IsNullOrWhiteSpace(list.Name) || list.Name.Length > 100 ||
                 list.Apps == null || list.Domains == null || list.Ips == null || list.Apps.Length > Limit || list.Domains.Length > Limit || list.Ips.Length > Limit ||
                 list.Source != null && (list.RemoteId <= 0 || list.Version <= 0 || !RuleCatalog.Valid(list.Source)) ||
+                list.ChildApps == null || list.ChildApps.Length > list.Apps.Length ||
+                list.ChildApps.Except(list.Apps, StringComparer.OrdinalIgnoreCase).Any() ||
                 !Valid(list.Apps, RedirectKind.Process) || !Valid(list.Domains, RedirectKind.Domain) ||
                 !Valid(list.Ips, RedirectKind.Ip)) throw new InvalidDataException("Некорректный список правил.");
         }
         foreach (var server in config.Servers)
         {
-            if (server?.Binding?.Lists == null || server.Binding.Lists.Any(pair => !ids.Contains(pair.Key) ||
+            if (server?.Binding?.Lists == null || server.ChildProcesses.Except(server.RedirectProcesses, StringComparer.OrdinalIgnoreCase).Any() || server.Binding.Lists.Any(pair => !ids.Contains(pair.Key) ||
                 pair.Value && server.Enabled && !enabled.Add(pair.Key)))
                 throw new InvalidDataException("Проверьте назначения списков. Список может быть активен только на одном включённом сервере.");
         }
@@ -51,6 +53,7 @@ internal sealed class RulePlan
             var effective = plan.Routes[i];
             var manual = new JsonObject();
             Set("redirect_processes", effective.RedirectProcesses);
+            Set("child_processes", effective.ChildProcesses);
             Set("redirect_domains", effective.RedirectDomains);
             Set("redirect_ips", effective.RedirectIps);
             server["manual_rules"] = manual;
@@ -65,7 +68,7 @@ internal sealed class RulePlan
         return JsonSerializer.SerializeToUtf8Bytes(json, options);
     }
 
-    internal sealed record Origin(string Id, string Name, int Server, string ServerId, string Label, bool Local, string Value);
+    internal sealed record Origin(string Id, string Name, int Server, string ServerId, string Label, bool Local, string Value, bool IncludeChildren = false);
     internal sealed record Intersection(RedirectKind Kind, string Value, string Key, string Group, Origin[] Participants,
         Origin[] Candidates, Origin? Winner)
     {
@@ -94,11 +97,13 @@ internal sealed class RulePlan
                 id = new Guid(bytes.AsSpan(0, 16)).ToString();
             } while (config.RuleLists.Any(l => l.Id == id));
             var list = new RuleList(id, name, RuleCatalog.Normalize(RedirectKind.Process, [.. server.RedirectProcesses]),
-                RuleCatalog.Normalize(RedirectKind.Domain, [.. server.RedirectDomains]), RuleCatalog.Normalize(RedirectKind.Ip, [.. server.RedirectIps]));
+                RuleCatalog.Normalize(RedirectKind.Domain, [.. server.RedirectDomains]), RuleCatalog.Normalize(RedirectKind.Ip, [.. server.RedirectIps]))
+                { ChildApps = RuleCatalog.Normalize(RedirectKind.Process, [.. server.ChildProcesses]) };
             config.RuleLists.Add(list);
             server.Binding.Lists[id] = server.Binding.Manual;
             server.Binding = server.Binding with { Manual = true };
             server.RedirectProcesses = [];
+            server.ChildProcesses = [];
             server.RedirectDomains = [];
             server.RedirectIps = [];
             changed = true;
@@ -146,14 +151,15 @@ internal sealed class RulePlan
                                 Bucket(inactiveDomains, domain).Add(new(id, list.Name, i, identity, label, true, domain));
                 continue;
             }
-            if (server.Binding.Manual) Add("legacy:" + identity, label, true, server.RedirectProcesses, server.RedirectDomains, server.RedirectIps);
+            if (server.Binding.Manual) Add("legacy:" + identity, label, true, server.RedirectProcesses, server.RedirectDomains, server.RedirectIps, server.ChildProcesses);
             foreach (var (id, active) in server.Binding.Lists)
-                if (active && byId.TryGetValue(id, out var list)) Add(id, list.Name, list.Source == null, list.Apps, list.Domains, list.Ips);
+                if (active && byId.TryGetValue(id, out var list)) Add(id, list.Name, list.Source == null, list.Apps, list.Domains, list.Ips, list.ChildApps);
 
-            void Add(string id, string name, bool local, IEnumerable<string> processes, IEnumerable<string> names, IEnumerable<string> ips)
+            void Add(string id, string name, bool local, IEnumerable<string> processes, IEnumerable<string> names, IEnumerable<string> ips, IEnumerable<string> children)
             {
                 Origin Rule(string value) => new(id, name, i, identity, label, local, value);
-                foreach (var app in processes) Bucket(apps, app).Add(Rule(app));
+                var inherited = children.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var app in processes) Bucket(apps, app).Add(Rule(app) with { IncludeChildren = inherited.Contains(app) });
                 foreach (var domain in names) Bucket(domains, domain).Add(Rule(domain));
                 foreach (var ip in ips)
                 {
@@ -199,7 +205,13 @@ internal sealed class RulePlan
         int? Resolve(RedirectKind kind, string value, ICollection<Origin> rules)
         {
             var first = rules.First();
-            if (rules.All(r => r.Server == first.Server)) return first.Server;
+            int? SelectOrigin(Origin? origin)
+            {
+                if (origin?.IncludeChildren == true) plan.Routes[origin.Server].ChildProcesses.Add(value);
+                return origin?.Server;
+            }
+            if (rules.All(r => r.Server == first.Server))
+                return SelectOrigin(kind == RedirectKind.Process ? rules.OrderByDescending(r => r.Local).First() : first);
             var all = rules.OrderBy(r => r.Id, StringComparer.Ordinal).ThenBy(r => r.Value, StringComparer.Ordinal).ToArray();
             bool local = all.Any(r => r.Local);
             var top = all.Where(r => r.Local == local).DistinctBy(r => r.Id).ToArray();
@@ -230,7 +242,7 @@ internal sealed class RulePlan
                 top.FirstOrDefault(r => r.Id == config.RuleChoices.GetValueOrDefault(key));
             plan.Intersections.Add(new(kind, value, key, group, all, top, winner));
             if (winner == null) plan.Warnings.Add(value + " · " + string.Join(", ", top.Select(r => r.Label).Distinct()));
-            return winner?.Server;
+            return SelectOrigin(winner);
         }
     }
 

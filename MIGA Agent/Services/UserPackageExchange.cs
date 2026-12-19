@@ -372,7 +372,8 @@ internal static class UserPackageExchange
             var rules = export[server].ToLookup(r => r.Kind, r => r.Value);
             rows.Add(new(ExchangeId(server), DisplayName(server), server.ServerIp,
                 server.ControlPorts.Start, server.ControlPorts.End, rules[RedirectKind.Process].ToArray(),
-                rules[RedirectKind.Ip].ToArray(), rules[RedirectKind.Domain].ToArray(), null));
+                rules[RedirectKind.Ip].ToArray(), rules[RedirectKind.Domain].ToArray(), null)
+                { ChildApps = ExportChildren(config, server, rules[RedirectKind.Process]) });
         }
 
         return await EncodeWithAccessAsync(new("windows", rows, routing), withAccess, readAccess);
@@ -428,6 +429,7 @@ internal static class UserPackageExchange
             rows.Add(row with
             {
                 Apps = Values(row.Id, RedirectKind.Process),
+                ChildApps = row.ChildApps.Intersect(Values(row.Id, RedirectKind.Process), StringComparer.OrdinalIgnoreCase).ToArray(),
                 Ipv4 = Values(row.Id, RedirectKind.Ip),
                 Domains = Values(row.Id, RedirectKind.Domain),
                 Invitation = includeServer ? row.Invitation : null,
@@ -467,11 +469,25 @@ internal static class UserPackageExchange
         var rows = config.Servers.Where(server => servers.Contains(server) || rules.Contains(server) || server == primary)
             .Select(server => new SharedServer(ExchangeId(server), DisplayName(server), server.ServerIp,
                 server.ControlPorts.Start, server.ControlPorts.End, Values(server, RedirectKind.Process),
-                Values(server, RedirectKind.Ip), Values(server, RedirectKind.Domain), null, RoutesOnly: !servers.Contains(server))).ToArray();
+                Values(server, RedirectKind.Ip), Values(server, RedirectKind.Domain), null, RoutesOnly: !servers.Contains(server))
+                { ChildApps = ExportChildren(config, server, Values(server, RedirectKind.Process)) }).ToArray();
         SharedProgramSettings? settings = includeSettings ? new(config.TunnelMaxMss, config.LogLevel, config.DnsResolverEnabled, theme) : null;
         return new("windows", rows, primary != null ? ExportRouting(config, primary) : null, Settings: settings);
 
         string[] Values(ServerEntry server, RedirectKind kind) => rules[server].Where(rule => rule.Kind == kind).Select(rule => rule.Value).ToArray();
+    }
+
+    private static string[] ExportChildren(ClientConfig config, ServerEntry server, IEnumerable<string> values)
+    {
+        var flags = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var manual = server.ChildProcesses.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (server.Binding.Manual)
+            foreach (var app in server.RedirectProcesses) flags.TryAdd(app, manual.Contains(app));
+        var local = config.RuleLists.Where(l => l.Source == null).ToDictionary(l => l.Id);
+        foreach (var (id, _) in server.Binding.Lists.OrderByDescending(x => x.Value))
+            if (local.TryGetValue(id, out var list))
+                foreach (var app in list.Apps) flags.TryAdd(app, list.IncludesChildren(app));
+        return values.Where(x => flags.GetValueOrDefault(x, manual.Contains(x))).ToArray();
     }
 
     private static ILookup<ServerEntry, ExportRoute> ExportRoutes(ClientConfig config, IEnumerable<ExportRoute> routes)
@@ -583,6 +599,14 @@ internal static class UserPackageExchange
         Func<string, string> key, Func<string, string, bool> overlaps, bool replace,
         List<string> changes, List<string> unchanged, List<string> skipped)
     {
+        var childFlags = new Dictionary<(ServerEntry Owner, string App), bool>();
+        if (kind == RedirectKind.Process)
+            foreach (var row in package.Servers)
+                if (mapping.TryGetValue(row.Id, out var target))
+                {
+                    var children = row.ChildApps.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach (var app in row.Apps) childFlags.TryAdd((target, key(app)), children.Contains(app));
+                }
         var desiredByTarget = package.Servers.Where(row => mapping.ContainsKey(row.Id)).GroupBy(row => mapping[row.Id])
             .ToDictionary(group => group.Key, group => group.SelectMany(packageRules).Select(key)
                 .Distinct(StringComparer.Ordinal).ToArray());
@@ -605,13 +629,18 @@ internal static class UserPackageExchange
                     if (list.Source != null || !owner.Binding.Lists.ContainsKey(list.Id)) continue;
                     var values = kind == RedirectKind.Process ? list.Apps : kind == RedirectKind.Domain ? list.Domains : list.Ips;
                     var keep = values.Where(rule => desiredSet.Contains(key(rule))).ToArray();
-                    if (keep.Length == values.Length) continue;
+                    var children = kind == RedirectKind.Process ? keep.Where(app => childFlags[(owner, key(app))]).ToArray() : [];
+                    bool flagsChanged = kind == RedirectKind.Process &&
+                        !children.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(list.ChildApps);
+                    if (keep.Length == values.Length && !flagsChanged) continue;
                     if (config.Servers.Any(other => other != owner && other.Binding.Lists.ContainsKey(list.Id)))
                         throw new InvalidDataException($"Сначала выберите один сервер для списка «{list.Name}».");
                     foreach (var rule in values.Except(keep)) changes.Add($"Удалить {rule} из «{list.Name}» → {DisplayName(owner)}");
+                    if (flagsChanged && keep.Any(app => list.IncludesChildren(app) != childFlags[(owner, key(app))]))
+                        changes.Add($"Обновить наследование для приложений в «{list.Name}».");
                     config.RuleLists[i] = kind switch
                     {
-                        RedirectKind.Process => list with { Apps = keep },
+                        RedirectKind.Process => list with { Apps = keep, ChildApps = children },
                         RedirectKind.Domain => list with { Domains = keep },
                         _ => list with { Ips = keep }
                     };
@@ -626,6 +655,15 @@ internal static class UserPackageExchange
             });
         }
 
+        if (kind == RedirectKind.Process)
+            foreach (var owner in desiredByTarget.Keys)
+                if (replace)
+                {
+                    var updated = owner.RedirectProcesses.Where(app => childFlags[(owner, key(app))]).ToList();
+                    if (!updated.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(owner.ChildProcesses))
+                        changes.Add($"Обновить наследование для приложений → {DisplayName(owner)}.");
+                    owner.ChildProcesses = updated;
+                }
         var localRules = config.Servers.SelectMany(server => ListRoutes(server, config)
             .Where(route => route.Kind == kind).Select(route => (Owner: server, Key: key(route.Value)))).ToList();
         var addedDomains = new Dictionary<string, ServerEntry>();
@@ -653,6 +691,8 @@ internal static class UserPackageExchange
                     addedDomains.Add(incoming, owner);
                 }
                 existingRules(owner).Add(incoming);
+                if (kind == RedirectKind.Process && childFlags[(owner, incoming)])
+                    owner.ChildProcesses.Add(incoming);
                 localRules.Add((owner, incoming));
                 changes.Add($"Добавить маршрут {incoming} через «{DisplayName(owner)}».");
             }

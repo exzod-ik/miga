@@ -96,7 +96,7 @@ public partial class RoutingEditor : UserControl
 
     private Rules Replace(Rules list, string[] values) => _kind switch
     {
-        RedirectKind.Process => list with { Apps = values },
+        RedirectKind.Process => list.WithApps(values),
         RedirectKind.Domain => list with { Domains = values },
         _ => list with { Ips = values }
     };
@@ -198,7 +198,8 @@ public partial class RoutingEditor : UserControl
             .SelectMany(x => x.Participants.Where(p => p.Id == list?.Id).Select(p => (p.Value, Entry: x)))
             .ToLookup(x => x.Value, x => x.Entry);
         _visible = _all.Where(item => item.Value.Contains(FindRuleBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
-            .Select(item => new RuleRow(item, matches?[item.Value].ToArray() ?? []) { Selected = selected.Contains(item) }).ToArray();
+            .Select(item => new RuleRow(item, matches?[item.Value].ToArray() ?? []) { Selected = selected.Contains(item), ChildrenVisible = _kind == RedirectKind.Process ? Visibility.Visible : Visibility.Collapsed,
+                IncludeChildren = _kind == RedirectKind.Process && list?.IncludesChildren(item.Value) == true }).ToArray();
         RuleList.ItemsSource = _visible;
         RefreshControls();
     }
@@ -394,6 +395,8 @@ public partial class RoutingEditor : UserControl
         if (from == null) { AddRules(picker.Picked, ""); return; }
         var values = Values(server, _kind).Union(picker.Picked).ToArray();
         if (values.Length > ClientConfigCodec.MaxRuleCount) { Notify("Слишком много правил.", NotificationKind.Warning); return; }
+        if (_kind == RedirectKind.Process)
+            server = server with { ChildApps = server.ChildApps.Union(picker.Picked.Where(from.IncludesChildren).Except(server.Apps)).ToArray() };
         UpdateRules(server, values, Replace(from, Values(from, _kind).Except(picker.Picked).ToArray()));
     }
 
@@ -402,11 +405,23 @@ public partial class RoutingEditor : UserControl
         if (!string.IsNullOrWhiteSpace(message)) Notifications.Show("Маршрутизация", message, kind);
     }
 
+    private void Children_Click(object sender, RoutedEventArgs e)
+    {
+        if (_kind != RedirectKind.Process || SelectedList is not { Source: null } list ||
+            sender is not CheckBox { DataContext: RuleRow row } box) return;
+        var apps = list.ChildApps.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (box.IsChecked == true) apps.Add(row.Item.Value);
+        else apps.Remove(row.Item.Value);
+        UpdateRules(list with { ChildApps = list.Apps.Where(apps.Contains).ToArray() }, list.Apps);
+    }
+
     private sealed class RuleRow(RedirectItemViewModel item, RulePlan.Intersection[] issues)
     {
         public RedirectItemViewModel Item { get; } = item;
         public string Display { get; } = item.Value + string.Concat(issues.Select(i => " · " + i.Message));
         public int Severity { get; } = issues.Any(i => i.Winner == null) ? 2 : issues.Length > 0 ? 1 : 0;
+        public Visibility ChildrenVisible { get; init; }
+        public bool IncludeChildren { get; init; }
         public bool Selected { get; set; }
     }
 }

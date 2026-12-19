@@ -1,5 +1,13 @@
 # Client regression tests
 
+### Optional Windows VM inheritance test
+
+Use an isolated Windows VM with explicit approval to load WinDivert. The normal test run skips this probe. Place the x64 network runtime test executable in a dedicated working directory with WinDivert.dll, WinDivert64.sys and the matching Visual C++ runtime. Make three copies of the executable named `launcher38.exe`, `middle38.exe` and `child38.exe` in that directory. Run `network-runtime-tests.exe --inheritance-vm` there as administrator.
+
+The probe uses real ETW and WinDivert SOCKET and NETWORK events for 60 first packets to the documentation address 203.0.113.1 on ports 38100–38159. It checks direct output and two tunnel destinations at the mock send boundary. It covers a terminated launcher, inheritance off, a child override, a terminated intermediate process, nearest ancestor priority and a live launcher. It also checks a mismatched creation time for the same PID and a new ETW session without prior history. Remove the temporary driver registration and probe files after testing if the test created them.
+
+### Standard suite
+
 From an x64 Visual Studio Developer Command Prompt:
 
 ```bat

@@ -194,7 +194,7 @@ internal static class RoutingEditTests
                 await Layout(window);
                 Check(model.RuleChoices[issue.Key] == other.Id && apply.Command == model.ApplyConfigurationCommand &&
                     Equals(Alert().Foreground, editor.FindResource("SystemFillColorCautionBrush")) &&
-                    Program.VisualDescendants((ListBox)editor.FindName("RuleList")).OfType<CheckBox>().Single()
+                    Program.VisualDescendants((ListBox)editor.FindName("RuleList")).OfType<CheckBox>().Single(box => box.Content is TextBlock)
                         .Content is TextBlock display && !display.Text.Contains("Конфликт"),
                     $"priority left stale conflict indicators (sidebar={sidebar})");
                 Check(marks.IsChecked == true && draft.Text == "pending.exe", $"priority cleared selection or draft (sidebar={sidebar})");
@@ -259,7 +259,21 @@ internal static class RoutingEditTests
                 var firstRule = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
                 double gap = firstRule.TranslatePoint(new Point(), header).Y - header.ActualHeight;
                 Check(list.ActualHeight > 200 && gap is >= 0 and <= 8, $"the first rule on {name} is {gap} DIPs below the header");
-                var ruleCheck = Program.VisualDescendants(firstRule).OfType<CheckBox>().Single();
+                var boxes = Program.VisualDescendants(firstRule).OfType<CheckBox>().ToArray();
+                var ruleCheck = boxes.Single(box => box.Content is TextBlock);
+                var inherit = boxes.Single(box => Equals(box.Content, "Применять к дочерним процессам"));
+                Check(inherit.IsVisible == (name == "ApplicationTab") && inherit.IsChecked == false, "per-app inheritance default");
+                if (inherit.IsVisible)
+                {
+                    ClickToggle(inherit, true);
+                    await Layout(window);
+                    Check(model.RuleLists.Single(l => l.Id == originalList.Id).ChildApps.Length == 1, "inheritance not saved");
+                    firstRule = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+                    ClickToggle(Program.VisualDescendants(firstRule).OfType<CheckBox>().Single(box => box.Content is string), false);
+                    await Layout(window);
+                    firstRule = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+                    ruleCheck = Program.VisualDescendants(firstRule).OfType<CheckBox>().Single(box => box.Content is TextBlock);
+                }
                 double checkOffset = ruleCheck.TranslatePoint(new Point(), select).X;
                 double labelOffset = ((TextBlock)ruleCheck.Content).TranslatePoint(new Point(), (TextBlock)select.Content).X;
                 Check(Math.Abs(checkOffset) <= 1 && Math.Abs(labelOffset) <= 1,

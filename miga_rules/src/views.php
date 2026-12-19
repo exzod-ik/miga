@@ -124,7 +124,7 @@ function showCatalog(PDO $db, ?array $user): void {
         foreach (['apps'=>'Приложения','domains'=>'Домены','ips'=>'Адреса IPv4'] as $key=>$title) {
             if (!$item[$key]) continue;
             echo '<section class="panel rules"><h2>',$title,' <small>',count($item[$key]),'</small></h2>',
-                '<pre>',h(implode("\n",$item[$key])),'</pre></section>';
+                '<pre>',h(implode("\n",$key === 'apps' ? applicationLines($item) : $item[$key])),'</pre></section>';
         }
         echo '</div>';
         guide();

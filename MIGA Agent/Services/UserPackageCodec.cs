@@ -9,7 +9,10 @@ using MIGA_Agent.ViewModels;
 namespace MIGA_Agent.Services;
 
 internal sealed record SharedServer(string Id, string Name, string Host, int First, int Last,
-    IReadOnlyList<string> Apps, IReadOnlyList<string> Ipv4, IReadOnlyList<string> Domains, string? Invitation, bool RoutesOnly = false);
+    IReadOnlyList<string> Apps, IReadOnlyList<string> Ipv4, IReadOnlyList<string> Domains, string? Invitation, bool RoutesOnly = false)
+{
+    public string[] ChildApps { get; init; } = [];
+}
 internal sealed record SharedRouting(string Primary, bool Split);
 internal sealed record SharedProgramSettings(int? Mss, string? Log, bool? Dns, string Theme, bool? AndroidStrictFull = null);
 internal sealed record UserPackage(string Platform, IReadOnlyList<SharedServer> Servers, SharedRouting? Routing, bool Legacy = false,
@@ -124,6 +127,7 @@ internal static class UserPackageCodec
                 writer.WriteNumberValue(server.Last);
                 writer.WriteEndArray();
                 WriteRules(writer, "apps", server.Apps);
+                if (server.ChildApps.Length != 0) WriteRules(writer, "child_apps", server.ChildApps);
                 WriteRules(writer, "ipv4", server.Ipv4);
                 WriteRules(writer, "domains", server.Domains);
                 if (server.Invitation != null) writer.WriteString("invitation", server.Invitation);
@@ -155,7 +159,7 @@ internal static class UserPackageCodec
 
     private static SharedServer ReadServer(JsonElement row, string platform, int version)
     {
-        Fields(row, ["id", "name", "host", "ports", "apps", "ipv4", "domains"], version >= 2 ? ["invitation", "routes_only"] : ["invitation"]);
+        Fields(row, ["id", "name", "host", "ports", "apps", "ipv4", "domains"], version >= 2 ? ["invitation", "routes_only", "child_apps"] : ["invitation", "child_apps"]);
         string id = Text(row, "id"), name = Text(row, "name"), host = Text(row, "host");
         if (!CanonicalId(id) || string.IsNullOrWhiteSpace(name) || name.Length > 80 || name.Any(char.IsControl) ||
             (version == 1 ? !PublicHost(host) : host.Length > 253 || host.Any(char.IsWhiteSpace) ||
@@ -189,7 +193,10 @@ internal static class UserPackageCodec
             return range.ToString();
         }).ToArray();
         var domains = ReadRules(row, "domains").Select(value => Domain(value) ?? throw Invalid()).ToArray();
-        return new(id, name, host, first, last, apps, ip, domains, invitation, routesOnly);
+        string[] children = row.TryGetProperty("child_apps", out _) ? ReadRules(row, "child_apps").ToArray() : [];
+        if (children.Length > apps.Length || children.Length > 0 && platform != "windows" ||
+            children.Except(apps, StringComparer.OrdinalIgnoreCase).Any()) throw Invalid();
+        return new(id, name, host, first, last, apps, ip, domains, invitation, routesOnly) { ChildApps = children };
     }
 
     private static void ValidateRules(IReadOnlyList<SharedServer> servers, string platform, bool exporting)

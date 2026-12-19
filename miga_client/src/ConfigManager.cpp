@@ -45,6 +45,13 @@ ConfigManager::ConfigManager(Logger* logger, std::function<bool(const std::strin
 }
 
 bool ConfigManager::ParseProcessRules(const json& config, ServerConfig& server) {
+    if (config.contains("child_processes")) {
+        if (!config["child_processes"].is_array()) return false;
+        for (const auto& value : config["child_processes"]) {
+            if (!value.is_string()) return false;
+            server.childProcesses.push_back(value.get<string>());
+        }
+    }
     if (config.contains("redirect_processes") && config["redirect_processes"].is_array()) {
         for (const auto& procJson : config["redirect_processes"]) {
             string procName = procJson.get<string>();

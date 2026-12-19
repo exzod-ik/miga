@@ -99,4 +99,24 @@ foreach ([true,false] as $flat) {
         verifyPortal(rmdir($dir));
     }
 }
+$apps = ['apps'=>"a.exe /children\nb.exe",'domains'=>'','ips'=>''];
+$parsed = rules('windows', $apps);
+verifyPortal($parsed['apps'] === ['a.exe','b.exe'] && $parsed['childApps'] === ['a.exe']);
+verifyPortal(applicationLines($parsed) === ['a.exe /children','b.exe']);
+verifyPortal(!isset(rules('windows', array_replace($apps,['apps'=>'a.exe']))['childApps']));
+blocked(fn() => rules('windows', array_replace($apps,['apps'=>"a.exe\nA.exe /children"])));
+blocked(fn() => rules('android', $apps));
+blocked(fn() => rules('universal', $apps));
+$catalogDb = new PDO('sqlite::memory:');
+$catalogDb->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+$catalogDb->exec("CREATE TABLE miga_users(id INT,name TEXT,state TEXT);
+    INSERT INTO miga_users VALUES(1,'Test','active');
+    CREATE TABLE miga_lists(id INTEGER PRIMARY KEY, author_id INT, name TEXT, platform TEXT, version INT, rules TEXT)");
+publish($catalogDb,1,'Apps','windows',$apps,0,0);
+$first = catalog($catalogDb,'windows','',1,1)[0];
+verifyPortal($first['version'] === 1 && $first['childApps'] === ['a.exe']);
+$apps['apps'] = "a.exe\nb.exe /children";
+publish($catalogDb,1,'Apps','windows',$apps,1,1);
+$second = catalog($catalogDb,'windows','',1,1)[0];
+verifyPortal($second['version'] === 2 && $second['apps'] === $first['apps'] && $second['childApps'] === ['b.exe']);
 echo "Portal OK\n";

@@ -44,6 +44,7 @@ struct ServerConfig {
 
 
     std::vector<std::string> processRules;
+    std::vector<std::string> childProcesses;
     IPRule staticIPRule;
     std::vector<std::string> domainRules;
     std::vector<std::string> wildcardDomainSuffixes;

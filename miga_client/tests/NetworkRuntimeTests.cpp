@@ -1,5 +1,6 @@
 #include "../src/NetworkRuntimeImpl.h"
 #include "V2Transport.h"
+#include "runtime/ProcessHistory.h"
 
 static miga::v2::ProtocolV2Session& Native(const std::shared_ptr<miga::runtime::ClientSession>& session) {
     return dynamic_cast<miga::v2::V2Transport&>(*session).native;
@@ -13,10 +14,10 @@ static miga::v2::ProtocolV2Session& Native(const std::shared_ptr<miga::runtime::
 
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
-    static void Ready(ProtocolV2Session& session, uint16_t port, bool ipv6 = false) {
+    static void Ready(ProtocolV2Session& session, uint16_t port, bool ipv6 = false, uint32_t local = 0xc0000201) {
         auto state = std::make_shared<SessionSnapshot>();
         state->port = port;
-        state->addresses.emplace(0xc0000201, 0x0a420001);
+        state->addresses.emplace(local, 0x0a420001);
         state->ipv6Supported = ipv6;
         if (ipv6) state->addresses.emplace(0xf0000000, 0x0a420002);
         Random(state->keys.dataC2S.data(), state->keys.dataC2S.size());
@@ -1454,6 +1455,7 @@ struct NetworkRuntimeTests {
         std::cout << "Windows packet latency: single submission, delayed burst, route queue, reinjection and strict thresholds passed\n";
     }
 
+#include "InheritanceProbe.inl"
     static void FullRoutingTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         auto packet = MakePacket(true);
@@ -1791,6 +1793,11 @@ struct NetworkRuntimeTests {
 
 int main(int argc, char** argv) {
     assert(miga::v2::Initialize());
+    if (argc >= 2 && (std::string_view(argv[1]) == "--inheritance-vm" ||
+        std::string_view(argv[1]) == "--child" || std::string_view(argv[1]) == "--live" || std::string_view(argv[1]) == "--parent" || std::string_view(argv[1]) == "--grandparent")) {
+        try { return NetworkRuntimeTests::InheritanceProbe(argc, argv); }
+        catch (const std::exception& error) { std::cerr << error.what() << " win32=" << GetLastError() << std::endl; return 1; }
+    }
     std::filesystem::create_directories("Build/tests/runtime");
     assert(SetCurrentDirectoryW(L"Build/tests/runtime"));
     const std::string_view option = argc == 2 ? argv[1] : "";

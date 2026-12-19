@@ -330,7 +330,8 @@ function page(PDO $db, string $page, ?array $user, int $version): void {
         field('name','Название','text',$row['name'] ?? '');
         selectBox('platform','Платформа', $id ? [$row['platform'] => PLATFORMS[$row['platform']]] : PLATFORMS, $row['platform'] ?? 'windows');
         echo '<small>Универсальный список подходит для Windows и Android. В него можно добавить домены и публичные IPv4. Укажите по одному правилу в строке.</small>';
-        echo '<label class="apps">Процессы Windows (.exe) или пакеты Android<textarea rows="4" name="apps" placeholder=" ">',h(implode("\n",$values['apps'] ?? [])),'</textarea></label>';
+        echo '<label class="apps">Процессы Windows (.exe) или пакеты Android<textarea rows="4" name="apps" placeholder=" ">',h(implode("\n",applicationLines($values))),'</textarea></label>';
+        echo '<small class="apps">Для Windows добавьте /children после имени, чтобы правило действовало и для дочерних процессов. Например, launcher.exe /children. Без пометки правило действует только для указанного приложения.</small>';
         foreach (['domains'=>'Доменные маски','ips'=>'IPv4, CIDR или диапазоны'] as $key=>$label)
             echo '<label>',h($label),'<textarea rows="4" name="',$key,'">',h(implode("\n",$values[$key] ?? [])),'</textarea></label>';
         submit('Опубликовать');

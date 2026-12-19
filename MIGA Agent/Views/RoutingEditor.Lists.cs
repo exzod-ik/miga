@@ -749,7 +749,7 @@ public partial class RoutingEditor
                     if (!dialog.IsVisible) return;
                     if (before != null && list.Version < before.Version) throw new InvalidDataException("Источник вернул более старую версию.");
                     status.Text = $"{list.Name} · {row.PlatformLabel} · v{list.Version}";
-                    static IEnumerable<string> Lines(Rules l) => l.Apps.Select(x => "Приложение · " + x)
+                    static IEnumerable<string> Lines(Rules l) => l.Apps.Select(x => "Приложение · " + x + (l.IncludesChildren(x) ? " · с дочерними процессами" : ""))
                         .Concat(l.Domains.Select(x => "Домен · " + x)).Concat(l.Ips.Select(x => "IP · " + x));
                     var old = before == null ? [] : Lines(before).ToArray();
                     var updated = Lines(list).ToArray();

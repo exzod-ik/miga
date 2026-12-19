@@ -266,6 +266,10 @@
                         </ListBox.ItemContainerStyle>
                         <ListBox.ItemTemplate>
                             <DataTemplate>
+                                <DockPanel>
+                                <CheckBox DockPanel.Dock="Right" Content="Применять к дочерним процессам" Margin="12,0,6,0"
+                                          Visibility="{Binding ChildrenVisible}" IsChecked="{Binding IncludeChildren, Mode=OneWay}"
+                                          Click="Children_Click"/>
                                 <CheckBox IsChecked="{Binding Selected}" Click="RuleSelected_Click" Margin="6,0"
                                           AutomationProperties.Name="{Binding Item.Value}">
                                     <TextBlock Text="{Binding Display}" TextWrapping="Wrap">
@@ -283,6 +287,7 @@
                                         </TextBlock.Style>
                                     </TextBlock>
                                 </CheckBox>
+                                </DockPanel>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>

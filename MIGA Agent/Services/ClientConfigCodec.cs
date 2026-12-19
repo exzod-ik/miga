@@ -127,6 +127,7 @@ public static class ClientConfigCodec
             SharedId = !legacy && element.TryGetProperty("shared_id", out _) ? ReadString(element, "shared_id", "") : null,
             PackageImportSources = !legacy && element.TryGetProperty("package_import_sources", out _)
                 ? ReadRules(element, "package_import_sources") : null,
+            ChildProcesses = ReadRules(element, "child_processes"),
             RedirectProcesses = ReadRules(element, "redirect_processes"),
             RedirectIps = ReadRules(element, "redirect_ips"),
             RedirectDomains = ReadRules(element, "redirect_domains")
@@ -136,6 +137,7 @@ public static class ClientConfigCodec
         if (element.TryGetProperty("manual_rules", out var manual))
         {
             CheckObject(manual);
+            result.ChildProcesses = ReadRules(manual, "child_processes");
             result.RedirectProcesses = ReadRules(manual, "redirect_processes");
             result.RedirectDomains = ReadRules(manual, "redirect_domains");
             result.RedirectIps = ReadRules(manual, "redirect_ips");
