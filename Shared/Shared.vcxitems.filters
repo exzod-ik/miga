@@ -12,7 +12,6 @@
       <Filter>nlohmann</Filter>
     </ClInclude>
     <ClInclude Include="$(MSBuildThisFileDirectory)LogTime.h" />
-    <ClInclude Include="$(MSBuildThisFileDirectory)NetworkStructures.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)InternetChecksum.h" />
   </ItemGroup>
   <ItemGroup>

@@ -1,7 +1,6 @@
 using System.Globalization;
-using MIGA_Agent.Services;
 
-namespace MIGA_Agent.ViewModels;
+namespace MIGA_Agent.Services;
 
 public enum RedirectKind { Process, Ip, Domain }
 

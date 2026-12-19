@@ -16,8 +16,7 @@ template<class Server>
 bool Run(const std::string& path, const std::atomic<bool>& running) {
     Server instance;
     if (!instance.Initialize(path)) return false;
-    instance.Run(running);
-    return true;
+    return instance.Run(running);
 }
 
 template<size_t N>

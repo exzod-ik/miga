@@ -20,9 +20,11 @@ import time
 SERVICE = 'miga_server.service'
 CHAINS = {'filter': {'MIGA_V2_UDP', 'MIGA_V2_FORWARD'}, 'nat': {'MIGA_V2_NAT', 'MIGA_V2_DNS'}}
 PERSISTENCE = ('/etc/iptables/rules.v4', '/etc/sysconfig/iptables')
+RX_SERVICE = 'miga-rx-ring.service'
+RX_FILES = ['/usr/local/libexec/miga-rx-ring', '/etc/systemd/system/miga-rx-ring.service']
 FILES = ['/usr/local/miga_server', '/etc/miga/config.json', '/etc/systemd/system/miga_server.service',
          '/etc/sysctl.d/90-miga-v2.conf', '/usr/local/bin/miga-server',
-         '/usr/local/libexec/miga-rx-ring', '/etc/systemd/system/miga-rx-ring.service',
+         *RX_FILES,
          '/etc/iptables/rules.v4', '/etc/sysconfig/iptables']
 
 
@@ -383,7 +385,7 @@ def update(source, host):
     if run('systemctl', 'show', '--property=NeedDaemonReload', '--value', SERVICE).stdout.strip() != 'no':
         raise ValueError('service_unit_reload_required')
     service_identity(legacy, state[0])
-    rx_state = service_state('miga-rx-ring.service') if Path('/etc/systemd/system/miga-rx-ring.service').exists() else None
+    rx_state = rx_service_state()
     ring_state = rings()
     forwarding = run('sysctl', '-n', 'net.ipv4.ip_forward').stdout.strip()
     if forwarding not in ('0', '1'):
@@ -422,19 +424,13 @@ def update(source, host):
                 return False
         if stopped:
             attempt(lambda: run('systemctl', 'stop', SERVICE))
-            if Path('/etc/systemd/system/miga-rx-ring.service').exists():
-                attempt(lambda: run('systemctl', 'stop', 'miga-rx-ring.service'))
-                if rx_state is None:
-                    attempt(lambda: run('systemctl', 'disable', 'miga-rx-ring.service'))
+            stop_rx(rx_state, attempt)
             restored = attempt(backup.restore)
             attempt(lambda: run('sysctl', '-w', 'net.ipv4.ip_forward=' + forwarding))
             attempt(lambda: os.chmod('/etc/miga', stat.S_IMODE(config_directory.st_mode)))
             attempt(lambda: os.chown('/etc/miga', config_directory.st_uid, config_directory.st_gid))
             attempt(lambda: run('systemctl', 'daemon-reload'))
-            if rx_state is not None:
-                attempt(lambda: restore_service('miga-rx-ring.service', rx_state))
-            for interface, value in ring_state.items():
-                attempt(lambda i=interface, v=value: run('ethtool', '-G', i, 'rx', v))
+            restore_rx(rx_state, ring_state, attempt)
             if restored:
                 restarted = attempt(lambda: restore_service(SERVICE, state))
                 if restarted and state[0]:
@@ -444,7 +440,69 @@ def update(source, host):
         raise
 
 
+def rx_service_state():
+    return service_state(RX_SERVICE) if Path(RX_FILES[1]).exists() else None
+
+
+def stop_rx(state, attempt):
+    if Path(RX_FILES[1]).exists():
+        attempt(lambda: run('systemctl', 'stop', RX_SERVICE))
+        if state is None:
+            attempt(lambda: run('systemctl', 'disable', RX_SERVICE))
+
+
+def restore_rx(state, saved, attempt):
+    if state is not None:
+        attempt(lambda: restore_service(RX_SERVICE, state))
+    for interface, value in saved.items():
+        attempt(lambda: run('ethtool', '-G', interface, 'rx', value))
+
+
+def installation_rx(directory, restore):
+    backup = Backup(directory)
+    snapshot = directory / 'rx.json'
+    if not restore:
+        for name in RX_FILES:
+            path = Path(name)
+            if path.exists() and not path.is_file():
+                raise ValueError('invalid_rx_file')
+            backup.save(name)
+        snapshot.write_text(json.dumps([rx_service_state(), rings()]))
+        return
+
+    state, saved = json.loads(snapshot.read_text())
+    manifest = json.loads((directory / 'manifest.json').read_text())
+    failures = []
+    for index, name in enumerate(RX_FILES):
+        source = directory / str(index)
+        path = Path(name)
+        if path.is_dir() or (manifest[index][2] and not source.is_file()):
+            failures.append(name)
+            continue
+        backup.paths.append((path, source, manifest[index][2]))
+
+    def attempt(action):
+        try:
+            action()
+        except Exception as error:
+            failures.append(error)
+
+    stop_rx(state, attempt)
+    attempt(backup.restore)
+    attempt(lambda: run('systemctl', 'daemon-reload'))
+    restore_rx(state, saved, attempt)
+    if failures:
+        raise RuntimeError('rx_restore_incomplete')
+
+
 def main():
+    if os.geteuid() == 0 and len(sys.argv) == 3 and sys.argv[1] in ('--save-rx', '--restore-rx'):
+        os.umask(0o077)
+        directory = Path(sys.argv[2])
+        if (directory.parent != Path('/var/lib/miga') or not re.fullmatch(r'install-rollback\.[a-zA-Z0-9]{6}', directory.name)
+                or directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o077):
+            raise ValueError('invalid_installation_backup')
+        return installation_rx(directory, sys.argv[1] == '--restore-rx')
     if os.geteuid() != 0 or len(sys.argv) != 2:
         raise ValueError('usage_update_v2_HOST_as_root')
     os.umask(0o077)

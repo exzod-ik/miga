@@ -55,17 +55,11 @@ internal data class Vps(val id: String, val name: String, val host: String, val 
     }
 }
 
-internal fun android.content.SharedPreferences.removedAdministrationProfiles() =
-    getStringSet("removed_administration_profiles", null).orEmpty().toSet()
-
-internal fun android.content.SharedPreferences.savedVps(): List<Vps> {
-    val array = JSONArray(getString("servers", "[]"))
-    return List(array.length()) { index ->
-        val row = array.getJSONObject(index)
-        Vps(row.getString("id"), row.getString("name"), row.getString("host"), row.getInt("port"), row.getString("user"),
-            if (row.has("vpnKey")) VpnIdentity(row.getString("vpnHost"), row.getString("vpnKey")) else null,
-            row.optString("pin"), row.optBoolean("verified", true))
-    }
+private fun VpsOutcome.text(): String = when (this) {
+    is VpsOutcome.Message -> value
+    VpsOutcome.Closed -> "SSH отключён · Соединение закрыто"
+    VpsOutcome.Checking -> "SSH подключён · Проверяем права MIGA…"
+    is VpsOutcome.Connected -> probe.status
 }
 
 private fun lifecycleMessage(reply: JSONObject): String = when (reply.optString("reason", reply.optString("error"))) {
@@ -163,13 +157,12 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                                      onImportInvitation: () -> Unit,
                                      onOpen: (String) -> Unit, canEditProfiles: Boolean) {
     val context = LocalContext.current
-    val store = remember { context.getSharedPreferences("vps_directory", 0) }
+    val store = model.vpsDirectory
     val passwords = remember { ProtectedFiles(context.applicationContext, "vps-ssh", "miga_vps_ssh_v1") }
-    var rows by remember { mutableStateOf(store.savedVps()) }
-    var removedProfileIds by remember { mutableStateOf(store.removedAdministrationProfiles()) }
+    var rows by remember { mutableStateOf(store.servers()) }
+    var removedProfileIds by remember { mutableStateOf(store.removedProfiles()) }
     fun save(next: List<Vps>, removed: Set<String> = removedProfileIds) {
-        store.edit().putString("servers", JSONArray(next.map { it.json() }).toString())
-            .putStringSet("removed_administration_profiles", removed).apply()
+        store.save(next, removed)
         rows = next
         removedProfileIds = removed
     }
@@ -199,9 +192,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             SshSessionService.retryOnResume()
             while (true) {
                 connections.entries.filterNot { it.value.connected }.map { it.key }.forEach { id ->
-                    connections.remove(id)?.close()
-                    if (outcomes[id]?.startsWith("SSH подключён") == true)
-                        outcomes[id] = "SSH отключён · Соединение закрыто"
+                    model.onSshConnectionClosed(id)
                 }
                 delay(1_000)
             }
@@ -214,7 +205,8 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
         val savedRow = rows.firstOrNull { it.id == row.id && it.uri() == row.uri() && it.pin == row.pin } ?: return
         val updated = if (removed && session.identity == null) savedRow.copy(identity = null, verified = false)
             else savedRow.observeIdentity(session.identity, approved = approved)
-        outcomes[row.id] = if (updated.serviceKeyChanged(session.identity)) "Ключ сервера изменился" else session.status
+        outcomes[row.id] = if (updated.serviceKeyChanged(session.identity))
+            VpsOutcome.Message("Ключ сервера изменился") else VpsOutcome.Connected(session.probe)
         if (updated != savedRow) {
             if (selectedId != null && selectedId == savedRow.confirmedIdentity?.cardId &&
                 updated.confirmedIdentity != savedRow.confirmedIdentity) onSelect(row.id)
@@ -266,7 +258,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                 }
                 showServiceStatus(row, session, approved = approval?.identity)
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { outcomes[row.id] = error.message ?: "Команда не выполнена" }
+            catch (error: Exception) { outcomes[row.id] = VpsOutcome.Message(error.message ?: "Команда не выполнена") }
             finally {
                 if (sshLease != null) SshSessionService.finish()
                 if (authenticating[row.id] === attempt) authenticating.remove(row.id)
@@ -318,11 +310,9 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
         val sshRequested = card.ssh.firstOrNull { SshSessionService.isRequested(it.id) }
         val sshHasConnection = sshConnected || sshRequested != null
         val migaConnected = direct != null || access.route is AdministrationRoute.Vpn
-        val rowOutcome = row?.let { outcomes[it.id] }?.takeUnless {
-            it.startsWith("SSH отключён") && sshHasConnection ||
-                it.startsWith("SSH подключён") && (connection?.connected != true ||
-                    it.contains("Управление доступно") && access.route !is AdministrationRoute.Ssh)
-        }
+        val rowOutcome = row?.let { outcomes[it.id] }
+            ?.visible(sshHasConnection, connection?.connected == true, access.route is AdministrationRoute.Ssh)
+            ?.text()
         fun disconnectSsh() {
             val id = (sshRequested ?: ssh.endpoint)?.id ?: return
             SshSessionService.disconnect(id)
@@ -528,8 +518,8 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                                     result: VpsLifecycleResult) {
             val receipt = result.receipt
             if (!receipt.terminal || lifecycleJournal.atEndpoint(attempt.endpointId) != attempt) {
-                outcomes[target.id] = if (receipt == VpsLifecycleReceipt.BUSY) "Действие ещё выполняется. Проверьте исход позднее."
-                    else "Исход действия не подтверждён. Повтор заблокирован."
+                outcomes[target.id] = VpsOutcome.Message(if (receipt == VpsLifecycleReceipt.BUSY) "Действие ещё выполняется. Проверьте исход позднее."
+                    else "Исход действия не подтверждён. Повтор заблокирован.")
                 return
             }
             val refreshed = session.refreshService()
@@ -544,14 +534,14 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                     model.saveInstalledAdmin(target.name, checkNotNull(confirmed.installedIdentity), refreshed, confirmed.id)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) {
-                    outcomes[target.id] = if (confirmed.installedIdentity == null || confirmed.installedIdentity != refreshed.identity)
+                    outcomes[target.id] = VpsOutcome.Message(if (confirmed.installedIdentity == null || confirmed.installedIdentity != refreshed.identity)
                         failure.message ?: "Не удалось подтвердить ключ завершённой установки."
-                    else "MIGA установлена. Проверьте исход выдачи приглашения администратора."
+                    else "MIGA установлена. Проверьте исход выдачи приглашения администратора.")
                     return
                 }
             } else showServiceStatus(target, refreshed, removed = cleared)
             check(lifecycleJournal.reconcile(confirmed, receipt))
-            outcomes[target.id] = when (receipt) {
+            outcomes[target.id] = VpsOutcome.Message(when (receipt) {
                 VpsLifecycleReceipt.SUCCEEDED -> when (attempt.action) {
                     "install" -> "Профиль администратора сохранён"
                     "remove" -> "Служба MIGA удалена"
@@ -561,7 +551,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                 VpsLifecycleReceipt.FAILED -> "Сервер подтвердил ошибку действия. Состояние службы проверено."
                 VpsLifecycleReceipt.NOT_STARTED -> "Сервер подтвердил, что действие не запускалось."
                 else -> error("Неопределённый исход действия")
-            }
+            })
         }
         fun recoverLifecycle(attempt: VpsLifecycleAttempt) {
             install = false
@@ -577,7 +567,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             scope.launch {
                 try { finishLifecycle(target, session, attempt, session.recoverLifecycle(context, attempt.id)) }
                 catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { outcomes[target.id] = "Не удалось проверить исход. Повтор заблокирован." }
+                catch (_: Exception) { outcomes[target.id] = VpsOutcome.Message("Не удалось проверить исход. Повтор заблокирован.") }
                 finally { opening = null }
             }
         }
@@ -603,9 +593,9 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                     finishLifecycle(row, session, attempt, VpsLifecycleResult.read(reply))
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) {
-                    outcomes[row.id] = if (lifecycleJournal.atEndpoint(row.id) != null)
+                    outcomes[row.id] = VpsOutcome.Message(if (lifecycleJournal.atEndpoint(row.id) != null)
                         "Действие не подтверждено. Проверьте исход перед повтором."
-                    else failure.message ?: "Действие не выполнено"
+                    else failure.message ?: "Действие не выполнено")
                 } finally {
                     removalPlan = null
                     opening = null
@@ -626,7 +616,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                     removalPlan = plan
                     serviceAction = "remove"
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { outcomes[row.id] = failure.message ?: "Не удалось проверить состав установки" }
+                catch (failure: Exception) { outcomes[row.id] = VpsOutcome.Message(failure.message ?: "Не удалось проверить состав установки") }
                 finally { opening = null }
             }
         }
@@ -671,7 +661,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             }
             if (primary == VpsSetupAction.CHECK_OUTCOME) {
                 Text("Повтор заблокирован до подтверждения", style = MaterialTheme.typography.bodySmall)
-                if (origin != null && origin.id != row.id) outcomes[origin.id]?.let { Text(it) }
+                if (origin != null && origin.id != row.id) outcomes[origin.id]?.let { Text(it.text()) }
             }
             val sshState = when {
                 connection?.connected == true -> "Подключён"
@@ -815,7 +805,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                         finishLifecycle(row, connection, attempt, VpsLifecycleResult.read(reply))
                     } catch (error: CancellationException) { throw error }
                     catch (_: Exception) {
-                        outcomes[row.id] = "Установка не подтверждена. Проверьте исход действия."
+                        outcomes[row.id] = VpsOutcome.Message("Установка не подтверждена. Проверьте исход действия.")
                     } finally {
                         install = false
                         opening = null
@@ -888,7 +878,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                         save(rows.map { if (it.id == row.id) it.copy(pin = firstPin, verified = false) else it })
                     }) {
                         authenticating[row.id] = attempt
-                        outcomes[row.id] = "SSH подключён · Проверяем права MIGA…"
+                        outcomes[row.id] = VpsOutcome.Checking
                     }
                     try {
                         if (!useStored && session.probe != VpsAccess.Probe.FAILED) {
@@ -914,8 +904,8 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
                     }
                     SshSessionService.disconnect(row.id)
                     if (hostKeyChanged) save(rows.map { if (it.id == row.id) it.copy(verified = false) else it })
-                    outcomes[row.id] = "Не удалось подключиться по SSH · " +
-                        (e.message ?: "Ошибка соединения")
+                    outcomes[row.id] = VpsOutcome.Message("Не удалось подключиться по SSH · " +
+                        (e.message ?: "Ошибка соединения"))
                     verifying = null
                 } finally {
                     if (sshLease != null) SshSessionService.finish()
@@ -1010,7 +1000,7 @@ internal fun VpsSetupHeader(title: String, back: () -> Unit, action: VpsSetupAct
             val updated = if (row != null && row.uri() == value.uri()) value.copy(identity = row.identity, pin = row.pin, verified = row.verified) else value
             save(if (row == null) rows + updated else rows.map { if (it.id == updated.id) updated else it })
             edit = null
-            outcomes[updated.id] = "Реквизиты SSH сохранены"
+            outcomes[updated.id] = VpsOutcome.Message("Реквизиты SSH сохранены")
             if (row == null) {
                 onSelect(updated.id)
                 if (checkConnection) {

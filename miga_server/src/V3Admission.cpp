@@ -255,10 +255,10 @@ Bytes V2Server::Impl::Admit3(const Endpoint3 &ep, const Bytes &wire, Clock::time
     return save(v3::EncodeStun(response, &key), &slot.path.allocation);
 }
 
-bool V2Server::Impl::Dispatch3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size)
+bool V2Server::Impl::Dispatch3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size, Clock::time_point readAt)
 {
     if (size >= 4 && (data[0] >> 4) == 4 && Get16(data + 2) == size - 4 &&
-        ChannelInput3(fd, peer, data, size)) return true;
+        ChannelInput3(fd, peer, data, size, readAt)) return true;
     if (size < 20 || size > v3::MaxControl || Get32(data + 4) != 0x2112a442 ||
         (Get16(data) != 3 && Get16(data) != 4 && Get16(data) != 9)) return false;
     const auto now = Clock::now();

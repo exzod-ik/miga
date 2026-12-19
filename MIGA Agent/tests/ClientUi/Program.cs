@@ -331,7 +331,6 @@ internal static class Program
     private static async Task CheckPortUpdateAsync()
     {
         var dialogs = DispatchProxy.Create<IDialogService, TestDialogs>();
-        var local = new DelayedService();
         string? staged = null;
         void StageUpdate(string profile, JsonElement file)
         {
@@ -341,7 +340,7 @@ internal static class Program
         }
 
         const string targetId = "0123456789abcdef0123456789abcdef";
-        var target = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, _ => Task.CompletedTask, StageUpdate)
+        var target = new ServerTabViewModel(dialogs, (_, _) => Task.CompletedTask, _ => Task.CompletedTask, StageUpdate)
         {
             ConnectionName = "Target",
             ProfileId = targetId,
@@ -349,7 +348,7 @@ internal static class Program
             RequiresInvitation = false
         };
         target.MarkClean();
-        var other = new ServerTabViewModel(local, dialogs, (_, _) => Task.CompletedTask, _ => Task.CompletedTask, StageUpdate);
+        var other = new ServerTabViewModel(dialogs, (_, _) => Task.CompletedTask, _ => Task.CompletedTask, StageUpdate);
         other.RedirectProcesses.Add(new("draft.exe"));
 
         var file = JsonSerializer.Serialize(new { version = 2, host = "target.test", server_key = "key",

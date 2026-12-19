@@ -29,6 +29,12 @@ void V2Server::Impl::DataLoop()
     std::array<mmsghdr, 16> messages{};
     std::array<iovec, 16> parts{};
     std::array<bool, 16> remember{};
+    using Stages = miga::diagnostics::LoadCounters;
+    std::array<DiagnosticControl::Measurement, 16> measurements{};
+    using server::Submission;
+    Submission fragmentsResult;
+    std::array<bool, 16> isFragment{};
+    Clock::time_point readAt;
     unsigned queued = 0;
     for (size_t i = 0; i < messages.size(); ++i)
     {
@@ -41,38 +47,52 @@ void V2Server::Impl::DataLoop()
         if (!sending) return;
         auto &socket = sending->socket;
         auto &channel = *socket.channel3;
-        unsigned first = 0;
-        while (first < queued && socket.enabled.load() &&
-               Clock::now().time_since_epoch().count() < channel.until.load())
-        {
-            const auto n = sendmmsg(socket.fd, messages.data() + first, queued - first, MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0)
-            {
-                const int error = n < 0 ? errno : EIO;
-                lastUdpSendError.store(error, std::memory_order_relaxed);
-                const unsigned skipped = error == EAGAIN || error == EWOULDBLOCK ? queued - first : 1;
-                udpSendErrors.fetch_add(skipped, std::memory_order_relaxed);
-                first += skipped;
-                continue;
-            }
+        server::SendDatagramBatch(queued, [&] {
+            return socket.enabled.load() && Clock::now().time_since_epoch().count() < channel.until.load();
+        }, [&](unsigned first, unsigned count) {
+            return sendmmsg(socket.fd, messages.data() + first, count, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }, [&](unsigned first, unsigned count, int error, Clock::time_point submitted) {
             const auto now = Clock::now();
-            const auto end = first + unsigned(n);
-            for (; first < end; ++first)
-                if (remember[first]) channel.tcp.Remember(wires[first], now);
-        }
+            if (error && error != ECANCELED)
+            {
+                lastUdpSendError.store(error, std::memory_order_relaxed);
+                udpSendErrors.fetch_add(count, std::memory_order_relaxed);
+            }
+            for (unsigned slot = first; slot < first + count; ++slot)
+            {
+                const Submission result{!error ? Submission::Sent :
+                    error == ECANCELED ? Submission::Dropped : Submission::Error, submitted};
+                if (isFragment[slot]) fragmentsResult.Append(result);
+                else diagnostics.EndPacket(Stages::WireSent, measurements[slot], result);
+                if (!error && remember[slot]) channel.tcp.Remember(wires[slot], now);
+            }
+        });
         queued = 0;
         sending.reset();
     };
-    const auto enqueue = [&](Socket &socket, const uint8_t *data, size_t size) {
+    const auto enqueue = [&](Socket &socket, const uint8_t *data, size_t size, bool fragment = false) {
         if (sending && &sending->socket != &socket) flush();
         if (!sending) sending.emplace(socket);
-        if (!sending->active || !Seal3(socket, data, size, wires[queued])) return;
+        auto &measurement = measurements[queued];
+        isFragment[queued] = fragment;
+        if (!fragment) measurement = diagnostics.BeginPacket(Stages::TunRead, data, size, socket.diagnosticIdentity, readAt);
+        if (!sending->active || !Seal3(socket, data, size, wires[queued]))
+        {
+            if (fragment) fragmentsResult.Append({});
+            else diagnostics.EndPacket(Stages::WireSent, measurement, {});
+            return;
+        }
         if ((data[0] >> 4) == 4 && diagnostics.active.load(std::memory_order_relaxed)) diagnostics.Inbound(data, size);
         remember[queued] = TcpHandover::Tracks(data, size);
         messages[queued].msg_hdr.msg_name = &socket.peer;
         parts[queued] = {wires[queued].data(), wires[queued].size()};
         if (++queued == messages.size()) flush();
+    };
+    const auto sendLegacy = [&](Socket &socket, const uint8_t *data, size_t size) -> Submission {
+        InFlight operation(socket);
+        if (!operation.active || !EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, data, size, encrypted))
+            return {};
+        return Submission::Attempt([&] { return SendDataToClient(socket, encrypted); });
     };
     const auto fromTun = [&](const DataSnapshot& snapshot, auto& buffer, size_t length) {
         if (!length) return;
@@ -92,10 +112,9 @@ void V2Server::Impl::DataLoop()
                 return;
             }
             if (!ValidateIpv6(buffer.data(), length, actual) || actual != length) return;
-            InFlight operation(socket);
+            const auto measurement = diagnostics.BeginPacket(Stages::TunRead, buffer.data(), length, socket.diagnosticIdentity, readAt);
             buffer[0] = uint8_t(0x80 | (buffer[0] & 15));
-            if (operation.active && EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), length, encrypted))
-                SendDataToClient(socket, encrypted);
+            diagnostics.EndPacket(Stages::WireSent, measurement, sendLegacy(socket, buffer.data(), length));
             return;
         }
         if ((buffer[0] >> 4) != 4 || length < 20) return;
@@ -105,30 +124,24 @@ void V2Server::Impl::DataLoop()
         const size_t limit = socket.channel3 ? v3::MaxInner : MaxInner;
         if (length > limit)
         {
-            if (!FragmentInner(buffer.data(), length, fragments, icmp, limit))
-                return;
-            if (!icmp.empty())
+            const auto measurement = diagnostics.BeginPacket(Stages::TunRead, buffer.data(), length, socket.diagnosticIdentity, readAt);
+            if (!FragmentInner(buffer.data(), length, fragments, icmp, limit) || !icmp.empty() || fragments.empty())
             {
-                tun.Write(icmp.data(), icmp.size());
+                diagnostics.EndPacket(Stages::WireSent, measurement, {});
+                if (!icmp.empty()) tun.Write(icmp.data(), icmp.size());
                 return;
             }
+            fragmentsResult = {Submission::Sent, {}};
             for (const auto &fragment : fragments)
             {
-                if (socket.channel3)
-                {
-                    enqueue(socket, fragment.data(), fragment.size());
-                    continue;
-                }
-                InFlight operation(socket);
-                if (!operation.active)
-                    continue;
-                if (EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, fragment.data(),
-                                fragment.size(), encrypted))
-                    SendDataToClient(socket, encrypted);
+                if (socket.channel3) enqueue(socket, fragment.data(), fragment.size(), true);
+                else fragmentsResult.Append(sendLegacy(socket, fragment.data(), fragment.size()));
             }
+            if (socket.channel3) flush();
+            diagnostics.EndPacket(Stages::WireSent, measurement, fragmentsResult);
             return;
         }
-        if (socket.channel3 && !diagnostics.load.enabled.load(std::memory_order_relaxed))
+        if (socket.channel3)
         {
             enqueue(socket, buffer.data(), length);
             return;
@@ -140,16 +153,8 @@ void V2Server::Impl::DataLoop()
             actual != length)
             return;
         diagnostics.Inbound(buffer.data(), actual);
-        InFlight operation(socket);
-        if (!operation.active)
-            return;
-        diagnostics.LoadPacket(miga::diagnostics::LoadCounters::TunRead, buffer.data(), actual, socket.diagnosticIdentity);
-        const bool sent = socket.channel3 ? Output3(socket, buffer.data(), actual, encrypted) :
-            EncryptData(socket.keys.dataS2C, socket.keys.prefixS2C, buffer.data(), actual, encrypted) &&
-            SendDataToClient(socket, encrypted);
-        if (sent && socket.channel3 && TcpHandover::Tracks(buffer.data(), actual))
-            socket.channel3->tcp.Remember(encrypted, Clock::now());
-        diagnostics.LoadPacket(miga::diagnostics::LoadCounters::WireSent, buffer.data(), actual, socket.diagnosticIdentity, sent);
+        const auto measurement = diagnostics.BeginPacket(Stages::TunRead, buffer.data(), actual, socket.diagnosticIdentity, readAt);
+        diagnostics.EndPacket(Stages::WireSent, measurement, sendLegacy(socket, buffer.data(), actual));
     };
     const auto fromClient = [&](const DataSnapshot& snapshot, size_t index, const sockaddr_in& peer,
                                 const uint8_t* bytes, size_t length) {
@@ -193,7 +198,8 @@ void V2Server::Impl::DataLoop()
         if (v6)
         {
             plaintext[0] = uint8_t(0x60 | (plaintext[0] & 15));
-            tun.Write(plaintext.data(), actual);
+            const auto measurement = diagnostics.BeginPacket(Stages::ServerReceived, plaintext.data(), actual, socket.diagnosticIdentity, readAt);
+            diagnostics.EndPacket(Stages::TunWritten, measurement, Submission::Attempt([&] { return tun.Write(plaintext.data(), actual); }));
             return;
         }
         if (diagnostics.Echo(plaintext.data(), actual, socket.diagnosticIdentity,
@@ -203,18 +209,22 @@ void V2Server::Impl::DataLoop()
                                         SendDataToClient(socket, encrypted);
                              }))
             return;
-        diagnostics.LoadPacket(miga::diagnostics::LoadCounters::ServerReceived, plaintext.data(), actual, socket.diagnosticIdentity);
+        const auto measurement = diagnostics.BeginPacket(Stages::ServerReceived, plaintext.data(), actual, socket.diagnosticIdentity, readAt);
         const auto watch = diagnostics.Outbound(plaintext.data(), actual, socket.diagnosticIdentity);
         const auto header = size_t(plaintext[0] & 15) * 4;
         if (watch && !(Get16(plaintext.data() + 6) & 0x1fff))
             diagnostics.TunMapped(watch, Get16(plaintext.data() + header));
-        const bool written = tun.Write(plaintext.data(), actual);
-        diagnostics.TunWritten(watch, written, plaintext.data(), actual);
-        diagnostics.LoadPacket(miga::diagnostics::LoadCounters::TunWritten, plaintext.data(), actual, socket.diagnosticIdentity, written);
+        const auto output = Submission::Attempt([&] { return tun.Write(plaintext.data(), actual); });
+        diagnostics.EndPacket(Stages::TunWritten, measurement, output);
+        diagnostics.TunWritten(watch, output.result == Submission::Sent, plaintext.data(), actual);
     };
-    server::RunDatagramLoop(dataRunning, dataSnapshot, tun, fromTun, fromClient, [&](int error) {
+    const int error = server::RunDatagramLoop(dataRunning, dataSnapshot, tun, fromTun, fromClient, [&](int error) {
         lastUdpReceiveError.store(error, std::memory_order_relaxed);
         udpReceiveErrors.fetch_add(1, std::memory_order_relaxed);
-    }, flush);
+    }, flush, [&] { readAt = Clock::now(); });
+    if (error) {
+        logger.log(LOGGER_LEVEL_ERROR, "data_poll_failed errno=" + std::to_string(error));
+        dataRunning = false;
+    }
 }
 }

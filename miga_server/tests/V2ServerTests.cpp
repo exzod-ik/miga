@@ -681,7 +681,7 @@ struct V2ServerTests
             auto begin = check;
             begin["operation"] = "begin";
             begin["revision"] = 0;
-            assert(impl.ControlPortCommand(begin, nullptr, &operation, {}).at("error") == "control_ports_too_narrow");
+            assert(impl.RunPortCommand(begin, nullptr, &operation, {}).at("error") == "control_ports_too_narrow");
             const auto utc = static_cast<uint64_t>(std::time(nullptr));
             const auto service = impl.ServiceTime();
             for (uint16_t first = 21000; first < 22000; first += 34)
@@ -708,7 +708,7 @@ struct V2ServerTests
             assert(occupied >= 0 && impl.AdminCommand(check, geteuid()).at("error") == "control_port_occupied");
             begin["first_port"] = candidate[0];
             begin["last_port"] = candidate[1];
-            assert(impl.ControlPortCommand(begin, nullptr, &operation, {}).at("error") == "control_port_occupied");
+            assert(impl.RunPortCommand(begin, nullptr, &operation, {}).at("error") == "control_port_occupied");
             close(occupied);
 
             assert(impl.store.Add(owner));
@@ -724,6 +724,26 @@ struct V2ServerTests
             active->bound = true;
             active->enabled = true;
             impl.sessions.emplace(session->id, std::move(session));
+            {
+                V2Server::Impl::ControlPortPlan allocation;
+                impl.enable3 = true;
+                impl.PlanControlPorts(allocation, {candidate[0]});
+                assert(allocation.receiveBytes == 8 * 1024 * 1024);
+                impl.enable3 = false;
+                V2Server::Impl::ControlPortPlan trial;
+                assert(impl.PreparePortCommand(begin, &owner.id, &operation, active, trial).empty());
+                assert(impl.preparingRange && !impl.controlChange && trial.receiveBytes == 256 * 1024);
+                assert(impl.RunPortCommand(begin, &owner.id, &operation, active).at("error") == "control_ports_busy");
+                auto worker = std::async(std::launch::async, [&] { trial.Execute(); });
+                active->enabled = false;
+                worker.get();
+                assert(!trial.failed && !trial.opened.empty() && !impl.controls.count(candidate[0]));
+                auto result = impl.FinishPortCommand(trial, begin, AdminOperationKey(owner.id), AdminOperationKey(operation), active);
+                assert(result.at("error") == "session_changed" && !impl.preparingRange && !impl.controlChange);
+                active->enabled = true;
+                impl.Maintain();
+                assert(impl.retiringControls.empty() && readConfig() == initial);
+            }
             const auto enter = [&](const Id &requestId, bool dropReturn) {
                 const auto result = impl.ExecuteAdminCommand(begin, &owner.id, requestId, MaxAdminPayload, active);
                 assert(result.at("state") == "pending" && impl.sessions.size() == 1);
@@ -818,11 +838,11 @@ struct V2ServerTests
             begin["first_port"] = candidate[0];
             begin["last_port"] = uint32_t(candidate[1]) + 1;
             begin["revision"] = 1;
-            assert(impl.ControlPortCommand(begin, nullptr, &unconfirmed, {}).at("state") == "pending");
+            assert(impl.RunPortCommand(begin, nullptr, &unconfirmed, {}).at("state") == "pending");
             impl.controlChange->expires = Clock::now();
             impl.Maintain();
             assert(impl.controlHistory.back().at("state") == "rolled_back" && impl.portEnd == candidate[1]);
-            assert(impl.ControlPortCommand(begin, nullptr, &interruptedOperation, {}).at("state") == "pending");
+            assert(impl.RunPortCommand(begin, nullptr, &interruptedOperation, {}).at("state") == "pending");
         }
         {
             V2Server::Impl restored;

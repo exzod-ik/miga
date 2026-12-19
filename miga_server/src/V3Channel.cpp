@@ -246,7 +246,7 @@ bool V2Server::Impl::Hello3(Allocation3 &slot, int fd, const sockaddr_in &peer, 
     return Send(fd, peer, channel.helloReply);
 }
 
-void V2Server::Impl::FromClient3(Socket &socket, Bytes &plain)
+void V2Server::Impl::FromClient3(Socket &socket, Bytes &plain, Clock::time_point readAt)
 {
     if (!socket.enabled.load()) return;
     const bool v6 = (plain.front() >> 4) == 6;
@@ -263,24 +263,21 @@ void V2Server::Impl::FromClient3(Socket &socket, Bytes &plain)
     socket.channel3->tcp.Received(plain, received);
     socket.received.store(received.time_since_epoch().count(), std::memory_order_relaxed);
     socket.accepted.fetch_add(1, std::memory_order_relaxed);
-    if (v6 || (!diagnostics.active.load(std::memory_order_relaxed) &&
-               !diagnostics.load.enabled.load(std::memory_order_relaxed)))
-    {
-        tun.Write(plain.data(), plain.size());
-        return;
-    }
+    using Stages = miga::diagnostics::LoadCounters;
+    using server::Submission;
     const auto identity = socket.diagnosticIdentity;
-    if (diagnostics.Echo(plain.data(), plain.size(), identity, [&](uint8_t *p, size_t n) {
+    const bool watchPacket = !v6 && diagnostics.active.load(std::memory_order_relaxed);
+    if (watchPacket && diagnostics.Echo(plain.data(), plain.size(), identity, [&](uint8_t *p, size_t n) {
         Bytes wire;
         return Output3(socket, p, n, wire);
     })) return;
-    diagnostics.LoadPacket(miga::diagnostics::LoadCounters::ServerReceived, plain.data(), plain.size(), identity);
-    const auto watch = diagnostics.Outbound(plain.data(), plain.size(), identity);
+    const auto measurement = diagnostics.BeginPacket(Stages::ServerReceived, plain.data(), plain.size(), identity, readAt);
+    const auto watch = watchPacket ? diagnostics.Outbound(plain.data(), plain.size(), identity) : 0;
     if (watch && !(Get16(plain.data() + 6) & 0x1fff))
         diagnostics.TunMapped(watch, Get16(plain.data() + (plain[0] & 15) * 4));
-    const bool written = tun.Write(plain.data(), plain.size());
-    diagnostics.TunWritten(watch, written, plain.data(), plain.size());
-    diagnostics.LoadPacket(miga::diagnostics::LoadCounters::TunWritten, plain.data(), plain.size(), identity, written);
+    const auto output = Submission::Attempt([&] { return tun.Write(plain.data(), plain.size()); });
+    diagnostics.EndPacket(Stages::TunWritten, measurement, output);
+    if (watch) diagnostics.TunWritten(watch, output.result == Submission::Sent, plain.data(), plain.size());
 }
 
 void V2Server::Impl::Control3(const Endpoint3 &ep, Allocation3 &slot, Session &s,
@@ -387,7 +384,7 @@ void V2Server::Impl::Control3(const Endpoint3 &ep, Allocation3 &slot, Session &s
     Output3(socket, out.data(), out.size(), wire);
 }
 
-bool V2Server::Impl::ChannelInput3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size)
+bool V2Server::Impl::ChannelInput3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size, Clock::time_point readAt)
 {
     const Endpoint3 ep{ntohl(peer.sin_addr.s_addr), ntohs(peer.sin_port), AdmissionPort(fd)};
     const auto alloc = allocations3.find(ep);
@@ -427,7 +424,7 @@ bool V2Server::Impl::ChannelInput3(int fd, const sockaddr_in &peer, const uint8_
                             channel.replay, plain)) return false;
         if ((plain[0] >> 4) == 4 || (plain[0] >> 4) == 6)
         {
-            if (socket == session.active) FromClient3(*socket, plain);
+            if (socket == session.active) FromClient3(*socket, plain, readAt);
         }
         else
         {

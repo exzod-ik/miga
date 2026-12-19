@@ -206,6 +206,11 @@ void DnsTests() {
     assert(config.Domain("api.chat.example.com") == &config.servers[1]);
     config.servers[1].rules.wildcardDomainSuffixes.clear();
     assert(config.Domain("mail.example.com") == &config.servers[0]);
+    assert(config.Domain("EXAMPLE.COM") == &config.servers[0]);
+    assert(!config.Domain("notexample.com"));
+    config.servers[1].rules.wildcardDomainSuffixes = {"example.com"};
+    assert(!config.Domain("mail.example.com"));
+    config.servers[1].rules.wildcardDomainSuffixes.clear();
     config.servers[0].rules.wildcardDomainSuffixes.clear();
     config.servers[1].rules.domainRules = {"example.com"};
     auto aaaa = DnsPacket(5566, true, {0});
@@ -790,6 +795,7 @@ struct NetworkRuntimeTests {
         NoActiveServersTests(logger, source);
         LocalDnsTests(logger, source);
         SyntheticDnsNetworkTests(logger, source);
+        ResolverReloadTests(logger, source);
         FullRoutingTests(logger, source);
         PacketDelayTests();
         BootstrapDnsTests(logger, source);
@@ -1037,16 +1043,48 @@ struct NetworkRuntimeTests {
         Impl::Prepared reload;
         reload.config = std::make_shared<Configuration>(*runtime->config); reload.config->version = 2;
         std::swap(reload.config->servers[0], reload.config->servers[1]); reload.config->Index();
-        reload.routes = runtime->routes; reload.completion = std::make_shared<std::promise<bool>>();
+        reload.routes = runtime->routes; reload.completion = std::make_shared<std::promise<Impl::ReloadResult>>();
+        reload.revision = "applied";
         auto future = reload.completion->get_future(); runtime->prepared.emplace(std::move(reload));
         runtime->ApplyPrepared(); assert(runtime->config->version == 1);
         auto pending = pendingSends.begin()->first; SetEvent(pending->hEvent);
         runtime->ApplyPrepared(); assert(runtime->config->version == 1);
         for (const auto& item : pendingSends) SetEvent(item.first->hEvent);
-        runtime->ApplyPrepared(); assert(runtime->config->version == 2 && future.get());
+        runtime->ApplyPrepared(); assert(runtime->config->version == 2 && future.get() == "applied");
         assert(runtime->config->ById(1)->rules.processRules[0] == "chrome.exe");
         runtime->Send(packet, {}, false); assert(pendingSends.size() == 1);
         runtime->reinject.RequestStop(); runtime->reinject.Drain(); assert(pendingSends.empty());
+    }
+    static void ResolverReloadTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        auto packet = MakePacket(true);
+        runtime->directory.Observe(packet.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(100, "chrome.exe"), 10, 100}), Clock::now());
+        Receive(*runtime, packet);
+        Pump(*runtime);
+        const auto pinned = runtime->flows.Lookup(packet.view, packet.address.Timestamp, Clock::now());
+        assert(pinned.route.kind == FlowRoute::Kind::Tunnel);
+        (*packet.bytes)[33] = 0x10;
+        assert(packet.view.Read(packet.bytes->data(), packet.bytes->size()));
+        for (bool remove : {false, true}) {
+            Impl::Prepared next;
+            next.config = std::make_shared<Configuration>(*runtime->config);
+            ++next.config->version;
+            next.config->dnsResolverEnabled = !next.config->dnsResolverEnabled;
+            if (remove) next.config->servers.clear();
+            next.config->Index();
+            next.routes = runtime->routes;
+            runtime->prepared.emplace(std::move(next));
+            runtime->ApplyPrepared();
+            const auto current = runtime->flows.Lookup(packet.view, ++packet.address.Timestamp, Clock::now());
+            assert(current.generation == pinned.generation);
+            assert(current.route.kind == (remove ? FlowRoute::Kind::Unavailable : FlowRoute::Kind::Tunnel));
+            const auto before = submissions.size();
+            Receive(*runtime, packet);
+            Pump(*runtime);
+            if (remove) assert(submissions.size() == before);
+            else assert(submissions.size() == before + 1 && submissions.back() != *packet.bytes);
+        }
     }
     static void NoActiveServersTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
@@ -1605,8 +1643,20 @@ struct NetworkRuntimeTests {
         assert(submissions.back() == *localTcp.bytes);
         auto candidate = std::make_shared<miga::v2::V2Transport>(miga::v2::Invitation{}, htonl(0xcb007101), INVALID_SOCKET);
         miga::v2::ProtocolV2SessionTestAccess::SetControl(candidate->native, 54000, 24000);
-        auto candidates = std::make_shared<std::vector<std::weak_ptr<ClientSession>>>();
-        candidates->push_back(candidate);
+        Configuration indexed;
+        for (size_t i = 0; i < 64; ++i) {
+            auto peer = std::make_shared<Transport>();
+            peer->destination = htonl(0xcb007100 + static_cast<uint32_t>(i % 32));
+            indexed.servers.push_back({{}, peer});
+        }
+        indexed.Index();
+        assert(indexed.controlPeers.count(0xcb007101) == 2);
+        assert(!indexed.controlPeers.contains(0xc0000201));
+        indexed.servers.clear();
+        indexed.Index();
+        assert(indexed.controlPeers.empty());
+        auto candidates = std::make_shared<NetworkRuntime::Impl::PreparingSessions>();
+        candidates->emplace(0xcb007101, candidate);
         runtime->preparingSessions.store(candidates);
         auto control = MakePacket(false, 54000, 24000);
         Receive(*runtime, control);

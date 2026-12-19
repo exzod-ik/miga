@@ -73,7 +73,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_miga_android_ProtocolV2Native_open(J
         if (dataSocket < 0) return 0;
         context->session = std::make_shared<ProtocolV2Session>(invitation, htonl(static_cast<uint32_t>(ip)), dataSocket,
             legacy ? ProtocolV2Session::LoginMode::LegacyUtc : ProtocolV2Session::LoginMode::Challenge,
-            mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent);
+            MobilePathOptions{mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent != 0});
         if (limitToV20) context->session->LimitToV20();
         else if (automatic) context->session->SetTransportOffer(miga::v3::Revision,
             [owner = context.get()](uint32_t) { owner->transfer.store(true); });
@@ -301,7 +301,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_miga_android_ProtocolV2Native_reb
         return JNI_FALSE;
     }
     try {
-        if (!context->session->RebindSockets(dataCopy, controlCopy, mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent)) {
+        if (!context->session->RebindSockets(dataCopy, controlCopy, MobilePathOptions{mobile == JNI_TRUE, warmupCount, warmupSize, warmupFill, warmupPause, warmupContent != 0})) {
             close(dataCopy);
             close(controlCopy);
             return JNI_FALSE;

@@ -127,6 +127,8 @@
     <ClInclude Include="include\ServerProtocol.h" />
     <ClInclude Include="include\TunDevice.h" />
     <ClInclude Include="include\DatagramLoop.h" />
+    <ClInclude Include="include\PollStatus.h" />
+    <ClInclude Include="include\DatagramBatchSend.h" />
     <ClCompile Include="src\ClientStore.cpp" />
     <ClInclude Include="src\V2ServerInternal.h" />
     <ClInclude Include="src\TcpHandover.h" />
@@ -135,6 +137,7 @@
     <ClCompile Include="src\V3Channel.cpp" />
     <ClCompile Include="src\V2ServerAdmin.cpp" />
     <ClCompile Include="src\V2ServerData.cpp" />
+    <ClCompile Include="src\ServerCommands.cpp" />
     <ClCompile Include="..\Shared\ProtocolV2.cpp" />
     <ClCompile Include="..\Shared\ProtocolV3.cpp" />
     <ClCompile Include="..\Shared\DiagnosticLoad.cpp" />
@@ -159,6 +162,7 @@
     <ClInclude Include="..\Shared\ControlPortSignature.h" />
     <ClInclude Include="..\Shared\DiagnosticLoad.h" />
     <ClInclude Include="include\DiagnosticControl.h" />
+    <ClInclude Include="include\PacketTimings.h" />
     <ClInclude Include="include\DiagnosticLoadSocket.h" />
     <ClInclude Include="include\DiagnosticNetworkStats.h" />
     <ClInclude Include="include\InterfaceIpCache.h" />

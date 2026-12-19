@@ -86,7 +86,7 @@ public partial class ManagedServerViewModel
             $"На сервере «{DisplayName}» изменился ключ. Сверьте отпечатки с данными на VPS.{changes}\n\nПринять изменения и включить управление?",
             "Подтвердить привязку", defaultYes: false)) return;
 
-        await UpdateServerDemoStatusAsync(observed);
+        await UpdateServiceStatusAsync(observed);
         if (!CanManageInstalled) _dialogService.ShowWarning("Не удалось подтвердить ключи. Проверьте состояние сервера.");
     }
 
@@ -139,7 +139,7 @@ public partial class ManagedServerViewModel
             {
                 InvalidateManagementBinding();
                 ResetLifecycle();
-                await UpdateServerDemoStatusAsync();
+                await UpdateServiceStatusAsync();
                 _dialogService.ClosePersistent(notification, title, confirmation.FullRemoval
                     ? "Компоненты и резервные копии MIGA удалены с сервера."
                     : "Служба удалена с сервера. Запись осталась в списке.");
@@ -152,8 +152,8 @@ public partial class ManagedServerViewModel
             }
             ResetLifecycle();
             SetServerState(ServerState.InstallationCheckFailed);
-            ServerDemoStatus = "Удаление не завершено. Этап — " + ServerLifecycle.Partial(reply.Reason) + ".";
-            _dialogService.ClosePersistent(notification, title, ServerDemoStatus + " Проверьте состояние сервера через диагностику перед дальнейшими действиями.", isError: true);
+            ServiceStatus = "Удаление не завершено. Этап — " + ServerLifecycle.Partial(reply.Reason) + ".";
+            _dialogService.ClosePersistent(notification, title, ServiceStatus + " Проверьте состояние сервера через диагностику перед дальнейшими действиями.", isError: true);
         }
         catch
         {

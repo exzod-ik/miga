@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.miga.core.DatagramTransport
+import org.miga.core.DeferredTcp
 import org.miga.core.ReceivedDatagram
 
 internal class ProtocolV2Transport(private val context: Context, initialNetwork: Network, initialProfile: ServerSession,
@@ -71,9 +72,12 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
         var sent = 0
         try {
             pendingTcp?.drain(now) { packet ->
-                val bytes = path.encode(packet) ?: return@drain
-                path.socket.send(DatagramPacket(bytes, bytes.size, server, path.port))
+                val bytes = path.encode(packet) ?: return@drain null
+                val datagram = DatagramPacket(bytes, bytes.size, server, path.port)
+                val submitted = System.nanoTime()
+                path.socket.send(datagram)
                 sent++
+                submitted
             }
         } catch (_: java.io.IOException) {
             Log.w(TAG, "Resume TCP send failed")
@@ -356,8 +360,7 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
                 val previousPath = ProtocolV2Native.probePath(handle)
                 val rebound = ParcelFileDescriptor.fromDatagramSocket(freshData).use { dataFd ->
                     ParcelFileDescriptor.fromDatagramSocket(freshControl).use { controlFd ->
-                        ProtocolV2Native.rebind(handle, dataFd.fd, controlFd.fd, mobile,
-                            warmup.count, warmup.size, warmup.fill, warmup.pauseMs, warmup.content)
+                        ProtocolV2Native.rebind(handle, dataFd.fd, controlFd.fd, mobile, warmup)
                     }
                 }
                 check(rebound) { "Protocol v2 session rebind failed" }
@@ -411,7 +414,7 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             else ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
                     handle = ProtocolV2Native.open(profile.invitation, profile.serverIp, dataFd.fd, controlFd.fd,
-                        legacy, mobile, warmup.count, warmup.size, warmup.fill, warmup.pauseMs, warmup.content,
+                        legacy, mobile, warmup,
                         profile.transport == "auto", limitToV20)
                 }
             }
@@ -586,10 +589,10 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
     override fun lease(): DatagramTransport = object : DatagramTransport {
         private val retired = AtomicBoolean()
         private val deferred = PendingTcp()
-        override fun deferTcp(packet: ByteArray): Boolean = synchronized(lock) {
+        override fun deferTcp(packet: ByteArray, observation: DeferredTcp): Boolean = synchronized(lock) {
             if (retired.get() || closed || !confirmed || active3 == null) return@synchronized false
             pendingTcp = deferred
-            deferred.offer(packet, SystemClock.elapsedRealtime())
+            deferred.offer(packet, SystemClock.elapsedRealtime(), observation)
         }
         override fun receive() = receiveUntil(retired::get)
         override fun send(bytes: ByteArray, destinationPort: Int) = sendOnLease(bytes, destinationPort, null)
@@ -626,46 +629,31 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
 
 private const val TAG = "MigaUdpBuffer"
 private const val DATA_RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
-internal const val UDP_PATH_WARMUP = true
 private const val UDP_WARMUP_COUNT_KEY = "udp_path_warmup_count"
 private const val UDP_WARMUP_SIZE_KEY = "udp_path_warmup_size"
 private const val UDP_WARMUP_FILL_KEY = "udp_path_warmup_fill"
 private const val UDP_WARMUP_PAUSE_KEY = "udp_path_warmup_pause"
 private const val UDP_WARMUP_CONTENT_KEY = "udp_path_warmup_content"
 
-internal data class UdpWarmupConfig(
-    val count: Int,
-    val size: Int,
-    val fill: Int,
-    val pauseMs: Int,
-    val content: Int,
-)
-
 internal fun udpWarmupConfig(context: Context): UdpWarmupConfig {
     val prefs = context.getSharedPreferences("vpn_diagnostics", 0)
-    val defaultCount = if (UDP_PATH_WARMUP) 1 else 0
-    val rawCount = prefs.getInt(UDP_WARMUP_COUNT_KEY, defaultCount)
-    val count = if (!UDP_PATH_WARMUP) 0 else when {
-        rawCount <= 0 -> 0
-        rawCount == 1 -> 1
-        else -> 6
-    }
     return UdpWarmupConfig(
-        count = count,
-        size = prefs.getInt(UDP_WARMUP_SIZE_KEY, 1000).coerceIn(1, 1400),
-        fill = prefs.getInt(UDP_WARMUP_FILL_KEY, 0) and 0xFF,
-        pauseMs = prefs.getInt(UDP_WARMUP_PAUSE_KEY, 150).coerceIn(0, 1000),
-        content = if (prefs.getInt(UDP_WARMUP_CONTENT_KEY, 0) == 1) 1 else 0,
-    )
+        count = prefs.getInt(UDP_WARMUP_COUNT_KEY, 1),
+        size = prefs.getInt(UDP_WARMUP_SIZE_KEY, 1000),
+        fill = prefs.getInt(UDP_WARMUP_FILL_KEY, 0),
+        pauseMs = prefs.getInt(UDP_WARMUP_PAUSE_KEY, 150),
+        content = prefs.getInt(UDP_WARMUP_CONTENT_KEY, 0),
+    ).normalized()
 }
 
 internal fun setUdpWarmupConfig(context: Context, config: UdpWarmupConfig) {
+    val options = config.normalized()
     context.getSharedPreferences("vpn_diagnostics", 0).edit()
-        .putInt(UDP_WARMUP_COUNT_KEY, config.count.coerceIn(0, 6))
-        .putInt(UDP_WARMUP_SIZE_KEY, config.size.coerceIn(1, 1400))
-        .putInt(UDP_WARMUP_FILL_KEY, config.fill and 0xFF)
-        .putInt(UDP_WARMUP_PAUSE_KEY, config.pauseMs.coerceIn(0, 1000))
-        .putInt(UDP_WARMUP_CONTENT_KEY, if (config.content == 1) 1 else 0)
+        .putInt(UDP_WARMUP_COUNT_KEY, options.count)
+        .putInt(UDP_WARMUP_SIZE_KEY, options.size)
+        .putInt(UDP_WARMUP_FILL_KEY, options.fill)
+        .putInt(UDP_WARMUP_PAUSE_KEY, options.pauseMs)
+        .putInt(UDP_WARMUP_CONTENT_KEY, options.content)
         .apply()
 }
 

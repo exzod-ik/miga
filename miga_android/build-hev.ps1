@@ -3,8 +3,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$requiredNdk = '30.0.16248370'
-$requiredCommit = '9a06bc6e7989da54e3d32ff701ef7a7ce4995d3a'
+$manifest = Join-Path $PSScriptRoot 'hev.properties'
+$version = ConvertFrom-StringData (Get-Content -LiteralPath $manifest -Raw)
+$requiredNdk = $version.ndk
+$requiredCommit = $version.commit
+$recipeHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$manifestHash = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
 $ndkBuild = Join-Path $NdkPath 'ndk-build.cmd'
 $properties = Join-Path $NdkPath 'source.properties'
 if (-not (Test-Path -LiteralPath $ndkBuild) -or -not (Test-Path -LiteralPath $properties)) {
@@ -18,7 +22,7 @@ $repoRoot = Split-Path $PSScriptRoot -Parent
 $work = New-MigaBuildWorkspace $repoRoot
 try {
     $source = Join-Path $work 'jni'
-    & git clone --depth 1 --branch 2.17.1 --recurse-submodules https://github.com/heiher/hev-socks5-tunnel.git $source
+    & git clone --depth 1 --branch $version.tag --recurse-submodules https://github.com/heiher/hev-socks5-tunnel.git $source
     if ($LASTEXITCODE -ne 0) { throw 'Could not obtain pinned hev-socks5-tunnel source' }
     $actual = (& git -C $source rev-parse HEAD).Trim()
     if ($actual -ne $requiredCommit) { throw "Unexpected hev-socks5-tunnel commit: $actual" }
@@ -54,7 +58,10 @@ try {
         $library = Join-Path $work "libs\$abi\libhev-socks5-tunnel.so"
         $abiDirectory = Join-Path $destination $abi
         New-Item -ItemType Directory -Force -Path $abiDirectory | Out-Null
+        $hash = (Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash.ToLowerInvariant()
         Copy-Item -LiteralPath $library -Destination (Join-Path $abiDirectory 'libhev-socks5-tunnel.so')
+        @("abi=$abi", "commit=$actual", "ndk=$installed", "manifest=$manifestHash", "recipe=$recipeHash", "binary=$hash") |
+            Set-Content -LiteralPath (Join-Path $abiDirectory 'libhev-socks5-tunnel.sha256') -Encoding ascii
     }
     Write-Output 'Built four ABI libraries under Build/android/jni.'
 } finally {

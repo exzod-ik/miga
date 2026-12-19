@@ -49,7 +49,21 @@ def adapter(root, arguments):
     elif command == 'systemctl':
         operation = args[0]
         service = args[-1]
-        if operation == 'is-active':
+        if service == 'miga-rx-ring.service':
+            if operation == 'is-active':
+                code = 0 if state['rx_active'] else 3
+            elif operation == 'is-enabled':
+                output = state['rx_enabled']
+            elif operation in ('stop', 'start', 'restart'):
+                state['rx_active'] = operation != 'stop'
+                if operation == 'restart':
+                    state['ring'] = state['secondary_ring'] = '4096'
+                    code = int(failure == 'rx')
+            elif operation in ('enable', 'disable'):
+                state['rx_enabled'] = operation + 'd'
+            else:
+                raise AssertionError(arguments)
+        elif operation == 'is-active':
             code = 0 if state['active'] else 3
         elif operation == 'is-enabled':
             output = state['enabled']
@@ -66,9 +80,6 @@ def adapter(root, arguments):
                     (root / 'var/lib/miga/identity').write_bytes(bytes(32) + bytes(range(32)) + bytes(32))
                 if failure == 'start':
                     code = 1
-        elif operation == 'restart' and service == 'miga-rx-ring.service':
-            state['ring'] = '4096'
-            code = int(failure == 'rx')
         elif operation in ('enable', 'disable'):
             if service == migration.module.SERVICE:
                 state['enabled'] = 'enabled' if operation == 'enable' else 'disabled'
@@ -92,6 +103,10 @@ def adapter(root, arguments):
             code = int(failure == 'icmp')
         else:
             raise AssertionError(arguments)
+    elif command == 'ethtool' and args[:3] == ['-G', 'ens3', 'rx']:
+        state['ring'] = args[3]
+    elif command == 'ethtool' and args[:3] == ['-G', 'ens4', 'rx']:
+        state['secondary_ring'] = args[3]
     elif command in ('conntrack', 'ethtool'):
         if args:
             raise AssertionError(arguments)
@@ -153,6 +168,8 @@ class IntegratedEnvironment(migration.Environment):
         super().__init__(*args, **kwargs)
         self.rules['filter'].append(migration.ICMP[:])
         self.original_rules = copy.deepcopy(self.rules)
+        self.rx_active = False
+        self.rx_enabled = 'disabled'
 
     def install(self, arguments):
         stage = self.root / 'stage'
@@ -176,7 +193,7 @@ class IntegratedEnvironment(migration.Environment):
             f'[ "$1" = --version ] || exit 99\nprintf "{version}\\n"\n'
         ).encode('utf-8'))
         os.chmod(stage / 'miga_server', 0o755)
-        state = dict(active=self.active, enabled=self.enabled, ring=self.ring, forwarding=self.forwarding,
+        state = dict(rx_active=self.rx_active, rx_enabled=self.rx_enabled, secondary_ring='1024', active=self.active, enabled=self.enabled, ring=self.ring, forwarding=self.forwarding,
                      rules=self.rules, failure=self.failure, commands=[], install_receipt='--install-receipt' in arguments)
         state_path = self.root / 'fixture-state.json'
         state_path.write_text(json.dumps(state))
@@ -193,6 +210,8 @@ class IntegratedEnvironment(migration.Environment):
                                   env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
         state = json.loads(state_path.read_text())
         self.active, self.enabled, self.ring, self.forwarding, self.rules = (state[key] for key in ('active', 'enabled', 'ring', 'forwarding', 'rules'))
+        self.rx_active, self.rx_enabled = state['rx_active'], state['rx_enabled']
+        self.secondary_ring = state['secondary_ring']
         self.installer_commands = state['commands']
         self.installer_stdout, self.installer_stderr = response.stdout, response.stderr
         response.check_returncode()
@@ -346,6 +365,31 @@ class InstallerIntegrationTests(unittest.TestCase):
             self.assertNotIn(migration.NAT, env.rules['nat'])
             self.assertIn(migration.SHARED_NAT, env.rules['nat'])
 
+    def test_new_install_restores_rx(self):
+        for failure, existing in (('rx', False), ('binary', False), ('sysctl', True), ('start', True)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                env = IntegratedEnvironment(Path(directory), failure=failure, active=False)
+                was_active = failure == 'start'
+                was_enabled = 'enabled' if was_active else 'disabled'
+                env.rx_active, env.rx_enabled = was_active, was_enabled
+                for name in env.initial_files:
+                    if not existing or name not in migration.module.RX_FILES:
+                        env.path(name).unlink()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    env.install(('bash', 'install-v2.sh', 'server.example', 'ens3'))
+                self.assertIn(['systemctl', 'restart', migration.module.RX_SERVICE], env.installer_commands, env.installer_stderr)
+                self.assertIn(['ethtool', '-G', 'ens3', 'rx', '512'], env.installer_commands)
+                self.assertEqual(env.ring, '512')
+                self.assertEqual(env.secondary_ring, '1024')
+                self.assertEqual(env.rx_active, was_active)
+                self.assertEqual(env.rx_enabled, was_enabled)
+                self.assertNotIn('rx_restore_incomplete', env.installer_stderr)
+                for name in migration.module.RX_FILES:
+                    if existing:
+                        self.assertEqual(env.path(name).read_bytes(), env.initial_files[name])
+                    else:
+                        self.assertFalse(env.path(name).exists())
+
     def test_actual_install_failures_restore_snapshot(self):
         for failure in ('rx', 'binary', 'sysctl', 'start', 'icmp', 'ports', 'subnet'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
@@ -381,6 +425,23 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--python':
         root = Path(sys.argv[2])
         sys.argv = sys.argv[3:]
-        embedded_python(root)
+        if sys.argv[0].endswith('update-v2.py'):
+            def fixture_path(path):
+                return root / path.lstrip('/') if str(path).startswith('/') else Path(path)
+
+            def command(*args, check=True):
+                if args[0] == 'cp':
+                    shutil.copy2(*args[-2:])
+                    return
+                reply = adapter(root, list(args))
+                if check:
+                    reply.check_returncode()
+                return reply
+            with patch.object(migration.module, 'Path', side_effect=fixture_path), \
+                    patch.object(migration.module, 'rings', return_value={'ens3': '512', 'ens4': '1024'}), \
+                    patch.object(migration.module, 'run', side_effect=command):
+                migration.module.installation_rx(Path(sys.argv[2]), sys.argv[1] == '--restore-rx')
+        else:
+            embedded_python(root)
     else:
         unittest.main()

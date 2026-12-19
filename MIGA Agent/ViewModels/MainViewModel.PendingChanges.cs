@@ -10,6 +10,7 @@ public partial class MainViewModel
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
     private string _applyPreparedError = "";
 
+    private readonly ProfileAccessPreparation _profilePreparation;
     private ClientConfig? _effectiveConfig;
     private bool _restoringEdits;
     private PendingEdits? _pendingOptions;
@@ -246,7 +247,12 @@ public partial class MainViewModel
         bool committed = false;
         try
         {
-            await PrepareEditedAccessAsync(desired, previous.Config, imported);
+            var edits = _pendingInvitations.Keys.Union(_pendingPortUpdates.Keys, StringComparer.Ordinal)
+                .ToDictionary(id => id, id => new ProfileAccessEdit(
+                    _pendingInvitations.GetValueOrDefault(id),
+                    Servers.FirstOrDefault(tab => tab.ProfileId == id)?.StoredCredentialId ?? id,
+                    _pendingPortUpdates.GetValueOrDefault(id)?.ToArray() ?? []), StringComparer.Ordinal);
+            await _profilePreparation.PrepareAsync(desired, previous.Config, edits, imported);
             if (hasPendingChoices) plan!.RebindChoices(desired);
 
             bool changed = previous.RequiresMigration || !SameConfig(previous.Config, desired);
@@ -254,42 +260,54 @@ public partial class MainViewModel
             {
                 return true;
             }
-            var revision = (changed || previous.Revision == null
-                ? await _configService.TrySaveWithRevisionAsync(desired, previous) : previous.Revision) ??
-                throw new IOException("Конфигурация изменилась во время сохранения. Правки остались в открытом окне.");
-            var written = new ClientConfigSnapshot(desired, revision, false);
-
-            if (applyToService)
+            bool reconnect = false, stopWithoutRoute = false;
+            var transaction = new ConfigurationTransaction(_configService, previous);
+            var result = await transaction.CommitAsync(desired, changed, Apply, Restore);
+            if (!result.Applied)
             {
+                _exchangeNeedsReload = result.NeedsReload;
+                ApplyPreparedError = $"{result.Failure} Правки остались в открытом окне.";
+                _dialogService.ShowWarning(ApplyPreparedError);
+                UpdatePendingEdits();
+                return false;
+            }
+
+            async Task<string?> Apply(string revision)
+            {
+                if (!applyToService) return null;
                 await UpdateServiceStatusAsync(reportError: false);
-                bool reconnect = _localState == ServiceControllerStatus.Running && ReconnectRequired &&
-                    previous.Config.Servers.Any(HasVpnAccess);
-                bool stopWithoutRoute = _localState == ServiceControllerStatus.Running &&
-                    previous.Config.Servers.Any(HasVpnAccess) && !desired.Servers.Any(HasVpnAccess) &&
+                bool running = _localState == ServiceControllerStatus.Running;
+                bool hadAccess = previous.Config.Servers.Any(HasVpnAccess);
+                reconnect = running && ReconnectRequired && hadAccess;
+                stopWithoutRoute = running && hadAccess && !desired.Servers.Any(HasVpnAccess) &&
                     previous.Config.Servers.Where(HasVpnAccess).All(old =>
                         !desired.Servers.Any(entry => entry.ProfileId == old.ProfileId && !entry.HiddenFromRoutes));
-                bool success = stopWithoutRoute ? await StopLocalServiceAsync() : reconnect
-                    ? await RestartTunnelAsync(revision, desired)
-                    : _localState == ServiceControllerStatus.Stopped || _localState == ServiceControllerStatus.Running &&
-                        await ReloadLocalServiceAsync(desired, expectedRevision: revision, reportOutcome: false);
-                if (!success)
+                if (stopWithoutRoute)
                 {
-                    if (changed)
-                    {
-                        var priorRevision = await _configService.TryRestoreAsync(previous, written) ??
-                            throw new IOException("Не удалось восстановить действующую конфигурацию. Правки остались в открытом окне.");
-                        if (reconnect || stopWithoutRoute && _localState == ServiceControllerStatus.Stopped)
-                            _exchangeNeedsReload = !await RestartTunnelAsync(priorRevision, previous.Config);
-                        else if (_localState == ServiceControllerStatus.Running)
-                            _exchangeNeedsReload = !await ReloadLocalServiceAsync(previous.Config, expectedRevision: priorRevision, reportOutcome: false);
-                    }
-                    ApplyPreparedError = "Локальная служба не подтвердила применение. Правки остались в открытом окне.";
-                    _dialogService.ShowWarning(ApplyPreparedError);
-                    UpdatePendingEdits();
-                    return false;
+                    if (!await StopLocalServiceAsync()) return "Не удалось остановить туннель.";
                 }
+                else if (reconnect)
+                {
+                    if (!await RestartTunnelAsync(revision, desired)) return "Не удалось перезапустить туннель.";
+                }
+                else if (running) await ReloadLocalServiceAsync(desired, revision);
+                else if (_localState != ServiceControllerStatus.Stopped) return "Служба меняет состояние.";
                 _runningRoutingMode = _localState == ServiceControllerStatus.Running ? desired.RoutingMode : null;
                 ResetHomeSessionStatus();
+                return null;
+            }
+
+            async Task<bool> Restore(string prior)
+            {
+                try
+                {
+                    if (reconnect || stopWithoutRoute && _localState == ServiceControllerStatus.Stopped)
+                        return await RestartTunnelAsync(prior, previous.Config);
+                    if (_localState == ServiceControllerStatus.Running)
+                        await ReloadLocalServiceAsync(previous.Config, prior);
+                    return true;
+                }
+                catch (Exception) { return false; }
             }
 
             committed = true;
@@ -343,40 +361,5 @@ public partial class MainViewModel
         }
         finally { _restartingTunnel = false; }
         return await StartLocalServiceAsync(revision, config);
-    }
-
-    private async Task PrepareEditedAccessAsync(ClientConfig desired, ClientConfig previous, Dictionary<string, string> imported)
-    {
-        var existingIds = previous.Servers.Select(entry => entry.ProfileId).ToHashSet(StringComparer.Ordinal);
-        bool stopped = _pendingPortUpdates.Count != 0 &&
-            await Task.Run(_localService.GetStatus) == ServiceControllerStatus.Stopped;
-        try
-        {
-            if (stopped) await Task.Run(_localService.Start);
-            foreach (var entry in desired.Servers)
-            {
-                if (entry.ProfileId is not { } id ||
-                    !_pendingInvitations.ContainsKey(id) && !_pendingPortUpdates.ContainsKey(id)) continue;
-                if (!imported.TryGetValue(id, out var actual))
-                {
-                    var invitation = await ReadExchangeAccessAsync(id);
-                    actual = await _profileAccess.ImportNewAsync(invitation, []);
-                    imported.Add(id, actual);
-                    if (_pendingPortUpdates.TryGetValue(id, out var updates))
-                        foreach (var update in updates) await _profileAccess.UpdateControlPortsAsync(actual, update);
-                }
-                if (existingIds.Contains(id))
-                    entry.CredentialId = actual;
-                else
-                {
-                    UserPackageExchange.RemapProfileId(desired, id, actual);
-                    entry.ProfileId = actual;
-                }
-            }
-        }
-        finally
-        {
-            if (stopped) await Task.Run(_localService.Stop);
-        }
     }
 }

@@ -253,7 +253,7 @@ function validIp(string $value): bool {
     return count($parts) === 1 || strcmp(inet_pton($parts[0]), inet_pton($parts[1])) <= 0;
 }
 
-function universalIp(string $value): bool {
+function androidPublicIp(string $value): bool {
     $parts = explode('/', $value);
     $range = explode('-', $parts[0]);
     $first = ip2long($range[0]);
@@ -297,12 +297,10 @@ function rules(string $platform, array $input): array {
             if ($kind === 'apps' && $platform === 'windows') {
                 $inherit = str_ends_with($value, ' /children');
                 if ($inherit) $value = rtrim(substr($value, 0, -10));
-                $key = strtolower($value);
-                ensure(!isset($seenApps[$key]) || $seenApps[$key] === $inherit, 'Укажите один вариант наследования для приложения');
-                $seenApps[$key] = $inherit;
-                if ($inherit) $children[$value] = true;
             }
-            ensure(strlen($value) <= 255 && ++$total <= 1000, 'До 1000 правил, каждое до 255 байт');
+            ensure(++$total <= 1000, 'До 1000 правил');
+            if ($kind !== 'apps' || $platform !== 'windows')
+                ensure(strlen($value) <= 255, 'До 255 байт на правило');
             if ($kind === 'domains') {
                 $value = strtolower(rtrim($value, '.'));
                 $base = str_starts_with($value, '*.') ? substr($value, 2) : $value;
@@ -310,9 +308,23 @@ function rules(string $platform, array $input): array {
                     filter_var($base, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME), 'Проверьте домены. Используйте ASCII или Punycode');
             } elseif ($kind === 'ips') {
                 ensure(validIp($value), 'Проверьте адреса IPv4, диапазоны и CIDR');
-                if ($platform === 'universal') ensure(universalIp($value), 'В универсальном списке IPv4 не должны пересекаться с сетями, исключёнными на Android');
+                if ($platform === 'android' || $platform === 'universal')
+                    ensure(androidPublicIp($value), "Правило $value пересекается с сетью, исключённой на Android");
             } elseif ($platform === 'windows') {
-                ensure((bool)preg_match('~^[^<>:"/\\\\|?*\x00-\x1f]+\.exe$~iD', $value), 'Укажите имена процессов Windows с расширением .exe');
+                $length = preg_match_all('/./us', $value);
+                $dot = strrpos($value, '.');
+                ensure($dot !== false && $dot > 0 && !str_ends_with($value, '.') &&
+                    preg_match('~^[^<>:"/\\\\|?*\p{Cc}]+$~uD', $value) === 1 &&
+                    $length + preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $value) <= 255,
+                    'Укажите имя файла процесса Windows с расширением, до 255 символов');
+                $matches = preg_grep('~\A'.preg_quote($value, '~').'\z~iu', $seenApps[$length] ?? []);
+                ensure($matches !== false);
+                if ($matches) {
+                    ensure(isset($children[reset($matches)]) === $inherit, 'Укажите один вариант наследования для приложения');
+                    continue;
+                }
+                $seenApps[$length][] = $value;
+                if ($inherit) $children[$value] = true;
             } else {
                 ensure((bool)preg_match('/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/D', $value), 'Укажите пакеты Android');
             }

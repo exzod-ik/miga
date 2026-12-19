@@ -15,6 +15,7 @@
 #include <chrono>
 #include "ProtocolV2.h"
 #include "DiagnosticLoadSocket.h"
+#include "PacketTimings.h"
 
 namespace miga::v2 { struct V2ServerTests; }
 
@@ -39,7 +40,17 @@ public:
     void Inbound(const uint8_t* packet, size_t length);
     std::atomic<bool> active{false};
     DiagnosticLoadSocket load;
-    void LoadPacket(miga::diagnostics::LoadCounters::Stage stage, const uint8_t* packet, size_t size, uint32_t client, bool success = true);
+    using Clock = std::chrono::steady_clock;
+    miga::server::PacketTimings timings;
+    struct Measurement {
+        miga::diagnostics::Probe probe;
+        Clock::time_point started;
+        uint32_t client;
+        miga::server::PacketTimings::Counters* path;
+    };
+    Measurement BeginPacket(miga::diagnostics::LoadCounters::Stage stage, const uint8_t* packet, size_t size,
+                            uint32_t client, Clock::time_point started);
+    void EndPacket(miga::diagnostics::LoadCounters::Stage stage, const Measurement& measurement, miga::server::Submission output);
 private:
     using PortIndex = std::array<std::array<std::atomic<uint64_t>, 1024>, 2>;
     PortIndex outboundPorts_{}, inboundPorts_{};

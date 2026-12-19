@@ -748,9 +748,9 @@ bool V2Server::Initialize(const std::string &path)
     }
     return impl_->Initialize(path);
 }
-void V2Server::Run(const std::atomic<bool> &running)
+bool V2Server::Run(const std::atomic<bool> &running)
 {
-    impl_->Run(running);
+    return impl_->Run(running);
 }
 
 bool V2Server::Impl::Initialize(const std::string &path)
@@ -1058,67 +1058,127 @@ std::set<uint16_t> V2Server::Impl::ScheduledControls(const ControlRange &range, 
     return required;
 }
 
-bool V2Server::Impl::OpenControl(uint16_t port)
+bool V2Server::Impl::ChangeControlRangeRule(const ControlRange &range, bool add)
 {
-    if (controls.count(port))
-        return true;
-    const int fd = BindPort(port, 256 * 1024, listenAddress);
-    if (fd < 0)
-        return false;
-    if (firewall && !Allow(port, true))
-    {
-        close(fd);
-        return false;
-    }
-    controls.emplace(port, fd);
-    return true;
+    const auto ports = std::to_string(range[0]) + ":" + std::to_string(range[1]);
+    return RunCommand({"iptables", "-w", add ? "-A" : "-D", "MIGA_V2_UDP", "-p", "udp", "--dport", ports, "-j", "DROP"});
 }
 
 bool V2Server::Impl::SetControlRangeDrop(const ControlRange &range, bool add)
 {
-    const auto ports = std::to_string(range[0]) + ":" + std::to_string(range[1]);
-    if (add)
-    {
-        if (!RunCommand({"iptables", "-w", "-A", "MIGA_V2_UDP", "-p", "udp", "--dport", ports, "-j", "DROP"}))
-            return false;
-        controlFirewallRanges.insert(range);
-        return true;
-    }
-    if (!RunCommand({"iptables", "-w", "-D", "MIGA_V2_UDP", "-p", "udp", "--dport", ports, "-j", "DROP"}))
-        return false;
-    controlFirewallRanges.erase(range);
+    if (!ChangeControlRangeRule(range, add)) return false;
+    if (add) controlFirewallRanges.insert(range);
+    else controlFirewallRanges.erase(range);
     return true;
 }
 
-void V2Server::Impl::PruneControlRangeDrops()
+V2Server::Impl::ControlPortPlan::~ControlPortPlan()
 {
-    const ControlRange current{portStart, portEnd};
-    for (auto it = controlFirewallRanges.begin(); it != controlFirewallRanges.end();)
+    for (auto &entry : opened) close(entry.second);
+    for (auto &entry : retiring) close(entry.second);
+}
+
+void V2Server::Impl::ControlPortPlan::Execute()
+{
+    for (auto it = retiring.begin(); it != retiring.end();)
     {
-        const auto range = *it++;
-        if (range != current && (!controlChange || range != controlChange->range) &&
-            !SetControlRangeDrop(range, false))
-            logger.log(LOGGER_LEVEL_WARNING, "control_port_range_cleanup_pending");
+        if (firewall && !ChangeAllowRule(it->first, false))
+        {
+            ++it;
+            continue;
+        }
+        close(it->second);
+        it = retiring.erase(it);
+    }
+    for (auto it = obsolete.begin(); it != obsolete.end();)
+    {
+        if (ChangeControlRangeRule(*it, false)) ++it;
+        else it = obsolete.erase(it);
+    }
+    if (candidate && firewall)
+    {
+        rangeInstalled = ChangeControlRangeRule(candidate->range, true);
+        if (!rangeInstalled) return;
+    }
+    for (const auto port : missing)
+    {
+        const int fd = BindPort(port, receiveBytes, address);
+        const int track = 1;
+        if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &track, sizeof(track)) != 0 ||
+            (firewall && !ChangeAllowRule(port, true)))
+        {
+            if (fd >= 0) close(fd);
+            failed = port;
+            if (candidate) break;
+            continue;
+        }
+        opened.emplace(port, fd);
     }
 }
 
-void V2Server::Impl::CloseUnusedControls(const std::set<uint16_t> &required)
+void V2Server::Impl::PlanControlPorts(ControlPortPlan &plan, const std::set<uint16_t> &required)
 {
+    plan.revision = controlRevision;
+    plan.address = listenAddress;
+    plan.firewall = firewall;
+    plan.receiveBytes = enable3 ? 8 * 1024 * 1024 : 256 * 1024;
+    for (auto port : required)
+        if (!controls.count(port)) plan.missing.insert(port);
+}
+
+void V2Server::Impl::PublishControlPorts(ControlPortPlan &plan)
+{
+    for (const auto &range : plan.obsolete) controlFirewallRanges.erase(range);
+    retiringControls.merge(plan.retiring);
+    if (!retiringControls.empty() || plan.failed)
+        logger.log(LOGGER_LEVEL_WARNING, "control_port_reconciliation_pending");
+    if (plan.revision == controlRevision)
+    {
+        for (const auto &[port, fd] : plan.opened)
+        {
+            int actual = 0;
+            socklen_t length = sizeof(actual);
+            if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &length) == 0)
+                logger.logLazy(LOGGER_LEVEL_INFO, [&] {
+                    return "control_socket multiplex_v3=" + std::to_string(enable3) + " receive_bytes=" + std::to_string(actual);
+                });
+            controlDropCounters.emplace(fd, 0);
+        }
+        controls.merge(plan.opened);
+    }
+    retiringControls.merge(plan.opened);
+}
+
+void V2Server::Impl::ReconcileControlPorts(const std::set<uint16_t> &required)
+{
+    if (reconcilingControls || preparingRange) return;
+    auto plan = std::make_shared<ControlPortPlan>();
+    PlanControlPorts(*plan, required);
+    for (const auto &range : controlFirewallRanges)
+        if (range != ControlRange{portStart, portEnd} && (!controlChange || range != controlChange->range))
+            plan->obsolete.insert(range);
+    plan->retiring.swap(retiringControls);
     for (auto it = controls.begin(); it != controls.end();)
     {
-        if (required.count(it->first) == 0 && !InUse3(it->first))
+        if (!required.count(it->first) && !InUse3(it->first))
         {
-            if (firewall && !Allow(it->first, false))
-            {
-                logger.log(LOGGER_LEVEL_WARNING, "control_port_cleanup_pending");
-                ++it;
-                continue;
-            }
-            close(it->second);
-            it = controls.erase(it);
+            controlDropCounters.erase(it->second);
+            plan->retiring.insert(controls.extract(it++));
         }
-        else
-            ++it;
+        else ++it;
+    }
+    if (plan->missing.empty() && plan->retiring.empty() && plan->obsolete.empty()) return;
+    reconcilingControls = true;
+    if (!SubmitAdmin([this, plan] {
+            plan->Execute();
+            OnControlOwner([&] {
+                PublishControlPorts(*plan);
+                reconcilingControls = false;
+            });
+        }))
+    {
+        retiringControls.swap(plan->retiring);
+        reconcilingControls = false;
     }
 }
 
@@ -1184,8 +1244,21 @@ Json V2Server::Impl::CheckControlRange(const ControlRange &range)
     return Json{{"available", free}, {"minimum", maxSessions * 8}};
 }
 
-Json V2Server::Impl::ControlPortCommand(const Json &command, const ClientId *initiator, const Id *operationId,
-                                       const std::shared_ptr<Socket> &socket)
+Json V2Server::Impl::RunPortCommand(const Json &command, const ClientId *initiator, const Id *operationId,
+                                    const std::shared_ptr<Socket> &socket)
+{
+    ControlPortPlan plan;
+    auto result = OnControlOwner([&] { return PreparePortCommand(command, initiator, operationId, socket, plan); });
+    if (!plan.candidate) return result;
+    plan.Execute();
+    return OnControlOwner([&] {
+        return FinishPortCommand(plan, command, initiator ? AdminOperationKey(*initiator) : std::string(),
+                                 AdminOperationKey(*operationId), socket);
+    });
+}
+
+Json V2Server::Impl::PreparePortCommand(const Json &command, const ClientId *initiator, const Id *operationId,
+                                       const std::shared_ptr<Socket> &socket, ControlPortPlan &plan)
 {
     if (!ValidSessionAdminRequest(command))
         return Json{{"error", "invalid_request"}};
@@ -1254,7 +1327,7 @@ Json V2Server::Impl::ControlPortCommand(const Json &command, const ClientId *ini
         return Json{{"error", "control_ports_operation_not_found"}};
     if (controlChange)
         return Json{{"error", "control_ports_busy"}};
-    if (controlFirewallRanges.size() > 1)
+    if (controlFirewallRanges.size() > 1 || preparingRange || reconcilingControls || !retiringControls.empty())
         return Json{{"error", "control_ports_busy"}};
     if (command.at("revision").get<uint64_t>() != controlRevision ||
         controlRevision >= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
@@ -1297,18 +1370,27 @@ Json V2Server::Impl::ControlPortCommand(const Json &command, const ClientId *ini
         pending->proofs.try_emplace(port);
     auto required = ScheduledControls(range, utc, serviceTime);
     required.insert(range[0]);
-    if (firewall && !SetControlRangeDrop(range, true))
-        return Json{{"error", "control_port_unavailable"}};
-    std::set<uint16_t> previous;
-    for (const auto &entry : controls)
-        previous.insert(entry.first);
-    for (const auto port : required)
-        if (!OpenControl(port))
-        {
-            CloseUnusedControls(previous);
-            PruneControlRangeDrops();
-            return Json{{"error", "control_port_unavailable"}, {"port", port}};
-        }
+    PlanControlPorts(plan, required);
+    preparingRange = range;
+    plan.candidate = std::move(pending);
+    return Json::object();
+}
+
+Json V2Server::Impl::FinishPortCommand(ControlPortPlan &plan, const Json &command, const std::string &owner,
+                                       const std::string &id, const std::shared_ptr<Socket> &socket)
+{
+    auto &pending = plan.candidate;
+    preparingRange.reset();
+    if (plan.rangeInstalled) controlFirewallRanges.insert(pending->range);
+    const auto cancel = [&](Json error) {
+        retiringControls.merge(plan.opened);
+        nextMaintenance = Clock::now();
+        return error;
+    };
+    if (plan.firewall && !plan.rangeInstalled) return cancel({{"error", "control_port_unavailable"}});
+    if (plan.failed) return cancel({{"error", "control_port_unavailable"}, {"port", *plan.failed}});
+    if (plan.revision != controlRevision || controlChange) return cancel({{"error", "revision_conflict"}});
+    if (!owner.empty() && (!socket || !ActiveAdminSocket(*socket))) return cancel({{"error", "session_changed"}});
     auto history = controlHistory;
     if (history.size() >= ControlChangeHistory)
     {
@@ -1319,11 +1401,8 @@ Json V2Server::Impl::ControlPortCommand(const Json &command, const ClientId *ini
     history.push_back({{"id", id}, {"owner", owner}, {"state", "pending"},
                        {"revision", controlRevision}, {"command", command}});
     if (!SaveControlState(ControlHistoryPath(), history))
-    {
-        CloseUnusedControls(previous);
-        PruneControlRangeDrops();
-        return Json{{"error", "config_write_failed"}};
-    }
+        return cancel({{"error", "config_write_failed"}});
+    PublishControlPorts(plan);
     controlHistory = std::move(history);
     pending->expires = Clock::now() + ControlChangeLifetime;
     controlChange = std::move(pending);
@@ -1514,10 +1593,7 @@ void V2Server::Impl::Maintain()
         for (const auto &proof : controlChange->proofs)
             required.insert(proof.first);
     }
-    for (const auto port : required)
-        OpenControl(port);
-    CloseUnusedControls(required);
-    PruneControlRangeDrops();
+    ReconcileControlPorts(required);
     ExpireProbes(Clock::now());
     for (const auto &session : sessions)
         if (!session.second->transport3 && revoked.count(session.second->client) == 0)
@@ -1675,6 +1751,12 @@ void V2Server::Impl::Maintain()
                    " tun_write_errno=" + std::to_string(tun.lastWriteError.load(std::memory_order_relaxed)) +
                    " tun_read_errno=" + std::to_string(tun.lastReadError.load(std::memory_order_relaxed));
         });
+    if (controlDrops || controlReceiveErrors)
+        logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
+            return "control_socket multiplex_v3=" + std::to_string(enable3) + " rx_drops=" + std::to_string(controlDrops) +
+                   " receive_errors=" + std::to_string(controlReceiveErrors);
+        });
+    controlDrops = controlReceiveErrors = 0;
     if (controlReadyDelayMs >= 100 || maintenanceDurationMs >= 100)
         logger.logLazy(LOGGER_LEVEL_WARNING, [&] {
             return "control_loop_delay ready_to_dispatch_ms=" + std::to_string(controlReadyDelayMs) +
@@ -2364,7 +2446,10 @@ void V2Server::Impl::StopAdminWorker()
     while (!adminStopped)
     {
         pollfd wake{adminWake, POLLIN, 0};
-        if (poll(&wake, 1, 100) > 0) RunControlWork();
+        const auto status = server::PollStatus::WaitForInput([&] { return poll(&wake, 1, 100); });
+        if (status.ready || status.error) RunControlWork();
+        if (status.error || (wake.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     adminWorker.join();
     adminStore.reset();
@@ -2490,7 +2575,7 @@ Json V2Server::Impl::ExecuteAdminCommand(const Json &command, const ClientId *in
             if (!*authorized)
                 return Json{{"error", "permission_denied"}};
         }
-        return OnControlOwner([&] { return ControlPortCommand(dispatched, initiator, &operationId, socket); });
+        return RunPortCommand(dispatched, initiator, &operationId, socket);
     }
     const bool issuing = scope == "client" && operation == "add";
     const bool prepare = scope == "udp_probe" && operation == "prepare";
@@ -2781,291 +2866,6 @@ Json V2Server::Impl::ServerCommand(const std::string &operation)
     return Json{{"ok", true}, {"sync_request", timeSyncResult}};
 }
 
-Json V2Server::Impl::SessionsCommand(const Json &command, const std::string &operation, const ClientId *initiator,
-                                     size_t maximumPayload)
-{
-    if (!adminBound)
-        return Json{{"error", "server_not_running"}};
-    if (operation == "list")
-    {
-        Id after{};
-        if (command.contains("after") && !ReadEncodedId(command.at("after").get<std::string>(), after))
-            return Json{{"error", "invalid_cursor"}};
-        Json rows = Json::array();
-        std::string last;
-        for (auto it = command.contains("after") ? sessions.upper_bound(after) : sessions.begin(); it != sessions.end(); ++it)
-        {
-            const auto &session = *it->second;
-            const auto id = Base64(session.id.data(), session.id.size());
-            rows.push_back({{"id", id}, {"client_id", Base64(session.client.data(), session.client.size())},
-                            {"state", session.active ? "active" : "pending"},
-                            {"protocol", session.transport3 ? "3.0" : session.version == ControlVersion::V21 ? "2.1" : "2.0"}});
-            if (Json{{"sessions", rows}, {"next", id}}.dump().size() > maximumPayload || rows.size() > ClientPageSize)
-            {
-                if (last.empty()) return Json{{"error", "response_too_large"}};
-                rows.erase(rows.size() - 1);
-                return Json{{"sessions", std::move(rows)}, {"next", last}};
-            }
-            last = id;
-        }
-        return Json{{"sessions", std::move(rows)}, {"next", nullptr}};
-    }
-    if (operation != "disconnect")
-        return Json{{"error", "unknown_operation"}};
-    Id id{};
-    if (!ReadEncodedId(command.at("id").get<std::string>(), id))
-        return Json{{"error", "invalid_id"}};
-    const auto target = sessions.find(id);
-    if (target == sessions.end())
-        return Json{{"error", "session_not_found"}};
-    if (initiator && target->second->client == *initiator)
-        return Json{{"error", "permission_denied"}};
-    if (target->second->transport3) Disconnect3(id);
-    else
-    {
-        Close(*target->second);
-        sessions.erase(target);
-    }
-    Publish();
-    return Json{{"ok", true}};
-}
-
-Json V2Server::Impl::DispatchAdminCommand(const Json &command, const ClientId *initiator,
-                                         const AdminCacheLookup &lookup, size_t maximumPayload, const std::shared_ptr<Socket> &socket)
-{
-    auto &database = AdminDatabase();
-    const auto scope = command.at("scope").get<std::string>();
-    const auto operation = command.at("operation").get<std::string>();
-    const bool editsRole = operation == "add" || operation == "add_once" || operation == "update";
-    if (initiator)
-    {
-        const auto authorized = database.ReadActiveAdmin(*initiator);
-        if (!authorized) return Json{{"error", "database_unavailable"}};
-        if (!*authorized) return Json{{"error", "permission_denied"}};
-    }
-    if ((scope == "client_roles" && (!editsRole || !command.contains("role"))) ||
-        (scope == "client" && command.contains("role") && !editsRole))
-        return Json{{"error", "invalid_role"}};
-    if (lookup)
-    {
-        const auto cached = lookup();
-        if (cached)
-            return *cached;
-    }
-    if (scope == "udp_probe")
-        return operation == "prepare" ? OnControlOwner([&] { return PrepareProbe(initiator, socket); })
-                                      : Json{{"error", "unknown_operation"}};
-    if (scope == "control_ports")
-        return OnControlOwner([&] { return ControlPortCommand(command, initiator, nullptr, socket); });
-    if (scope == "settings")
-        return SettingsCommand(command, operation);
-    if (scope == "server")
-        return ServerCommand(operation);
-    if (scope == "session")
-        return OnControlOwner([&] { return SessionsCommand(command, operation, initiator, maximumPayload); });
-    if (scope != "client" && scope != "client_roles")
-        return Json{{"error", "unknown_scope"}};
-    if (operation == "list")
-    {
-        Id after{};
-        const bool hasCursor = command.contains("after");
-        if (hasCursor)
-        {
-            Bytes bytes;
-            if (!Unbase64(command.at("after").get<std::string>(), bytes) || bytes.size() != after.size())
-                return Json{{"error", "invalid_cursor"}};
-            std::copy(bytes.begin(), bytes.end(), after.begin());
-        }
-        std::vector<ClientRecord> records;
-        if (!database.ListActive(hasCursor ? &after : nullptr, ClientPageSize + 1, records))
-            return Json{{"error", "database_unavailable"}};
-        const bool hasMore = records.size() > ClientPageSize;
-        if (hasMore)
-            records.pop_back();
-        const auto counts = OnControlOwner([this] {
-            std::map<Id, size_t> active;
-            for (const auto &session : sessions)
-                ++active[session.second->client];
-            return active;
-        });
-        Json rows = Json::array();
-        std::string lastId;
-        for (const auto &record : records)
-        {
-            const auto count = counts.find(record.id);
-            const auto id = Base64(record.id.data(), record.id.size());
-            rows.push_back(Json{{"id", id}, {"name", record.name}, {"limit", record.maxConnections},
-                                {"role", ClientRoleName(record.role)}, {"revision", record.revision},
-                                {"sessions", count == counts.end() ? 0 : count->second}});
-            const auto next = hasMore || rows.size() < records.size() ? Json(id) : Json(nullptr);
-            const auto fits = [&]() {
-                try
-                {
-                    return Json{{"clients", rows}, {"next", next}}.dump().size() <= maximumPayload;
-                }
-                catch (const Json::type_error &)
-                {
-                    return false;
-                }
-            };
-            if (initiator && !fits())
-            {
-                auto &row = rows.back();
-                row.erase("name");
-                row["name_b64"] = Base64(reinterpret_cast<const uint8_t *>(record.name.data()), record.name.size());
-                if (!fits())
-                {
-                    if (rows.size() > 1)
-                    {
-                        rows.erase(rows.size() - 1);
-                        return Json{{"clients", std::move(rows)}, {"next", lastId}};
-                    }
-                    row = Json{{"id", id}, {"name_unavailable", true}};
-                }
-            }
-            lastId = id;
-        }
-        return Json{{"clients", std::move(rows)}, {"next", hasMore ? Json(lastId) : Json(nullptr)}};
-    }
-    if (operation == "capabilities")
-        return Json{{"add_request_id", true}, {"client_roles", true}, {"management", 1},
-                    {"control_ports", 1}, {"scopes", {"client", "session", "settings", "server", "udp_probe", "control_ports"}}};
-    std::optional<ClientRole> role;
-    if (command.contains("role"))
-    {
-        if (!command["role"].is_string() || !(role = ParseClientRole(command["role"].get_ref<const std::string &>())))
-            return Json{{"error", "invalid_role"}};
-    }
-    std::optional<uint32_t> limit;
-    if (command.contains("limit"))
-    {
-        const auto &value = command["limit"];
-        if (!value.is_number_integer() || value.get<uint64_t>() > std::numeric_limits<uint32_t>::max())
-            return Json{{"error", "invalid_limit"}};
-        limit = value.get<uint32_t>();
-    }
-    if (operation == "add" || operation == "add_once")
-    {
-        ClientRecord record;
-        record.name = command.at("name").get<std::string>();
-        if (!limit)
-            return Json{{"error", "invalid_limit"}};
-        record.maxConnections = *limit;
-        record.role = role.value_or(ClientRole::User);
-        Random(record.id.data(), record.id.size());
-        Random(record.secret.data(), record.secret.size());
-        Invitation invitation;
-        invitation.host = host;
-        invitation.portStart = portStart;
-        invitation.portEnd = portEnd;
-        const auto issued = [&](const ClientRecord &created, const std::string &name, uint16_t first, uint16_t last) {
-            Invitation value;
-            value.host = name;
-            value.portStart = first;
-            value.portEnd = last;
-            value.serverKey = publicKey;
-            value.serverSecret = shared;
-            value.clientId = created.id;
-            value.clientSecret = created.secret;
-            value.controlVersion = uint32_t(first) + 2 <= last ? ControlVersion::V21 : ControlVersion::V20;
-            return Json{{"id", Base64(created.id.data(), created.id.size())},
-                        {"versioned_invitation", FormatInvitation(value)}};
-        };
-        if (initiator && operation != "add_once")
-            return Json{{"error", "invalid_request"}};
-        if (operation == "add_once")
-        {
-            auto issuanceScope = Base64(publicKey.data(), publicKey.size());
-            if (initiator)
-                issuanceScope += ":" + AdminOperationKey(*initiator);
-            ClientStore::IssuanceFits fits;
-            if (initiator)
-                fits = [&](const ClientRecord &created, const std::string &name, uint16_t first, uint16_t last) {
-                    return issued(created, name, first, last).dump().size() <= maximumPayload;
-                };
-            const auto error = database.AddOnce(command.at("request_id").get<std::string>(), issuanceScope,
-                                             record, invitation.host, invitation.portStart, invitation.portEnd, fits);
-            if (!error.empty()) return Json{{"error", error}};
-        }
-        else if (!database.Add(record)) return Json{{"error", "client_add_failed"}};
-        auto result = issued(record, invitation.host, invitation.portStart, invitation.portEnd);
-        if (!initiator)
-        {
-            invitation.serverKey = publicKey;
-            invitation.serverSecret = shared;
-            invitation.clientId = record.id;
-            invitation.clientSecret = record.secret;
-            result["invitation"] = FormatInvitation(invitation);
-        }
-        return result;
-    }
-    Id id{};
-    if (!ReadEncodedId(command.at("id").get<std::string>(), id))
-        return Json{{"error", "invalid_id"}};
-    ClientRecord existing;
-    if (!database.Get(id, existing) || existing.revoked)
-        return Json{{"error", "client_not_found"}};
-    std::optional<uint64_t> revision;
-    if (command.contains("revision"))
-    {
-        if (!ValidUnsigned(command.at("revision"), std::numeric_limits<int64_t>::max()))
-            return Json{{"error", "revision_conflict"}};
-        revision = command.at("revision").get<uint64_t>();
-        if (*revision > existing.revision ||
-            (operation == "revoke" && *revision != existing.revision) ||
-            (command.contains("name") && *revision < existing.nameRevision) ||
-            (limit && *revision < existing.limitRevision) || (role && *revision < existing.roleRevision))
-            return Json{{"error", "revision_conflict"}};
-    }
-    const auto invalidateTickets = [&] {
-        OnControlOwner([&] {
-            for (auto ticket = probeTickets.begin(); ticket != probeTickets.end();)
-                if (ticket->second.initiator == id)
-                    ticket = probeTickets.erase(ticket);
-                else
-                    ++ticket;
-        });
-    };
-    if (operation == "update")
-    {
-        if (initiator && id == *initiator && role)
-            return Json{{"error", "permission_denied"}};
-        std::optional<std::string> name;
-        if (command.contains("name"))
-            name = command.at("name").get<std::string>();
-        if (role && existing.role != *role)
-            invalidateTickets();
-        if (!database.Update(id, name, limit, role, revision))
-            return Json{{"error", "client_update_failed"}};
-        return Json{{"ok", true}};
-    }
-    if (operation != "revoke" && operation != "disconnect")
-        return Json{{"error", "unknown_operation"}};
-    if (initiator && id == *initiator)
-        return Json{{"error", "permission_denied"}};
-    if (operation == "revoke")
-    {
-        invalidateTickets();
-        if (!database.Revoke(id, revision))
-            return Json{{"error", "client_revoke_failed"}};
-    }
-    OnControlOwner([&] {
-        Revoke3(id);
-        for (auto it = sessions.begin(); it != sessions.end();)
-        {
-            if (it->second->client == id)
-            {
-                Close(*it->second);
-                it = sessions.erase(it);
-            }
-            else
-                ++it;
-        }
-        Publish();
-    });
-    return Json{{"ok", true}};
-}
-
 void V2Server::Impl::PollAdmin(bool acceptReady)
 {
     const auto now = Clock::now();
@@ -3131,22 +2931,23 @@ void V2Server::Impl::ReplyLocalAdmin(int connection, const Json &result)
     close(connection);
 }
 
-void V2Server::Impl::Run(const std::atomic<bool> &running)
+bool V2Server::Impl::Run(const std::atomic<bool> &running)
 {
     if (!StartAdminWorker())
     {
         logger.log(LOGGER_LEVEL_ERROR, "admin_worker_unavailable");
-        return;
+        return false;
     }
     dataRunning = true;
     dataWorker = std::thread([this] { DataLoop(); });
     std::array<uint8_t, 65536> buffer{};
-    server::DatagramBatch incoming;
+    server::DatagramBatch incoming(true);
     std::vector<pollfd> descriptors;
     std::vector<std::shared_ptr<Socket>> pending;
     pendingChanged = true;
     incoming3.reserve(v3::MaxInner);
-    while (running.load(std::memory_order_relaxed))
+    bool healthy = true;
+    while (running.load(std::memory_order_relaxed) && dataRunning.load())
     {
         descriptors.clear();
         descriptors.push_back({adminPending.size() < 32 ? admin : -1, POLLIN, 0});
@@ -3169,26 +2970,35 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
         descriptors.push_back({adminWake, POLLIN, 0});
         for (const auto &entry : adminPending)
             descriptors.push_back({entry.first, POLLIN, 0});
-        if (poll(descriptors.data(), descriptors.size(), 100) > 0)
+        auto status = server::PollStatus::WaitForInput([&] { return poll(descriptors.data(), descriptors.size(), 100); });
+        if (status.ready)
         {
             const auto readyAt = Clock::now();
+            const auto report = [&](int) { ++controlReceiveErrors; };
+            status.Inspect(descriptors[0], false, report);
+            status.Inspect(descriptors[udpEnd], false, report);
             for (size_t i = 1; i < udpEnd; ++i)
             {
+                status.Inspect(descriptors[i], true, report);
                 if (!(descriptors[i].revents & POLLIN))
                     continue;
                 if (i < controlEnd)
                 {
                     const int fd = descriptors[i].fd;
                     const int count = incoming.Read(fd);
+                    const auto readAt = Clock::now();
+                    if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ++controlReceiveErrors;
+                    auto &drops = controlDropCounters[fd];
                     for (int n = 0; n < count; ++n)
                     {
-                        if (!incoming.Complete(n)) continue;
+                        controlDrops += incoming.Drops(n, drops);
+                        if (!incoming.Complete(n)) { ++controlReceiveErrors; continue; }
                         controlReadyDelayMs = std::max(controlReadyDelayMs, static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyAt).count()));
                         const auto &peer = incoming.Peer(n);
                         auto *data = incoming.Data(n);
                         const size_t size = incoming.Size(n);
-                        if (enable3 && Dispatch3(fd, peer, data, size)) continue;
+                        if (enable3 && Dispatch3(fd, peer, data, size, readAt)) continue;
                         if (HandleControlEntry(fd, peer, data, size)) continue;
                         if ((ordinaryControls.empty() || ordinaryControls.count(AdmissionPort(fd))) &&
                             (fd != pingFd || !HandleProbe(fd, peer, data, size)))
@@ -3214,10 +3024,17 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
                 }
             }
         }
-        if (descriptors[udpEnd].revents & POLLIN)
+        if (status.error)
+        {
+            logger.log(LOGGER_LEVEL_ERROR, "control_poll_failed errno=" + std::to_string(status.error));
+            healthy = false;
+            break;
+        }
+        if (status.ready && (descriptors[udpEnd].revents & POLLIN))
             RunControlWork();
-        if ((descriptors[0].revents & POLLIN) || !adminPending.empty())
-            PollAdmin(descriptors[0].revents & POLLIN);
+        const bool acceptReady = status.ready && (descriptors[0].revents & POLLIN);
+        if (acceptReady || !adminPending.empty())
+            PollAdmin(acceptReady);
         PollSessionAdmin();
         if (dnsReconcilePending && Clock::now() >= nextDnsReconcile && SubmitAdmin([this] { ReconcileDns(); }))
             nextDnsReconcile = Clock::now() + std::chrono::seconds(30);
@@ -3230,8 +3047,9 @@ void V2Server::Impl::Run(const std::atomic<bool> &running)
         }
     }
     StopAdminWorker();
-    dataRunning = false;
+    const bool dataHealthy = dataRunning.exchange(false);
     if (dataWorker.joinable())
         dataWorker.join();
+    return healthy && dataHealthy;
 }
 }

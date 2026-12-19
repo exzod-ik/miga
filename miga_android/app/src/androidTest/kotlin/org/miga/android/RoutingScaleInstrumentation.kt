@@ -40,7 +40,7 @@ class RoutingScaleInstrumentation : Instrumentation() {
             android.os.ParcelFileDescriptor.fromDatagramSocket(data).use { dataFd ->
                 android.os.ParcelFileDescriptor.fromDatagramSocket(control).use { controlFd ->
                     val handle = ProtocolV2Native.open(invitation, ip, dataFd.fd, controlFd.fd, legacy,
-                        false, 0, 1000, 0, 150, 0)
+                        false, UdpWarmupConfig(0, 1000, 0, 150, 0))
                     check(handle != 0L)
                     try {
                         val expectRejection = oldServer && !legacy

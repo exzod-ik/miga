@@ -176,6 +176,8 @@ namespace MIGA_Agent.Services
 
         public async Task ReloadAndWaitForAppliedConfigurationAsync(string configPath, string revision, CancellationToken token)
         {
+            var service = RequireStatus();
+            var before = ReadTunnel(service);
             var previous = await ReadReceiptAsync(configPath, token).ConfigureAwait(false);
             await Task.Run(ReloadConfig, token).ConfigureAwait(false);
             while (true)
@@ -183,11 +185,25 @@ namespace MIGA_Agent.Services
                 token.ThrowIfCancellationRequested();
                 var value = await ReadReceiptAsync(configPath, token).ConfigureAwait(false);
                 var active = RequireStatus();
-                if (ReadTunnel(active).State != ServiceControllerStatus.Running)
-                    throw new InvalidOperationException("Туннель остановился до подтверждения настроек.");
+                if (active.ProcessId != service.ProcessId)
+                    throw new InvalidOperationException("Служба перезапустилась до подтверждения настроек.");
+                CheckReloadStatus(before, ReadTunnel(active));
                 if (value != previous && MatchesReceipt(value, revision, active.ProcessId)) return;
                 await Task.Delay(150, token).ConfigureAwait(false);
             }
+        }
+
+        internal static void CheckReloadStatus(TunnelStatus before, TunnelStatus current)
+        {
+            if (current.State != ServiceControllerStatus.Running)
+                throw new InvalidOperationException("Туннель остановился до подтверждения настроек.");
+            if (current.Sequence <= before.Sequence || current.Error == 0) return;
+            throw new InvalidOperationException(current.Error switch
+            {
+                13 => "Служба отклонила конфигурацию.",
+                29 => "Служба применила настройки, но не смогла записать подтверждение.",
+                _ => $"Ошибка применения настроек службы ({current.Error})."
+            });
         }
 
         internal static bool MatchesReceipt(string? value, string revision, uint processId)

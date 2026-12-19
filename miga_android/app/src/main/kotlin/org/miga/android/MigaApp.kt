@@ -901,6 +901,10 @@ internal fun SectionTabs(labels: List<String>, selected: Int, enabled: (Int) -> 
     Text(stringResource(R.string.local_state, phaseLabel(status.phase)), style = MaterialTheme.typography.titleMedium)
     Text(status.message)
     Text(stringResource(R.string.packet_counts, status.stats.sent, status.stats.received))
+    if (status.stats.recoveredTcp + status.stats.deferredTcpDrops > 0) {
+        Text(stringResource(R.string.deferred_tcp, status.stats.recoveredTcp, status.stats.deferredTcpDrops,
+            status.stats.pathWaitOver100, status.stats.retryOver100))
+    }
     if (status.stats.outboundDelay.samples + status.stats.inboundDelay.samples > 0) {
         Text(stringResource(R.string.tunnel_packet_delay,
             status.stats.outboundDelay.maxNanos / 1_000_000.0, status.stats.outboundDelay.over50Millis,
@@ -918,6 +922,7 @@ internal fun SectionTabs(labels: List<String>, selected: Int, enabled: (Int) -> 
     Text(stringResource(R.string.direct_details, status.direct.unavailable, status.direct.queueDrops,
         status.direct.rejectedReplies, status.direct.ambiguousOwner, status.direct.serverUnavailable))
     Text(stringResource(R.string.dns_counts, status.dns.pending, status.dns.completed, status.dns.timeouts))
+    if (status.dns.saturated) Text(stringResource(R.string.dns_saturated))
     Text(stringResource(R.string.dns_details, status.dns.auxiliary, status.dns.malformed, status.dns.stale,
         status.dns.active, status.dns.expired, status.dns.ambiguous, status.dns.limits))
     Text(stringResource(R.string.drop_counts, status.stats.malformed + status.inputDrops.malformed, status.stats.fragments,

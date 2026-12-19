@@ -11,8 +11,8 @@
       <Setter Property="Foreground" Value="White"/>
       <Setter Property="IsEnabled" Value="{Binding IsAvailable}"/>
       <Setter Property="IsDefault" Value="{Binding IsVisible, RelativeSource={RelativeSource Self}}"/>
-      <Setter Property="Command" Value="{Binding SshActionServer.DynamicDemoCommand}"/>
-      <Setter Property="Content" Value="{Binding SshActionServer.DynamicDemoButtonText}"/>
+      <Setter Property="Command" Value="{Binding SshActionServer.ExecuteServiceActionCommand}"/>
+      <Setter Property="Content" Value="{Binding SshActionServer.ServiceActionText}"/>
     </Style>
   </UserControl.Resources>
   <DockPanel Margin="16">
@@ -155,7 +155,7 @@
                                     <Separator/>
                                     <DockPanel Margin="0,6">
                                         <TextBlock Text="Служба MIGA"/>
-                                        <TextBlock Text="{Binding Ssh.ServerDemoStatus}" TextAlignment="Right" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding Ssh.ServiceStatus}" TextAlignment="Right" FontWeight="SemiBold" TextWrapping="Wrap"/>
                                     </DockPanel>
                                 </StackPanel>
                             </Border>
@@ -385,7 +385,7 @@
                                 </Button>
                     <Button DataContext="{Binding Ssh}" Content="Сохранить сервер" Click="SaveServer_Click" Tag="{Binding ElementName=RenameServer}"
                             Visibility="{Binding ShowSaveServer, Converter={StaticResource ShowWhenAuthorized}, FallbackValue=Collapsed}" Padding="12,6" Margin="0,0,8,0"/>
-                    <Button DataContext="{Binding SshActionServer}" Content="{Binding DynamicDemoButtonText}" Command="{Binding DynamicDemoCommand}"
+                    <Button DataContext="{Binding SshActionServer}" Content="{Binding ServiceActionText}" Command="{Binding ExecuteServiceActionCommand}"
                             Visibility="{Binding ShowServerLifecycleAction, Converter={StaticResource ShowWhenAuthorized}, FallbackValue=Collapsed}" Padding="12,6" Margin="0,0,8,0"/>
                     <Button DataContext="{Binding SshActionServer}" Content="Переустановить службу…" Command="{Binding ReinstallFoundCommand}"
                             Visibility="{Binding CanReinstallFound, Converter={StaticResource ShowWhenAuthorized}, FallbackValue=Collapsed}" Padding="12,6" Margin="0,0,8,0"/>

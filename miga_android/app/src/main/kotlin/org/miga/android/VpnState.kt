@@ -66,6 +66,10 @@ object VpnState {
                 unknownFlow = total.unknownFlow + server.stats.unknownFlow,
                 oversized = total.oversized + server.stats.oversized,
                 encodeDrops = total.encodeDrops + server.stats.encodeDrops,
+                recoveredTcp = total.recoveredTcp + server.stats.recoveredTcp,
+                deferredTcpDrops = total.deferredTcpDrops + server.stats.deferredTcpDrops,
+                pathWaitOver100 = total.pathWaitOver100 + server.stats.pathWaitOver100,
+                retryOver100 = total.retryOver100 + server.stats.retryOver100,
                 outboundDelay = total.outboundDelay + server.stats.outboundDelay,
                 inboundDelay = total.inboundDelay + server.stats.inboundDelay)
         }

@@ -54,14 +54,14 @@ class NativeLoadInstrumentation : Instrumentation() {
                 startActivitySync(Intent().setClassName(targetContext.packageName,
                     "org.miga.android.devicechecks.CheckActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            require(suite == "native" || suite == "direct") { "Unknown test suite" }
-            if (suite == "direct") {
+            require(suite in setOf("native", "direct", "routing")) { "Unknown test suite" }
+            if (suite != "native") {
                 val runnerThread = Thread.currentThread()
                 val watchdog = Thread({
                     try {
                         Thread.sleep(90_000)
                         val timeout = Bundle()
-                        timeout.putString("timeout", "DIRECT suite exceeded 90 seconds")
+                        timeout.putString("timeout", "$suite suite exceeded 90 seconds")
                         sendStatus(-1, timeout)
                         timeout.putString("runnerStack", runnerThread.stackTrace.joinToString("\n"))
                         finish(Activity.RESULT_CANCELED, timeout)
@@ -77,7 +77,11 @@ class NativeLoadInstrumentation : Instrumentation() {
                     }
                 })
                 val tests = try {
-                    val classes = listOf(LocalDirectSocksTest::class.java,
+                    val classes = if (suite == "routing") {
+                        check(targetContext.packageName == "org.miga.android.devicechecks")
+                        listOf("DnsRoutingTest", "StaticIpv4RulesTest", "MultiTunnelEngineTest")
+                            .map { Class.forName("org.miga.core.$it") }
+                    } else listOf(LocalDirectSocksTest::class.java,
                         LocalDirectSocksIdleTest::class.java, LocalDirectSocksStallTest::class.java)
                     val requested = selectedTest
                     if (requested == null) runner.run(*classes.toTypedArray()) else {

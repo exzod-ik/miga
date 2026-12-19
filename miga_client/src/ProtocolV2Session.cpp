@@ -102,24 +102,13 @@ uint32_t Uniform(uint32_t bound) {
 }
 }
 ProtocolV2Session::ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation, LoginMode loginMode,
-                                     bool mobilePath, int warmupCount, int warmupSize, int warmupFill,
-                                     int warmupPause, int warmupContent)
+                                     [[maybe_unused]] MobilePathOptions path)
     : invitation_(std::move(invitation)), controlPortRange_(uint32_t(invitation_.portStart) << 16 | invitation_.portEnd),
       loginMode_(loginMode), envelope_(EnvelopeKey(invitation_.serverSecret)), serverIp_(networkServerIp), reservation_(reservation)
 #ifdef __ANDROID__
-    , mobilePath_(mobilePath), warmupCount_(warmupCount), warmupSize_(warmupSize), warmupFill_(warmupFill),
-      warmupPause_(warmupPause), warmupContent_(warmupContent)
+    , mobilePath_(path)
 #endif
-{
-#ifndef __ANDROID__
-    (void)mobilePath;
-    (void)warmupCount;
-    (void)warmupSize;
-    (void)warmupFill;
-    (void)warmupPause;
-    (void)warmupContent;
-#endif
-}
+{}
 ProtocolV2Session::~ProtocolV2Session() { Stop(); }
 bool ProtocolV2Session::Start(uint32_t localAddress, SOCKET control) {
     if (thread_.joinable() || reservation_ == INVALID_SOCKET || !Initialize()) {
@@ -487,7 +476,7 @@ void ProtocolV2Session::RequestResume() {
     }
     wake_.notify_one();
 }
-bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, bool mobilePath, int warmupCount, int warmupSize, int warmupFill, int warmupPause, int warmupContent) {
+bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, [[maybe_unused]] MobilePathOptions path) {
     if (reservation == INVALID_SOCKET || control == INVALID_SOCKET) return false;
     if (!Snapshot()) return false;
     SOCKET previousReservation = INVALID_SOCKET;
@@ -509,19 +498,7 @@ bool ProtocolV2Session::RebindSockets(SOCKET reservation, SOCKET control, bool m
         if (controlPort) controlLocal_.store(controlPort);
         if (dataPort) dataLocal_.store(dataPort);
 #ifdef __ANDROID__
-        mobilePath_.store(mobilePath, std::memory_order_relaxed);
-        warmupCount_.store(warmupCount, std::memory_order_relaxed);
-        warmupSize_.store(warmupSize, std::memory_order_relaxed);
-        warmupFill_.store(warmupFill, std::memory_order_relaxed);
-        warmupPause_.store(warmupPause, std::memory_order_relaxed);
-        warmupContent_.store(warmupContent, std::memory_order_relaxed);
-#else
-        (void)mobilePath;
-        (void)warmupCount;
-        (void)warmupSize;
-        (void)warmupFill;
-        (void)warmupPause;
-        (void)warmupContent;
+        mobilePath_ = path;
 #endif
 #ifdef _WIN32
         warmedPaths_.clear();
@@ -648,20 +625,20 @@ ProtocolV2Session::ReceiveResult ProtocolV2Session::Receive(Message& message, co
 }
 #ifdef __ANDROID__
 bool ProtocolV2Session::PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
-                                          Clock::time_point deadline, PathStage stage, const Bytes& packet) {
-    if (!mobilePath_.load(std::memory_order_relaxed)) return true;
+                                          Clock::time_point deadline, PathStage stage, const Bytes& packet, const MobilePathOptions& path) {
+    if (!path.mobile) return true;
     if (warmedEpoch_ != epoch) {
         warmedPaths_.clear();
         warmedEpoch_ = epoch;
     }
     const bool dataPath = stage == PathStage::Bind || stage == PathStage::MobileBind;
     const auto key = (static_cast<uint32_t>(dataPath) << 16) | destination;
-    const int count = std::clamp(warmupCount_.load(std::memory_order_relaxed), 0, 6);
+    const int count = std::clamp(path.count, 0, 6);
     if (!count || warmedPaths_.count(key)) return true;
-    const int size = std::clamp(warmupSize_.load(std::memory_order_relaxed), 1, 1400);
-    const int pause = std::clamp(warmupPause_.load(std::memory_order_relaxed), 0, 1000);
-    const bool handshake = warmupContent_.load(std::memory_order_relaxed) != 0;
-    const auto fill = static_cast<uint8_t>(warmupFill_.load(std::memory_order_relaxed) & 0xff);
+    const int size = std::clamp(path.size, 1, 1400);
+    const int pause = std::clamp(path.pauseMs, 0, 1000);
+    const bool handshake = path.handshake;
+    const auto fill = static_cast<uint8_t>(path.fill & 0xff);
     const Bytes padding(handshake ? 0 : static_cast<size_t>(size), fill);
     const auto& datagram = handshake ? packet : padding;
     const auto cancelled = [this, epoch] {
@@ -699,11 +676,15 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
     SOCKET control, socket;
     uint64_t entryEpoch;
     bool dataPath;
+#ifdef __ANDROID__
+    MobilePathOptions path;
+#endif
     {
         std::lock_guard lock(mutex_);
         control = control_.load();
 #ifdef __ANDROID__
-        if (stage == PathStage::Bind && mobilePath_.load(std::memory_order_relaxed)) stage = PathStage::MobileBind;
+        path = mobilePath_;
+        if (stage == PathStage::Bind && path.mobile) stage = PathStage::MobileBind;
 #endif
         dataPath = stage == PathStage::Bind || stage == PathStage::MobileBind;
         socket = dataPath ? reservation_.load() : control;
@@ -734,7 +715,7 @@ ProtocolV2Session::ExchangeResult ProtocolV2Session::Exchange(const Bytes& packe
         if (confidential && !privateLoginConfirmed_) delay /= 2;
         const auto& outgoing = confidential ? protectedPacket : packet;
 #ifdef __ANDROID__
-        if (stage != PathStage::None && !PrepareMobilePath(socket, destination, entryEpoch, deadline, stage, outgoing))
+        if (stage != PathStage::None && !PrepareMobilePath(socket, destination, entryEpoch, deadline, stage, outgoing, path))
             return outcome;
 #endif
         if (mobileBind && attempt == 0) delay = 150;

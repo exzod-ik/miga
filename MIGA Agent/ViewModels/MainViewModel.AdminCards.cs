@@ -271,7 +271,7 @@ public partial class MainViewModel
 
     internal bool AdminLocalServiceRunning() => _localService.GetStatus() == ServiceControllerStatus.Running;
 
-    internal bool DirectAdminAllowed => _savedMaxProtocolVersion != "2.0";
+    internal bool DirectAdminAllowed => ProtocolCatalog.Current.AllowsDirectAdministration(_savedMaxProtocolVersion);
 
     internal Func<ClientConfig?, bool, Task>? SyncAdminTunnelAsync { get; set; }
 

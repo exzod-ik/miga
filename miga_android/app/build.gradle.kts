@@ -1,4 +1,5 @@
 import java.security.MessageDigest
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -126,7 +127,7 @@ fun nativeDigest(file: File): String {
 val verifyProtocolV2Libraries = tasks.register("verifyProtocolV2Libraries") {
     inputs.files(protocolNativeInputs)
     inputs.files(protocolAbis.flatMap { abi ->
-        listOf(protocolJniDir.file("$abi/libmiga-v2.so"), protocolJniDir.file("$abi/libmiga-v2.sha256"), protocolJniDir.file("$abi/libhev-socks5-tunnel.so"))
+        listOf(protocolJniDir.file("$abi/libmiga-v2.so"), protocolJniDir.file("$abi/libmiga-v2.sha256"))
     })
     doLast {
         val expected = protocolNativeInputs.files.associate {
@@ -136,7 +137,6 @@ val verifyProtocolV2Libraries = tasks.register("verifyProtocolV2Libraries") {
             val directory = protocolJniDir.dir(abi)
             val binary = directory.file("libmiga-v2.so").asFile
             val stamp = directory.file("libmiga-v2.sha256").asFile
-            check(directory.file("libhev-socks5-tunnel.so").asFile.isFile) { "Run build-hev.ps1 to build the HEV library for $abi." }
             val instruction = "Run build-v2.py with the installed NDK before packaging."
             check(binary.isFile && stamp.isFile) { "Missing v2 library or build stamp for $abi. $instruction" }
             val recorded = stamp.readLines().associate { line -> line.substringAfter(' ') to line.substringBefore(' ') }
@@ -146,7 +146,30 @@ val verifyProtocolV2Libraries = tasks.register("verifyProtocolV2Libraries") {
         }
     }
 }
-tasks.named("preBuild") { dependsOn(verifyProtocolV2Libraries, prepareLifecycle) }
+val verifyHevLibraries = tasks.register("verifyHevLibraries") {
+    val manifest = rootProject.file("hev.properties")
+    val recipe = rootProject.file("build-hev.ps1")
+    inputs.files(manifest, recipe)
+    inputs.files(protocolAbis.flatMap { abi ->
+        listOf("so", "sha256").map { protocolJniDir.file("$abi/libhev-socks5-tunnel.$it") }
+    })
+    doLast {
+        val version = Properties().apply { manifest.inputStream().use { load(it) } }
+        val manifestHash = nativeDigest(manifest)
+        val recipeHash = nativeDigest(recipe)
+        protocolAbis.forEach { abi ->
+            val directory = protocolJniDir.dir(abi)
+            val binary = directory.file("libhev-socks5-tunnel.so").asFile
+            val stamp = directory.file("libhev-socks5-tunnel.sha256").asFile
+            val instruction = "Run build-hev.ps1 with the installed NDK before packaging."
+            check(binary.isFile && stamp.isFile) { "Missing HEV library or build stamp for $abi. $instruction" }
+            val expected = listOf("abi=$abi", "commit=" + version.getProperty("commit"), "ndk=" + version.getProperty("ndk"),
+                "manifest=$manifestHash", "recipe=$recipeHash", "binary=" + nativeDigest(binary))
+            check(stamp.readLines() == expected) { "Stale HEV library for $abi. $instruction" }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(verifyProtocolV2Libraries, verifyHevLibraries, prepareLifecycle) }
 
 abstract class GenerateServerAssets : Exec() {
     @get:OutputDirectory

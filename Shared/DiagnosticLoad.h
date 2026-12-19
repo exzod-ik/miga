@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
@@ -18,11 +19,11 @@ public:
     std::atomic<bool> enabled{false};
     void Configure(const nlohmann::json& request);
     void Clear();
-    void Record(Stage stage, const Probe& probe, bool success = true);
+    void Record(Stage stage, const Probe& probe, bool success = true, std::chrono::nanoseconds delay = {});
     void Packet(Stage stage, const uint8_t* packet, size_t size, bool success = true);
     nlohmann::json Snapshot();
 private:
-    struct Counter { std::vector<uint64_t> bits, seconds; uint64_t unique = 0, duplicates = 0, reordered = 0, errors = 0; uint32_t high = 0; bool any = false; };
+    struct Counter { std::vector<uint64_t> bits, seconds; uint64_t unique = 0, duplicates = 0, reordered = 0, errors = 0; uint64_t maxNs = 0, over50ms = 0; uint32_t high = 0; bool any = false; };
     std::mutex mutex_;
     Probe identity_;
     uint32_t limit_ = 0, rate_ = 0;

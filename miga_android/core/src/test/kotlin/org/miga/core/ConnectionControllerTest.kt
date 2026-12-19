@@ -7,6 +7,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectionControllerTest {
+    @Test fun disconnectReleasesTheCallerAndSerializesTheNextOpen() {
+        val opens = mutableListOf<String>()
+        var finish: (() -> Unit)? = null
+        val controller = ConnectionController(Scheduler(), { 0 }, { it: String -> it.hashCode().toLong() },
+            { network, _ -> opens.add(network); Closeable {} }, { _, _ -> },
+            rebind = { _, _ -> false }, retireAsync = { old, done -> finish = { old.close(); done() } })
+        controller.available("cell", 2)
+        val token = controller.token
+        controller.available("wifi", 1)
+        controller.available("ethernet", 0)
+        controller.failed(token)
+        assertEquals(listOf("cell"), opens)
+        assertEquals(null, controller.activeNetwork)
+        finish!!()
+        assertEquals(listOf("cell", "ethernet"), opens)
+        controller.lost("ethernet")
+        controller.close()
+        finish!!()
+        assertEquals(2, opens.size)
+    }
+
     @Test fun preferenceChangeAndDataPathRecoveryUseDistinctActions() {
         val moves = mutableListOf<String>()
         val controller = ConnectionController(Scheduler(), { 0 }, { it: String -> it.hashCode().toLong() },
@@ -121,7 +142,7 @@ class ConnectionControllerTest {
     @Test fun stopDuringConnectingPreventsLateOpen() {
         val scheduler = Scheduler()
         var opens = 0
-        lateinit var control: ConnectionController<String>
+        lateinit var control: ConnectionController<String, Closeable>
         control = ConnectionController(scheduler, { 0 }, { it: String -> it.hashCode().toLong() },
             { _: String, _: Long -> opens++; Closeable {} },
             { state: ConnectionState, _: String? -> if (state == ConnectionState.CONNECTING) control.close() })

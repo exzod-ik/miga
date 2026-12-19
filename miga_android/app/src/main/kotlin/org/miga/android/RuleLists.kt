@@ -25,7 +25,12 @@ data class RuleList(
         require(apps.all(::validPackage)) { "Проверьте имена пакетов Android" }
         require(source.isEmpty() || validSource(source) && remoteId > 0 && version > 0) { "Некорректный источник" }
         return copy(name = name.trim(), apps = apps.distinct(), domains = domains.map(DomainNames::pattern).distinct(),
-            ips = ips.map(Ipv4Interval::normalize).distinct())
+            ips = ips.map { rule ->
+                try { Ipv4Interval.normalize(rule) }
+                catch (error: IllegalArgumentException) {
+                    throw IllegalArgumentException("Недопустимое IP-правило для Android — ${rule.take(100)}", error)
+                }
+            }.distinct())
     }
 
     fun overlap(other: RuleList): String? {
@@ -265,35 +270,14 @@ internal class RoutePlan(saved: SavedSettings) {
     init {
         val manualDomains = saved.domainRules.associateBy { it.profileId to it.pattern }
         val manualIps = saved.ipv4Rules.associateBy { it.profileId to Ipv4Interval.parse(it.expression) }
-        val inactiveDomains by lazy(LazyThreadSafetyMode.NONE) {
-            saved.routeProfiles.filterNot { it.enabled }.flatMap { profile ->
-                saved.activeLists(profile.copy(enabled = true)).filter { it.source.isEmpty() }.flatMap { list ->
-                    list.domains.map { Origin(list, profile, it) }
-                }
-            }.groupBy { it.value }
-        }
+        val choiceKeys = RuleChoiceKeys(saved)
         fun resolve(tab: RouteTab, value: String, rules: Collection<Origin>): String? {
             val first = rules.first().profile.id
             if (rules.all { it.profile.id == first }) return first
             val local = rules.any { it.list.source.isEmpty() }
             val top = rules.filter { it.list.source.isEmpty() == local }.distinctBy { it.list.id }.sortedBy { it.list.id }
-            fun groupOf(owners: List<Origin>) = tab.name + ":" + owners.joinToString("|") { it.list.id + "@" + it.profile.id }
-            fun choiceKey(group: String) = java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256")
-                .digest("$group:$value".toByteArray())).toString(16).padStart(64, '0')
-            val group = groupOf(top)
-            var key = choiceKey(group)
-            if (tab == RouteTab.DOMAINS && local && saved.library.choices.isNotEmpty() &&
-                key !in saved.library.choices && inactiveDomains.isNotEmpty()) {
-                val owners = top.toMutableList()
-                forEachParentWildcard(value) { owners.addAll(inactiveDomains[it].orEmpty()) }
-                if (owners.size > top.size) {
-                    val fullKey = choiceKey(groupOf(owners.distinctBy { it.list.id }.sortedBy { it.list.id }))
-                    val selected = saved.library.choices[fullKey]
-                    if (rules.any { it.list.id == selected && it.value == value }) key = fullKey
-                }
-            }
-            val winner = if (top.all { it.profile.id == top.first().profile.id }) top.first()
-                else top.find { it.list.id == saved.library.choices[key] }
+            val (group, key) = choiceKeys.resolve(tab, value, top, rules)
+            val winner = top.winner(saved.library.choices[key])
             intersections.add(Intersection(tab, value, key, group, rules.toList(), top, winner))
             if (winner == null) conflicts.add(value + " · " + top.joinToString { it.profile.name })
             return winner?.profile?.id

@@ -58,13 +58,15 @@ class AuxiliaryDnsTcpClient(private val engine: MultiTunnelEngine) : Closeable {
         }
     }
 
-    override fun close() {
+    override fun close() = close(org.miga.core.ShutdownDeadline())
+
+    fun close(deadline: org.miga.core.ShutdownDeadline) {
         val workers = synchronized(lock) {
             if (closed) return
             closed = true
             sessions.toMap()
         }
         workers.keys.forEach { it.close() }
-        workers.values.forEach { if (it !== Thread.currentThread()) it.join(1_500) }
+        workers.values.forEach(deadline::await)
     }
 }

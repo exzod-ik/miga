@@ -17,7 +17,6 @@
     <ClInclude Include="$(MSBuildThisFileDirectory)Logger.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)LogFormat.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)InternetChecksum.h" />
-    <ClInclude Include="$(MSBuildThisFileDirectory)NetworkStructures.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)nlohmann\json.hpp" />
     <ClInclude Include="$(MSBuildThisFileDirectory)LogTime.h" />
   </ItemGroup>

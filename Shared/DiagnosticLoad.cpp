@@ -39,11 +39,15 @@ void LoadCounters::Clear() {
     enabled.store(false); std::lock_guard lock(mutex_); limit_ = 0;
     for (auto& c : counters_) c = {};
 }
-void LoadCounters::Record(Stage stage, const Probe& p, bool success) {
+void LoadCounters::Record(Stage stage, const Probe& p, bool success, std::chrono::nanoseconds delay) {
     if (!enabled.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(mutex_);
     if (!enabled.load() || stage >= Count || p.run != identity_.run || p.step != identity_.step || p.direction != identity_.direction || p.sequence >= limit_) return;
     auto& c = counters_[stage];
+    if (delay.count() > 0) {
+        if (uint64_t(delay.count()) > c.maxNs) c.maxNs = uint64_t(delay.count());
+        if (delay > std::chrono::milliseconds(50)) ++c.over50ms;
+    }
     if (!success) { ++c.errors; return; }
     auto& word = c.bits[p.sequence / 64]; const uint64_t bit = uint64_t(1) << (p.sequence % 64);
     if (word & bit) { ++c.duplicates; return; }
@@ -59,7 +63,7 @@ void LoadCounters::Packet(Stage stage, const uint8_t* packet, size_t size, bool 
 nlohmann::json LoadCounters::Snapshot() {
     std::lock_guard lock(mutex_); nlohmann::json result = nlohmann::json::object();
     static const char* names[] = {"app_sent", "captured", "selected", "wire_sent", "server_received", "tun_written", "app_received", "tun_read", "client_received", "reinject"};
-    for (size_t i = 0; i < Count; ++i) { const auto& c = counters_[i]; result[names[i]] = {{"unique", c.unique}, {"duplicates", c.duplicates}, {"reordered", c.reordered}, {"errors", c.errors}, {"seconds", c.seconds}}; }
+    for (size_t i = 0; i < Count; ++i) { const auto& c = counters_[i]; result[names[i]] = {{"unique", c.unique}, {"duplicates", c.duplicates}, {"reordered", c.reordered}, {"errors", c.errors}, {"seconds", c.seconds}, {"max_ns", c.maxNs}, {"over_50ms", c.over50ms}}; }
     return result;
 }
 }

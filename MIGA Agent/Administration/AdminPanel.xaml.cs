@@ -305,7 +305,7 @@ public partial class AdminPanel : UserControl, IDisposable
         if (card.Ssh is not { } server) return;
         if (server.CanInstallFromSsh)
         {
-            await server.DynamicDemoCommand.ExecuteAsync(null);
+            await server.ExecuteServiceActionCommand.ExecuteAsync(null);
             return;
         }
         if (server.IsSshConnected || card.HasIdentity) return;

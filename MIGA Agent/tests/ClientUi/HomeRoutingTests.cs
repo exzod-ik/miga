@@ -17,6 +17,7 @@ internal static class HomeRoutingTests
 {
     internal static async Task RunAsync(string directory)
     {
+        await ConfigurationTransactionTests.RunAsync(directory);
         var resources = Application.Current.Resources.MergedDictionaries;
         var fluent = new ResourceDictionary { Source = new("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml") };
         var pages = new ResourceDictionary { Source = new("/MIGA;component/Views/TabPages.xaml", UriKind.Relative) };
@@ -84,6 +85,16 @@ internal static class HomeRoutingTests
         Check(!await model.SaveAndApplyConfigurationAsync() && errors.Count == 2 &&
             errors.All(error => error.Contains("некорректный JSON")) &&
             (await File.ReadAllTextAsync(path)) == "{ invalid config", "Home overwrote a corrupt config");
+        var beforeReload = LocalServiceManager.ParseTunnelStatus("42:8:4:13", 42);
+        LocalServiceManager.CheckReloadStatus(beforeReload, beforeReload);
+        LocalServiceManager.CheckReloadStatus(beforeReload, LocalServiceManager.ParseTunnelStatus("42:9:4:0", 42));
+        foreach (var failure in new[] { "42:9:4:13", "42:9:4:29", "42:9:1:0" })
+        {
+            bool rejected = false;
+            try { LocalServiceManager.CheckReloadStatus(beforeReload, LocalServiceManager.ParseTunnelStatus(failure, 42)); }
+            catch (InvalidOperationException) { rejected = true; }
+            Check(rejected, "failed reload must be reported before timing out");
+        }
         Check(LocalServiceManager.ParseTunnelStatus("42:7:1:0", 42).State == ServiceControllerStatus.Stopped &&
             LocalServiceManager.ParseTunnelStatus("42:8:2:0", 42).State == ServiceControllerStatus.StartPending &&
             LocalServiceManager.ParseTunnelStatus("42:9:4:0", 42).State == ServiceControllerStatus.Running &&

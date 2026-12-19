@@ -60,7 +60,13 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
     internal val vpsConnections = SshSessionService.connections
     internal val directAdministration = mutableStateMapOf<String, AdministrationRoute.Direct>()
     internal val authenticatingVps = mutableStateMapOf<String, Any>()
-    internal val vpsOutcomes = mutableStateMapOf<String, String>()
+    internal val vpsDirectory = VpsDirectoryStore(application)
+    internal val vpsOutcomes = mutableStateMapOf<String, VpsOutcome>()
+
+    internal fun onSshConnectionClosed(id: String) {
+        vpsConnections.remove(id)?.close()
+        vpsOutcomes[id]?.let { vpsOutcomes[id] = it.disconnected() }
+    }
     private val adminJournal = application.getSharedPreferences("server_admin_operations", 0)
     private val lifecycleStorage = application.getSharedPreferences("vps_lifecycle_operations", 0)
     internal val lifecycleJournal = VpsLifecycleJournal(lifecycleStorage.all.values.filterIsInstance<String>()
@@ -118,7 +124,9 @@ class MigaViewModel(application: Application) : AndroidViewModel(application) {
         val target = checkNotNull(profile.adminTarget(selected.id)) { "VPN-профиль изменился" }
         check(target.identity == identity && (expected == null || target == expected)) { "VPN-профиль изменился" }
         check(MigaVpnService.current?.usesProfile(selected.id) != true) { "Приглашение уже используется туннелем" }
-        check(profile.transport != "2.0") { "Для управления сервером через MIGA нужна версия протокола не ниже 2.1." }
+        check(protocols.provider(profile.invitation).supportsAdministration(profile.transport)) {
+            "Выбранная версия протокола не поддерживает управление сервером через MIGA."
+        }
         val context = getApplication<Application>()
         val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
         fun physical(network: android.net.Network) = manager.getNetworkCapabilities(network)?.let {

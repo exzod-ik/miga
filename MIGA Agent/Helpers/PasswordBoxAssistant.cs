@@ -16,11 +16,11 @@ namespace MIGA_Agent.Helpers
 
         private static void OnBoundPasswordChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
         {
-            PasswordBox box = d as PasswordBox;
+            var box = d as PasswordBox;
 
             // only handle this event when the property is attached to a PasswordBox
             // and when the BindPassword attached property has been set to true
-            if (d == null || !GetBindPassword(d))
+            if (box == null || !GetBindPassword(d))
             {
                 return;
             }
@@ -43,7 +43,7 @@ namespace MIGA_Agent.Helpers
             // when the BindPassword attached property is set on a PasswordBox,
             // start listening to its PasswordChanged event
 
-            PasswordBox box = dp as PasswordBox;
+            var box = dp as PasswordBox;
 
             if (box == null)
             {
@@ -66,13 +66,10 @@ namespace MIGA_Agent.Helpers
 
         private static void HandlePasswordChanged(object sender, RoutedEventArgs e)
         {
-            PasswordBox box = sender as PasswordBox;
-
-            // set a flag to indicate that we're updating the password
+            if (sender is not PasswordBox box) return;
             SetUpdatingPassword(box, true);
-            // push the new password into the BoundPassword property
-            SetBoundPassword(box, box.Password);
-            SetUpdatingPassword(box, false);
+            try { SetBoundPassword(box, box.Password); }
+            finally { SetUpdatingPassword(box, false); }
         }
 
         public static void SetBindPassword(DependencyObject dp, bool value)

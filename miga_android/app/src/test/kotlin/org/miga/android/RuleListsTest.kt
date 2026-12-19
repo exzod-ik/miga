@@ -101,6 +101,30 @@ class RuleListsTest {
     private val child = list.copy(domains = listOf("*.sub.example.org"))
     private val host = "chat.sub.example.org"
 
+    @Test fun sharedDomainPriorityVectors() {
+        val rows = checkNotNull(javaClass.getResourceAsStream("/domain-priority.tsv"))
+            .bufferedReader().use { it.readLines().drop(1) }
+        for (line in rows) {
+            val row = line.split('\t')
+            val profiles = listOf(one, two, one.copy(id = id(), name = "C"))
+            val lists = profiles.indices.map { i ->
+                RuleList(name = "List $i", domains = listOf(row[i]),
+                    source = if (i == 0 && row[3] == "remote") "https://example.org" else "")
+            }
+            var library = RuleLibrary(lists)
+            profiles.forEachIndexed { i, profile -> library = library.bind(lists[i].id, profile.id, true) }
+            fun resolve(enabled: Boolean): Intersection {
+                val current = profiles.mapIndexed { i, profile -> profile.copy(enabled = enabled || i != 0) }
+                return RoutePlan(SavedSettings(profiles = current, library = library)).intersections.single { it.value == row[2] }
+            }
+            library = library.copy(choices = mapOf(resolve(true).key to lists[row[4].toInt()].id))
+            for (enabled in listOf(true, false, true)) {
+                val winner = resolve(enabled).winner?.profile?.id
+                assertEquals(line, row[if (enabled) 5 else 6].toInt(), profiles.indexOfFirst { it.id == winner })
+            }
+        }
+    }
+
     private fun nestedDomains(third: ServerProfile? = null, childOwner: Int = 1, hostOwner: Int = 0): SavedSettings {
         val profiles = listOfNotNull(one, two, third)
         val lists = if (third == null) listOf(parent, child.copy(domains = child.domains + host))

@@ -52,10 +52,25 @@ struct NetworkRuntime::Impl {
         bool readyQueued = false;
         bool retryQueued = false;
     };
+    using ReloadResult = std::optional<std::string>;
+    using ReloadCompletion = std::shared_ptr<std::promise<ReloadResult>>;
+    struct ReloadInput {
+        std::vector<ServerConfig> servers;
+        uint16_t mss;
+        int level;
+        std::string fullProfileId;
+        bool resolverEnabled;
+        uint32_t reservedThrough;
+        std::string revision;
+        std::shared_ptr<const Configuration> previous;
+    };
+    void ReadReload(const std::string& path, const ReloadCompletion& completion);
+    void PrepareReload(const ReloadInput& input, const ReloadCompletion& completion);
     struct Prepared {
         std::shared_ptr<Configuration> config;
         std::unordered_map<size_t, TunnelRouteCache::Route> routes;
-        std::shared_ptr<std::promise<bool>> completion;
+        ReloadCompletion completion;
+        std::string revision;
     };
     DiagnosticSession diagnostics;
     ProtocolProfiles profiles;
@@ -97,7 +112,8 @@ struct NetworkRuntime::Impl {
     uint16_t restartMss = 1400;
     std::string restartFullRoutingProfileId;
     bool restartDnsResolverEnabled = false;
-    std::atomic<std::shared_ptr<const std::vector<std::weak_ptr<ClientSession>>>> preparingSessions;
+    using PreparingSessions = std::unordered_multimap<uint32_t, std::weak_ptr<ClientSession>>;
+    std::atomic<std::shared_ptr<const PreparingSessions>> preparingSessions;
     std::atomic<uint64_t> bootstrapDnsTuple{0};
     std::mutex bootstrapDnsMutex;
     int restartLogLevel = LOGGER_LEVEL_WARNING;

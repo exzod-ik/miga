@@ -133,7 +133,9 @@ class HevDirectPacketStack(
         catch (_: LinkageError) { if (!stopped.get()) onFailure() }
     }
 
-    override fun close() {
+    override fun close() = close(org.miga.core.ShutdownDeadline())
+
+    override fun close(deadline: org.miga.core.ShutdownDeadline) {
         if (!stopped.compareAndSet(false, true)) return
         outbound.clear()
         writer?.interrupt()
@@ -143,8 +145,6 @@ class HevDirectPacketStack(
         if (::appFd.isInitialized) runCatching { appFd.close() }
         if (::nativeFd.isInitialized) runCatching { nativeFd.close() }
         if (::config.isInitialized) runCatching { config.delete() }
-        listOfNotNull(reader, writer, watchdog).forEach { thread ->
-            if (thread !== Thread.currentThread()) runCatching { thread.join(1_500) }
-        }
+        listOfNotNull(reader, writer, watchdog).forEach(deadline::await)
     }
 }

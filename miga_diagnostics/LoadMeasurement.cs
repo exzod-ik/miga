@@ -235,6 +235,9 @@ public sealed partial class DiagnosticRunner
             var count = data["unique"]!.GetValue<long>(); var gap = previous - count;
             text.AppendLine($"{name} | {count} | {gap} | {(sent == 0 ? 0 : 100.0 * gap / sent):F2}% | {data["errors"]} | {data["duplicates"]} | {data["reordered"]}"); previous = count;
         }
+        foreach (var (name, data) in stages)
+            if (data["max_ns"]?.GetValue<long>() is > 0 and var maximum)
+                text.AppendLine($"{name} — максимум от чтения до отправки {maximum / 1000000.0:F6} мс, превышений 50 мс — {data["over_50ms"]}.");
         text.AppendLine($"Итог: получено {last}/{sent}, потеряно {sent - last} ({(sent == 0 ? 0 : 100.0 * (sent - last) / sent):F2}%). Окно доставки после нагрузки: 5 с.");
         text.AppendLine("Секундные группы по номерам отправки (без зависимости от синхронизации часов):");
         text.AppendLine("Секунда | " + string.Join(" | ", stages.Select(x => x.Name)));

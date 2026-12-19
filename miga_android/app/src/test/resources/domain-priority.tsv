@@ -1,0 +1,6 @@
+parent	child	exact	parentSource	selected	all	withoutParent
+*.example.org	*.sub.example.org	chat.sub.example.org	local	2	2	2
+*.example.org	*.sub.example.org	chat.sub.example.org	local	1	1	-1
+*.example.org	*.sub.example.org	chat.sub.example.org	local	0	0	-1
+*.example.org	*.sub.example.org	chat.sub.example.org	remote	2	2	2
+*.example.org	*.sub.example.org	chat.sub.example.org	remote	0	-1	-1

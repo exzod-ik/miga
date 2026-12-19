@@ -14,11 +14,19 @@ internal fun sessionAdminReply(dispatch: Int, response: JSONObject?): JSONObject
 
 internal object ProtocolV2Native {
     init { System.loadLibrary("miga-v2") }
-    external fun open(invitation: String, ip: Int, data: Int, control: Int, legacyUtc: Boolean,
+    fun open(invitation: String, ip: Int, data: Int, control: Int, legacyUtc: Boolean, mobile: Boolean,
+             warmup: UdpWarmupConfig, automatic: Boolean = false, limitToV20: Boolean = false): Long =
+        open(invitation, ip, data, control, legacyUtc, mobile, warmup.count, warmup.size, warmup.fill,
+            warmup.pauseMs, warmup.content, automatic, limitToV20)
+
+    fun rebind(handle: Long, data: Int, control: Int, mobile: Boolean, warmup: UdpWarmupConfig): Boolean =
+        rebind(handle, data, control, mobile, warmup.count, warmup.size, warmup.fill, warmup.pauseMs, warmup.content)
+
+    private external fun open(invitation: String, ip: Int, data: Int, control: Int, legacyUtc: Boolean,
                       mobile: Boolean, warmupCount: Int, warmupSize: Int, warmupFill: Int,
                       warmupPause: Int, warmupContent: Int, automatic: Boolean = false, limitToV20: Boolean = false): Long
     external fun transfer(handle: Long): Boolean
-    external fun rebind(handle: Long, data: Int, control: Int, mobile: Boolean,
+    private external fun rebind(handle: Long, data: Int, control: Int, mobile: Boolean,
                         warmupCount: Int, warmupSize: Int, warmupFill: Int,
                         warmupPause: Int, warmupContent: Int): Boolean
     external fun port(handle: Long): Int

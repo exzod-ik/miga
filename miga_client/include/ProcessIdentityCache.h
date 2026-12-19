@@ -17,12 +17,17 @@ public:
     const uint64_t created;
     const std::function<bool()> isAlive;
 
-    ProcessIdentity(uint32_t id, std::function<bool()> alive, std::function<std::string()> readName, uint64_t start = 0);
+    ProcessIdentity(uint32_t id, std::function<bool()> alive, std::function<std::string()> readName, uint64_t start = 0,
+        std::function<bool()> installedAgent = {});
 
     std::string Name() const;
+    bool IsInstalledAgent() const;
 
 private:
     std::function<std::string()> readName_;
+    std::function<bool()> installedAgent_;
+    mutable std::once_flag identityCheck_;
+    mutable bool isAgent_ = false;
     mutable std::mutex mutex_;
     mutable std::string name_ = "unknown";
     mutable std::chrono::steady_clock::time_point retryAt_{};

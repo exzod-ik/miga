@@ -11,12 +11,18 @@ if (args.Length == 2 && args[0] == "--admin-editor-lock")
     catch (IOException error) when ((error.HResult & 0xffff) == 32) { Environment.ExitCode = 32; }
     return;
 }
+foreach (var (maximum, allowed) in new[] { ("auto", true), ("2.0", false), ("2.1", true), ("3.0", true), ("unknown", false) })
+    if (ProtocolCatalog.Current.AllowsDirectAdministration(maximum) != allowed)
+        throw new Exception("Direct administration policy mismatch for " + maximum);
 var testVersion = new ServerProtocol("test");
 var alternate = new ProtocolCatalog(new ProtocolDescriptor("test:", [testVersion],
-    value => new(value[5..], 1234, 1234) { Protocol = testVersion }, _ => true, _ => false));
-if (alternate.Parse("test:example.org").Host != "example.org" || !alternate.SupportsAdministration("test") ||
+    value => new(value[5..], 1234, 1234) { Protocol = testVersion }, [new("test-wire", true)], _ => false));
+if (alternate.Parse("test:example.org").Host != "example.org" || alternate.Transport("test-wire")?.CanAdminister("ready", true) != true ||
+    alternate.Transport("test-wire")?.CanAdminister("connecting", true) != false ||
+    alternate.Transport("test-wire")?.CanAdminister("ready", false) != false ||
+    alternate.Transport("test") != null || ProtocolCatalog.Current.Transport("3.0") is not { ReportsStage: true, SupportsAdministration: true } ||
     alternate.Recognizes("miga2:") || ProtocolCatalog.Current.Supports(testVersion) ||
-    ProtocolCatalog.Current.SupportsAdministration("2.0") || !ProtocolCatalog.Current.SupportsAdministration("2.1"))
+    ProtocolCatalog.Current.Transport("2.0")?.SupportsAdministration != false || ProtocolCatalog.Current.Transport("2.1")?.SupportsAdministration != true)
     throw new Exception("protocol selection");
 var parsed = ProtocolInvitation.Parse(Wrap(json));
 if (parsed.Host != "vpn.example.com" || parsed.FirstPort != 10000 || parsed.LastPort != 15000) throw new Exception("valid");
@@ -33,8 +39,18 @@ Reject(Wrap(json) + "=");
 Reject("miga2:" + new string('a',4096));
 Console.WriteLine($"Agent invitation: valid hostname + {cases} rejection cases passed");
 
-await ConfigMigrationTests.RunAsync();
-if (args is ["--config-only"]) return;
+var failures = new List<Exception>();
+async Task RunSuite(Func<Task> suite)
+{
+    try { await suite(); }
+    catch (Exception error) { failures.Add(error); }
+}
+await RunSuite(ConfigMigrationTests.RunAsync);
+if (args is ["--config-only"])
+{
+    if (failures.Count > 0) throw new AggregateException(failures);
+    return;
+}
 
 var certificateBytes = Encoding.UTF8.GetBytes("test certificate");
 var fingerprint = B(System.Security.Cryptography.SHA256.HashData(certificateBytes));
@@ -55,6 +71,7 @@ using (var qr = new QRCoder.PngByteQRCode(data))
 }
 Console.WriteLine("Invitation QR: synthetic miga2 payload generates PNG successfully");
 
-await AdminConfigTests.RunAsync();
+await RunSuite(AdminConfigTests.RunAsync);
 
-await AdminMigrationAndQrTests.RunAsync(Wrap(json));
+await RunSuite(() => AdminMigrationAndQrTests.RunAsync(Wrap(json)));
+if (failures.Count > 0) throw new AggregateException(failures);

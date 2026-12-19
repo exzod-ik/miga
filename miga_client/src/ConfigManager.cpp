@@ -18,26 +18,6 @@ std::string ConfigRevision(const std::string& bytes) {
 }
 }
 
-bool ServerConfig::IsDomainRedirect(std::string domain) const {
-    transform(domain.begin(), domain.end(), domain.begin(), ::tolower);
-
-    for (const auto& rule : domainRules) {
-        if (rule == domain) {
-            return true;
-        }
-    }
-
-    for (const auto& suffix : wildcardDomainSuffixes) {
-        if (domain.size() > suffix.size() &&
-            domain[domain.size() - suffix.size() - 1] == '.' &&
-            domain.compare(domain.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            return true;
-        }
-        if (domain == suffix) return true;
-    }
-    return false;
-}
-
 ConfigManager::ConfigManager(Logger* logger, std::function<bool(const std::string&, miga::runtime::ProfileEndpoint&)> loadProfile)
     : m_Logger(logger)
     , loadProfile_(std::move(loadProfile))

@@ -8,7 +8,7 @@
 
 using namespace miga::diagnostics;
 using Json = nlohmann::json;
-int main() {
+int main(int argc, char **argv) {
     Json settings{{"run", "123456789abcdef0"}, {"step", 1}, {"rate", 100}, {"seconds", 1}, {"direction", 0}, {"bytes", 64}};
     LoadCounters counters; counters.Configure(settings);
     Probe p{0x123456789abcdef0ULL, 1, 99, 0};
@@ -19,6 +19,11 @@ int main() {
     p.step = 1; p.direction = 1; counters.Record(LoadCounters::Captured, p);
     auto stats = counters.Snapshot()["captured"];
     assert(stats["unique"] == 2 && stats["duplicates"] == 1 && stats["reordered"] == 1 && stats["seconds"][0] == 2);
+    p.direction = 0;
+    counters.Record(LoadCounters::WireSent, p, true, std::chrono::milliseconds(50));
+    counters.Record(LoadCounters::WireSent, p, false, std::chrono::nanoseconds(50000001));
+    stats = counters.Snapshot()["wire_sent"];
+    assert(stats["max_ns"] == 50000001 && stats["over_50ms"] == 1 && stats["unique"] == 1 && stats["errors"] == 1);
     counters.Clear(); p.direction = 0; counters.Record(LoadCounters::Captured, p); assert(counters.Snapshot()["captured"]["unique"] == 0);
     for (const auto& bad : {Json{{"rate", 10001}}, Json{{"seconds", 301}}, Json{{"direction", 3}}, Json{{"run", "not-a-run"}}}) {
         auto invalid = settings; invalid.update(bad); bool rejected = false;
@@ -28,6 +33,10 @@ int main() {
     p.sequence = 0; WriteProbe(packet.data() + 28, 32, p); Probe decoded;
     assert(ReadProbePacket(packet.data(), packet.size(), decoded));
     assert(!ReadProbePacket(packet.data(), 59, decoded)); packet[6] = 0x20; assert(!ReadProbePacket(packet.data(), packet.size(), decoded)); packet[6] = 0;
+    if (argc == 2 && std::strcmp(argv[1], "--counters") == 0) {
+        std::cout << "batch outcomes and load counters passed\n";
+        return 0;
+    }
     int client = socket(AF_INET, SOCK_DGRAM, 0); assert(client >= 0);
     sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     assert(bind(client, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0);

@@ -7,7 +7,10 @@ internal static class ConfigMigrationTests
     public static async Task RunAsync()
     {
         const string server = """{"server_ip":"192.0.2.1","connection_name":"Первый","server_ports":{"start":10000,"end":15000},"encryption":{"xor_key":"obsolete-secret","swap_key":"obsolete-secret"},"redirect_processes":["App.EXE","other.exe"],"redirect_ips":["203.0.113.1","203.0.113.20-203.0.113.30"],"redirect_domains":["*.example.com","example.org"]}""";
-        string legacy = "{\"log_level\":\"warning\",\"tunnel_max_mss\":1380,\"servers\":[" + server + "," + server.Replace("Первый", "Второй") + "]}";
+        string conflicting = "{\"log_level\":\"warning\",\"tunnel_max_mss\":1380,\"servers\":[" + server + "," + server.Replace("Первый", "Второй") + "]}";
+        var legacy = conflicting.Replace(server.Replace("Первый", "Второй"),
+            server.Replace("Первый", "Второй").Replace("App.EXE", "app2.exe").Replace("other.exe", "other2.exe")
+                .Replace("203.0.113.", "198.51.100.").Replace("example.", "second."));
         var directory = Path.Combine(Path.GetTempPath(), "miga-migration-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, "config.json");
@@ -16,6 +19,7 @@ internal static class ConfigMigrationTests
         try
         {
             await CheckSnapshotsAsync(directory, legacy);
+            await CheckConflictingMigrationAsync(directory, conflicting);
             Check((await service.LoadAsync()).DnsResolverEnabled, "new configuration enables resolver");
             await File.WriteAllTextAsync(path, """{"protocol":2,"servers":[]}""");
             Check((await service.LoadAsync()).DnsResolverEnabled, "v2 configuration with missing option enables resolver");
@@ -53,27 +57,27 @@ internal static class ConfigMigrationTests
             var config = await service.LoadAsync();
             Check(config.ConfigVersion == 2 && config.LogLevel == "warning" && config.TunnelMaxMss == 1380, "global settings");
             Check(config.Servers.Count == 2 && config.Servers[1].ConnectionName == "Второй", "ordered servers");
-            foreach (var entry in config.Servers)
-            {
-                Check(entry.Enabled && entry.RequiresInvitation && entry.ProfileId == null, "enabled pending invitation");
-                Check(entry.RedirectProcesses.SequenceEqual(new[] { "App.EXE", "other.exe" }), "process rules");
-                Check(entry.RedirectIps.SequenceEqual(new[] { "203.0.113.1", "203.0.113.20-203.0.113.30" }), "IP rules");
-                Check(entry.RedirectDomains.SequenceEqual(new[] { "*.example.com", "example.org" }), "domain rules");
-            }
+            Check(config.Servers.All(s => s.Enabled && s.RequiresInvitation && s.ProfileId == null),
+                "enabled pending invitations");
+            var firstList = Assigned(config, 0);
+            Check(firstList.Apps.SequenceEqual(["app.exe", "other.exe"]), "process rules");
+            Check(firstList.Ips.SequenceEqual(["203.0.113.1", "203.0.113.20-203.0.113.30"]), "IP rules");
+            Check(firstList.Domains.SequenceEqual(["*.example.com", "example.org"]), "domain rules");
+            Check(Assigned(config, 1).Apps.SequenceEqual(["app2.exe", "other2.exe"]), "second assignment");
             foreach (string rule in new[] { "0.0.0.0", "255.255.255.255", "203.0.113.1-203.0.113.20" })
                 Check(ClientConfigCodec.IsValidIpRule(rule), "valid IPv4 rule");
-            string originalIp = config.Servers[0].RedirectIps[0];
+            string originalIp = firstList.Ips[0];
             foreach (string rule in new[] { "not-an-ip", "1.2.3", "127.1", "1.2.3.256", "01.2.3.4", "1.2.3.4-1.2.3.3", "1.2.3.4-", "::1", "1.2.3.4 -1.2.3.5" })
             {
                 Check(!ClientConfigCodec.IsValidIpRule(rule), "invalid IPv4 rule");
                 string beforeInvalidSave = await File.ReadAllTextAsync(path);
-                config.Servers[0].RedirectIps[0] = rule;
+                firstList.Ips[0] = rule;
                 bool invalidIpRejected = false;
                 try { await service.SaveAsync(config); }
                 catch (InvalidDataException) { invalidIpRejected = true; }
                 Check(invalidIpRejected && await File.ReadAllTextAsync(path) == beforeInvalidSave, "invalid IPv4 does not overwrite config");
             }
-            config.Servers[0].RedirectIps[0] = originalIp;
+            firstList.Ips[0] = originalIp;
             Check(await File.ReadAllTextAsync(path) == legacy, "reading did not preserve the source file");
             await service.SaveAsync(config);
             var saved = await File.ReadAllTextAsync(path);
@@ -85,7 +89,7 @@ internal static class ConfigMigrationTests
             await service.SaveAsync(config);
             var partial = await service.LoadAsync();
             Check(partial.Servers[0].ProfileId == "new-profile" && partial.Servers[1].RequiresInvitation, "partial invitation import preserves other server");
-            Check(partial.Servers[0].RedirectProcesses.SequenceEqual(config.Servers[0].RedirectProcesses), "invitation keeps rules");
+            Check(Assigned(partial, 0).Id == firstList.Id && Assigned(partial, 0).Apps.SequenceEqual(firstList.Apps), "invitation keeps rules");
             Check(partial.DnsResolverEnabled, "legacy configuration with missing option enables resolver");
             Check(partial.RoutingMode == "split" && partial.FullRoutingProfileId == "", "legacy configuration defaults to split");
             config.Servers[1].RequiresInvitation = false;
@@ -99,7 +103,7 @@ internal static class ConfigMigrationTests
             Check(full.DnsResolverEnabled, "resolver selection survives save and reload");
             Check(full.RoutingMode == "full" && full.FullRoutingProfileId == "second-profile" &&
                 full.Servers[0].ProfileId == full.FullRoutingProfileId &&
-                full.Servers[1].RedirectProcesses.SequenceEqual(partial.Servers[0].RedirectProcesses),
+                Assigned(full, 1).Id == Assigned(partial, 0).Id,
                 "full mode and stable profile selection round-trip without deleting split rules");
             config.Servers.RemoveAt(0);
             bool missingFullProfileRejected = false;
@@ -119,7 +123,7 @@ internal static class ConfigMigrationTests
             await service.SaveAsync(full);
             var enabledFull = await service.LoadAsync();
             Check(!enabledFull.Servers[0].Enabled && enabledFull.Servers[0].RequiresInvitation &&
-                enabledFull.Servers[0].RedirectDomains.SequenceEqual(full.Servers[0].RedirectDomains) &&
+                Assigned(enabledFull, 0).Domains.SequenceEqual(Assigned(full, 0).Domains) &&
                 enabledFull.Servers[1].Enabled && enabledFull.FullRoutingProfileId == "new-profile",
                 "disabled pending entry survives save and does not block an active full-routing profile");
             foreach (string input in new[] { server, server.Replace("{\"server_ip\"", "{\"protocol\":1,\"server_ip\"") })
@@ -166,6 +170,35 @@ internal static class ConfigMigrationTests
             Console.WriteLine($"Windows migration: rules, invitation states, atomic persistence and {rejected} rejection cases passed");
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    private static RuleList Assigned(ClientConfig config, int index)
+    {
+        var id = config.Servers[index].Binding.Lists.Single(pair => pair.Value).Key;
+        return config.RuleLists.Single(list => list.Id == id);
+    }
+
+    private static async Task CheckConflictingMigrationAsync(string directory, string legacy)
+    {
+        string path = Path.Combine(Directory.CreateDirectory(Path.Combine(directory, "overlap")).FullName, "conflicts.json");
+        await File.WriteAllTextAsync(path, legacy);
+        var service = new ClientConfigService(path);
+        var snapshot = await service.ReadSnapshotAsync();
+        var config = snapshot.Config;
+        var plan = RulePlan.Create(config);
+        Check(plan.Warnings.Count > 0, "ambiguous migration must require a choice");
+        bool rejected = false;
+        try { await service.TrySaveAsync(config, snapshot); }
+        catch (InvalidDataException) { rejected = true; }
+        Check(rejected && await File.ReadAllTextAsync(path) == legacy, "conflicts must preserve the original");
+        foreach (var issue in plan.Intersections)
+            config.RuleChoices[issue.Key] = issue.Candidates.Single(owner => owner.Server == 0).Id;
+        Check(await service.TrySaveAsync(config, snapshot), "resolved choices save");
+        var restored = await service.ReadSnapshotAsync();
+        var resolved = RulePlan.Create(restored.Config);
+        Check(!restored.RequiresMigration && resolved.Warnings.Count == 0 &&
+            resolved.Routes[0].RedirectProcesses.Count == 2 && resolved.Routes[1].RedirectProcesses.Count == 0 &&
+            Assigned(restored.Config, 1).Id == Assigned(config, 1).Id, "resolved choices and losing list persist");
     }
 
     private static async Task CheckSnapshotsAsync(string directory, string legacy)

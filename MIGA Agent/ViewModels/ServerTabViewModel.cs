@@ -20,9 +20,7 @@ namespace MIGA_Agent.ViewModels
 {
     public partial class ServerTabViewModel : ObservableObject
     {
-        private readonly ILocalServiceManager _localService;
         private readonly IDialogService _dialogService;
-        private const string PendingInvitationsStatus = "Туннели отключены до применения настроек. Добавьте приглашения для остальных включённых подключений или отключите их.";
 
         private readonly Func<ServerTabViewModel, string, Task> _stageInvitation;
         private readonly Func<ServerTabViewModel, Task> _refreshControlPorts;
@@ -113,105 +111,6 @@ namespace MIGA_Agent.ViewModels
 
         public string DisplayedConnectionStatus => Enabled ? ConnectionStatus : "Подключение отключено в настройках";
 
-        [RelayCommand]
-        private async Task CheckProtocolV2Status()
-        {
-            if (IsBusy) return;
-            if (string.IsNullOrEmpty(ProfileId))
-            {
-                _dialogService.ShowWarning("Сначала импортируйте приглашение MIGA.");
-                return;
-            }
-            IsBusy = true;
-            try
-            {
-                await RefreshProtocolV2StatusAsync();
-            }
-            finally { IsBusy = false; }
-        }
-
-        private async Task RefreshProtocolV2StatusAsync()
-        {
-            var serviceStatus = await Task.Run(_localService.GetStatus);
-            if (serviceStatus != System.ServiceProcess.ServiceControllerStatus.Running)
-            {
-                ConnectionStatus = serviceStatus == null
-                    ? "Не удалось получить состояние локальной службы. Проверьте установку и права доступа."
-                    : serviceStatus == System.ServiceProcess.ServiceControllerStatus.StartPending
-                        ? "Туннель запускается. Повторите проверку подключения."
-                        : "Туннель не запущен. Нажмите «Запустить».";
-                return;
-            }
-            ClientConfig config;
-            try { config = await new ClientConfigService().LoadAsync(); }
-            catch
-            {
-                ConnectionStatus = "Не удалось прочитать сохранённую конфигурацию. Проверьте файл настроек клиента.";
-                return;
-            }
-            if (config.Servers.Any(server => server.Enabled && server.RequiresInvitation))
-            {
-                ConnectionStatus = PendingInvitationsStatus;
-                return;
-            }
-            try
-            {
-                var state = await new ProfileService().GetSessionStatusAsync(ProfileId ?? throw new InvalidOperationException());
-                if (state.Protocol == "3.0")
-                {
-                    var stage = (state.Reason ?? state.Stage) switch
-                    {
-                        "allocate_denied" => "отказ Allocate",
-                        "binding_denied" => "ошибка привязки",
-                        "invitation_limit" or "server_limit" => "лимит подключений",
-                        "probe_timeout" => "нет ответа на пробу",
-                        "login_timeout" => "нет ответа 3.0",
-                        "commit_unknown" or "uncertain" or "status" => "Commit не подтверждён",
-                        "commit_expired" or "channel_expired" or "allocation_expired" or "renewal_timeout" => "срок канала истёк",
-                        "ready" => "подключено",
-                        "probe" => "проба",
-                        "allocate" => "Allocate",
-                        "channel_bind" => "ChannelBind",
-                        "bind" => "привязка",
-                        "noise" => "Noise",
-                        "commit" => "Commit",
-                        "failed" => "ошибка входа",
-                        _ => "подключение"
-                    };
-                    ConnectionStatus = $"3.0 · {stage}" + (state.Generation == 0 ? "" :
-                        $" · поколение {state.Generation} · {(state.Ipv6 ? "IPv4 + IPv6" : "IPv4")}");
-                    return;
-                }
-                ConnectionStatus = state.State switch
-                {
-                    "ready" => state.Protocol == null ? "Подключено" :
-                        $"Подключено · {state.Protocol} · {(state.Ipv6 ? "IPv4 + IPv6 (2.2)" : "IPv4")}",
-                    "connecting" => "Подключение выполняется",
-                    "recovering" => "Восстановление подключения",
-                    _ => state.State == "unavailable" && state.Reason is not null
-                        ? BusyStatus(state)
-                        : "Сервер недоступен, приглашение недействительно либо расходится время"
-                };
-            }
-            catch (ProfileNotPublishedException)
-            {
-                ConnectionStatus = "Ожидаем, пока локальная служба применит настройки подключения.";
-            }
-            catch
-            {
-                ConnectionStatus = "Не удалось проверить подключение. Проверьте локальную службу и права доступа.";
-            }
-        }
-
-        private static string BusyStatus(ProfileSessionStatus status)
-        {
-            string cause = status.Reason == "invitation_busy"
-                ? "Приглашение уже используется: достигнут лимит одновременных подключений."
-                : "Сервер занят: достигнут общий лимит сеансов.";
-            int seconds = status.RetryAfterMs > 0 ? Math.Max(1, (int)Math.Ceiling(status.RetryAfterMs / 1000.0)) : 0;
-            return seconds > 0 ? $"{cause} Повтор через {seconds} с." : $"{cause} Повторите подключение позже.";
-        }
-
         /// <summary>Вкладка просит удалить сервер (вкладку).</summary>
         public event EventHandler? RemoveRequested;
 
@@ -231,12 +130,10 @@ namespace MIGA_Agent.ViewModels
         internal static bool IsConfigurationProperty(string? name) => name != null && ConfigProperties.Contains(name);
 
         public ServerTabViewModel(
-            ILocalServiceManager localService,
             IDialogService dialogService,
             Func<ServerTabViewModel, string, Task> stageInvitation, Func<ServerTabViewModel, Task> refreshControlPorts,
             Action<string, JsonElement> stagePortUpdate)
         {
-            _localService = localService;
             _dialogService = dialogService;
             _stageInvitation = stageInvitation;
             _refreshControlPorts = refreshControlPorts;

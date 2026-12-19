@@ -34,6 +34,7 @@ internal data class ProtocolProvider(
     val open: (Context, Network, ServerSession, PhysicalPath?) -> ProtocolTransport,
     val validatePackage: (String) -> Unit = {},
     val replacePorts: ((ServerQr, Int, Int) -> String)? = null,
+    val supportsAdministration: (String) -> Boolean = { false },
 )
 
 internal class ProtocolCatalog(vararg providers: ProtocolProvider) {
@@ -51,5 +52,6 @@ internal class ProtocolCatalog(vararg providers: ProtocolProvider) {
 }
 
 internal val protocols = ProtocolCatalog(
-    ProtocolProvider("miga2:", ::parseV2Invitation, ::v2ClientId, ::ProtocolV2Transport, ::validateV2Package, ::replaceV2Ports),
+    ProtocolProvider("miga2:", ::parseV2Invitation, ::v2ClientId, ::ProtocolV2Transport, ::validateV2Package, ::replaceV2Ports,
+        supportsAdministration = { it in setOf("auto", "v2", "2.1", "3.0") }),
 )

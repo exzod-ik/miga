@@ -1,7 +1,11 @@
 #pragma once
 #include "TunDevice.h"
+#include "PollStatus.h"
+#include "DatagramBatchSend.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstring>
 #include <memory>
 #include <netinet/in.h>
 #include <poll.h>
@@ -15,13 +19,17 @@ class DatagramBatch
     std::array<mmsghdr, 16> messages{};
     std::array<iovec, 16> parts{};
     std::array<sockaddr_in, 16> peers{};
+    struct alignas(cmsghdr) Ancillary { unsigned char bytes[CMSG_SPACE(sizeof(uint32_t))]; };
+    std::array<Ancillary, 16> ancillary{};
+    bool collectDrops;
 public:
-    DatagramBatch()
+    explicit DatagramBatch(bool collect = false) : collectDrops(collect)
     {
         for (size_t i = 0; i < messages.size(); ++i)
         {
             parts[i] = {buffers[i].data(), buffers[i].size()};
             auto &header = messages[i].msg_hdr;
+            if (collectDrops) header.msg_control = ancillary[i].bytes;
             header.msg_name = &peers[i];
             header.msg_iov = &parts[i];
             header.msg_iovlen = 1;
@@ -29,8 +37,26 @@ public:
     }
     int Read(int fd)
     {
-        for (auto &message : messages) message.msg_hdr.msg_namelen = sizeof(sockaddr_in);
+        for (auto &message : messages)
+        {
+            message.msg_hdr.msg_namelen = sizeof(sockaddr_in);
+            if (collectDrops) message.msg_hdr.msg_controllen = sizeof(Ancillary);
+        }
         return recvmmsg(fd, messages.data(), messages.size(), MSG_DONTWAIT, nullptr);
+    }
+    uint32_t Drops(size_t i, uint32_t &previous)
+    {
+        auto *header = &messages[i].msg_hdr;
+        for (auto *c = CMSG_FIRSTHDR(header); c; c = CMSG_NXTHDR(header, c))
+        {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SO_RXQ_OVFL || c->cmsg_len < CMSG_LEN(sizeof(uint32_t))) continue;
+            uint32_t count;
+            std::memcpy(&count, CMSG_DATA(c), sizeof(count));
+            const auto delta = count - previous;
+            previous = count;
+            return delta;
+        }
+        return 0;
     }
     bool Complete(size_t i) const { return !(messages[i].msg_hdr.msg_flags & MSG_TRUNC); }
     const sockaddr_in &Peer(size_t i) const { return peers[i]; }
@@ -40,9 +66,9 @@ public:
 
 struct NoFlush { void operator()() const {} };
 
-template<class Snapshot, class OnTun, class OnDatagram, class OnError, class Flush = NoFlush>
-void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr<const Snapshot>& dataSnapshot,
-                     TunDevice& tun, OnTun onTun, OnDatagram onDatagram, OnError onError, Flush flush = {})
+template<class Snapshot, class OnTun, class OnDatagram, class OnError, class Flush = NoFlush, class OnRead = NoFlush>
+int RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr<const Snapshot>& dataSnapshot,
+                     TunDevice& tun, OnTun onTun, OnDatagram onDatagram, OnError onError, Flush flush = {}, OnRead onRead = {})
 {
     std::array<uint8_t, 65536> buffer{};
     DatagramBatch incoming;
@@ -59,13 +85,12 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
             for (const auto &socket : snapshot->sockets)
                 descriptors.push_back({socket->fd, POLLIN, 0});
         }
-        const int ready = poll(descriptors.data(), descriptors.size(), 50);
-        if (ready < 0 && errno == EINTR)
-            continue;
-        if (ready <= 0)
-            continue;
+        auto status = PollStatus::WaitForInput([&] { return poll(descriptors.data(), descriptors.size(), 50); });
+        if (status.error) return status.error;
+        if (!status.ready) continue;
         for (size_t index = 0; index < descriptors.size(); ++index)
         {
+            status.Inspect(descriptors[index], index != 0, onError);
             if (!(descriptors[index].revents & POLLIN))
                 continue;
             size_t received = 16;
@@ -82,6 +107,7 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
                     }
                     continue;
                 }
+                onRead();
                 received = static_cast<size_t>(count);
                 routes = std::atomic_load(&dataSnapshot);
                 socketIndex = index - 1;
@@ -100,6 +126,7 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
                 {
                     const auto length = tun.Read(buffer.data(), buffer.size());
                     if (length <= 0) break;
+                    onRead();
                     const auto currentRoutes = std::atomic_load(&dataSnapshot);
                     onTun(*currentRoutes, buffer, static_cast<size_t>(length));
                 }
@@ -108,6 +135,8 @@ void RunDatagramLoop(const std::atomic<bool>& dataRunning, const std::shared_ptr
             }
             if (index == 0) flush();
         }
+        if (status.error) return status.error;
     }
+    return 0;
 }
 }

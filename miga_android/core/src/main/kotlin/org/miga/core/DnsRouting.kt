@@ -3,7 +3,7 @@ package org.miga.core
 data class DnsCounters(val pending: Int = 0, val completed: Long = 0, val auxiliary: Long = 0,
                        val timeouts: Long = 0, val malformed: Long = 0, val stale: Long = 0,
                        val active: Int = 0, val expired: Long = 0, val ambiguous: Long = 0,
-                       val limits: Long = 0)
+                       val limits: Long = 0, val auxiliaryTimeouts: Long = 0, val saturated: Boolean = false)
 
 /** Accessed only by the packet worker; registrations precede transport sends. */
 class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
@@ -25,11 +25,12 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
                                val primaryProfile: String,
                                val created: Long, val order: Long, val legs: MutableList<Leg>,
                                var primary: TimedAddresses? = null, var delivered: Boolean = false,
-                               val auxiliary: MutableMap<String, TimedAddresses> = mutableMapOf())
-    private data class Record(val domain: String, val profile: String, val generation: Long,
+                               val auxiliary: MutableMap<String, TimedAddresses> = mutableMapOf(),
+                               val answered: MutableSet<String> = mutableSetOf())
+    private data class Record(val priority: Boolean, val domain: String, val profile: String, val generation: Long,
                               val exposedIp: IpAddress, val actualIp: IpAddress?, val deadline: Long,
                               val waiting: Boolean = false, val conflict: Boolean = false,
-                              val sourceTime: Long = 0)
+                              val sourceTime: Long = 0, val protectUntil: Long = 0)
     private data class RecordKey(val domain: String, val profile: String, val exposedIp: IpAddress)
     data class TcpQuery(val token: Long, val profileId: String, val generation: Long,
                         val message: ByteArray)
@@ -50,9 +51,75 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
     private fun unresolved(state: TcpState) = state.questions.isNotEmpty() ||
         state.outgoing.incomplete || state.incoming.incomplete
     private val pending = ArrayList<Pending>()
-    private val records = LinkedHashMap<RecordKey, Record>()
+    private val byProfile = HashMap<String, MutableMap<Int, Pending>>()
+
+    private fun release(leg: Leg) {
+        val requests = byProfile.getValue(leg.id)
+        requests.remove(leg.wireId)
+        if (requests.isEmpty()) byProfile.remove(leg.id)
+    }
+
+    private fun removePending(request: Pending) {
+        if (pending.remove(request)) request.legs.forEach(::release)
+    }
+
+    private inline fun removePendingIf(crossinline matches: (Pending) -> Boolean) {
+        pending.removeIf { request ->
+            if (!matches(request)) false else {
+                request.legs.forEach(::release)
+                true
+            }
+        }
+    }
+
+    private class AddressIndex<T>(private val canEvict: (T) -> Boolean = { false }) {
+        private val evictable = LinkedHashSet<RecordKey>()
+        fun evictionCandidate(): RecordKey? = evictable.firstOrNull()
+        private val values = LinkedHashMap<RecordKey, T>()
+        private val keysByIp = HashMap<IpAddress, MutableSet<RecordKey>>()
+        private val deadlines = java.util.TreeMap<Long, MutableSet<RecordKey>>()
+        private val expiry = HashMap<RecordKey, Long>()
+        val size get() = values.size
+        val entries get() = values.entries
+        operator fun get(key: RecordKey): T? = values[key]
+        fun keys(ip: IpAddress): Set<RecordKey> = keysByIp[ip].orEmpty()
+        fun put(key: RecordKey, value: T, deadline: Long) {
+            remove(key)
+            values[key] = value
+            if (canEvict(value)) evictable.add(key)
+            keysByIp.getOrPut(key.exposedIp) { mutableSetOf() }.add(key)
+            expiry[key] = deadline
+            deadlines.getOrPut(deadline) { mutableSetOf() }.add(key)
+        }
+        fun remove(key: RecordKey) {
+            val at = expiry.remove(key) ?: return
+            values.remove(key)
+            evictable.remove(key)
+            if (keysByIp.getValue(key.exposedIp).apply { remove(key) }.isEmpty()) keysByIp.remove(key.exposedIp)
+            if (deadlines.getValue(at).apply { remove(key) }.isEmpty()) deadlines.remove(at)
+        }
+        fun expire(now: Long, onExpired: (RecordKey, T) -> Unit = { _, _ -> }): Int {
+            var count = 0
+            while (deadlines.isNotEmpty() && deadlines.firstKey() <= now) {
+                val key = deadlines.firstEntry().value.first()
+                val value = values.getValue(key)
+                remove(key)
+                onExpired(key, value)
+                count++
+            }
+            return count
+        }
+        fun clear() {
+            values.clear()
+            evictable.clear()
+            keysByIp.clear()
+            deadlines.clear()
+            expiry.clear()
+        }
+    }
+    private val records = AddressIndex<Record> { !it.priority }
     // An overflowed ruled address must remain denied even when its full mapping cannot fit.
-    private val overflow = LinkedHashMap<RecordKey, Long>()
+    private val overflow = AddressIndex<Long>()
     private val maxOverflow = maxOf(32, maxRecords)
     private val tcp = LinkedHashMap<FlowKey, TcpState>()
     private val rejectedTcp = LinkedHashMap<FlowKey, RejectedTcp>()
@@ -63,7 +130,7 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
     private var tcpDropUntil = 0L
     private var totals = DnsCounters()
     val counters: DnsCounters get() = synchronized(this) {
-        prune(); totals.copy(pending = pending.size, active = records.size)
+        prune(); totals.copy(pending = pending.size, active = records.size, saturated = clock.elapsedMillis() < saturatedUntil)
     }
 
     @Synchronized
@@ -74,24 +141,25 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
         if (dns == null || dns.response || dns.truncated) { totals = totals.copy(malformed = totals.malformed + 1); return emptyList() }
         prune()
         if (selectedProfile == null) return null
-        if (pending.size >= maxPending || selectedProfile !in servers) {
+        if (pending.count { !it.delivered } >= maxPending || selectedProfile !in servers) {
             totals = totals.copy(limits = totals.limits + 1); return emptyList()
         }
         val ordered = listOf(selectedProfile) + (servers.keys - selectedProfile).sorted()
         val legs = ArrayList<Leg>()
         for (id in ordered) {
-            val used = pending.flatMap { it.legs }.filter { it.id == id }.map { it.wireId }.toSet() +
-                legs.filter { it.id == id }.map { it.wireId }
+            val used = byProfile[id]
             var candidate: Int? = null
             for (attempt in 0 until 65536) {
                 nextId = (nextId + 1) and 65535
-                if (nextId !in used) { candidate = nextId; break }
+                if (used == null || nextId !in used) { candidate = nextId; break }
             }
             if (candidate == null) { totals = totals.copy(limits = totals.limits + 1); return emptyList() }
             legs.add(Leg(id, servers.getValue(id), candidate!!))
         }
-        pending.add(Pending(FlowKey.from(packet), dns.question, dns.id, selectedProfile,
-            clock.elapsedMillis(), ++nextOrder, legs))
+        val request = Pending(FlowKey.from(packet), dns.question, dns.id, selectedProfile,
+            clock.elapsedMillis(), ++nextOrder, legs)
+        pending.add(request)
+        for (leg in legs) byProfile.getOrPut(leg.id) { HashMap() }[leg.wireId] = request
         totals = totals.copy(auxiliary = totals.auxiliary + legs.size - 1)
         return legs.map { leg -> Send(leg.id, leg.generation, PacketRewrite.dnsId(packet, leg.wireId)) }
     }
@@ -103,19 +171,31 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
         if (dns == null || !dns.response) { totals = totals.copy(malformed = totals.malformed + 1); return Answer(null, false) }
         prune()
         val reverse = FlowKey.from(packet).reverse()
-        val request = pending.firstOrNull { row -> row.key == reverse && row.question == dns.question &&
-            row.legs.any { it.id == profile && it.generation == generation && it.wireId == dns.id } }
+        val request = byProfile[profile]?.get(dns.id)?.takeIf { row ->
+            row.key == reverse && row.question == dns.question &&
+                row.legs.any { it.id == profile && it.generation == generation }
+        }
         if (request == null) { totals = totals.copy(stale = totals.stale + 1); return Answer(null, false) }
+        if (!request.answered.add(profile)) {
+            totals = totals.copy(stale = totals.stale + 1)
+            return Answer(null, false)
+        }
+        if (request.legs.all { it.id in request.answered }) removePending(request)
         if (dns.truncated || dns.rcode != 0) {
             if (profile == request.primaryProfile && !request.delivered) {
-                request.delivered = true; totals = totals.copy(completed = totals.completed + 1)
+                removePending(request)
+                totals = totals.copy(completed = totals.completed + 1)
                 return Answer(PacketRewrite.dnsId(packet, request.originalId), true)
             }
             return Answer(null, false)
         }
         if (profile == request.primaryProfile) {
-            if (request.delivered) { totals = totals.copy(stale = totals.stale + 1); return Answer(null, false) }
-            request.primary = TimedAddresses(dns.addresses, clock.elapsedMillis()); request.delivered = true
+            if (request in pending && pending.count { it.delivered } >= maxPending) {
+                removePending(pending.first { it.delivered })
+                totals = totals.copy(limits = totals.limits + 1)
+            }
+            request.primary = TimedAddresses(dns.addresses, clock.elapsedMillis())
+            request.delivered = true
             totals = totals.copy(completed = totals.completed + 1)
             val selected = rules.profileFor(request.question.name)
             if (selected != null && selected != request.primaryProfile) {
@@ -130,7 +210,6 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
             }
             return Answer(PacketRewrite.dnsId(packet, request.originalId), true)
         }
-        if (profile in request.auxiliary) { totals = totals.copy(stale = totals.stale + 1); return Answer(null, false) }
         request.auxiliary[profile] = TimedAddresses(dns.addresses, clock.elapsedMillis())
         if (request.primary != null) save(request, profile, generation, request.auxiliary.getValue(profile))
         return Answer(null, true)
@@ -155,7 +234,7 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
             val deadline = minOf(primary.received + minOf(answer.ttl, 3600L) * 1000,
                 addresses.received + minOf(actual?.ttl ?: answer.ttl, 3600L) * 1000)
             putRecord(request.question.name, profile, generation, answer.address, target, ttl,
-                positiveDeadline = deadline, sourceTime = request.order)
+                positiveDeadline = deadline, sourceTime = request.order, exposedTtl = answer.ttl)
         }
     }
 
@@ -170,7 +249,7 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
     private fun putRecord(domain: String, profile: String, generation: Long, exposedIp: IpAddress,
                           actualIp: IpAddress?, ttl: Long, waiting: Boolean = false,
                           positiveDeadline: Long = clock.elapsedMillis() + minOf(ttl, 3600L) * 1000,
-                          sourceTime: Long = ++nextOrder) {
+                          sourceTime: Long = ++nextOrder, exposedTtl: Long = ttl) {
         val now = clock.elapsedMillis()
         val usableActual = actualIp?.takeIf { ttl > 0 && now < positiveDeadline }
         val deadline = if (usableActual == null) maxOf(now + 10_000L, positiveDeadline)
@@ -178,12 +257,13 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
         val key = RecordKey(domain, profile, exposedIp)
         val previous = records[key]
         if (previous != null && previous.sourceTime > sourceTime) return
+        val protectUntil = maxOf(previous?.protectUntil ?: 0L, overflow[key] ?: 0L,
+            now + exposedTtl * 1000L + 120_000L)
+        val priority = previous?.priority ?: (rules.profileFor(domain) == profile)
         if (previous == null) {
             if (records.size >= maxRecords) {
-                if (rules.profileFor(domain) == profile) {
-                    val lowerPriority = records.entries.firstOrNull {
-                        rules.profileFor(it.key.domain) != it.key.profile
-                    }?.key
+                if (priority) {
+                    val lowerPriority = records.evictionCandidate()
                     if (lowerPriority != null) records.remove(lowerPriority)
                 } else {
                     // App assignments already select their server; an optional mapping must not
@@ -193,15 +273,14 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
                 }
             }
             if (records.size >= maxRecords) {
-                val priorOverflow = overflow[key]
-                if (priorOverflow != null) overflow[key] = maxOf(priorOverflow, deadline)
-                else if (overflow.size < maxOverflow) overflow[key] = deadline
-                else limit(Long.MAX_VALUE)
+                if (overflow[key] != null || overflow.size < maxOverflow)
+                    overflow.put(key, protectUntil, protectUntil)
+                else limit(protectUntil)
                 return
             }
             overflow.remove(key)
-            records[key] = Record(domain, profile, generation, exposedIp, usableActual, deadline,
-                waiting = waiting || usableActual == null, sourceTime = sourceTime)
+            records.put(key, Record(priority, domain, profile, generation, exposedIp, usableActual, deadline,
+                waiting = waiting || usableActual == null, sourceTime = sourceTime, protectUntil = protectUntil), deadline)
             return
         }
         val sameGeneration = previous.generation == generation
@@ -212,10 +291,10 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
             waiting && sameGeneration && previous.actualIp != null -> previous.actualIp
             else -> usableActual
         }
-        records[key] = Record(domain, profile, generation, exposedIp, target,
-            if (conflict) maxOf(previous.deadline, deadline) else deadline,
+        val expires = if (conflict) maxOf(previous.deadline, deadline) else deadline
+        records.put(key, Record(priority, domain, profile, generation, exposedIp, target, expires,
             waiting = waiting || usableActual == null || conflict, conflict = conflict,
-            sourceTime = sourceTime)
+            sourceTime = sourceTime, protectUntil = protectUntil), expires)
     }
 
     @Synchronized
@@ -228,13 +307,12 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
         if (clock.elapsedMillis() < saturatedUntil) {
             totals = totals.copy(ambiguous = totals.ambiguous + 1); return Lookup.Ambiguous
         }
-        val blocked = overflow.keys.any { it.exposedIp == ip &&
-            (preferredProfile == null && rules.profileFor(it.domain) == it.profile ||
-                preferredProfile != null && it.profile == preferredProfile) }
+        val blocked = overflow.keys(ip).any {
+            (preferredProfile == null || it.profile == preferredProfile) }
         if (blocked) { totals = totals.copy(ambiguous = totals.ambiguous + 1); return Lookup.Ambiguous }
-        val candidates = records.values.filter { it.exposedIp == ip &&
+        val candidates = records.keys(ip).mapNotNull { records[it] }.filter {
             (it.waiting || it.conflict || generations[it.profile] == it.generation) &&
-            (preferredProfile == null && rules.profileFor(it.domain) == it.profile ||
+            (preferredProfile == null && it.priority ||
                 preferredProfile != null && it.profile == preferredProfile) }
         if (candidates.isEmpty()) return Lookup.None
         if (candidates.any { it.waiting || it.conflict || it.actualIp == null }) {
@@ -443,15 +521,20 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
 
     @Synchronized
     fun detach(id: String, generation: Long) {
-        pending.removeIf { request -> request.primaryProfile == id &&
+        removePendingIf { request -> request.primaryProfile == id &&
             request.legs.any { it.id == id && it.generation == generation } }
         pending.forEach { request ->
-            if (request.legs.removeIf { it.id == id && it.generation == generation })
+            request.legs.firstOrNull { it.id == id && it.generation == generation }?.let {
+                release(it)
+                request.legs.remove(it)
                 request.auxiliary.remove(id)
+            }
         }
-        for ((key, record) in records) {
+        removePendingIf { row -> row.legs.all { it.id in row.answered } }
+        for (entry in records.entries) {
+            val record = entry.value
             if (record.profile == id && record.generation == generation)
-                records[key] = record.copy(waiting = true)
+                entry.setValue(record.copy(waiting = true))
         }
         tcp.entries.filter { it.value.primaryProfile == id && it.value.generation == generation }
             .forEach { rejectTcp(it.key, it.value) }
@@ -460,7 +543,7 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
     }
 
     @Synchronized
-    fun clear() { pending.clear(); records.clear(); overflow.clear(); tcp.clear(); tcpPending.clear()
+    fun clear() { pending.clear(); byProfile.clear(); records.clear(); overflow.clear(); tcp.clear(); tcpPending.clear()
         rejectedTcp.clear(); saturatedUntil = 0; tcpDropUntil = 0 }
 
     private fun limit(deadline: Long) {
@@ -470,35 +553,26 @@ class DnsRouting(private val clock: Clock, private val rules: DomainRuleSet,
 
     private fun prune() {
         val now = clock.elapsedMillis()
-        val before = pending.size; pending.removeIf { now < it.created || now - it.created >= 10_000 }
-        var expired = 0
-        val iterator = records.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (now < entry.value.deadline) continue
-            expired++
-            if (rules.profileFor(entry.value.domain) == entry.value.profile) {
-                // Keep a bounded denial for an observed ruled IP after its positive TTL ends.
-                entry.setValue(entry.value.copy(actualIp = null, deadline = Long.MAX_VALUE,
-                    waiting = true, conflict = false))
-            } else iterator.remove()
+        removePendingIf { row ->
+            if (now >= row.created && now - row.created < 10_000) false else {
+                val missing = row.legs.count { it.id != row.primaryProfile && it.id !in row.answered }
+                totals = totals.copy(timeouts = totals.timeouts + if (row.delivered) 0 else 1,
+                    auxiliaryTimeouts = totals.auxiliaryTimeouts + missing)
+                true
+            }
         }
-        var denied = 0
-        val overflowIterator = overflow.entries.iterator()
-        while (overflowIterator.hasNext()) {
-            val entry = overflowIterator.next()
-            if (now < entry.value) continue
-            denied++
-            if (rules.profileFor(entry.key.domain) == entry.key.profile)
-                entry.setValue(Long.MAX_VALUE)
-            else overflowIterator.remove()
+        val expired = records.expire(now) { key, value ->
+            if (now < value.protectUntil && value.priority) {
+                records.put(key, value.copy(actualIp = null, deadline = value.protectUntil,
+                    waiting = true, conflict = false), value.protectUntil)
+            }
         }
+        val denied = overflow.expire(now)
         tcp.entries.filter { now < it.value.seen || now - it.value.seen >= 30_000 }
             .forEach { if (unresolved(it.value)) rejectTcp(it.key, it.value) else tcp.remove(it.key) }
         rejectedTcp.entries.removeIf { now >= it.value.until }
         tcpPending.entries.removeIf { now < it.value.created || now - it.value.created >= 10_000 }
-        totals = totals.copy(timeouts = totals.timeouts + before - pending.size,
-            expired = totals.expired + expired + denied)
+        totals = totals.copy(expired = totals.expired + expired + denied)
     }
 }
 

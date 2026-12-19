@@ -34,21 +34,6 @@ namespace MIGA_Agent.ViewModels
         private Task<ServerState>? serverStatusCheck;
         internal Func<IReadOnlySet<string>, Task>? SyncLocalInvitations { get; set; }
 
-        private enum ServerState
-        {
-            Unknown,
-            Disconnected,
-            NotInstalled,
-            InsufficientRights,
-            KeyChanged,
-            InstallationCheckFailed,
-            DifferentBuild,
-            BuildCheckFailed,
-            ServiceCheckFailed,
-            Stopped,
-            Running
-        }
-
         [RelayCommand]
         private Task ManageClients() => RunCardActionAsync("clients", async () =>
         {
@@ -65,7 +50,7 @@ namespace MIGA_Agent.ViewModels
             if (!IsSshConnected || !IsNotBusy) return;
             const string title = "Проверка состояния службы";
             var notification = _dialogService.ShowPersistent(title);
-            await UpdateServerDemoStatusAsync();
+            await UpdateServiceStatusAsync();
             _dialogService.ClosePersistent(notification, title, ManagementCheckStatus,
                 serverState is ServerState.Disconnected or ServerState.InstallationCheckFailed or ServerState.ServiceCheckFailed or ServerState.BuildCheckFailed);
         }
@@ -87,7 +72,7 @@ namespace MIGA_Agent.ViewModels
                     {
                         Owner = Application.Current.MainWindow
                     }.ShowDialog();
-                    await UpdateServerDemoStatusAsync();
+                    await UpdateServiceStatusAsync();
                     return;
                 }
                 new ServerDiagnosticsWindow(_sshManager, ServiceHost()) { Owner = Application.Current.MainWindow }.ShowDialog();
@@ -118,7 +103,7 @@ namespace MIGA_Agent.ViewModels
                 {
                     Owner = Application.Current.MainWindow
                 }.ShowDialog();
-                if (_sshManager.IsConnected) await UpdateServerDemoStatusAsync();
+                if (_sshManager.IsConnected) await UpdateServiceStatusAsync();
                 return;
             }
             var window = new ServerControlPortsWindow(_sshManager, $"{DisplayName} · {ServiceHost()}")
@@ -126,7 +111,7 @@ namespace MIGA_Agent.ViewModels
                 Owner = Application.Current.MainWindow
             };
             window.ShowDialog();
-            if (window.ApplyAttempted && _sshManager.IsConnected) await UpdateServerDemoStatusAsync();
+            if (window.ApplyAttempted && _sshManager.IsConnected) await UpdateServiceStatusAsync();
         });
 
         internal static async Task<bool> OnlineControlPortsSupported(ServerAdminRequest request, JsonElement? knownCapabilities = null)
@@ -209,7 +194,7 @@ namespace MIGA_Agent.ViewModels
 
         partial void OnAcceptedManagementChanged(VerifiedVpsManagement? value)
         {
-            if (value != null && !IsSshConnected) ServerDemoStatus = "Не проверен";
+            if (value != null && !IsSshConnected) ServiceStatus = "Не проверен";
         }
 
         [ObservableProperty]
@@ -229,17 +214,16 @@ namespace MIGA_Agent.ViewModels
         private string _managementCheckStatus = "Права на управление не проверены";
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(CardStatus))]
-        private string _serverDemoStatus = "Неизвестно";
+        private string _serviceStatus = "Неизвестно";
 
         public string CardStatus => serverStatusCheck is not null ? ManagementCheckStatus : serverState switch
         {
             ServerState.Unknown or ServerState.Disconnected or ServerState.NotInstalled => ManagementCheckStatus,
-            ServerState.InstallationCheckFailed or ServerState.ServiceCheckFailed => ServerDemoStatus,
-            _ => $"{ManagementCheckStatus}\n{ServerDemoStatus}"
+            ServerState.InstallationCheckFailed or ServerState.ServiceCheckFailed => ServiceStatus,
+            _ => $"{ManagementCheckStatus}\n{ServiceStatus}"
         };
 
-        [ObservableProperty]
-        private string _dynamicDemoButtonText = "Загрузить и установить";
+        public string ServiceActionText => ServerActions.Caption(ServerActions.For(serverState));
         [ObservableProperty]
         private string _serverLogLevel = "none";
 
@@ -323,9 +307,6 @@ namespace MIGA_Agent.ViewModels
         public List<string> LogLevels { get; }
 
         [RelayCommand]
-        private async Task DynamicDemo() => await DynamicDemoAsync();
-
-        [RelayCommand]
         private async Task ToggleSshAsync()
         {
             if (!IsNotBusy) return;
@@ -388,7 +369,7 @@ namespace MIGA_Agent.ViewModels
                 {
                     if (IsSshConnected)
                     {
-                        await UpdateServerDemoStatusAsync(connecting: true);
+                        await UpdateServiceStatusAsync(connecting: true);
                         if (serverState != ServerState.KeyChanged) await ResumeInstallAdminAsync();
                         if (IsSshConnected && RefreshCardAccessAsync != null) await RefreshCardAccessAsync(true);
                         if (IsSshConnected) SshRowStatus = "SSH подключён";
@@ -414,7 +395,7 @@ namespace MIGA_Agent.ViewModels
             }
         }
 
-        private async Task UpdateServerDemoStatusAsync(VerifiedVpsManagement? confirmedChange = null, bool connecting = false)
+        private async Task UpdateServiceStatusAsync(VerifiedVpsManagement? confirmedChange = null, bool connecting = false)
         {
             if (!_sshManager.IsConnected)
             {
@@ -541,24 +522,26 @@ namespace MIGA_Agent.ViewModels
             OnPropertyChanged(nameof(CanReinstallFound));
             OnPropertyChanged(nameof(CanInstallFromSsh));
             OnPropertyChanged(nameof(ShowInstallStep));
-            (ServerDemoStatus, DynamicDemoButtonText) = state switch
+            ServiceStatus = state switch
             {
-                ServerState.Disconnected => (AcceptedManagement != null ? "Не проверен" : "Нет подключения", "Загрузить и установить"),
-                ServerState.NotInstalled => ("Служба не установлена", "Установить службу"),
-                ServerState.InsufficientRights => (ServerLifecycle.Failure(installation?.Reason), ""),
-                ServerState.KeyChanged => ($"Обнаружена служба {installation?.Version} · {(installation?.Active == true ? "работает" : "остановлена")}", "Подтвердить привязку"),
-                ServerState.InstallationCheckFailed => (ServerLifecycle.Failure(installation?.Reason), "Повторить проверку"),
-                ServerState.DifferentBuild => ($"Версия службы {installation?.Version}. В комплекте другая сборка.", "Обновить службу"),
-                ServerState.BuildCheckFailed => ("Не удалось проверить сборку", "Повторить проверку"),
-                ServerState.ServiceCheckFailed => ("Не удалось проверить службу", "Повторить проверку"),
-                ServerState.Stopped => ($"Служба {installation?.Version} остановлена", "Запустить"),
-                ServerState.Running => ($"Служба {installation?.Version} работает", "Остановить"),
-                _ => ("Состояние установки неизвестно", "Повторить проверку")
+                ServerState.Disconnected => AcceptedManagement != null ? "Не проверен" : "Нет подключения",
+                ServerState.NotInstalled => "Служба не установлена",
+                ServerState.InsufficientRights => ServerLifecycle.Failure(installation?.Reason),
+                ServerState.KeyChanged => $"Обнаружена служба {installation?.Version} · {(installation?.Active == true ? "работает" : "остановлена")}",
+                ServerState.InstallationCheckFailed => ServerLifecycle.Failure(installation?.Reason),
+                ServerState.DifferentBuild => $"Версия службы {installation?.Version}. В комплекте другая сборка.",
+                ServerState.BuildCheckFailed => "Не удалось проверить сборку",
+                ServerState.ServiceCheckFailed => "Не удалось проверить службу",
+                ServerState.Stopped => $"Служба {installation?.Version} остановлена",
+                ServerState.Running => $"Служба {installation?.Version} работает",
+                _ => "Состояние установки неизвестно"
             };
+            OnPropertyChanged(nameof(ServiceActionText));
             NotifyLifecycle();
         }
 
-        private async Task DynamicDemoAsync()
+        [RelayCommand]
+        private async Task ExecuteServiceActionAsync()
         {
             if (!IsNotBusy) return;
             if (!_sshManager.IsConnected)
@@ -569,28 +552,27 @@ namespace MIGA_Agent.ViewModels
 
             if (!CheckConnectedIdentity()) return;
 
-            switch (serverState)
+            var action = ServerActions.For(serverState);
+            switch (action)
             {
-                case ServerState.InsufficientRights:
+                case ServiceAction.None:
                     break;
-                case ServerState.NotInstalled:
+                case ServiceAction.Install:
                     await UploadAndInstallServerAsync();
                     break;
-                case ServerState.KeyChanged:
+                case ServiceAction.ConfirmBinding:
                     await ConfirmChangedManagementAsync();
                     break;
-                case ServerState.DifferentBuild:
+                case ServiceAction.Update:
                     if (_dialogService.ShowYesNo("Обновить установленную службу? Во время обновления подключения будут прерваны.", "Обновить службу"))
                         await UpdateServerInternalAsync();
                     break;
-                case ServerState.Stopped:
-                    await StartServerDemoInternalAsync();
+                case ServiceAction.Start:
+                case ServiceAction.Stop:
+                    await SetServiceRunningAsync(action == ServiceAction.Start);
                     break;
-                case ServerState.Running:
-                    await StopServerDemoInternalAsync();
-                    break;
-                default:
-                    await UpdateServerDemoStatusAsync();
+                case ServiceAction.Retry:
+                    await UpdateServiceStatusAsync();
                     break;
             }
         }
@@ -676,14 +658,14 @@ namespace MIGA_Agent.ViewModels
                     _dialogService.ShowInfo("Служба переведена на новую версию протокола. Старые клиенты несовместимы: создайте новые приглашения через управление клиентами и импортируйте их на клиентах.\n" + result.Trim());
                 else
                     _dialogService.ShowInfo("Резервная копия обновления сохранена.\n" + result.Trim());
-                await UpdateServerDemoStatusAsync();
+                await UpdateServiceStatusAsync();
 
                 _dialogService.ClosePersistent(notification, "Обновление службы", "Служба успешно обновлена");
             }
             catch (Exception ex)
             {
                 _dialogService.ClosePersistent(notification, "Ошибка обновления", ex.Message, isError: true);
-                await UpdateServerDemoStatusAsync();
+                await UpdateServiceStatusAsync();
             }
             finally
             {
@@ -788,7 +770,7 @@ namespace MIGA_Agent.ViewModels
                     var installed = await ServerLifecycle.ExecuteAsync(_sshManager, "recover");
                     if (installed.Status == "installed") AdoptInstallation(installed);
                 }
-                await UpdateServerDemoStatusAsync();
+                await UpdateServiceStatusAsync();
                 _dialogService.ClosePersistent(notification, title, savedAdmin
                     ? "Служба установлена. Приглашение администратора сохранено."
                     : "Служба установлена. Проверьте выдачу приглашения для этого устройства.");
@@ -796,41 +778,22 @@ namespace MIGA_Agent.ViewModels
             catch (Exception ex)
             {
                 _dialogService.ClosePersistent(notification, "Ошибка установки", ex.Message, isError: true);
-                await UpdateServerDemoStatusAsync();
+                await UpdateServiceStatusAsync();
             }
         }
 
-        private async Task StartServerDemoInternalAsync()
+        private async Task SetServiceRunningAsync(bool running)
         {
             if (!CheckConnectedIdentity()) return;
-            const string title = "Запуск службы";
+            string title = running ? "Запуск службы" : "Остановка службы";
             var notification = _dialogService.ShowPersistent(title);
             try
             {
                 _dialogService.UpdatePersistent(notification, title, "Ожидаем ответа VPS…");
-                await _sshManager.ExecuteCheckedAsync("set -eu; exec 9>>/run/miga-update.lock; flock -n 9; " +
-                    "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
-                    "systemctl start miga_server");
-                await UpdateServerDemoStatusAsync();
-                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, serverState != ServerState.Running);
-            }
-            catch (Exception ex)
-            {
-                _dialogService.ClosePersistent(notification, title, SshCommandErrors.UserMessage(ex), isError: true);
-            }
-        }
-
-        private async Task StopServerDemoInternalAsync()
-        {
-            if (!CheckConnectedIdentity()) return;
-            const string title = "Остановка службы";
-            var notification = _dialogService.ShowPersistent(title);
-            try
-            {
-                _dialogService.UpdatePersistent(notification, title, "Ожидаем ответа VPS…");
-                await _sshManager.ExecuteCheckedAsync("set -eu; exec 9>>/run/miga-update.lock; flock -n 9; systemctl stop miga_server");
-                await UpdateServerDemoStatusAsync();
-                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, serverState != ServerState.Stopped);
+                await ServerLifecycle.SetRunningAsync(_sshManager, running);
+                await UpdateServiceStatusAsync();
+                var expected = running ? ServerState.Running : ServerState.Stopped;
+                _dialogService.ClosePersistent(notification, title, ManagementCheckStatus, serverState != expected);
             }
             catch (Exception ex)
             {
@@ -907,7 +870,7 @@ namespace MIGA_Agent.ViewModels
                     $"printf '%s' {QuoteShell(json)} > \"$tmp\"; mv -f -- \"$tmp\" /etc/miga/config.json; " +
                     "systemctl restart miga_server", TimeSpan.FromSeconds(60));
                 RecordAppliedSettings();
-                await UpdateServerDemoStatusAsync();
+                await UpdateServiceStatusAsync();
                 _dialogService.ShowInfo($"Конфигурация применена на сервере «{DisplayName}». Служба перезапущена.");
 
                 void RecordAppliedSettings()
@@ -943,7 +906,7 @@ namespace MIGA_Agent.ViewModels
             pendingServerSettings = null;
             if (pending.Dns != null) editingDnsBaseline = pending.Dns;
             if (pending.LogLevel != null) editingLogBaseline = pending.LogLevel;
-            await UpdateServerDemoStatusAsync();
+            await UpdateServiceStatusAsync();
             _dialogService.ShowInfo($"Конфигурация применена на сервере «{DisplayName}».");
         }
 

@@ -131,7 +131,7 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
                 active = false;
             }
         } else if (command == Reload && active) {
-            ReloadConfig();
+            error = ReloadConfig();
         } else if (!command && active) {
             RememberNegotiatedProtocols();
         }
@@ -176,19 +176,23 @@ void CMigaClient::RememberNegotiatedProtocols() {
     m_NetworkRuntime.RememberNegotiatedProfiles(m_RememberedNegotiations);
 }
 
-void CMigaClient::ReloadConfig() {
+std::uint32_t CMigaClient::ReloadConfig() {
     m_Logger.log(LOGGER_LEVEL_INFO, "config_reloading");
     std::string revision;
     if (!m_NetworkRuntime.ReloadConfig(CONFIG_FILE_NAME, &revision)) {
         m_Logger.log(LOGGER_LEVEL_ERROR, "config_reload_failed");
-        return;
+        return ERROR_INVALID_DATA;
     }
     if (!ServiceManager::FlushDnsCache()) {
         const auto error = GetLastError();
         m_Logger.log(LOGGER_LEVEL_WARNING, "dns_cache_flush_failed error=" + std::to_string(error));
     }
-    if (!RecordAppliedConfig(revision, m_NetworkRuntime.IsFullRouting())) m_Logger.log(LOGGER_LEVEL_ERROR, "config_receipt_write_failed");
+    if (!RecordAppliedConfig(revision, m_NetworkRuntime.IsFullRouting())) {
+        m_Logger.log(LOGGER_LEVEL_ERROR, "config_receipt_write_failed");
+        return ERROR_WRITE_FAULT;
+    }
     m_Logger.log(LOGGER_LEVEL_INFO, "config_reloaded");
+    return ERROR_SUCCESS;
 }
 extern CMigaClient* g_Client;
 

@@ -1,3 +1,4 @@
+using MIGA_Agent.Services;
 namespace MIGA_Agent.ViewModels;
 
 public sealed record RoutingAssignment(string Value, string Servers);

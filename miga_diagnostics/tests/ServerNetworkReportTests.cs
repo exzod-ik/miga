@@ -22,4 +22,11 @@ var end = JsonNode.Parse("""{"ok":true,"network":{"interface":"test","elapsed_ms
 Check(ServerNetworkReport.FormatInterval(begin, end).Contains("Отброшено сокетом службы: 7."));
 end["network"]!["delta"]!["socket/drops"] = 3;
 Check(ServerNetworkReport.FormatInterval(begin, end).Contains("Отброшено сокетом службы: нет данных"));
+begin["packet_paths"] = JsonNode.Parse("""{"to_tun/ipv6/tcp":{"sent":9,"over_50ms":1,"errors":0,"dropped":0,"pending":3,"max_ns":90000000}}""");
+end["packet_paths"] = JsonNode.Parse("""{"to_tun/ipv6/tcp":{"sent":14,"over_50ms":2,"errors":1,"dropped":2,"pending":1,"max_ns":90000000}}""");
+var interval = ServerNetworkReport.FormatInterval(begin, end);
+Check(interval.Contains("IPv6 TCP — передано 5, дольше 50 мс 1") && interval.Contains("ожидают отправки 1"));
+Check(!interval.Contains("максимум 90"));
+var full = ServerNetworkReport.Format(end);
+Check(full.Status == "warning" && full.Detail.Contains("передано 14") && full.Detail.Contains("максимум 90"));
 Console.WriteLine("ServerNetworkReport tests passed");

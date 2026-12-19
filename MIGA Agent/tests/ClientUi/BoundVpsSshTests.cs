@@ -13,6 +13,19 @@ internal static class BoundVpsSshTests
 
     public static async Task RunAsync()
     {
+        foreach (var (state, expected, caption) in new[]
+        {
+            (ServerState.NotInstalled, ServiceAction.Install, "Установить службу"),
+            (ServerState.KeyChanged, ServiceAction.ConfirmBinding, "Подтвердить привязку"),
+            (ServerState.DifferentBuild, ServiceAction.Update, "Обновить службу"),
+            (ServerState.Running, ServiceAction.Stop, "Остановить"),
+            (ServerState.Stopped, ServiceAction.Start, "Запустить"),
+            (ServerState.Disconnected, ServiceAction.None, ""),
+            (ServerState.InsufficientRights, ServiceAction.None, ""),
+            (ServerState.ServiceCheckFailed, ServiceAction.Retry, "Повторить проверку")
+        })
+            Check(ServerActions.For(state) == expected && ServerActions.Caption(expected) == caption,
+                $"Wrong action for {state}");
         var ssh = DispatchProxy.Create<ISshManager, FakeSsh>();
         var transport = (FakeSsh)(object)ssh;
         bool pin = true, current = true;
@@ -93,14 +106,14 @@ internal static class BoundVpsSshTests
             string Digest(string hex) => hex + "  /usr/local/miga_server\n";
             transport.ReadDigest = () => Task.FromResult(Digest(new string('0', 64)));
             Check(await Refresh() == Result.Completed && !server.ShowSetupAction && server.ShowServerLifecycleAction &&
-                server.DynamicDemoButtonText == "Обновить службу" &&
+                server.ServiceActionText == "Обновить службу" &&
                 server.AcceptedManagement == accepted && server.VerifiedManagement == accepted &&
                 server.CardStatus == "Управление доступно\nВерсия службы 1.3.0.1. В комплекте другая сборка.",
                 "a bound running VPS with another build did not offer an update");
 
             string installedDigest = Digest(Convert.ToHexString(SHA256.HashData(fixture)));
             transport.ReadDigest = () => Task.FromResult(installedDigest);
-            Check(await Refresh() == Result.Completed && server.DynamicDemoButtonText == "Остановить" &&
+            Check(await Refresh() == Result.Completed && server.ServiceActionText == "Остановить" &&
                 transport.Connections == 1 && server.CardStatus == "Управление доступно\nСлужба 1.3.0.1 работает",
                 "after the installed build changed, refresh did not show the running state");
 
@@ -110,13 +123,13 @@ internal static class BoundVpsSshTests
                 server_fingerprint = accepted.VpnFingerprint
             });
             Check(await Refresh() == Result.Completed && !server.ShowSetupAction && server.ShowServerLifecycleAction &&
-                server.DynamicDemoButtonText == "Запустить" &&
+                server.ServiceActionText == "Запустить" &&
                 server.CardStatus == "Управление доступно\nСлужба 1.3.0.1 остановлена",
                 "a stopped service did not show its status");
 
             transport.ReadDigest = () => Task.FromResult("invalid digest");
             Check(await Refresh() == Result.Completed && server.ShowSetupAction && !server.ShowServerLifecycleAction &&
-                server.DynamicDemoButtonText == "Повторить проверку" &&
+                server.ServiceActionText == "Повторить проверку" &&
                 server.CardStatus == "Управление доступно\nНе удалось проверить сборку",
                 "a build verification failure appeared as a confirmed build");
 
@@ -128,7 +141,7 @@ internal static class BoundVpsSshTests
             current = false;
             digest.SetResult(installedDigest);
             Check(await refresh == Result.BindingChanged && commands == 4 && server.AcceptedManagement == accepted &&
-                server.DynamicDemoButtonText != "Остановить", "an old digest check applied after leaving the VPS");
+                server.ServiceActionText != "Остановить", "an old digest check applied after leaving the VPS");
         }
         finally { File.Delete(binary); }
         Console.WriteLine("Bound VPS build: mismatch, matched build, failed checksum and stale result checked");

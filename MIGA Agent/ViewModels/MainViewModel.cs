@@ -98,6 +98,7 @@ namespace MIGA_Agent.ViewModels
             _configService = configService;
             _dialogService = dialogService;
             _profileAccess = profileAccess ?? new ClientProfileAccess();
+            _profilePreparation = new(_profileAccess, localService);
 
             Servers = new ObservableCollection<ServerTabViewModel>();
 
@@ -240,7 +241,6 @@ namespace MIGA_Agent.ViewModels
         private ServerTabViewModel CreateServerTab()
         {
             var tab = new ServerTabViewModel(
-                _localService,
                 _dialogService,
                 StageInvitationForTabAsync, RefreshControlPortsForImportAsync, StagePortUpdate);
 
@@ -703,41 +703,20 @@ namespace MIGA_Agent.ViewModels
             return error == null;
         }
 
-        private async Task<bool> ReloadLocalServiceAsync(ClientConfig reloading, bool quietWhenStopped = false, string? expectedRevision = null, bool reportOutcome = true)
+        private async Task ReloadLocalServiceAsync(ClientConfig config, string revision)
         {
+            if (SyncAdminTunnelAsync is { } prepare) await prepare(config, true);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             try
             {
-                if (await Task.Run(() => _localService.GetStatus()) != System.ServiceProcess.ServiceControllerStatus.Running)
-                {
-                    if (!quietWhenStopped && reportOutcome) _dialogService.ShowInfo("Конфигурация сохранена и будет прочитана при запуске туннеля.");
-                    return false;
-                }
-
-                if (SyncAdminTunnelAsync is { } prepare) await prepare(reloading, true);
-                if (expectedRevision != null)
-                {
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                    await _localService.ReloadAndWaitForAppliedConfigurationAsync(_configService.ConfigFilePath, expectedRevision, timeout.Token);
-                    if (reportOutcome) _dialogService.ShowInfo("Локальная служба применила конфигурацию.");
-                }
-                else
-                {
-                    await Task.Run(() => _localService.ReloadConfig());
-                    if (reportOutcome) _dialogService.ShowInfo("Локальной службе отправлен запрос на применение конфигурации.");
-                }
-                if (SyncAdminTunnelAsync is { } sync) await sync(reloading, false);
-                return true;
+                await _localService.ReloadAndWaitForAppliedConfigurationAsync(_configService.ConfigFilePath, revision, timeout.Token);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
             {
-                if (reportOutcome) _dialogService.ShowWarning("Настройки сохранены. Локальная служба пока не подтвердила их применение. Можно повторить применение.");
-                return false;
+                if (!await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision))
+                    throw new System.TimeoutException("Служба не подтвердила применение настроек за 10 секунд.");
             }
-            catch (Exception ex)
-            {
-                if (reportOutcome) _dialogService.ShowError($"Не удалось применить конфигурацию: {ex.Message}");
-                return false;
-            }
+            if (SyncAdminTunnelAsync is { } sync) await sync(config, false);
         }
     }
 }

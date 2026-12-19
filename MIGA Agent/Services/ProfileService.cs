@@ -112,14 +112,15 @@ public sealed partial class ProfileService
             parsedRetry <= 300_000)
             retryAfterMs = parsedRetry;
         string? protocol = reply.RootElement.TryGetProperty("protocol", out var version) ? version.GetString() : null;
+        var transport = ProtocolCatalog.Current.Transport(protocol);
         return new(state, action == "try_legacy" ? action : null, reason, retryAfterMs)
         {
-            Protocol = protocol is "3.0" || protocol != null && ProtocolCatalog.Current.Supports(new(protocol)) ? protocol : null,
+            Protocol = transport?.Version,
             Generation = reply.RootElement.TryGetProperty("generation", out var gen) && gen.TryGetUInt64(out var number) ? number : 0,
             Ipv6 = reply.RootElement.TryGetProperty("ipv6", out var ipv6) && ipv6.ValueKind == JsonValueKind.True,
-            Stage = protocol == "3.0" && reply.RootElement.TryGetProperty("stage", out var stage) ? stage.GetString() : null,
-            AdminReady = state == "ready" && (protocol == "3.0" || ProtocolCatalog.Current.SupportsAdministration(protocol)) &&
-                reply.RootElement.TryGetProperty("session_admin_ready", out var admin) && admin.ValueKind == JsonValueKind.True
+            Stage = transport?.ReportsStage == true && reply.RootElement.TryGetProperty("stage", out var stage) ? stage.GetString() : null,
+            AdminReady = transport?.CanAdminister(state, reply.RootElement.TryGetProperty("session_admin_ready", out var admin) &&
+                admin.ValueKind == JsonValueKind.True) == true
         };
     }
 

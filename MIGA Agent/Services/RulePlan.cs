@@ -5,7 +5,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MIGA_Agent.Models;
-using MIGA_Agent.ViewModels;
 
 namespace MIGA_Agent.Services;
 
@@ -215,31 +214,8 @@ internal sealed class RulePlan
             var all = rules.OrderBy(r => r.Id, StringComparer.Ordinal).ThenBy(r => r.Value, StringComparer.Ordinal).ToArray();
             bool local = all.Any(r => r.Local);
             var top = all.Where(r => r.Local == local).DistinctBy(r => r.Id).ToArray();
-            string Group(Origin[] owners, Func<Origin, string> identity) =>
-                kind + ":" + string.Join("|", owners.Select(r => r.Id + "@" + identity(r)));
-            string ChoiceKey(string owners) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owners + ":" + value.ToLowerInvariant())));
-            string? ImportedKey(Origin[] owners)
-            {
-                var shared = ChoiceKey(Group(owners, r => config.Servers[r.Server].SharedId ?? r.ServerId));
-                return config.RuleChoices.ContainsKey(shared) ? shared : null;
-            }
-
-            var group = Group(top, r => r.ServerId);
-            string key = ChoiceKey(group);
-            if (kind == RedirectKind.Domain && config.RuleChoices.Count > 0 && !config.RuleChoices.ContainsKey(key))
-            {
-                key = ImportedKey(top) ?? key;
-                if (local && inactiveDomains.Count > 0 && !config.RuleChoices.ContainsKey(key))
-                {
-                    var extended = top.Concat(Wildcards(value).Where(pattern => pattern != value)
-                        .SelectMany(pattern => inactiveDomains.GetValueOrDefault(pattern) ?? []))
-                        .DistinctBy(r => r.Id).OrderBy(r => r.Id, StringComparer.Ordinal).ToArray();
-                    if (extended.Length > top.Length && ImportedKey(extended) is { } fullKey &&
-                        all.Any(r => r.Id == config.RuleChoices[fullKey] && r.Value == value)) key = fullKey;
-                }
-            }
-            var winner = top.All(r => r.Server == top[0].Server) ? top[0] :
-                top.FirstOrDefault(r => r.Id == config.RuleChoices.GetValueOrDefault(key));
+            var (group, key) = RuleChoiceKeys.Resolve(config, kind, value, top, all, inactiveDomains);
+            var winner = RulePriority.Select(top, config.RuleChoices.GetValueOrDefault(key));
             plan.Intersections.Add(new(kind, value, key, group, all, top, winner));
             if (winner == null) plan.Warnings.Add(value + " · " + string.Join(", ", top.Select(r => r.Label).Distinct()));
             return SelectOrigin(winner);

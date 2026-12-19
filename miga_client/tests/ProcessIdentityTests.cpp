@@ -9,6 +9,13 @@
 int main(int argc, char**) {
     if (argc > 1) return 0;
 
+    int checks = 0;
+    ProcessIdentity installed(1, [] { return true; }, [] { return "MIGA.exe"; }, 0, [&] { ++checks; return true; });
+    ProcessIdentity other(2, [] { return true; }, [] { return "MIGA.exe"; }, 0, [] { return false; });
+    ProcessIdentity obsolete(3, [] { return true; }, [] { return "MIGA Agent.exe"; }, 0, [] { return true; });
+    assert(installed.IsInstalledAgent() && installed.IsInstalledAgent() && checks == 1);
+    assert(!other.IsInstalledAgent() && !obsolete.IsInstalledAgent());
+
     ProcessIdentityCache cache;
     std::atomic<bool> oldAlive{ true };
     std::atomic<int> reads{ 0 };

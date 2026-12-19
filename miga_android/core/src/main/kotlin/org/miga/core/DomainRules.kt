@@ -39,10 +39,12 @@ object DomainNames {
 }
 
 class DomainRuleSet(rules: List<DomainRule>, skipConflicts: Boolean = false) {
-    private val rows = rules.toList()
-    fun isNotEmpty(): Boolean = rows.isNotEmpty()
+    private val exact = HashMap<String, String?>()
+    private val wildcards = HashMap<String, String?>()
+    fun isNotEmpty(): Boolean = exact.isNotEmpty() || wildcards.isNotEmpty()
 
     init {
+        val rows = rules.toList()
         require(rows.map { it.id }.toSet().size == rows.size) { "Duplicate domain rule ID" }
         require(rows.all { DomainNames.pattern(it.pattern) == it.pattern }) { "Noncanonical domain rule" }
         if (!skipConflicts) for (i in rows.indices) for (j in i + 1 until rows.size) {
@@ -52,24 +54,23 @@ class DomainRuleSet(rules: List<DomainRule>, skipConflicts: Boolean = false) {
                 "Domain rules for different profiles overlap"
             }
         }
+        for (rule in rows) {
+            val index = if (rule.pattern.startsWith("*.")) wildcards else exact
+            val key = rule.pattern.removePrefix("*.")
+            index[key] = if (key !in index || index[key] == rule.profileId) rule.profileId else null
+        }
     }
 
     fun profileFor(domain: String): String? {
-        if (rows.isEmpty()) return null
-        val name = DomainNames.normalize(domain)
-        var owner: String? = null
-        var best = 0
-        for (rule in rows) {
-            val wildcard = rule.pattern.startsWith("*.")
-            val suffix = rule.pattern.removePrefix("*.")
-            if (name != suffix && !(wildcard && name.endsWith(".$suffix"))) continue
-            val rank = if (wildcard) suffix.length else name.length + 1
-            if (rank > best) {
-                owner = rule.profileId
-                best = rank
-            } else if (rank == best && owner != rule.profileId) owner = null
+        if (!isNotEmpty()) return null
+        var name = DomainNames.normalize(domain)
+        if (name in exact) return exact[name]
+        while (wildcards.isNotEmpty()) {
+            if (name in wildcards) return wildcards[name]
+            val dot = name.indexOf('.')
+            if (dot < 0) break
+            name = name.substring(dot + 1)
         }
-        return owner
+        return null
     }
-
 }

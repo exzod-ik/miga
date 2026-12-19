@@ -3,25 +3,27 @@ package org.miga.core
 import java.io.Closeable
 
 /** Serialized by its caller. A rank is an explicit preference, not callback arrival order. */
-class ConnectionController<N : Any>(
+class ConnectionController<N : Any, C : Closeable>(
     private val scheduler: RetryScheduler,
     private val jitter: (Long) -> Long,
     private val order: (N) -> Long,
-    private val open: (N, Long) -> Closeable,
+    private val open: (N, Long) -> C,
     private val onState: (ConnectionState, N?) -> Unit,
     private val rebind: ((N, Long) -> Boolean)? = null,
     private val recover: ((N, Long) -> Boolean)? = rebind,
     private val networkLossGraceMillis: Long = 0,
+    private val retireAsync: ((C, () -> Unit) -> Unit)? = null,
 ) : Closeable {
     private val candidates = linkedMapOf<N, Int>()
     private var selected: N? = null
-    private var connection: Closeable? = null
+    private var connection: C? = null
     private var pending: Closeable? = null
     private var retrySerial = 0L
     private var attempt = 0
     private var generation = 0L
     private var stopped = false
     private var opening = false
+    private var closing = false
 
     val token: Long get() = generation
     val activeNetwork: N? get() = if (connection != null) selected else null
@@ -93,14 +95,14 @@ class ConnectionController<N : Any>(
 
     private fun connect() {
         val network = selected ?: return
-        if (stopped || opening || connection != null) return
+        if (stopped || opening || closing || connection != null) return
         opening = true
         val next = ++generation
         try {
             onState(ConnectionState.CONNECTING, network)
             if (stopped || selected != network || generation != next) return
             val opened = open(network, next)
-            if (stopped || selected != network || generation != next) opened.close()
+            if (stopped || selected != network || generation != next) release(opened)
             else {
                 connection = opened
                 attempt = 0
@@ -135,17 +137,35 @@ class ConnectionController<N : Any>(
         val old = connection
         connection = null
         generation++
-        old?.close()
+        if (old != null) release(old)
     }
 
-    override fun close() {
-        if (stopped) return
+    private fun release(old: C) {
+        val retire = retireAsync
+        if (retire == null) {
+            old.close()
+            return
+        }
+        closing = true
+        retire(old) {
+            closing = false
+            if (!stopped && pending == null) reconcile()
+        }
+    }
+
+    fun retire(): C? {
+        if (stopped) return null
         stopped = true
         cancelPending()
-        closeConnection()
+        val old = connection
+        connection = null
+        generation++
         candidates.clear()
         selected = null
+        return old
     }
+
+    override fun close() { retire()?.close() }
 }
 
 enum class ConnectionState { WAITING_NETWORK, CONNECTING, RETRYING, RUNNING }

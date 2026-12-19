@@ -46,12 +46,12 @@ internal static class LegacyVpsBindingTests
         CheckUntrusted(reopened.Model, "repeated check after a key change");
         var changed = await ReopenAsync(Entry(reopened.Model), vpn: OtherVpnKey);
         CheckUntrusted(changed.Model, "changed MIGA key after reopening");
-        await changed.Model.DynamicDemoCommand.ExecuteAsync(null);
+        await changed.Model.ExecuteServiceActionCommand.ExecuteAsync(null);
         Check(changed.Prompt.Confirmations == 1 && changed.Prompt.Message.Contains(VpnKey) &&
             changed.Prompt.Message.Contains(OtherVpnKey) && changed.Transport.Inspects == 1, "key change prompt or cancellation failed");
         CheckUntrusted(changed.Model, "cancelled key change");
         changed.Prompt.Accept = true;
-        await changed.Model.DynamicDemoCommand.ExecuteAsync(null);
+        await changed.Model.ExecuteServiceActionCommand.ExecuteAsync(null);
         Check(changed.Model.CanManageInstalled && changed.Model.AcceptedManagement?.VpnFingerprint == OtherVpnKey &&
             changed.Transport.Inspects == 2, "confirmed key was not checked and adopted");
         var rotated = await ReopenAsync(Entry(changed.Model), vpn: OtherVpnKey);
@@ -61,7 +61,7 @@ internal static class LegacyVpsBindingTests
         CheckUntrusted(delayed.Model, "legacy key change");
         delayed.Prompt.Accept = true;
         delayed.Transport.VpnFingerprint = new string('E', 64);
-        await delayed.Model.DynamicDemoCommand.ExecuteAsync(null);
+        await delayed.Model.ExecuteServiceActionCommand.ExecuteAsync(null);
         CheckUntrusted(delayed.Model, "key changed between preview and confirmation");
         var invalid = await OpenAsync(accepted, vpn: new string('Z', 64));
         Check(!invalid.Model.CanManageInstalled && invalid.Prompt.Confirmations == 0 &&
@@ -118,7 +118,7 @@ internal static class LegacyVpsBindingTests
 
     private static void CheckUntrusted(ManagedServerViewModel model, string scenario) =>
         Check(!model.CanManageInstalled && model.AcceptedManagement == null && model.ManagementInspectionOnly &&
-            model.DynamicDemoButtonText == "Подтвердить привязку" && model.VerifiedManagement == OldBinding, scenario + " lost prior binding or gained management");
+            model.ServiceActionText == "Подтвердить привязку" && model.VerifiedManagement == OldBinding, scenario + " lost prior binding or gained management");
 
     private static void Check(bool ok, string message)
     {

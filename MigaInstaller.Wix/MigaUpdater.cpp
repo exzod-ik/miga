@@ -11,6 +11,34 @@
 #include <memory>
 
 namespace {
+struct InstallerResult {
+    DWORD code;
+    bool completed;
+    constexpr bool Installed() const {
+        return completed && (code == ERROR_SUCCESS || code == ERROR_SUCCESS_REBOOT_REQUIRED);
+    }
+    constexpr bool NeedsReboot() const { return completed && code == ERROR_SUCCESS_REBOOT_REQUIRED; }
+    static constexpr InstallerResult Failed(DWORD error) {
+        return {error == ERROR_SUCCESS ? DWORD(ERROR_INSTALL_FAILURE) : error, false};
+    }
+};
+
+static_assert(InstallerResult{ERROR_SUCCESS, true}.Installed());
+static_assert(InstallerResult{3010, true}.NeedsReboot());
+static_assert(!InstallerResult{1603, true}.Installed());
+static_assert(InstallerResult::Failed(ERROR_CANCELLED).code == ERROR_CANCELLED);
+static_assert(!InstallerResult::Failed(ERROR_INVALID_HANDLE).completed);
+static_assert(InstallerResult::Failed(ERROR_SUCCESS).code == ERROR_INSTALL_FAILURE);
+
+InstallerResult WaitForInstaller(HANDLE process) {
+    const auto waited = WaitForSingleObject(process, INFINITE);
+    if (waited != WAIT_OBJECT_0)
+        return InstallerResult::Failed(waited == WAIT_FAILED ? GetLastError() : ERROR_INSTALL_FAILURE);
+    DWORD code;
+    if (!GetExitCodeProcess(process, &code)) return InstallerResult::Failed(GetLastError());
+    return {code, true};
+}
+
 bool SignedByPublisher(const wchar_t* path, HANDLE handle) {
     WINTRUST_FILE_INFO file{};
     file.cbStruct = sizeof(file);
@@ -104,27 +132,26 @@ int Run(int count, wchar_t** args) {
     launch.lpDirectory = system;
     launch.lpParameters = options.c_str();
     launch.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&launch)) return static_cast<int>(GetLastError());
+    if (!ShellExecuteExW(&launch)) return static_cast<int>(InstallerResult::Failed(GetLastError()).code);
     Handle installer(launch.hProcess);
     SetEvent(started.get());
-    WaitForSingleObject(installer.get(),INFINITE);
-    DWORD code = ERROR_INSTALL_FAILURE;
-    GetExitCodeProcess(installer.get(),&code);
+    const auto result = WaitForInstaller(installer.get());
+    const DWORD code = result.code;
     file.reset();
-    if (code == ERROR_SUCCESS || code == ERROR_SUCCESS_REBOOT_REQUIRED) {
+    if (result.Installed()) {
         DeleteFileW(path.c_str());
-        if (code == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        if (result.NeedsReboot()) {
             MessageBoxW(nullptr,L"Для завершения обновления перезагрузите компьютер.",L"M.I.G.A.",MB_ICONINFORMATION);
-            return 0;
+            return static_cast<int>(code);
         }
     } else {
         std::wstring message = L"Не удалось обновить M.I.G.A. Код Windows Installer: " + std::to_wstring(code);
         MessageBoxW(nullptr,message.c_str(),L"M.I.G.A.",MB_ICONERROR);
     }
-    if (WaitForSingleObject(parent.get(),30000) == WAIT_OBJECT_0 &&
+    if (result.completed && WaitForSingleObject(parent.get(),30000) == WAIT_OBJECT_0 &&
         reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",client,nullptr,nullptr,SW_SHOWNORMAL)) <= 32)
         MessageBoxW(nullptr,L"Запустите M.I.G.A. из меню «Пуск».",L"M.I.G.A.",MB_ICONWARNING);
-    return 0;
+    return static_cast<int>(code);
 }
 }
 

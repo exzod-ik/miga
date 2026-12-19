@@ -15,6 +15,7 @@ fun interface ConnectionOwnerResolver { fun ownerUid(flow: FlowKey): Int }
 interface DirectPacketStack : Closeable {
     /** Must use a bounded queue and return false when it cannot accept a packet. */
     fun send(packet: ByteArray): Boolean
+    fun close(deadline: ShutdownDeadline) = close()
 }
 
 data class DirectCounters(
@@ -150,9 +151,13 @@ class MultiTunnelEngine(
     }
 
     fun detach(id: String, generation: Long) {
+        retireServer(id, generation)?.close()
+    }
+
+    fun retireServer(id: String, generation: Long): Closeable? {
         val old = synchronized(lock) {
-            val current = active[id] ?: return
-            if (current.server.generation != generation) return
+            val current = active[id] ?: return null
+            if (current.server.generation != generation) return null
             active.remove(id)
             deadReaders.remove(id)
             auxiliaryPorts.entries.removeIf {
@@ -164,8 +169,11 @@ class MultiTunnelEngine(
             dnsRouting?.detach(id, generation)
             current
         }
-        try { old.server.transport.close() }
-        finally { if (old.reader !== Thread.currentThread()) old.reader.join(1_500) }
+        return Closeable {
+            val deadline = ShutdownDeadline()
+            try { old.server.transport.close() }
+            finally { deadline.await(old.reader) }
+        }
     }
 
     fun attachDirect(stack: DirectPacketStack, generation: Long) {
@@ -177,14 +185,15 @@ class MultiTunnelEngine(
     }
 
     fun detachDirect(generation: Long) {
-        val previous = synchronized(lock) {
-            val current = direct ?: return
-            if (current.generation != generation) return
-            direct = null
-            removePins { _, pin -> pin.id == null }
-            current
-        }
-        previous.stack.close()
+        retireDirect(generation)?.close()
+    }
+
+    fun retireDirect(generation: Long): DirectPacketStack? = synchronized(lock) {
+        val current = direct ?: return null
+        if (current.generation != generation) return null
+        direct = null
+        removePins { _, pin -> pin.id == null }
+        current.stack
     }
 
     fun offerDirectResponse(generation: Long, bytes: ByteArray) {
@@ -380,14 +389,14 @@ class MultiTunnelEngine(
             val port = server.codec.port
             val encoded = server.codec.encode(payload, port)
             if (encoded == null) {
-                if (port == 0 && packet.protocol == 6 && server.transport.deferTcp(payload)) return
+                if (port == 0 && packet.protocol == 6 && deferTcp(server, payload, event, TcpWait.PATH_CHANGE)) return
                 update(server.profileId, server.generation) { it.copy(encodeDrops = it.encodeDrops + 1) }
                 return
             }
             val delay = try {
                 submitToTunnel(server, encoded, port, event.receivedAtNanos)
             } catch (error: IOException) {
-                if (packet.protocol == 6) server.transport.deferTcp(payload)
+                if (packet.protocol == 6) deferTcp(server, payload, event, TcpWait.SEND_FAILURE)
                 throw error
             }
             if (packet.protocol == 6 && packet.bytes[packet.headerLength + 13].toInt() and 2 != 0 &&
@@ -397,10 +406,24 @@ class MultiTunnelEngine(
                     it.profileId == server.profileId && it.generation == server.generation
                 }?.observed = true
             }
-            update(server.profileId, server.generation) { it.copy(sent = it.sent + 1,
-                outboundDelay = it.outboundDelay.record(delay),
-                unansweredSinceMillis = if (it.unansweredSinceMillis == 0L) now else it.unansweredSinceMillis) }
+            recordSend(server, delay, now)
         } catch (_: Exception) { signalFailure(server.profileId, server.generation) }
+    }
+
+    private fun deferTcp(server: ServerTransport, payload: ByteArray, event: Event.Out, reason: TcpWait): Boolean =
+        server.transport.deferTcp(payload, DeferredTcp(event.receivedAtNanos, reason) { delay ->
+            if (delay != null) recordSend(server, delay, clock.elapsedMillis(), reason)
+            else update(server.profileId, server.generation) { it.copy(deferredTcpDrops = it.deferredTcpDrops + 1) }
+        })
+
+    private fun recordSend(server: ServerTransport, delay: Long, now: Long, reason: TcpWait? = null) {
+        update(server.profileId, server.generation) {
+            it.copy(sent = it.sent + 1, outboundDelay = it.outboundDelay.record(delay),
+                unansweredSinceMillis = if (it.unansweredSinceMillis == 0L) now else it.unansweredSinceMillis,
+                recoveredTcp = it.recoveredTcp + if (reason != null) 1 else 0,
+                pathWaitOver100 = it.pathWaitOver100 + if (reason == TcpWait.PATH_CHANGE && delay > 100_000_000L) 1 else 0,
+                retryOver100 = it.retryOver100 + if (reason == TcpWait.SEND_FAILURE && delay > 100_000_000L) 1 else 0)
+        }
     }
 
     private fun submitToTunnel(server: ServerTransport, packet: ByteArray, port: Int, receivedAtNanos: Long): Long {
@@ -651,7 +674,9 @@ class MultiTunnelEngine(
         if (retiredAuxiliaryPorts.size > 128) retiredAuxiliaryPorts.remove(retiredAuxiliaryPorts.keys.first())
     }
 
-    override fun close() {
+    override fun close() = close(ShutdownDeadline())
+
+    fun close(deadline: ShutdownDeadline) {
         if (!running.compareAndSet(true, false)) return
         val (old, oldDirect) = synchronized(lock) {
             val servers = active.values.toList()
@@ -663,15 +688,14 @@ class MultiTunnelEngine(
         }
         echoWorkers.shutdownNow()
         val errors = mutableListOf<Throwable>()
-        runCatching { check(echoWorkers.awaitTermination(1_000, TimeUnit.MILLISECONDS)) }.onFailure(errors::add)
         old.forEach { runCatching { it.server.transport.close() }.onFailure(errors::add) }
-        runCatching { oldDirect?.stack?.close() }.onFailure(errors::add)
         runCatching { device.close() }.onFailure(errors::add)
         worker?.interrupt()
+        runCatching { oldDirect?.stack?.close(deadline) }.onFailure(errors::add)
+        runCatching { check(echoWorkers.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) }.onFailure(errors::add)
         (old.map { it.reader } + listOfNotNull(tunReader, worker)).forEach {
             if (it !== Thread.currentThread()) runCatching {
-                it.join(1_500)
-                check(!it.isAlive) { "VPN packet thread did not finish" }
+                deadline.await(it)
             }.onFailure(errors::add)
         }
         queue.clear()

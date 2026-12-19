@@ -17,10 +17,52 @@ public static class ServerNetworkReport
                 a[item.Key] is JsonValue begin && begin.TryGetValue<ulong>(out var x) && y >= x ? JsonValue.Create(y - x) : null;
         copy["network"]!["delta"] = delta;
         copy["network"]!["elapsed_ms"] = Math.Max(0, (last["elapsed_ms"]?.GetValue<long>() ?? 0) - (first["elapsed_ms"]?.GetValue<long>() ?? 0));
-        return Format(copy).Detail.Replace("За сеанс:", "За ступень:");
+        return Format(copy, before).Detail.Replace("За сеанс:", "За ступень:");
     }
 
-    public static (string Status, string Detail) Format(JsonObject response)
+    public static (string Status, string Detail) Format(JsonObject response) => Format(response, null);
+
+    private static bool AppendPacketPaths(List<string> lines, JsonObject response, JsonObject? before)
+    {
+        if (response["packet_paths"] is not JsonObject paths) return false;
+        var baseline = before?["packet_paths"] as JsonObject;
+        if (before != null && baseline == null) return false;
+        var warning = false;
+        var summary = new List<string>();
+        foreach (var (key, value) in paths)
+        {
+            if (value is not JsonObject path) continue;
+            var parts = key.Split('/');
+            if (parts.Length != 3 || parts[0] is not ("to_tun" or "to_client") ||
+                parts[1] is not ("ipv4" or "ipv6") || parts[2] is not ("tcp" or "udp")) continue;
+            ulong? Count(string name)
+            {
+                if (path[name] is not JsonValue end || !end.TryGetValue<ulong>(out var y)) return null;
+                if (baseline == null || name == "pending") return y;
+                return baseline[key] is JsonObject previous && previous[name] is JsonValue start &&
+                    start.TryGetValue<ulong>(out var x) && x <= y ? y - x : null;
+            }
+            if (Count("sent") is not ulong sent || Count("errors") is not ulong errors ||
+                Count("dropped") is not ulong dropped || Count("pending") is not ulong pending ||
+                Count("over_50ms") is not ulong slow) continue;
+            if (sent == 0 && errors == 0 && dropped == 0 && pending == 0 && slow == 0) continue;
+            var direction = parts[0] == "to_tun" ? "Клиент → TUN" : "TUN → клиент";
+            var maximum = baseline == null && sent > 0 && Count("max_ns") is ulong ns
+                ? $", максимум {ns / 1_000_000.0:F3} мс" : "";
+            summary.Add($"{direction} IPv{parts[1][3]} {parts[2].ToUpperInvariant()} — передано {sent}, дольше 50 мс {slow}, " +
+                $"ошибок {errors}, отброшено {dropped}, ожидают отправки {pending}{maximum}.");
+            warning |= slow > 0 || errors > 0 || dropped > 0;
+        }
+        if (summary.Count > 0)
+        {
+            var period = baseline == null ? "с запуска службы" : "за ступень";
+            lines.Add($"Время от чтения до вызова отправки последнего фрагмента по всем клиентам {period}. Остаток очереди дан на момент замера.");
+            lines.AddRange(summary);
+        }
+        return warning;
+    }
+
+    private static (string Status, string Detail) Format(JsonObject response, JsonObject? before)
     {
         if (response["ok"]?.GetValue<bool>() != true || response["network"] is not JsonObject network)
             return ("unavailable", "Служба не предоставила сетевые показатели. Возможно, требуется её обновление.");
@@ -77,6 +119,7 @@ public static class ServerNetworkReport
         if (network["invalid"] is JsonArray invalid && invalid.Count > 0)
             lines.Add("Часть изменений не вычислена: счётчик сброшен, источник изменился или один из снимков отсутствует.");
         lines.Add("Прирост относится ко всему интерфейсу/сетевому стеку и сокету службы, включая фоновый трафик. Счётчики могут перекрываться; их нельзя складывать или считать процентом потерь теста.");
+        warning |= AppendPacketPaths(lines, response, before);
         return (warning ? "warning" : anyCounter ? "info" : "unavailable", string.Join("\n", lines));
     }
 }

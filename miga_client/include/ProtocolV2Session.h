@@ -60,15 +60,21 @@ struct Refusal {
     uint32_t nextRetryMs = 0;
     int64_t observedAtMs = 0;
 };
+struct MobilePathOptions {
+    bool mobile = false;
+    int count = 0;
+    int size = 1000;
+    int fill = 0;
+    int pauseMs = 150;
+    bool handshake = false;
+};
 class ProtocolV2Session {
     friend struct ProtocolV2SessionTestAccess;
 public:
     enum class LoginMode { Challenge, LegacyUtc };
     ProtocolV2Session(Invitation invitation, uint32_t networkServerIp, SOCKET reservation,
                       LoginMode loginMode = LoginMode::Challenge,
-                      bool mobilePath = false, int warmupCount = 0,
-                      int warmupSize = 1000, int warmupFill = 0,
-                      int warmupPause = 150, int warmupContent = 0);
+                      MobilePathOptions path = {});
     ~ProtocolV2Session();
     void LimitToV20() {
         loginMode_.store(LoginMode::LegacyUtc);
@@ -99,9 +105,7 @@ public:
     void MarkAndroidDataSent(uint16_t port);
 #endif
     void RequestResume();
-    bool RebindSockets(SOCKET reservation, SOCKET control, bool mobilePath = false,
-                       int warmupCount = 0, int warmupSize = 1000, int warmupFill = 0,
-                       int warmupPause = 150, int warmupContent = 0);
+    bool RebindSockets(SOCKET reservation, SOCKET control, MobilePathOptions path = {});
 #ifdef _WIN32
     using LoginConfirmation = miga::v2::LoginConfirmation;
     using RememberLogin = std::function<bool(LoginConfirmation)>;
@@ -130,7 +134,7 @@ private:
     bool Control(const SessionSnapshot& session, Operation operation, const Bytes& body, Operation expected, Message& response, uint16_t port = 0, Clock::time_point deadline = (Clock::time_point::max)(), uint16_t sourcePort = 0, PathStage stage = PathStage::None);
 #ifdef __ANDROID__
     bool PrepareMobilePath(SOCKET socket, uint16_t destination, uint64_t epoch,
-                           Clock::time_point deadline, PathStage stage, const Bytes& packet);
+                           Clock::time_point deadline, PathStage stage, const Bytes& packet, const MobilePathOptions& path);
 #endif
     enum class ReceiveResult { Timeout, Rejected, Received };
     ReceiveResult Receive(Message& message, const Message& request, const SessionSnapshot* session,
@@ -193,12 +197,7 @@ private:
     std::atomic<bool> stopping_{false}, binding_{false}, resumeRequested_{false};
     std::atomic<uint64_t> socketEpoch_{0};
 #ifdef __ANDROID__
-    std::atomic<bool> mobilePath_{false};
-    std::atomic<int> warmupCount_{0};
-    std::atomic<int> warmupSize_{1000};
-    std::atomic<int> warmupFill_{0};
-    std::atomic<int> warmupPause_{150};
-    std::atomic<int> warmupContent_{0};
+    MobilePathOptions mobilePath_;
     uint64_t warmedEpoch_ = 0;
 #endif
 #if defined(__ANDROID__) || defined(_WIN32)

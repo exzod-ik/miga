@@ -35,7 +35,7 @@ public:
 
     void RequestStop();
     std::uint32_t RequestTunnelCommand(std::uint32_t command);
-    void ReloadConfig();
+    std::uint32_t ReloadConfig();
 
     Logger& GetLogger();
 };

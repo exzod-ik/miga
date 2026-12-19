@@ -3,7 +3,6 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using MIGA_Agent.Models;
-using MIGA_Agent.ViewModels;
 
 namespace MIGA_Agent.Services;
 
@@ -55,8 +54,18 @@ internal static class RuleCatalog
         internal RuleList ToList(string source, string? id = null)
         {
             if (!Compatible) throw new InvalidDataException("Список несовместим с Windows.");
+            var children = (ChildApps ?? []).ToHashSet(StringComparer.Ordinal);
+            var inheritance = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (var app in Apps ?? throw new InvalidDataException("Отсутствует категория правил."))
+            {
+                var key = app == null ? null : RoutingRuleInput.Normalize(RedirectKind.Process, app);
+                if (key == null) throw new InvalidDataException("Некорректное правило процесса.");
+                var inherit = children.Contains(app!);
+                if (!inheritance.TryAdd(key, inherit) && inheritance[key] != inherit)
+                    throw new InvalidDataException($"Противоречивые правила наследования для «{app}».");
+            }
             var list = new RuleList(id ?? Guid.NewGuid().ToString(), Name,
-                Normalize(RedirectKind.Process, Apps), Normalize(RedirectKind.Domain, Domains),
+                inheritance.Keys.ToArray(), Normalize(RedirectKind.Domain, Domains),
                 Normalize(RedirectKind.Ip, Ips), source, Id, Version)
             {
                 ChildApps = Normalize(RedirectKind.Process, ChildApps ?? [])

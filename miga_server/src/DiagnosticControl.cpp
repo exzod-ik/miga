@@ -148,7 +148,8 @@ DiagnosticControl::Json DiagnosticControl::Command(const Json& request) {
         if (!active.load()) return {{"ok", false}, {"error", "session_required"}};
         auto after = CaptureNetwork();
         if (!active.load()) return {{"ok", false}, {"error", "session_required"}};
-        return {{"ok", true}, {"network", DiagnosticNetworkStats::Difference(networkBefore_, after)}};
+        return {{"ok", true}, {"network", DiagnosticNetworkStats::Difference(networkBefore_, after)},
+                {"packet_paths", timings.Snapshot()}};
     }
     std::lock_guard lock(mutex_);
     if (!active.load()) return {{"ok", false}, {"error", "session_required"}};
@@ -389,8 +390,26 @@ void DiagnosticControl::Inbound(const uint8_t* p, size_t n) {
     }
 }
 
-void DiagnosticControl::LoadPacket(miga::diagnostics::LoadCounters::Stage stage, const uint8_t* packet, size_t size, uint32_t client, bool success) {
-    if (!load.enabled.load(std::memory_order_relaxed) || client != loadClient_.load(std::memory_order_relaxed)) return;
-    if (stage == miga::diagnostics::LoadCounters::ServerReceived) load.Observe(packet, size);
-    load.counters.Packet(stage, packet, size, success);
+DiagnosticControl::Measurement DiagnosticControl::BeginPacket(miga::diagnostics::LoadCounters::Stage stage,
+        const uint8_t* packet, size_t size, uint32_t client, Clock::time_point started) {
+    using Stages = miga::diagnostics::LoadCounters;
+    Measurement measurement{{}, started, client, timings.Begin(stage == Stages::TunRead, packet, size)};
+    if (!load.enabled.load(std::memory_order_relaxed) || client != loadClient_.load(std::memory_order_relaxed))
+        return measurement;
+    miga::diagnostics::Probe probe;
+    if (miga::diagnostics::ReadProbePacket(packet, size, probe)) {
+        if (stage == Stages::ServerReceived) load.Observe(packet, size);
+        load.counters.Record(stage, probe);
+        measurement.probe = probe;
+    }
+    return measurement;
+}
+
+void DiagnosticControl::EndPacket(miga::diagnostics::LoadCounters::Stage stage, const Measurement& measurement,
+                                  miga::server::Submission output) {
+    if (measurement.path) measurement.path->Finish(measurement.started, output);
+    if (measurement.probe.run && measurement.client == loadClient_.load(std::memory_order_relaxed)) {
+        const bool sent = output.result == miga::server::Submission::Sent;
+        load.counters.Record(stage, measurement.probe, sent, sent ? output.submitted - measurement.started : Clock::duration{});
+    }
 }

@@ -7,6 +7,14 @@ namespace MIGA_Agent.Services;
 
 internal static class ServerLifecycle
 {
+    internal static Task SetRunningAsync(ISshManager ssh, bool running)
+    {
+        const string acquireLock = "set -eu; exec 9>>/run/miga-update.lock; flock -n 9; ";
+        const string start = "test ! -e /etc/miga/.miga-control-ports.journal && test ! -L /etc/miga/.miga-control-ports.journal; " +
+            "systemctl start miga_server";
+        return ssh.ExecuteCheckedAsync(acquireLock + (running ? start : "systemctl stop miga_server"));
+    }
+
     private const string WithoutPython = """
         if [ "$(id -u)" != 0 ]; then
             printf '%s\n' '{"status":"error","reason":"root_required"}'

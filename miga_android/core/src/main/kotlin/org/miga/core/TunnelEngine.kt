@@ -12,8 +12,15 @@ interface PacketDevice : Closeable {
 
 data class ReceivedDatagram(val bytes: ByteArray, val sourceIp: Int, val sourcePort: Int, val receivedAtNanos: Long? = null)
 
+enum class TcpWait { PATH_CHANGE, SEND_FAILURE }
+
+class DeferredTcp(val receivedAtNanos: Long, val reason: TcpWait, private val finish: (Long?) -> Unit) {
+    fun submitted(atNanos: Long) = finish(atNanos - receivedAtNanos)
+    fun dropped() = finish(null)
+}
+
 interface DatagramTransport : Closeable {
-    fun deferTcp(packet: ByteArray): Boolean = false
+    fun deferTcp(packet: ByteArray, observation: DeferredTcp): Boolean = false
     fun receive(): ReceivedDatagram?
     fun send(bytes: ByteArray, destinationPort: Int)
     fun send(bytes: ByteArray, destinationPort: Int, submittedAtNanos: LongArray) = send(bytes, destinationPort)
@@ -37,4 +44,8 @@ data class TunnelStats(
     val error: String? = null,
     val outboundDelay: PacketDelayStats = PacketDelayStats(),
     val inboundDelay: PacketDelayStats = PacketDelayStats(),
+    val recoveredTcp: Long = 0,
+    val deferredTcpDrops: Long = 0,
+    val pathWaitOver100: Long = 0,
+    val retryOver100: Long = 0,
 )

@@ -14,7 +14,7 @@ session = "miga_client/src/ProtocolV2Session.cpp"
 store = server + "ClientStore.cpp"
 diagnostic_load = server + "DiagnosticLoadSocket.cpp"
 diagnostics = [diagnostic_load, server + "DiagnosticControl.cpp", server + "DiagnosticNetworkStats.cpp"]
-runtime = [server + "V2Server.cpp", server + "V3Admission.cpp", server + "V3Channel.cpp", "Shared/ProtocolV3.cpp", server + "V2ServerAdmin.cpp", server + "V2ServerData.cpp", store, *diagnostics, server + "InterfaceIpCache.cpp", *shared,
+runtime = [server + "V2Server.cpp", server + "V3Admission.cpp", server + "V3Channel.cpp", "Shared/ProtocolV3.cpp", server + "V2ServerAdmin.cpp", server + "V2ServerData.cpp", server + "ServerCommands.cpp", store, *diagnostics, server + "InterfaceIpCache.cpp", *shared,
            "Shared/Logger.cpp", "Shared/LogFormat.cpp", "Shared/LogTime.cpp"]
 tests = {
     "server-protocol": ([server_tests + "ServerProtocolTests.cpp"], (), []),
@@ -32,6 +32,7 @@ tests = {
     "protocol-negotiation": ([server_tests + "ProtocolNegotiationTests.cpp", session, *runtime],
                              ("crypto", "sqlite", "tls"), []),
     "diagnostic-control": ([server_tests + "DiagnosticControlTests.cpp", *diagnostics, *shared], ("crypto", "tls"), []),
+    "packet-timings": ([server_tests + "PacketTimingsTests.cpp"], (), []),
     "diagnostic-load": ([server_tests + "DiagnosticLoadTests.cpp", diagnostic_load, "Shared/DiagnosticLoad.cpp"], (), []),
 }
 

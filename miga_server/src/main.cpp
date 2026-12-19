@@ -65,7 +65,7 @@ int main(int argc, char* argv[]) {
     }
     const auto* provider = miga::server::ConfiguredProtocol(configPath);
     if (!provider || !provider->run(configPath, g_running)) {
-        std::cerr << "server_init_failed" << std::endl;
+        std::cerr << "server_run_failed" << std::endl;
         return 1;
     }
     return 0;

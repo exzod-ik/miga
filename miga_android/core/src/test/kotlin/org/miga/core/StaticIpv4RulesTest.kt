@@ -6,6 +6,34 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class StaticIpv4RulesTest {
+    @Test fun portalAndAndroidAgreeOnIpv4Boundaries() {
+        val cases = checkNotNull(javaClass.getResourceAsStream("/android-ipv4.tsv"))
+        cases.bufferedReader().useLines { rows ->
+            rows.forEach { line ->
+                val (rule, allowed) = line.split('\t')
+                if (allowed == "1") Ipv4Interval.parse(rule)
+                else assertThrows(rule, IllegalArgumentException::class.java) { Ipv4Interval.parse(rule) }
+            }
+        }
+    }
+
+    @Test fun indexedRulesMatchBoundariesAndNestedRanges() {
+        val start = 0x81000000L
+        val rules = (0 until 10000).map {
+            val base = start + it * 4
+            StaticIpv4Rule("r$it", "p${it % 2}", Ipv4Interval(base, base + 2))
+        }
+        val index = StaticIpv4RuleSet(rules.reversed() +
+            StaticIpv4Rule("inside", "p0", Ipv4Interval(start + 1, start + 1)))
+        for (n in 0 until 40000) {
+            val expected = if (n % 4 == 3) null else "p${n / 4 % 2}"
+            assertEquals(expected, index.profileFor((start + n).toInt()))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            StaticIpv4RuleSet(rules + StaticIpv4Rule("other", "p1", Ipv4Interval(start + 1, start + 1)))
+        }
+    }
+
     private fun ip(text: String) = Ipv4Interval.address(text).toInt()
 
     @Test fun ipv6IntervalsRejectMixedFamiliesAndInvalidPrefixes() {

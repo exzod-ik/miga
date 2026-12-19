@@ -433,7 +433,7 @@ internal static class UnifiedServersTests
         };
         try
         {
-            foreach (string name in new[] { "miga_server", "install.sh", "install-v2.sh", "prepare-dependencies.sh" })
+            foreach (string name in new[] { "miga_server", "install.sh", "install-v2.sh", "prepare-dependencies.sh", "update-v2.py" })
             {
                 var path = Path.Combine(AppContext.BaseDirectory, name);
                 if (File.Exists(path)) continue;
@@ -561,7 +561,7 @@ internal static class UnifiedServersTests
                 }, DispatcherPriority.ApplicationIdle);
                 AccessKeyManager.ProcessKey(PresentationSource.FromVisual(window), "\r", false);
                 await decision;
-                await server.DynamicDemoCommand.ExecutionTask!.WaitAsync(TimeSpan.FromSeconds(5));
+                await server.ExecuteServiceActionCommand.ExecutionTask!.WaitAsync(TimeSpan.FromSeconds(5));
                 await LayoutAsync(window);
                 var record = (await config.LoadAsync()).Single();
                 Check(server.CanManageInstalled == accept && actions.All(Visible) == accept && transport.ConnectCalls == 1 &&
@@ -1150,7 +1150,7 @@ internal static class UnifiedServersTests
             connected.HasSavedSshPassword = true;
             var initialWidth = window.Width;
             var clean = rows.Single(server => server.CanInstallFromSsh);
-            var retry = rows.Where(server => server.DynamicDemoButtonText == "Повторить проверку").ToArray();
+            var retry = rows.Where(server => server.ServiceActionText == "Повторить проверку").ToArray();
             Check(retry.Length == 2, "failed service and installation checks should both allow retry");
             foreach (double width in new[] { 1000d, 855d })
             {
@@ -1176,7 +1176,7 @@ internal static class UnifiedServersTests
                     details.Content = cards[server];
                     await LayoutAsync(window);
                     var actions = Descendants(details).OfType<Button>().Where(button => button.IsVisible).ToArray();
-                    var primary = actions.Single(button => button.Command == server.DynamicDemoCommand);
+                    var primary = actions.Single(button => button.Command == server.ExecuteServiceActionCommand);
                     Check(Equals(primary.Content, caption) && primary.IsEnabled && primary.IsDefault &&
                         Equals(primary.Background, primary.FindResource("MigaBrandBrush")) &&
                         actions.Count(button => button.IsDefault) == 1,
@@ -1248,7 +1248,7 @@ internal static class UnifiedServersTests
                 }
                 finally { dialog.Close(); }
             }, DispatcherPriority.ApplicationIdle);
-            await clean.DynamicDemoCommand.ExecuteAsync(null);
+            await clean.ExecuteServiceActionCommand.ExecuteAsync(null);
             await inspectSelection;
             Check(clean.IsNotBusy && installTransport is { InterfaceRequests: 1, UnexpectedCalls: 0 },
                 "cancelling the interface dialog must leave the SSH session idle without starting the installation");
@@ -1272,7 +1272,7 @@ internal static class UnifiedServersTests
                 }
                 finally { dialog.Close(); }
             }, DispatcherPriority.ApplicationIdle);
-            await clean.DynamicDemoCommand.ExecuteAsync(null);
+            await clean.ExecuteServiceActionCommand.ExecuteAsync(null);
             await inspectFallback;
             Check(clean.IsNotBusy && installTransport is { InterfaceRequests: 2, UnexpectedCalls: 0 },
                 "cancelling the fallback must not start the installation");

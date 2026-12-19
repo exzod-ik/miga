@@ -163,7 +163,7 @@ int main() {
     { std::ofstream file(path); file << R"({"config_version":2,"routing_mode":"full","full_routing_profile_id":"first","servers":[{"protocol":"2.1","profile_id":"first","credential_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","redirect_domains":["example.test"]}]})"; }
     Require(config.Load(path) && loadedProfiles == std::vector<std::string>{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} &&
         config.GetServers()[0].profileId == "first" && config.GetFullRoutingProfileId() == "first" &&
-        config.GetServers()[0].IsDomainRedirect("example.test") &&
+        config.GetServers()[0].domainRules == std::vector<std::string>{"example.test"} &&
         !original.SameTransport(config.GetServers()[0], true), "replacement credentials rebuild transport without changing routing identity");
     for (const auto* invalid : {
         R"({"config_version":2,"max_protocol_version":"4.0","servers":[]})",

@@ -97,25 +97,41 @@ data class Ipv4Interval(val first: BigInteger, val last: BigInteger) {
 data class StaticIpv4Rule(val id: String, val profileId: String, val interval: Ipv4Interval)
 
 class StaticIpv4RuleSet(rules: List<StaticIpv4Rule>) {
-    private val rows = rules.toList()
+    private val rows = ArrayList<StaticIpv4Rule>()
 
     init {
-        require(rows.map { it.id }.toSet().size == rows.size) { "Duplicate rule ID" }
-        for (i in rows.indices) for (j in i + 1 until rows.size) {
-            require(rows[i].profileId == rows[j].profileId || !rows[i].interval.overlaps(rows[j].interval)) {
-                "IPv4 rules for different profiles overlap"
+        require(rules.map { it.id }.toSet().size == rules.size) { "Duplicate rule ID" }
+        for (next in rules.sortedBy { it.interval.first }) {
+            val last = rows.lastOrNull()
+            if (last != null && last.interval.last >= next.interval.first) {
+                require(last.profileId == next.profileId) { "IP rules for different profiles overlap" }
+            }
+            if (last != null && last.profileId == next.profileId &&
+                next.interval.first <= last.interval.last + BigInteger.ONE) {
+                rows[rows.lastIndex] = last.copy(interval = Ipv4Interval(last.interval.first,
+                    maxOf(last.interval.last, next.interval.last)))
+            } else rows.add(next)
+        }
+    }
+
+    private fun find(value: BigInteger): String? {
+        val index = rows.binarySearch {
+            when {
+                it.interval.last < value -> -1
+                it.interval.first > value -> 1
+                else -> 0
             }
         }
+        return rows.getOrNull(index)?.profileId
     }
 
     fun profileFor(ip: IpAddress): String? {
         val address = ip.ipv6 ?: return profileFor(ip.ipv4)
         if (!PublicRoutes.isPublic(ip)) return null
-        val value = BigInteger(1, address.address)
-        return rows.firstOrNull { it.interval.contains(value) }?.profileId
+        return find(BigInteger(1, address.address))
     }
 
-    fun profileFor(ip: Int): String? = rows.firstOrNull { it.interval.contains(ip) }?.profileId
+    fun profileFor(ip: Int): String? = find((ip.toLong() and 0xffffffffL).toBigInteger())
 }
 
 sealed interface RouteDecision {

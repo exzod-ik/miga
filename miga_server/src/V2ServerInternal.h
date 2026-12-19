@@ -81,6 +81,7 @@ inline constexpr size_t ProbeTagSize = crypto_auth_hmacsha256_BYTES;
 
 std::string AdminOperationKey(const Id &id);
 bool ReadAdminId(const std::string &value, Id &id);
+bool ValidUnsigned(const Json &value, uint64_t maximum);
 bool ReadEncodedId(const std::string &value, Id &id);
 bool IncludesPort(const ControlRange &range, uint16_t port);
 bool SaveControlState(const std::string &path, const Json &value);
@@ -258,6 +259,8 @@ class V2Server::Impl
     std::string timeSyncResult = "idle";
     std::atomic<bool> dnsReconcilePending{false};
     Clock::time_point nextDnsReconcile{};
+    std::map<int, uint32_t> controlDropCounters;
+    uint64_t controlDrops = 0, controlReceiveErrors = 0;
     uint64_t controlReadyDelayMs = 0;
     uint64_t maintenanceDurationMs = 0;
     DiagnosticControl diagnostics;
@@ -339,13 +342,13 @@ class V2Server::Impl
     std::multimap<Clock::time_point, Transaction3> replyExpiry3;
     std::set<std::pair<Clock::time_point, Endpoint3>> expiry3;
     Bucket challenges3;
-    bool ChannelInput3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size);
+    bool ChannelInput3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size, Clock::time_point readAt = Clock::now());
     bool Hello3(Allocation3 &slot, int fd, const sockaddr_in &peer, const Bytes &input);
     void Control3(const Endpoint3 &ep, Allocation3 &slot, Session &session, const std::shared_ptr<Socket> &socket,
                   const Bytes &input, const Bytes &plain);
     bool Seal3(Socket &socket, const uint8_t *data, size_t size, Bytes &wire);
     bool Output3(Socket &socket, const uint8_t *data, size_t size, Bytes &wire);
-    void FromClient3(Socket &socket, Bytes &plain);
+    void FromClient3(Socket &socket, Bytes &plain, Clock::time_point readAt = Clock::now());
     bool Resume3(Allocation3 &slot, Session &session, int fd, const sockaddr_in &peer, const Bytes &input);
     void Erase3(const Endpoint3 &endpoint);
     void ForgetCandidate3(Session &session);
@@ -360,7 +363,7 @@ class V2Server::Impl
     void Expire3(Clock::time_point now);
     bool Full(const ClientRecord &client, BusyReason &reason) const;
     Bytes Admit3(const Endpoint3 &endpoint, const Bytes &wire, Clock::time_point now, uint64_t day);
-    bool Dispatch3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size);
+    bool Dispatch3(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size, Clock::time_point readAt = Clock::now());
     std::map<uint16_t, int> controls;
     std::set<uint16_t> ordinaryControls;
     std::set<ControlRange> controlFirewallRanges;
@@ -399,6 +402,24 @@ class V2Server::Impl
                 close(updateLock);
         }
     };
+    struct ControlPortPlan
+    {
+        std::unique_ptr<ControlChange> candidate;
+        std::map<uint16_t, int> opened, retiring;
+        std::set<ControlRange> obsolete;
+        std::set<uint16_t> missing;
+        std::optional<uint16_t> failed;
+        bool rangeInstalled = false;
+        bool firewall = false;
+        uint32_t address = 0;
+        int receiveBytes = 0;
+        uint64_t revision = 0;
+        void Execute();
+        ~ControlPortPlan();
+    };
+    std::optional<ControlRange> preparingRange;
+    bool reconcilingControls = false;
+    std::map<uint16_t, int> retiringControls;
     std::unique_ptr<ControlChange> controlChange;
     Json controlHistory = Json::array();
     bool pingPortCarriesControl = false;
@@ -474,6 +495,7 @@ class V2Server::Impl
         interfaceIp.Stop();
         for (auto &entry : sessions)
             Close(*entry.second);
+        controls.merge(retiringControls);
         for (auto &entry : controls)
         {
             close(entry.second);
@@ -500,6 +522,10 @@ class V2Server::Impl
     {
         if (!firewall)
             return false;
+        return ChangeAllowRule(port, add);
+    }
+    static bool ChangeAllowRule(uint16_t port, bool add)
+    {
         const std::string value = std::to_string(port);
         if (add)
         {
@@ -726,7 +752,8 @@ class V2Server::Impl
         {
             const uint16_t port = static_cast<uint16_t>(1024 + (random + attempt) % 64512);
             if ((port >= portStart && port <= portEnd) ||
-                (controlChange && IncludesPort(controlChange->range, port)))
+                (controlChange && IncludesPort(controlChange->range, port)) ||
+                (preparingRange && IncludesPort(*preparingRange, port)))
                 continue;
             const int fd = bindSessionPort(port, 8 * 1024 * 1024, listenAddress);
             if (fd < 0) {
@@ -784,13 +811,18 @@ class V2Server::Impl
     void MaintainControlChange(Clock::time_point now);
     std::set<uint16_t> ScheduledControls(const ControlRange &range, uint64_t utc, uint64_t serviceTime) const;
     std::set<uint16_t> ControlEntryPorts(const ControlRange &range, uint64_t utc, uint64_t serviceTime) const;
-    bool OpenControl(uint16_t port);
+    static bool ChangeControlRangeRule(const ControlRange &range, bool add);
     bool SetControlRangeDrop(const ControlRange &range, bool add);
-    void PruneControlRangeDrops();
-    void CloseUnusedControls(const std::set<uint16_t> &required);
+    void PlanControlPorts(ControlPortPlan &plan, const std::set<uint16_t> &required);
+    void ReconcileControlPorts(const std::set<uint16_t> &required);
+    void PublishControlPorts(ControlPortPlan &plan);
+    Json RunPortCommand(const Json &command, const ClientId *initiator, const Id *operationId,
+                        const std::shared_ptr<Socket> &socket);
+    Json FinishPortCommand(ControlPortPlan &plan, const Json &command, const std::string &owner,
+                           const std::string &id, const std::shared_ptr<Socket> &socket);
     Json CheckControlRange(const ControlRange &range);
-    Json ControlPortCommand(const Json &command, const ClientId *initiator, const Id *operationId,
-                            const std::shared_ptr<Socket> &socket);
+    Json PreparePortCommand(const Json &command, const ClientId *initiator, const Id *operationId,
+                            const std::shared_ptr<Socket> &socket, ControlPortPlan &plan);
     bool HandleControlEntry(int fd, const sockaddr_in &peer, const uint8_t *data, size_t size);
     void Maintain();
     void Control(int fd, const sockaddr_in &peer, const uint8_t *data, size_t length);
@@ -818,6 +850,9 @@ class V2Server::Impl
                               size_t maximumPayload = MaxAdminPayload, const std::shared_ptr<Socket> &socket = {});
     Json SettingsCommand(const Json &command, const std::string &operation);
     Json ServerCommand(const std::string &operation);
+    Json ListClients(const Json &command, const ClientId *initiator, size_t maximumPayload, ClientStore &database);
+    Json ChangeClient(const Json &command, const std::string &operation, const ClientId *initiator,
+                      size_t maximumPayload, ClientStore &database);
     Json SessionsCommand(const Json &command, const std::string &operation, const ClientId *initiator,
                          size_t maximumPayload);
     bool ApplyDns(const std::string &dns);
@@ -850,7 +885,7 @@ class V2Server::Impl
     void PollAdmin(bool acceptReady);
     void QueueSessionAdmin(const std::shared_ptr<Socket> &socket, const Bytes &plaintext);
     void PollSessionAdmin(Clock::time_point now = Clock::now());
-    void Run(const std::atomic<bool> &running);
+    bool Run(const std::atomic<bool> &running);
     void Publish();
     void DataLoop();
     bool SendDataToClient(Socket &socket, const Bytes &bytes)

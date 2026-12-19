@@ -29,6 +29,7 @@ struct Configuration {
     std::unordered_map<std::string, size_t> processes;
     std::unordered_map<size_t, size_t> transports;
     std::unordered_map<uint16_t, size_t> inboundPorts;
+    std::unordered_multimap<uint32_t, size_t> controlPeers;
     bool dnsResolverEnabled = false;
     bool dnsResolverReserveRange = false;
     uint32_t dnsResolverReservedThrough = 0xc613ffff;
@@ -41,6 +42,16 @@ struct Configuration {
     const Server* Process(const std::string& name) const;
     const Server* Domain(const std::string& name) const;
     const Server* ById(size_t id) const;
+};
+struct RoutingTransition {
+    bool resetFlows;
+    bool resetPending;
+    static RoutingTransition Between(const Configuration& current, const Configuration& next) {
+        const bool modeChanged = current.fullRoutingServerId != next.fullRoutingServerId;
+        const bool dnsChanged = current.dnsResolverReserveRange != next.dnsResolverReserveRange ||
+                                current.dnsResolverEnabled != next.dnsResolverEnabled;
+        return {modeChanged, modeChanged || dnsChanged};
+    }
 };
 bool PrivateIpv4(uint32_t ip);
 bool Local(uint32_t ip);

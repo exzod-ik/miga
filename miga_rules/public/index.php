@@ -330,7 +330,7 @@ function page(PDO $db, string $page, ?array $user, int $version): void {
         field('name','Название','text',$row['name'] ?? '');
         selectBox('platform','Платформа', $id ? [$row['platform'] => PLATFORMS[$row['platform']]] : PLATFORMS, $row['platform'] ?? 'windows');
         echo '<small>Универсальный список подходит для Windows и Android. В него можно добавить домены и публичные IPv4. Укажите по одному правилу в строке.</small>';
-        echo '<label class="apps">Процессы Windows (.exe) или пакеты Android<textarea rows="4" name="apps" aria-describedby="children-hint" placeholder=" ">',h(implode("\n",applicationLines($values))),'</textarea></label>';
+        echo '<label class="apps">Имена файлов процессов Windows (например, .exe или .pae) или пакеты Android<textarea rows="4" name="apps" aria-describedby="children-hint" placeholder=" ">',h(implode("\n",applicationLines($values))),'</textarea></label>';
         echo '<small id="children-hint">Чтобы дочерние процессы использовали тот же маршрут, добавьте <code>/children</code> через пробел после имени программы. Без этой пометки правило действует только для самой программы.<br>Например, <code>launcher.exe /children</code></small>';
         foreach (['domains'=>'Доменные маски','ips'=>'IPv4, CIDR или диапазоны'] as $key=>$label)
             echo '<label>',h($label),'<textarea rows="4" name="',$key,'">',h(implode("\n",$values[$key] ?? [])),'</textarea></label>';

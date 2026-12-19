@@ -6,10 +6,12 @@ Transport::~Transport() { if (session) session->Stop(); if (reservation != INVAL
 
 void Configuration::Index() {
     childProcesses.clear(); processes.clear(); transports.clear(); inboundPorts.clear();
+    controlPeers.clear();
     hasDomainRules = false;
     for (size_t i = 0; i < servers.size(); ++i) {
         hasDomainRules |= !servers[i].rules.domainRules.empty() || !servers[i].rules.wildcardDomainSuffixes.empty();
         transports.emplace(servers[i].transport->id, i);
+        controlPeers.emplace(ntohl(servers[i].transport->destination), i);
         inboundPorts.emplace(servers[i].transport->localPort, i);
         for (const auto& process : servers[i].rules.processRules) processes.emplace(Lower(process), i);
         for (const auto& process : servers[i].rules.childProcesses) {

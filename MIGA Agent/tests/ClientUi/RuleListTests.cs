@@ -6,8 +6,34 @@ using MIGA_Agent.ViewModels;
 
 internal static class RuleListTests
 {
+    private static void DomainPriorities()
+    {
+        foreach (var line in File.ReadLines(Path.Combine(AppContext.BaseDirectory, "domain-priority.tsv")).Skip(1))
+        {
+            var row = line.Split('\t');
+            var config = new ClientConfig();
+            for (int i = 0; i < 3; i++)
+            {
+                var id = Guid.NewGuid().ToString();
+                var profile = new ServerEntry { ProfileId = Guid.NewGuid().ToString() };
+                profile.Binding.Lists.Add(id, true);
+                config.Servers.Add(profile);
+                var source = i == 0 && row[3] == "remote" ? "https://example.org" : null;
+                config.RuleLists.Add(new RuleList(id, id, [], [row[i]], [], source));
+            }
+            RulePlan.Intersection Resolve() => RulePlan.Create(config).Intersections.Single(x => x.Value == row[2]);
+            config.RuleChoices[Resolve().Key] = config.RuleLists[int.Parse(row[4])].Id;
+            foreach (var enabled in new[] { true, false, true })
+            {
+                config.Servers[0].Enabled = enabled;
+                Check((Resolve().Winner?.Server ?? -1) == int.Parse(row[enabled ? 5 : 6]));
+            }
+        }
+    }
+
     internal static void Run()
     {
+        DomainPriorities();
         var processes = RuleCatalog.Normalize(RedirectKind.Process,
             ["BlackDesertLauncher.exe", "BlackDesertPatcher32.pae", "BLACKDESERTPATCHER32.PAE", "a.b", "app.v2.custom"]);
         Check(processes.SequenceEqual(["blackdesertlauncher.exe", "blackdesertpatcher32.pae", "a.b", "app.v2.custom"]));
@@ -41,6 +67,23 @@ internal static class RuleListTests
         Check(migrated.Servers[0].Binding.Manual && migrated.Servers[0].RedirectProcesses.Count == 2);
         var list = new RuleCatalog.Result(1, "Test", 2, "windows", "Author", ["ONE.EXE"], ["chat.example.org"],
             ["1.1.1.4-1.1.1.6"]).ToList("https://example.org");
+        foreach (var ext in new[] { "exe", "pae" })
+        {
+            var upper = $"Игра.{ext}";
+            var lower = $"игра.{ext}";
+            var pair = new RuleCatalog.Result(8, "Unicode", 1, "windows", "Author", [upper, lower], [], []);
+            Check(pair.ToList("https://example.org").Apps.Single() == lower);
+            Check((pair with { ChildApps = [upper, lower] }).ToList("https://example.org").IncludesChildren(lower));
+            foreach (var apps in new[] { new[] { upper, lower }, new[] { lower, upper } })
+            {
+                try
+                {
+                    (pair with { Apps = apps, ChildApps = [lower] }).ToList("https://example.org");
+                    Check(false);
+                }
+                catch (InvalidDataException) { }
+            }
+        }
         var childList = new RuleCatalog.Result(7, "Children", 1, "windows", "Author",
             ["Launcher.exe", "plain.exe"], [], [], ChildApps: ["Launcher.exe"]).ToList("https://example.org");
         var flags = new ClientConfig { Servers = [new ServerEntry { ServerIp = "example.org" }], RuleLists = [childList] };

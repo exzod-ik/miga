@@ -9,7 +9,7 @@ std::string InheritedRule(const Configuration& config, const ProcessOwner& proce
     if (!config.history || config.fullRoutingServerId || !process || process->pid == 4 ||
         process->pid == GetCurrentProcessId()) return {};
     const auto& name = process->Name();
-    if (_stricmp(name.c_str(), "MIGA Agent.exe") == 0 || config.Process(name)) return {};
+    if (process->IsInstalledAgent() || config.Process(name)) return {};
     return config.history->Match(*process, config.childProcesses, pending);
 }
 
@@ -459,7 +459,7 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
     result->dnsResolverReservedThrough = dnsResolverReservedThrough;
     std::unordered_set<size_t> reused;
     std::vector<std::shared_ptr<Transport>> newTransports;
-    auto newSessions = std::make_shared<std::vector<std::weak_ptr<ClientSession>>>();
+    auto newSessions = std::make_shared<PreparingSessions>();
     for (const auto& rules : servers) {
         std::shared_ptr<Transport> transport;
         if (previous) for (const auto& old : previous->servers) {
@@ -505,7 +505,7 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
             if (!transport->session) return {};
             transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
             newTransports.push_back(transport);
-            newSessions->push_back(transport->session);
+            newSessions->emplace(ntohl(transport->destination), transport->session);
         }
         ready.emplace(transport->id, route);
         reused.insert(transport->id);
@@ -854,7 +854,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
                 processName = process->Name();
                 std::optional<size_t> serverOverride;
                 FlowRoute forcedRoute;
-                if (process->pid == 4 || process->pid == ownPid || _stricmp(processName.c_str(), "MIGA Agent.exe") == 0)
+                if (process->pid == 4 || process->pid == ownPid || process->IsInstalledAgent())
                     serverOverride = 0;
                 else if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(process, forcedRoute))
                     serverOverride = forcedRoute.serverId;
@@ -869,7 +869,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
             const auto pid = owner->owner->process->pid;
             if (pid != 4 && pid != ownPid) {
                 processName = owner->owner->process->Name();
-                const bool bypass = _stricmp(processName.c_str(), "MIGA Agent.exe") == 0;
+                const bool bypass = owner->owner->process->IsInstalledAgent();
                 const bool forced = !bypass && !Local(packet.view.tuple.remoteIp) &&
                     diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(owner->owner->process, decision.route);
                 if (forced) decision.reason = "diagnostic_override";
@@ -1447,15 +1447,17 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, WINDIVERT
         const auto matches = [&](const auto& session) {
             return session && session->IsControlTuple(tuple.remoteIp, tuple.remotePort, tuple.localPort, address.Outbound != 0);
         };
-        for (const auto& server : config->servers) {
-            if (matches(server.transport->session)) {
+        const auto peers = config->controlPeers.equal_range(tuple.remoteIp);
+        for (auto it = peers.first; it != peers.second; ++it) {
+            if (matches(config->servers[it->second].transport->session)) {
                 reinject.Send(network, bytes, size, &address, 1);
                 return;
             }
         }
         if (const auto sessions = preparingSessions.load()) {
-            for (const auto& candidate : *sessions) {
-                if (matches(candidate.lock())) {
+            const auto pending = sessions->equal_range(tuple.remoteIp);
+            for (auto it = pending.first; it != pending.second; ++it) {
+                if (matches(it->second.lock())) {
                     reinject.Send(network, bytes, size, &address, 1);
                     return;
                 }
@@ -1689,13 +1691,12 @@ void NetworkRuntime::Impl::ApplyPrepared() {
         next.dnsResolverReservedThrough = (std::max)(next.dnsResolverReservedThrough, syntheticDns.LastAllocated());
         next.dnsResolverReserveRange = next.dnsResolverReservedThrough != 0;
     }
-    const bool routingChanged = config->fullRoutingServerId != prepared->config->fullRoutingServerId ||
-        config->dnsResolverReserveRange != prepared->config->dnsResolverReserveRange ||
-        config->dnsResolverEnabled != prepared->config->dnsResolverEnabled;
+    const auto transition = RoutingTransition::Between(*config, *prepared->config);
     config = std::move(prepared->config);
     ApplyRoutes(*config, std::move(prepared->routes));
-    if (routingChanged) {
-        flows.Clear(); directIp.Clear();
+    if (transition.resetFlows) flows.Clear();
+    if (transition.resetPending) {
+        directIp.Clear();
         waiting.clear(); waitingPorts.clear(); waitingDeadlines.Clear(); pendingPackets = pendingBytes = 0;
         readyWaiting.clear(); classificationRetries.clear();
         routeWaiting.clear(); routePendingServers.clear(); routePendingBytes = 0;
@@ -1713,7 +1714,7 @@ void NetworkRuntime::Impl::ApplyPrepared() {
     PublishConfiguration(config);
     if (auto sessions = preparingSessions.load()) {
         const auto active = [&](const auto& candidate) {
-            const auto session = candidate.lock();
+            const auto session = candidate.second.lock();
             return !session || std::any_of(config->servers.begin(), config->servers.end(), [&](const auto& server) {
                 return server.transport->session == session;
             });
@@ -1725,7 +1726,7 @@ void NetworkRuntime::Impl::ApplyPrepared() {
     for (const auto& server : config->servers) ids.insert(server.transport->id);
     flows.Servers(ids);
     logger->setLevel(config->logLevel);
-    if (prepared->completion) prepared->completion->set_value(true);
+    if (prepared->completion) prepared->completion->set_value(std::move(prepared->revision));
     prepared.reset();
     ResumeRoutes();
     for (auto& entry : waiting) {entry.second.outstanding = false; Request(entry.first);}
@@ -2018,39 +2019,47 @@ void NetworkRuntime::Impl::Stop() {
     if (active) logger->log(LOGGER_LEVEL_INFO, "network_runtime_stopped");
 }
 
+void NetworkRuntime::Impl::ReadReload(const std::string& path, const ReloadCompletion& completion) {
+    ConfigManager next(logger);
+    if (!next.Load(path)) {
+        completion->set_value(std::nullopt);
+        return;
+    }
+    const auto resolverEnabled = next.GetDnsResolverEnabled();
+    const auto guard = syntheticDns.Preflight(resolverEnabled);
+    if (!guard) {
+        Error("synthetic_dns_init_failed", ERROR_NOT_READY);
+        completion->set_value(std::nullopt);
+        return;
+    }
+    ReloadInput input{next.GetServers(), next.GetTunnelMaxMss(), next.GetLogLevel(), next.GetFullRoutingProfileId(),
+                      resolverEnabled, *guard, next.GetRevision(), published.load()};
+    if (!windowsCommands.Push([this, input = std::move(input), completion] { PrepareReload(input, completion); }))
+        completion->set_value(std::nullopt);
+}
+
+void NetworkRuntime::Impl::PrepareReload(const ReloadInput& input, const ReloadCompletion& completion) {
+    Prepared next;
+    next.config = Prepare(input.servers, input.mss, input.level, input.fullProfileId, input.resolverEnabled,
+                          input.reservedThrough, input.previous, next.routes);
+    next.completion = completion;
+    next.revision = input.revision;
+    if (!next.config || !networkCommands.Push([this, next = std::move(next), previous = input.previous]() mutable {
+        if (prepared || config != previous) next.completion->set_value(std::nullopt);
+        else prepared.emplace(std::move(next));
+    })) completion->set_value(std::nullopt);
+}
+
 bool NetworkRuntime::Impl::Reload(const std::string& path, std::string* revision) {
     if (!running.load()) return false;
-    auto completion = std::make_shared<std::promise<bool>>();
+    auto completion = std::make_shared<std::promise<ReloadResult>>();
     auto future = completion->get_future();
-    auto loadedRevision = std::make_shared<std::string>();
-    if (!classifierCommands.TryPush([this, path, completion, loadedRevision] {
-        ConfigManager next(logger);
-        if (!next.Load(path)) {completion->set_value(false); return;}
-        *loadedRevision = next.GetRevision();
-        auto servers = next.GetServers(); const auto mss = next.GetTunnelMaxMss(); const auto level = next.GetLogLevel();
-        auto previous = published.load();
-        auto fullProfileId = next.GetFullRoutingProfileId();
-        const auto resolverEnabled = next.GetDnsResolverEnabled();
-        const auto dnsGuard = syntheticDns.Preflight(resolverEnabled);
-        if (!dnsGuard) {
-            Error("synthetic_dns_init_failed", ERROR_NOT_READY);
-            completion->set_value(false);
-            return;
-        }
-        if (!windowsCommands.Push([this, servers = std::move(servers), mss, level, fullProfileId = std::move(fullProfileId), resolverEnabled, dnsGuard, previous, completion] {
-            Prepared next;
-            next.config = Prepare(servers, mss, level, fullProfileId, resolverEnabled, *dnsGuard, previous, next.routes); next.completion = completion;
-            if (!next.config) {completion->set_value(false); return;}
-            if (!networkCommands.Push([this, next = std::move(next)]() mutable {
-                if (prepared) {next.completion->set_value(false); return;}
-                prepared.emplace(std::move(next));
-            })) completion->set_value(false);
-        })) completion->set_value(false);
-    })) return false;
+    if (!classifierCommands.TryPush([this, path, completion] { ReadReload(path, completion); })) return false;
     completion.reset();
     try {
-        if (!future.get()) return false;
-        if (revision) *revision = std::move(*loadedRevision);
+        auto applied = future.get();
+        if (!applied) return false;
+        if (revision) *revision = std::move(*applied);
         return true;
-    } catch (...) { return false; }
+    } catch (const std::future_error&) { return false; }
 }

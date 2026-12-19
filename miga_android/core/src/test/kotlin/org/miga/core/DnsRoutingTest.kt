@@ -616,6 +616,55 @@ class DnsRoutingTest {
             routing.lookup(0x08080808, null, servers))
     }
 
+    @Test fun answeredQueriesReleaseCapacityAndDoNotTimeOut() {
+        var now = 1000L
+        val routing = DnsRouting({ now }, DomainRuleSet(emptyList()), "primary")
+        val servers = mapOf("primary" to 1L)
+        repeat(300) { assertEquals(1, resolve(routing, servers, it, listOf(0x08080808)).size) }
+        assertEquals(0, routing.counters.pending)
+        now += 11000
+        assertEquals(0L, routing.counters.timeouts)
+        assertEquals(300L, routing.counters.completed)
+        val pair = routing.query(udp(dns(400, false)), servers + ("secondary" to 2L))!!
+        reply(routing, pair.first(), 0x08080808)
+        assertFalse(reply(routing, pair.first(), 0x08080808).accepted)
+        now += 11000
+        assertEquals(0L, routing.counters.timeouts)
+        assertEquals(1L, routing.counters.auxiliaryTimeouts)
+        assertEquals(0, routing.counters.pending)
+    }
+
+    @Test fun lostAuxiliaryAnswersCannotExhaustPrimaryCapacity() {
+        val routing = DnsRouting({ 1000L }, DomainRuleSet(emptyList()), "primary", maxPending = 1)
+        val servers = mapOf("primary" to 1L, "secondary" to 2L)
+        var last: DnsRouting.Send? = null
+        repeat(257) {
+            val sends = routing.query(udp(dns(it, false)), servers)!!
+            assertEquals(2, sends.size)
+            assertTrue(reply(routing, sends.first(), 0x08080808).accepted)
+            last?.let { old -> assertFalse(reply(routing, old, 0x08080808).accepted) }
+            last = sends.last()
+            assertEquals(1, routing.counters.pending)
+        }
+        reply(routing, last!!, 0x08080808)
+        assertEquals(0, routing.counters.pending)
+        assertEquals(257L, routing.counters.completed)
+    }
+
+    @Test fun rotatingRecordsReleaseOnlyExpiredDenials() {
+        var now = 1000L
+        val routing = DnsRouting({ now }, DomainRuleSet(listOf(
+            DomainRule("a", "primary", "www.example.com"))), "primary")
+        val servers = mapOf("primary" to 1L)
+        for (index in 1..4097) {
+            now += 100
+            resolve(routing, servers, index, listOf(0x08000000 + index), ttl = 1)
+        }
+        assertEquals(DnsRouting.Lookup.None, routing.lookup(0x09090909, null, servers))
+        assertEquals(DnsRouting.Lookup.Ambiguous, routing.lookup(0x08000000 + 4000, null, servers))
+        assertFalse(routing.counters.saturated)
+    }
+
     @Test fun fullCacheBlocksOnlyNewKnownAddressAndKeepsMemoryBounded() {
         val routing = DnsRouting({ 1000 }, DomainRuleSet(listOf(
             DomainRule("a", "primary", "www.example.com"))), "primary", maxRecords = 1)
@@ -644,6 +693,13 @@ class DnsRoutingTest {
         assertEquals(DnsRouting.Lookup.Ambiguous, routing.lookup(0x04040404, null, servers))
         now += 1000
         assertEquals(DnsRouting.Lookup.Ambiguous, routing.lookup(0x04040404, null, servers))
+        assertTrue(routing.counters.saturated)
+        now += 120001
+        assertFalse(routing.counters.saturated)
+        assertEquals(DnsRouting.Lookup.None, routing.lookup(0x04040404, null, servers))
+        resolve(routing, servers, 35, listOf(0x08080001))
+        assertEquals(DnsRouting.Lookup.Match("primary", 0x08080001),
+            routing.lookup(0x08080001, null, servers))
     }
 
     @Test fun unrelatedDnsAnswersCannotCrowdOutRuledAddress() {
@@ -731,6 +787,29 @@ class DnsRoutingTest {
         assertEquals(DnsRouting.Lookup.Ambiguous, routing.lookup(0x08080808, null, mapOf("primary" to 1)))
     }
 
+    @Test fun wireIdsStayUniqueAcrossWrapDetachAndExpiry() {
+        var now = 0L
+        val routing = DnsRouting({ now }, DomainRuleSet(emptyList()), "primary", maxPending = 2)
+        val servers = mapOf("primary" to 1L, "other" to 2L)
+        val packet = udp(dns(7, false), srcPort = 12001)
+        fun wire(send: DnsRouting.Send) = DnsParser.parse(send.packet.copyOfRange(28, send.packet.size))!!.id
+        val first = routing.query(packet, servers)!!
+        val cursor = DnsRouting::class.java.getDeclaredField("nextId").apply { isAccessible = true }
+        cursor.setInt(routing, 65535)
+        val second = routing.query(packet, servers, "other")!!
+        assertEquals(0, wire(second.first()))
+        assertNotEquals(wire(first.first()), wire(second.last()))
+        routing.detach("other", 2L)
+        assertEquals(1, routing.counters.pending)
+        now = 10_001
+        assertEquals(0, routing.counters.pending)
+        cursor.setInt(routing, 0)
+        assertEquals(first.map(::wire), routing.query(packet, servers)!!.map(::wire))
+        routing.clear()
+        cursor.setInt(routing, 0)
+        assertEquals(first.map(::wire), routing.query(packet, servers)!!.map(::wire))
+    }
+
     @Test fun concurrentQueriesKeepTheirOwnPrimaryAndWireIdentity() {
         val rules = DomainRuleSet(listOf(DomainRule("a", "one", "www.example.com")))
         val routing = DnsRouting({ 1000 }, rules, "legacy")
@@ -766,5 +845,42 @@ class DnsRoutingTest {
         assertFalse(routing.observeTcpChecked(old, false, 1, primary = "one").accepted)
         assertEquals(DnsRouting.Lookup.Ambiguous,
             routing.lookup(0x08080808, null, mapOf("one" to 3, "two" to 2)))
+    }
+
+    @Test fun priorityIndexTracksReplacementExpiryAndClear() {
+        var now = 1000L
+        val servers = mapOf("primary" to 1L)
+        val routing = DnsRouting({ now }, DomainRuleSet(listOf(
+            DomainRule("a", "primary", "*.example.org"))), "primary", maxRecords = 2)
+        val ip = 0x08080801
+        fun put(index: Int, name: String) {
+            resolve(routing, servers, index, listOf(ip + index), ttl = 1, domain = name)
+        }
+        put(1, "a.example.net")
+        put(2, "b.example.net")
+        put(1, "a.example.net")
+        put(3, "x.example.org")
+        assertEquals(DnsRouting.Lookup.None, routing.lookup(ip + 2, "primary", servers))
+        assertTrue(routing.lookup(ip + 1, "primary", servers) is DnsRouting.Lookup.Match)
+        put(4, "example.org")
+        put(5, "y.example.org")
+        assertEquals(DnsRouting.Lookup.Ambiguous, routing.lookup(ip + 5, null, servers))
+        routing.detach("primary", 1L)
+        now += 2000
+        assertEquals(DnsRouting.Lookup.Ambiguous, routing.lookup(ip + 3, null, servers))
+        routing.clear()
+        assertEquals(DnsRouting.Lookup.None, routing.lookup(ip + 5, null, servers))
+        put(6, "example.org")
+        assertTrue(routing.lookup(ip + 6, null, servers) is DnsRouting.Lookup.Match)
+    }
+
+    @Test fun indexedDomainsKeepMostSpecificAmbiguity() {
+        val rules = DomainRuleSet(listOf(DomainRule("a", "a", "*.example.org"),
+            DomainRule("b", "b", "*.sub.example.org"), DomainRule("c", "c", "*.sub.example.org"),
+            DomainRule("d", "d", "sub.example.org")), skipConflicts = true)
+        assertEquals("d", rules.profileFor("SUB.example.org."))
+        assertNull(rules.profileFor("x.sub.example.org"))
+        assertNull(rules.profileFor("notexample.org"))
+        assertEquals("a", rules.profileFor("example.org"))
     }
 }

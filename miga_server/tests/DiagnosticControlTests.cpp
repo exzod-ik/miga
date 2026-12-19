@@ -178,7 +178,11 @@ struct DiagnosticControlTests {
             assert(connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
             auto* tls = SSL_new(context); assert(tls); SSL_set_fd(tls, socket);
             assert(SSL_connect(tls) == 1);
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
             auto* certificate = SSL_get1_peer_certificate(tls);
+#else
+            auto* certificate = SSL_get_peer_certificate(tls);
+#endif
             std::array<uint8_t, 32> digest{}; unsigned int size = 0;
             assert(certificate && X509_digest(certificate, EVP_sha256(), digest.data(), &size) == 1 && size == 32);
             assert(std::equal(digest.begin(), digest.end(), parameters.begin() + 2));

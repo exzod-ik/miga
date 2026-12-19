@@ -50,30 +50,39 @@ class MigaVpnService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var probeScope: CoroutineScope? = null
     private val physicalPaths = mutableMapOf<Network, Map<String, PhysicalPath?>>()
-    private val controllers = linkedMapOf<String, ConnectionController<Network>>()
+    private val controllers = linkedMapOf<String, ConnectionController<Network, Connection>>()
     private val transports = mutableMapOf<String, ProtocolTransport>()
-    private var directController: ConnectionController<Network>? = null
+    private var directController: ConnectionController<Network, Connection>? = null
     private var captureMode = CaptureMode.ASSIGNED_APPS
     private var replyCheck: Runnable? = null
-    private var generation = 0L
+    @Volatile private var generation = 0L
+    private val shutdownState = org.miga.core.SessionShutdown<SessionSettings>()
+    private var stopPhase = Phase.STOPPED
+    private var stopMessage = ""
     private var captureGeneration = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSession(); return START_NOT_STICKY }
         val requestId = intent?.getLongExtra(EXTRA_REQUEST_ID, -1L) ?: -1L
+        if (shutdownState.stopping) {
+            PendingSession.take(requestId)?.let(shutdownState::enqueue)
+            return START_NOT_STICKY
+        }
         if (tun != null || controllers.isNotEmpty()) {
             PendingSession.discard(requestId)
             return START_NOT_STICKY
         }
         val settings = PendingSession.take(requestId)
         if (settings == null) { stopSelf(startId); return START_NOT_STICKY }
+        startSession(settings)
+        return START_NOT_STICKY
+    }
+
+    private fun startSession(settings: SessionSettings) {
         try { install(settings) }
         catch (ex: Exception) {
-            release()
-            VpnState.update(Phase.UNAVAILABLE, "VPN startup failed: ${ex.javaClass.simpleName}")
-            stopSelf(startId)
+            shutdown(Phase.UNAVAILABLE, "VPN startup failed: ${ex.javaClass.simpleName}")
         }
-        return START_NOT_STICKY
     }
 
     private var installed: SessionSettings? = null
@@ -298,7 +307,7 @@ class MigaVpnService : VpnService() {
                 } },
                 rebind = { network: Network, token: Long -> rebindTransport(id, network, token, force = false) },
                 recover = { network: Network, token: Long -> rebindTransport(id, network, token, force = true) },
-                networkLossGraceMillis = 3_000)
+                networkLossGraceMillis = 3_000, retireAsync = ::retireConnection)
         }
         if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES) {
             VpnState.updateDirectState(ConnectionState.WAITING_NETWORK)
@@ -309,7 +318,7 @@ class MigaVpnService : VpnService() {
                 { state, _ -> if (generation == session) {
                     VpnState.updateDirectState(state)
                     updateOverall()
-                } })
+                } }, retireAsync = ::retireConnection)
         }
         val seen = mutableSetOf<Network>()
         val ranks = mutableMapOf<Network, Int>()
@@ -418,11 +427,7 @@ class MigaVpnService : VpnService() {
             delivery::offerStats,
             delivery::offerFailure,
             { main.post {
-                if (captureGeneration == capture) {
-                    val cleanup = release()
-                    VpnState.update(Phase.UNAVAILABLE, "VPN TUN failed${cleanup?.let { "; $it" } ?: ""}")
-                    stopSelf()
-                }
+                if (captureGeneration == capture) shutdown(Phase.UNAVAILABLE, "VPN TUN failed")
             } },
             rules = StaticIpv4RuleSet(if (settings.captureMode == CaptureMode.PUBLIC_IPV4_RULES)
                 settings.ipv4Rules else emptyList()),
@@ -455,8 +460,31 @@ class MigaVpnService : VpnService() {
         }
     }
 
+    private class Connection(val detach: () -> Closeable) : Closeable {
+        override fun close() = detach().close()
+    }
+
+    private val retiring = mutableSetOf<java.util.concurrent.FutureTask<Unit>>()
+
+    private fun retireConnection(connection: Connection, complete: () -> Unit) {
+        val session = generation
+        val resource = connection.detach()
+        val task = java.util.concurrent.FutureTask<Unit> { resource.close() }
+        retiring.add(task)
+        cleanupScope.launch {
+            task.run()
+            main.post {
+                retiring.remove(task)
+                if (generation == session) safeConnectionEvent {
+                    task.get()
+                    complete()
+                }
+            }
+        }
+    }
+
     private fun openTransport(id: String, profile: ServerSession, network: Network,
-                              session: Long, token: Long): Closeable {
+                              session: Long, token: Long): Connection {
         val transport = protocols.open(this, network, profile, physicalPaths[network]?.get(id))
         try {
             val server = ServerTransport(id, token, transport.lease(), transport, profile.serverIp)
@@ -464,10 +492,15 @@ class MigaVpnService : VpnService() {
             eventDispatcher?.advance(id, token)
             checkNotNull(engine).attach(server)
             transports[id] = transport
-            return Closeable {
-                transports.remove(id, transport)
-                try { engine?.detach(id, token) }
-                finally { transport.close() }
+            return Connection {
+                val reader = if (generation == session) {
+                    transports.remove(id, transport)
+                    engine?.retireServer(id, token)
+                } else null
+                Closeable {
+                    try { reader?.close() }
+                    finally { transport.close() }
+                }
             }
         } catch (ex: Exception) {
             transport.close()
@@ -476,7 +509,7 @@ class MigaVpnService : VpnService() {
     }
 
     private fun openDirect(network: Network, created: MultiTunnelEngine,
-                           session: Long, token: Long): Closeable {
+                           session: Long, token: Long): Connection {
         val stack = HevDirectPacketStack(this, network,
             { bytes -> created.offerDirectResponse(token, bytes) },
             { main.post {
@@ -486,7 +519,7 @@ class MigaVpnService : VpnService() {
         try {
             check(generation == session)
             created.attachDirect(stack, token)
-            return Closeable { created.detachDirect(token) }
+            return Connection { created.retireDirect(token) ?: Closeable {} }
         } catch (ex: Exception) { stack.close(); throw ex }
     }
 
@@ -528,9 +561,7 @@ class MigaVpnService : VpnService() {
 
     private fun safeConnectionEvent(action: () -> Unit) {
         try { action() } catch (ex: Exception) {
-            val cleanup = release()
-            VpnState.update(Phase.UNAVAILABLE, "Connection cleanup failed: ${ex.javaClass.simpleName}${cleanup?.let { "; $it" } ?: ""}")
-            stopSelf()
+            shutdown(Phase.UNAVAILABLE, "Connection cleanup failed: ${ex.javaClass.simpleName}")
         }
     }
 
@@ -560,29 +591,55 @@ class MigaVpnService : VpnService() {
         }
         if (current !== this) return
         if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
-        val cleanup = release()
-        VpnState.update(Phase.REVOKED, "VPN permission revoked${cleanup?.let { "; $it" } ?: ""}")
-        stopSelf()
-        super.onRevoke()
+        shutdown(Phase.REVOKED, "VPN permission revoked")
     }
 
     override fun onDestroy() {
         if (current === this) current = null
-        val cleanup = release()
-        if (cleanup != null) VpnState.update(Phase.UNAVAILABLE, cleanup)
+        if (!shutdownState.stopping) shutdown(Phase.STOPPED, "VPN stopped")
         super.onDestroy()
     }
 
     private fun stopSession() {
         if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
+        shutdown(Phase.STOPPED, "Stopped by user")
+    }
+
+    private fun shutdown(phase: Phase, message: String) {
+        if (!shutdownState.stopping || phase == Phase.REVOKED) {
+            stopPhase = phase
+            stopMessage = message
+        }
+        if (!shutdownState.begin(phase == Phase.REVOKED)) return
         VpnState.update(Phase.STOPPING, "Stopping")
-        val cleanup = release()
-        if (cleanup == null) VpnState.update(Phase.STOPPED, "Stopped by user")
-        else VpnState.update(Phase.UNAVAILABLE, cleanup)
-        stopSelf()
+        val cleanup = detachSession(false)
+        cleanupScope.launch {
+            val failure = cleanup()
+            withContext(Dispatchers.Main.immediate) {
+                val next = shutdownState.finish(failure == null && current === this@MigaVpnService)
+                if (next != null) {
+                    startSession(next)
+                    return@withContext
+                }
+                if (current === this@MigaVpnService || current == null) {
+                    if (failure == null) VpnState.update(stopPhase, stopMessage)
+                    else VpnState.update(Phase.UNAVAILABLE, failure)
+                }
+                if (current === this@MigaVpnService) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }
     }
 
     private fun release(keepForeground: Boolean = false): String? {
+        val result = detachSession(keepForeground)()
+        if (!keepForeground) stopForeground(STOP_FOREGROUND_REMOVE)
+        return result
+    }
+
+    private fun detachSession(keepForeground: Boolean): () -> String? {
         probeScope?.cancel()
         probeScope = null
         physicalPaths.clear()
@@ -596,27 +653,39 @@ class MigaVpnService : VpnService() {
         if (callback != null) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
             .onFailure { problems.add("network callback ${it.javaClass.simpleName}") }
         replyCheck?.let { main.removeCallbacks(it) }; replyCheck = null
-        runCatching { auxiliaryDnsTcp?.close() }.onFailure { problems.add("DNS TCP ${it.javaClass.simpleName}") }
+        val oldDns = auxiliaryDnsTcp
         auxiliaryDnsTcp = null
-        runCatching { eventDispatcher?.close() }.onFailure { problems.add("statistics ${it.javaClass.simpleName}") }
+        eventDispatcher?.close()
         eventDispatcher = null
-        val oldControllers = controllers.values.toList()
+        val outstanding = retiring.toList()
+        retiring.clear()
+        val resources = controllers.values.mapNotNull { it.retire() }
         controllers.clear()
-        val oldDirect = directController
+        transports.clear()
+        val oldDirect = directController?.retire()
         directController = null
-        runCatching { oldDirect?.close() }.onFailure { problems.add("DIRECT ${it.javaClass.simpleName}") }
-        oldControllers.forEach { runCatching { it.close() }.onFailure { ex -> problems.add("transport ${ex.javaClass.simpleName}") } }
-        runCatching { engine?.close() }.onFailure { problems.add("engine ${it.javaClass.simpleName}") }
+        val oldEngine = engine
         engine = null
         captureMode = CaptureMode.ASSIGNED_APPS
         VpnState.updateDirectState(null)
         val original = tun
         tun = null
-        runCatching { original?.close() }.onFailure { problems.add("TUN ${it.javaClass.simpleName}") }
         if (!keepForeground) VpnState.administration?.switchTo(emptyMap())
-        if (!keepForeground) runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            .onFailure { problems.add("foreground ${it.javaClass.simpleName}") }
-        return if (problems.isEmpty()) null else "Cleanup failed: ${problems.joinToString()}"
+        return {
+            val deadline = org.miga.core.ShutdownDeadline()
+            fun closePart(name: String, action: () -> Unit) {
+                runCatching(action).onFailure { problems.add("$name ${it.javaClass.simpleName}") }
+            }
+            outstanding.forEach { task ->
+                closePart("retired connection") { task.get(deadline.remainingNanos(), java.util.concurrent.TimeUnit.NANOSECONDS) }
+            }
+            closePart("transport readers") { oldEngine?.close(deadline) }
+            closePart("TUN") { original?.close() }
+            closePart("DNS TCP") { oldDns?.close(deadline) }
+            closePart("DIRECT") { oldDirect?.close() }
+            resources.forEach { resource -> closePart("transport") { resource.close() } }
+            if (problems.isEmpty()) null else "Cleanup failed: ${problems.joinToString()}"
+        }
     }
 
     private fun notification(): Notification {
@@ -650,6 +719,7 @@ class MigaVpnService : VpnService() {
         (this ushr 24).toByte(), (this ushr 16).toByte(), (this ushr 8).toByte(), toByte()))
 
     companion object {
+        private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         @Volatile
         internal var current: MigaVpnService? = null
             private set

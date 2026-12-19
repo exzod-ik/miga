@@ -13,16 +13,24 @@ public readonly record struct ServerProtocol(string? Version)
 }
 
 internal sealed record ProtocolDescriptor(string Prefix, IReadOnlyList<ServerProtocol> Versions,
-    Func<string, ProtocolInvitation> Parse, Func<string, bool> SupportsAdministration,
+    Func<string, ProtocolInvitation> Parse, IReadOnlyList<SessionProtocol> Transports,
     Func<ServerProtocol, bool> IsNegotiatedUpgrade);
+
+internal sealed record SessionProtocol(string Version, bool SupportsAdministration, bool ReportsStage = false)
+{
+    internal bool CanAdminister(string state, bool confirmed) =>
+        SupportsAdministration && state == "ready" && confirmed;
+}
 
 internal sealed class ProtocolCatalog
 {
     public static readonly ProtocolCatalog Current = new(
         new ProtocolDescriptor("miga2:", [ServerProtocol.Auto, ServerProtocol.V20, ServerProtocol.V21],
-            ProtocolV2Invitation.Parse, version => version == "2.1", version => version == ServerProtocol.V21));
+            ProtocolV2Invitation.Parse, [new("2.0", false), new("2.1", true), new("3.0", true, true)],
+            version => version == ServerProtocol.V21));
 
     private readonly Dictionary<ServerProtocol, ProtocolDescriptor> versions = [];
+    private readonly Dictionary<string, SessionProtocol> transports = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProtocolDescriptor> prefixes = new(StringComparer.Ordinal);
 
     internal ProtocolCatalog(params ProtocolDescriptor[] providers)
@@ -32,6 +40,7 @@ internal sealed class ProtocolCatalog
             if (provider.Prefix.Length < 2 || provider.Prefix.IndexOf(':') != provider.Prefix.Length - 1)
                 throw new ArgumentException(nameof(provider.Prefix));
             prefixes.Add(provider.Prefix, provider);
+            foreach (var transport in provider.Transports) transports.Add(transport.Version, transport);
             foreach (var version in provider.Versions) versions.Add(version, provider);
         }
     }
@@ -44,8 +53,11 @@ internal sealed class ProtocolCatalog
 
     internal bool Recognizes(string text) => Find(text) != null;
     internal bool Supports(ServerProtocol version) => versions.ContainsKey(version);
-    internal bool SupportsAdministration(string? version) =>
-        version != null && versions.TryGetValue(new(version), out var provider) && provider.SupportsAdministration(version);
+    internal SessionProtocol? Transport(string? version) =>
+        version == null ? null : transports.GetValueOrDefault(version);
+    internal bool AllowsDirectAdministration(string maximum) =>
+        maximum == "auto" ? transports.Values.Any(session => session.SupportsAdministration)
+                          : Transport(maximum)?.SupportsAdministration == true;
     internal bool IsUpgrade(ServerProtocol version) =>
         versions.TryGetValue(version, out var provider) && provider.IsNegotiatedUpgrade(version);
     internal string Family(ServerProtocol version) => versions[version].Prefix;

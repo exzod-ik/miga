@@ -183,6 +183,7 @@ if systemctl is-active --quiet miga_server.service; then was_active=1; fi
 [ ! -L /usr/local/miga_server ] && [ ! -L /etc/miga/config.json ] && [ ! -L /etc/systemd/system/miga_server.service ]
 if [ -z "$update_mode" ]; then
     rollback=$(mktemp -d /var/lib/miga/install-rollback.XXXXXX)
+    python3 "$source_dir/update-v2.py" --save-rx "$rollback"
     enabled_state=$(systemctl is-enabled miga_server.service 2>/dev/null || true)
     forwarding=$(sysctl -n net.ipv4.ip_forward)
     [ "$forwarding" = 0 ] || [ "$forwarding" = 1 ]
@@ -289,8 +290,11 @@ print(f'legacy_icmp_drop_removed count={removed}')
 ICMP_CLEANUP
 }
 restore() {
-    result=$?
-    trap - ERR
+    result=$1
+    set +e
+    if [ "$stage" != stop_service ]; then
+        python3 "$source_dir/update-v2.py" --restore-rx "$rollback" || printf '%s\n' 'rx_restore_incomplete' >&2
+    fi
     printf 'server_install_error stage=%s\n' "$stage" >&2
     systemctl stop miga_server.service || true
     previous_v2=0
@@ -315,7 +319,9 @@ PY
     exit "$result"
 }
 stage=stop_service
-if [ -z "$update_mode" ]; then trap restore ERR; fi
+if [ -z "$update_mode" ]; then
+    trap 'result=$?; rm -f -- "$prepared"; if [ "$result" -ne 0 ]; then restore "$result"; fi' EXIT
+fi
 if [ "$was_active" -eq 1 ]; then systemctl stop miga_server.service; fi
 stage=rx_ring
 bash "$source_dir/install.sh" --configure-rx-ring
@@ -417,5 +423,5 @@ key = base64.urlsafe_b64encode(public).decode('ascii').rstrip('=')
 print('miga_install_receipt=' + json.dumps(dict(host=host, key=key)))
 PY
 fi
-trap - ERR
+trap 'rm -f -- "$prepared"' EXIT
 printf '%s\n' 'installation_complete protocol=2'

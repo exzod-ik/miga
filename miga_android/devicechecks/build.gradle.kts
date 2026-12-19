@@ -26,13 +26,16 @@ android {
 
 dependencies {
     implementation(project(":core"))
+    implementation(project(mapOf("path" to ":core", "configuration" to "deviceTests")))
     implementation("junit:junit:4.13.2")
 }
 
 val prepareChecks = tasks.register<Sync>("prepareChecks") {
     from("../core/src/test/kotlin") { include("**/LocalDirectSocks*Test.kt") }
     from("../app/src/androidTest/kotlin") { include("**/NativeLoadInstrumentation.kt") }
-    from("../app/src/main/kotlin") { include("**/ProtocolV2Native.kt", "**/AdministrationError.kt", "**/TProxyService.kt") }
+    from("../app/src/main/kotlin") {
+        include("**/ProtocolV2Native.kt", "**/UdpWarmupConfig.kt", "**/AdministrationError.kt", "**/TProxyService.kt")
+    }
     into(layout.buildDirectory.dir("generated/checks"))
 }
 tasks.named("preBuild") { dependsOn(prepareChecks, ":app:verifyProtocolV2Libraries") }

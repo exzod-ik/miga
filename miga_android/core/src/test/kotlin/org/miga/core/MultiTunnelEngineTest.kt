@@ -11,6 +11,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MultiTunnelEngineTest {
+    @Test fun delayedShutdownAcceptsOnlyTheLatestStartAndHonorsRevocation() {
+        val state = SessionShutdown<Int>()
+        assertTrue(state.begin(false))
+        state.enqueue(1)
+        state.enqueue(2)
+        assertTrue(state.finish(true) == 2 && !state.stopping)
+        assertTrue(state.begin(false))
+        state.enqueue(3)
+        assertFalse(state.begin(false))
+        assertTrue(state.finish(true) == null)
+        val revoked = SessionShutdown<Int>()
+        revoked.begin(false)
+        revoked.enqueue(4)
+        assertFalse(revoked.begin(true))
+        revoked.enqueue(5)
+        assertTrue(revoked.finish(true) == null)
+        val failed = SessionShutdown<Int>()
+        failed.begin(false)
+        failed.enqueue(6)
+        assertTrue(failed.finish(false) == null)
+    }
+
+    @Test fun stoppedWorkersShareOneTimeout() {
+        val gate = CountDownLatch(1)
+        val workers = List(3) { Thread { gate.await() }.apply { start() } }
+        try {
+            val deadline = ShutdownDeadline(20)
+            for (worker in workers) {
+                assertTrue(runCatching { deadline.await(worker) }.exceptionOrNull() is IllegalStateException)
+                assertTrue(deadline.remainingNanos() == 0L)
+            }
+        } finally {
+            gate.countDown()
+            workers.forEach { it.join(1000) }
+        }
+    }
+
     private class Device(private val onRead: () -> Unit = {}) : PacketDevice {
         val input = LinkedBlockingQueue<ByteArray>()
         val output = LinkedBlockingQueue<ByteArray>()
@@ -792,9 +829,12 @@ class MultiTunnelEngineTest {
             val twoQuery = codec.decode(auxiliary.output.poll(2, TimeUnit.SECONDS), 7000)
             val oneId = DnsParser.parse(oneQuery.copyOfRange(28, oneQuery.size))!!.id
             val twoId = DnsParser.parse(twoQuery.copyOfRange(28, twoQuery.size))!!.id
-            auxiliary.input.add(ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302, 53, 12345,
-                payload = dns(twoId, true, 0x09090909)), 7000), 0x09090909, 7000))
-            assertNull(device.output.poll(100, TimeUnit.MILLISECONDS))
+            val secondary = ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302, 53, 12345,
+                payload = dns(twoId, true, 0x09090909)), 7000), 0x09090909, 7000)
+            auxiliary.input.add(secondary)
+            auxiliary.input.add(secondary)
+            awaitDnsStale(engine, 0)
+            assertNull(device.output.poll())
             primary.input.add(ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302, 53, 12345,
                 payload = dns(oneId, true, 0x08080808)), 6000), 0x08080808, 6000))
             val answer = device.output.poll(2, TimeUnit.SECONDS)
@@ -813,8 +853,12 @@ class MultiTunnelEngineTest {
             val changedAuxiliary = codec.decode(auxiliary.output.poll(2, TimeUnit.SECONDS), 7000)
             val primaryWire = DnsParser.parse(changedPrimary.copyOfRange(28, changedPrimary.size))!!.id
             val auxiliaryWire = DnsParser.parse(changedAuxiliary.copyOfRange(28, changedAuxiliary.size))!!.id
-            auxiliary.input.add(ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302,
-                53, 12345, payload = dns(auxiliaryWire, true, 0x07070707)), 7000), 0x09090909, 7000))
+            val changed = ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302,
+                53, 12345, payload = dns(auxiliaryWire, true, 0x07070707)), 7000), 0x09090909, 7000)
+            val before = engine.dnsCounters.stale
+            auxiliary.input.add(changed)
+            auxiliary.input.add(changed)
+            awaitDnsStale(engine, before)
             primary.input.add(ReceivedDatagram(codec.encode(packet(0x01010101, 0x0afe5302,
                 53, 12345, payload = dns(primaryWire, true, 0x08080808)), 6000), 0x08080808, 6000))
             assertNotNull(device.output.poll(2, TimeUnit.SECONDS))
@@ -1025,11 +1069,15 @@ class MultiTunnelEngineTest {
     @Test fun defersOnlyUnsentInnerTcpOnSendFailureOrCommit() {
         for (committing in listOf(false, true)) {
             val device = Device()
+            val stats = LinkedBlockingQueue<TunnelStats>()
             val deferred = LinkedBlockingQueue<ByteArray>()
             val failures = LinkedBlockingQueue<String>()
             val failing = Transport().apply { failSend = true }
             val transport = object : DatagramTransport by failing {
-                override fun deferTcp(packet: ByteArray) = deferred.add(packet)
+                override fun deferTcp(packet: ByteArray, observation: DeferredTcp): Boolean {
+                    observation.submitted(observation.receivedAtNanos + 120_000_000L)
+                    return deferred.add(packet)
+                }
             }
             val session = object : SessionCodec by codec {
                 override val port = if (committing) 0 else 6000
@@ -1037,7 +1085,7 @@ class MultiTunnelEngineTest {
                     if (committing) null else codec.encode(packet, port)
             }
             val engine = MultiTunnelEngine(device, { 11 }, mapOf(11 to "one"), "one", { 1000 },
-                { _, _, _ -> }, { id, _ -> failures.add(id) })
+                { _, _, state -> stats.add(state) }, { id, _ -> failures.add(id) })
             engine.use {
                 engine.start()
                 engine.attach(ServerTransport("one", 1, transport, session, 0x08080808))
@@ -1045,6 +1093,11 @@ class MultiTunnelEngineTest {
                 device.input.add(packet(0x0afe5302, 0x04040404, 1002, 443))
                 device.input.add(tcp)
                 assertTrue(tcp.contentEquals(deferred.poll(2, TimeUnit.SECONDS)))
+                awaitStat(stats) {
+                    it.sent == 1L && it.recoveredTcp == 1L && it.outboundDelay.maxNanos == 120_000_000L &&
+                        it.pathWaitOver100 == (if (committing) 1L else 0L) &&
+                        it.retryOver100 == (if (committing) 0L else 1L)
+                }
                 if (committing) assertTrue(failures.isEmpty())
                 else repeat(2) { assertEquals("one", failures.poll(2, TimeUnit.SECONDS)) }
             }
@@ -1218,9 +1271,10 @@ class MultiTunnelEngineTest {
         try {
             engine.attach(server("one", 1, first, 0x08080808, 6000))
             assertTrue(first.receiveEntered.await(2, TimeUnit.SECONDS))
-            engine.detach("one", 1)
+            val retiring = checkNotNull(engine.retireServer("one", 1))
             engine.attach(server("one", 2, next, 0x08080808, 6000))
             oldGate.countDown()
+            retiring.close()
             device.input.add(packet(0x0afe5302, 0x04040404, 1001, 443))
             assertNotNull(next.output.poll(2, TimeUnit.SECONDS))
             assertNotNull(device.readObserved.poll(2, TimeUnit.SECONDS))
