@@ -69,7 +69,7 @@ try {
     $payload = Join-Path $work 'payload'
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
     & (Join-Path $PSScriptRoot 'prepare-runtime.ps1') -Destination (Join-Path $payload 'Runtime') -RuntimeVersion $DotNetRuntimeVersion -DotNetRoot $DotNetRoot
-    $env:MigaWinDivertDirectory = Join-Path $repoRoot 'miga_client\windivert\x64'
+    if (!$env:MigaWinDivertDirectory) { $env:MigaWinDivertDirectory = Join-Path $repoRoot 'miga_client\windivert\x64' }
     $winDivertLicense = Join-Path $PSScriptRoot 'WinDivert-LICENSE.txt'
     if ($WinDivertArchive) {
         $env:MigaWinDivertDirectory = Join-Path $work 'windivert'
@@ -98,6 +98,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $env:MigaWinDivertDirectory $driverFile) -Destination $payload
     }
     Copy-Item -LiteralPath $winDivertLicense -Destination $payload
+    Copy-Item -LiteralPath (Join-Path $clientOutput 'NDISAPI-LICENSE.txt') -Destination $payload
     Get-ChildItem -LiteralPath $CrtDirectory -File -Filter '*.dll' | Copy-Item -Destination $payload
     Copy-Item -LiteralPath $ServerBinary -Destination (Join-Path $payload 'miga_server')
     $serverScripts = Join-Path $repoRoot 'miga_server'

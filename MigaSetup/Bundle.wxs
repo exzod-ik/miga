@@ -1,0 +1,16 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Bundle Name="M.I.G.A." Manufacturer="Exzod" Version="!(bind.packageVersion.Client)"
+          UpgradeCode="B25D92E2-4633-4896-8B3C-5B72F22F47F8" Compressed="yes">
+    <BootstrapperApplication SourceFile="$(var.Wizard)\Wizard.exe">
+      <Payload SourceFile="$(var.Wizard)\Wizard.exe.config" />
+      <Payload SourceFile="$(var.Wizard)\WixToolset.BootstrapperApplicationApi.dll" />
+      <Payload SourceFile="$(var.Wizard)\mbanative.dll" />
+      <Payload SourceFile="$(var.MigaLicense)" />
+      <Payload Name="WinpkFilter.rtf" SourceFile="$(var.DriverLicense)" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage Id="Driver" SourceFile="$(var.DriverMsi)" Permanent="yes" Visible="yes" />
+      <MsiPackage Id="Client" SourceFile="$(var.ClientMsi)" />
+    </Chain>
+  </Bundle>
+</Wix>
