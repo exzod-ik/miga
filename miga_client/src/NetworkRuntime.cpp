@@ -169,6 +169,7 @@ bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitFor
 CaptureState NetworkRuntime::CheckCapture() {
 #ifdef MIGA_WINPKFILTER
     if (impl_->startupFailure != CaptureState::Healthy) return impl_->startupFailure;
+    std::lock_guard guard(impl_->bindingsMutex);
     if (IsRunning()) return impl_->filter.Check(GetTickCount64());
     if (!impl_->running.load()) return CaptureState::SetupFailed;
 #else
@@ -551,6 +552,27 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
 void NetworkRuntime::Impl::RefreshRoutes() {
     auto current = published.load();
     if (!current) {routeRefreshPending.store(false); return;}
+    const auto revision = windowsRoutes.Revision();
+#ifdef MIGA_WINPKFILTER
+    if (revision != bindingsRevision.load()) {
+        std::vector<WinpkFilter::Binding> devices;
+        const auto status = WinpkFilter::Enumerate(devices);
+        networkCommands.Push([this, revision, status, devices = std::move(devices)] {
+            if (revision != windowsRoutes.Revision()) return;
+            std::lock_guard guard(bindingsMutex);
+            if (status == CaptureState::WaitingNetwork) return;
+            if (status != CaptureState::Healthy || !filter.Refresh(devices)) {
+                if (!filter.Open()) {
+                    Error("winpkfilter_refresh_failed", DWORD(filter.Failure()));
+                    Halt();
+                    return;
+                }
+                if (revision != windowsRoutes.Revision()) return;
+            }
+            bindingsRevision.store(revision);
+        });
+    }
+#endif
     std::unordered_map<size_t, TunnelRouteCache::Route> updates;
     for (const auto& server : current->servers) {
         auto& route = routeCache[server.transport->id];
@@ -559,13 +581,15 @@ void NetworkRuntime::Impl::RefreshRoutes() {
         updates.emplace(server.transport->id, route);
     }
     routeCache = updates;
-    networkCommands.Push([this, version = current->version, updates = std::move(updates)]() mutable {
+    networkCommands.Push([this, revision, version = current->version, updates = std::move(updates)]() mutable {
+        if (revision != windowsRoutes.Revision()) return;
         if (config && config->version == version) {
             ApplyRoutes(*config, std::move(updates));
             ResumeRoutes();
         }
     });
     routeRefreshPending.store(false);
+    if (revision != windowsRoutes.Revision()) QueueRouteRefresh();
 }
 
 void NetworkRuntime::Impl::ApplyRoutes(const Configuration& current, std::unordered_map<size_t, TunnelRouteCache::Route> updates) {
@@ -578,10 +602,19 @@ void NetworkRuntime::Impl::ApplyRoutes(const Configuration& current, std::unorde
             const auto& old = previous->second;
             if (route.revision < old.revision || (route.revision == old.revision && route.checked < old.checked))
                 route = old;
+#ifdef MIGA_WINPKFILTER
+            if (!route.mtu) route.path.source = old.path.source;
+            if (route.Ready(windowsRoutes.Revision(), Clock::now()) && route.RequiresResume(old)) {
+                server.transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
+                server.transport->session->ResumeOnNetwork(ntohl(route.path.source), old.path.source != route.path.source);
+                continue;
+            }
+#else
             if (!route.mtu)
                 route.path = old.path;
             else if (old.path.source && route.path != old.path)
                 server.transport->session->RequestResume();
+#endif
         }
         server.transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
     }
@@ -648,7 +681,17 @@ DWORD NetworkRuntime::Impl::DnsWait() {
 
 void NetworkRuntime::Impl::Maintenance() {
     size_t ticks = 0;
-    while (WaitForSingleObject(stop, 1000) == WAIT_TIMEOUT) {
+    HANDLE events[]{stop, windowsRoutes.Changed()};
+    auto deadline = Clock::now() + std::chrono::seconds(1);
+    for (;;) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        const auto event = WaitForMultipleObjects(2, events, FALSE, DWORD((std::max)(int64_t(0), remaining)));
+        if (event == WAIT_OBJECT_0 || event == WAIT_FAILED) return;
+        if (event == WAIT_OBJECT_0 + 1 && Clock::now() < deadline) {
+            QueueRouteRefresh();
+            continue;
+        }
+        deadline = Clock::now() + std::chrono::seconds(1);
         socketCommands.TryPush([this] {directory.Cleanup(Clock::now());});
         classifierCommands.TryPush([this] {
             dns.Cleanup(Clock::now());
@@ -1985,6 +2028,7 @@ bool NetworkRuntime::Impl::Start() {
         return false;
     }
 #ifdef MIGA_WINPKFILTER
+    bindingsRevision.store(windowsRoutes.Revision());
     if (!filter.Open()) {
         startupFailure = filter.Failure();
         Error("winpkfilter_open_failed", GetLastError());

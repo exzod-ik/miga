@@ -154,10 +154,18 @@ void Transport::SetMaximumPayload(size_t size) {
     if (Legacy()) legacy_->SetMaximumPayload(size);
 }
 uint32_t Transport::Overhead() const { return Legacy() ? legacy_->Overhead() : uint32_t(PathOverhead); }
-void Transport::RequestResume() {
-    if (Legacy()) { legacy_->RequestResume(); return; }
+void Transport::RequestResume() { ResumeOnNetwork(0, false); }
+
+void Transport::ResumeOnNetwork(uint32_t local, bool rebound) {
+    if (Legacy()) { legacy_->ResumeOnNetwork(local, rebound); return; }
     std::lock_guard guard(lock_);
+    if (local) local_ = local;
     nextProbe_ = Clock::now();
+    if (rebound && client_ && client_->Ready(nextProbe_) && !candidate_) {
+        recover_ = changedPath_ = true;
+        probeUntil_ = {};
+    }
+    retry_ = nextProbe_;
     wake_.notify_one();
 }
 bool Transport::HasAddress(uint32_t local) const {

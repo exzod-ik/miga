@@ -20,6 +20,10 @@ public:
     bool Start(uint32_t local) override { return native.Start(local); }
     void Stop() override { native.Stop(); }
     void RequestResume() override { native.RequestResume(); }
+    void ResumeOnNetwork(uint32_t local, bool) override {
+        native.RequestAddress(local);
+        native.RequestResume();
+    }
     void SetMaximumPayload(size_t payload) override { native.SetMaximumPayload(payload); }
     uint32_t Overhead() const override { return 36; }
     bool HasAddress(uint32_t local) const override {

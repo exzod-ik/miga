@@ -110,9 +110,19 @@ struct NetworkRuntime::Impl {
     } outboundDelay, inboundDelay;
     AsyncTunnelSender reinject, tunnel;
 #ifdef MIGA_WINPKFILTER
-    WinpkFilter filter;
+    WinpkFilter filter{[this] {
+        const auto current = windowsRoutes.Revision();
+        return current == bindingsRevision.load() ? current : UINT64_MAX;
+    }};
+    std::mutex bindingsMutex;
+    std::atomic<uint64_t> bindingsRevision{0};
     CaptureState startupFailure = CaptureState::Healthy;
     PacketOutput packetOutput = [this](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
+        if (batch.path && bindingsRevision.load() != windowsRoutes.Revision()) {
+            if (completion) completion(false);
+            Drop("winpkfilter_route_changed");
+            return false;
+        }
         const bool ok = filter.Submit(batch, std::move(completion));
         if (!ok) Drop("winpkfilter_submit_failed");
         return ok;

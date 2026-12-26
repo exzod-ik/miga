@@ -10,6 +10,7 @@ public:
     bool Start(uint32_t local) override;
     void Stop() override;
     void RequestResume() override;
+    void ResumeOnNetwork(uint32_t local, bool rebound) override;
     void SetMaximumPayload(size_t payload) override;
     uint32_t Overhead() const override;
     bool HasAddress(uint32_t local) const override;

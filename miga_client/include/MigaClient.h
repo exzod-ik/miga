@@ -15,6 +15,8 @@ private:
     ConfigManager m_Config;
     NetworkRuntime m_NetworkRuntime;
     bool m_StopRequested = false;
+    bool m_NetworkAvailable = false;
+    void NetworkAvailable();
     std::uint32_t m_TunnelCommand = 0;
     bool m_CommandBusy = false;
     std::uint32_t StartTunnel();

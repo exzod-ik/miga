@@ -155,6 +155,7 @@ private:
 
 #ifdef _WIN32
     static int64_t SuspendedMillis();
+    std::atomic<uint64_t> routeRevision_{0};
     int64_t (*suspendedMillis_)() = SuspendedMillis;
 #endif
     enum class State { Connecting, Busy, Unavailable, Ready, Recovering };

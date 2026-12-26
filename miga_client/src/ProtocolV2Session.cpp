@@ -470,6 +470,9 @@ void ProtocolV2Session::MarkAndroidDataSent(uint16_t port) {
 #endif
 void ProtocolV2Session::RequestResume() {
     if (stopping_.load()) return;
+#ifdef _WIN32
+    ++routeRevision_;
+#endif
     resumeRequested_.store(true);
     if (const auto current = Snapshot()) {
         state_.store(State::Recovering);
@@ -1155,6 +1158,7 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
     const auto recover = [&](const SessionSnapshot& current) {
 #ifdef _WIN32
         observeSleep();
+        const auto revision = routeRevision_.load();
         const bool expiredBeforeResume = expiredDuringSleep;
 #endif
         const bool resumed = Resume(current);
@@ -1185,7 +1189,12 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             } else {
                 resumeRequested_.store(true);
                 std::unique_lock lock(mutex_);
-                wake_.wait_for(lock, retryDelay(), [this] { return stopping_.load(); });
+                wake_.wait_for(lock, retryDelay(), [&] {
+#ifdef _WIN32
+                    if (revision != routeRevision_.load()) return true;
+#endif
+                    return stopping_.load();
+                });
             }
         } else {
             resumeFailure = {};
@@ -1302,6 +1311,9 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 addresses_.pop_front();
             }
             state_.store(State::Connecting);
+#ifdef _WIN32
+            const auto revision = routeRevision_.load();
+#endif
             if (!Connect(localAddress)) {
                 if (transferred_) return;
                 const auto busyUntil = busyUntil_.exchange(0);
@@ -1327,9 +1339,9 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 if (!pending_) CompleteFailedCompatibilityAttempt();
 #endif
                 std::unique_lock lock(mutex_);
-                wake_.wait_for(lock, retryDelay(), [this] {
+                wake_.wait_for(lock, retryDelay(), [&] {
 #ifdef _WIN32
-                    if (compatibilityRequest_.load()) return true;
+                    if (compatibilityRequest_.load() || revision != routeRevision_.load()) return true;
 #endif
                     return stopping_.load();
                 });

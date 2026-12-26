@@ -62,11 +62,30 @@ class WinpkChannel {
 
     bool borrowed = false;
     uint64_t unconfirmed = 0;
+    std::function<uint64_t()> currentRevision;
+    std::array<uint64_t, Capacity> routeRevisions{};
 
     bool Send(Batch& batch) {
         auto& request = batch.request;
-        const auto count = request.dwPacketsNumber;
+        auto count = request.dwPacketsNumber;
         if (!count) return true;
+        if (&batch == &outbound && currentRevision) {
+            const auto current = currentRevision();
+            DWORD kept = 0;
+            for (DWORD i = 0; i < count; ++i) {
+                if (routeRevisions[i] && (routeRevisions[i] != current || current == UINT64_MAX)) {
+                    if (auto callback = std::move(batch.callbacks[i])) callback(false);
+                    continue;
+                }
+                if (kept != i) {
+                    request.EthPacket[kept] = request.EthPacket[i];
+                    batch.callbacks[kept] = std::move(batch.callbacks[i]);
+                }
+                ++kept;
+            }
+            count = request.dwPacketsNumber = kept;
+            if (!count) return true;
+        }
         request.hAdapterHandle = adapter;
         const bool success = (&batch == &outbound ?
             SendPacketsToAdapter(driver, &request) : SendPacketsToMstcp(driver, &request)) != FALSE;
@@ -231,6 +250,7 @@ public:
         }
         if (frame == active) borrowed = true;
         frame->m_Length = static_cast<DWORD>(packet.size + 14);
+        if (context.Outbound) routeRevisions[count] = packet.path && currentRevision ? currentRevision() : 0;
         batch.request.EthPacket[count].Buffer = frame;
         batch.callbacks[count++] = std::move(completion);
         return true;
@@ -261,6 +281,7 @@ private:
     std::vector<Binding> bindings;
     std::vector<std::unique_ptr<WinpkChannel>> channels;
     size_t next = 0;
+    std::function<uint64_t()> currentRevision;
 
     struct Filters {
         STATIC_FILTER_TABLE table{};
@@ -314,52 +335,37 @@ private:
         return false;
     }
 
-    bool Activate(bool probe) {
-        failure = CaptureState::SetupFailed;
-        DWORD count = 0;
-        if (!driver || bindings.empty() || bindings.size() > ADAPTER_LIST_SIZE ||
-            !GetPacketFilterTableSize(driver, &count)) return false;
-        if (count) return Conflict();
-        for (const auto& device : bindings) {
-            if (!device.adapter || !device.index) return false;
-            for (const auto& existing : channels)
-                if (existing->adapter == device.adapter || existing->index == device.index) return false;
-            ADAPTER_MODE current{device.adapter, 0};
-            if (!GetAdapterMode(driver, &current)) return false;
-            if (current.dwFlags) return Conflict();
-            if (probe) continue;
-            auto& channel = *channels.emplace_back(std::make_unique<WinpkChannel>());
-            channel.driver = driver;
-            channel.adapter = device.adapter;
-            channel.index = device.index;
-            channel.mtu = (std::min)(size_t(MAX_ETHER_FRAME - 14), size_t(device.mtu));
-            channel.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!channel.ready) return false;
+    void Release(const std::unique_ptr<WinpkChannel>& channel) {
+        ADAPTER_MODE current{channel->adapter, 0};
+        if (channel->capturing && GetAdapterMode(driver, &current) && current.dwFlags == Capture) {
+            current.dwFlags = 0;
+            SetAdapterMode(driver, &current);
         }
-        if (probe) return true;
-        Filters filters(bindings);
-        installed = SetPacketFilterTable(driver, &filters.table) != FALSE;
-        if (!installed || !OwnFilters(driver)) return false;
-        for (auto& channel : channels) {
-            ADAPTER_MODE current{channel->adapter, 0}, requested{channel->adapter, Capture};
-            if (!(channel->registered = SetPacketEvent(driver, channel->adapter, channel->ready) != FALSE) ||
-                !(channel->capturing = SetAdapterMode(driver, &requested) != FALSE) ||
-                !GetAdapterMode(driver, &current) || current.dwFlags != Capture) return false;
-        }
+        if (channel->registered) SetPacketEvent(driver, channel->adapter, nullptr);
+        if (channel->ready) CloseHandle(channel->ready);
+    }
+
+    bool CapturePackets(const std::unique_ptr<WinpkChannel>& channel) {
+        ADAPTER_MODE current{channel->adapter, 0}, requested{channel->adapter, Capture};
+        if (!(channel->registered = SetPacketEvent(driver, channel->adapter, channel->ready) != FALSE) ||
+            !(channel->capturing = SetAdapterMode(driver, &requested) != FALSE) ||
+            !GetAdapterMode(driver, &current) || current.dwFlags != Capture) return false;
         return true;
     }
 
-public:
-    WinpkFilter() = default;
-    WinpkFilter(const WinpkFilter&) = delete;
-    WinpkFilter& operator=(const WinpkFilter&) = delete;
-    ~WinpkFilter() { Close(); }
+    bool Add(const Binding& device) {
+        auto& channel = *channels.emplace_back(std::make_unique<WinpkChannel>());
+        channel.currentRevision = currentRevision;
+        channel.driver = driver;
+        channel.adapter = device.adapter;
+        channel.index = device.index;
+        channel.mtu = (std::min)(size_t(MAX_ETHER_FRAME - 14), size_t(device.mtu));
+        channel.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!channel.ready) return false;
+        return true;
+    }
 
-    CaptureState Failure() const { return failure; }
-
-    bool Open(bool probe = false) {
-        failure = CaptureState::SetupFailed;
-        Close();
+    static bool Discover(HANDLE session, std::vector<Binding>& devices, CaptureState& failure) {
         ULONG size = 16384;
         std::vector<uint8_t> storage(size);
         auto* addresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
@@ -372,10 +378,9 @@ public:
         if (result == ERROR_NO_DATA) failure = CaptureState::WaitingNetwork;
         if (result != NO_ERROR) return false;
         failure = CaptureState::Missing;
-        auto session = OpenFilterDriver();
-        if (!session) return false;
+
         TCP_AdapterList adapters{};
-        std::vector<Binding> devices;
+
         if (IsDriverLoaded(session)) {
             failure = CaptureState::Incompatible;
             const auto version = GetDriverVersion(session);
@@ -390,26 +395,66 @@ public:
                     !row->FirstUnicastAddress) continue;
                 failure = CaptureState::SetupFailed;
                 if (row->PhysicalAddressLength != 6 || !row->IfIndex) {
-                    CloseFilterDriver(session);
                     return false;
                 }
                 HANDLE selected = nullptr;
                 for (DWORD i = 0; i < adapters.m_nAdapterCount; ++i) {
                     if (memcmp(adapters.m_czCurrentAddress[i], row->PhysicalAddress, 6)) continue;
                     if (selected) {
-                        CloseFilterDriver(session);
                         return false;
                     }
                     selected = adapters.m_nAdapterHandle[i];
                 }
                 if (!selected) {
-                    CloseFilterDriver(session);
                     return false;
                 }
                 devices.push_back({selected, row->IfIndex, row->Mtu});
             }
         }
-        if (!devices.empty()) {
+        return !devices.empty() || failure == CaptureState::WaitingNetwork;
+    }
+
+    bool Activate(bool probe) {
+        failure = CaptureState::SetupFailed;
+        DWORD count = 0;
+        if (!driver || bindings.empty() || bindings.size() > ADAPTER_LIST_SIZE ||
+            !GetPacketFilterTableSize(driver, &count)) return false;
+        if (count) return Conflict();
+        for (const auto& device : bindings) {
+            if (!device.adapter || !device.index) return false;
+            for (const auto& existing : channels)
+                if (existing->adapter == device.adapter || existing->index == device.index) return false;
+            ADAPTER_MODE current{device.adapter, 0};
+            if (!GetAdapterMode(driver, &current)) return false;
+            if (current.dwFlags) return Conflict();
+            if (probe) continue;
+            if (!Add(device)) return false;
+        }
+        if (probe) return true;
+        Filters filters(bindings);
+        installed = SetPacketFilterTable(driver, &filters.table) != FALSE;
+        if (!installed || !OwnFilters(driver)) return false;
+        for (auto& channel : channels) {
+            if (!CapturePackets(channel)) return false;
+        }
+        return true;
+    }
+
+public:
+    explicit WinpkFilter(std::function<uint64_t()> revision = {}) : currentRevision(std::move(revision)) {}
+    WinpkFilter(const WinpkFilter&) = delete;
+    WinpkFilter& operator=(const WinpkFilter&) = delete;
+    ~WinpkFilter() { Close(); }
+
+    CaptureState Failure() const { return failure; }
+
+    bool Open(bool probe = false) {
+        Close();
+        failure = CaptureState::Missing;
+        auto session = OpenFilterDriver();
+        if (!session) return false;
+        std::vector<Binding> devices;
+        if (Discover(session, devices, failure) && !devices.empty()) {
             if (probe) {
                 driver = session;
                 bindings = std::move(devices);
@@ -425,6 +470,51 @@ public:
         }
         CloseFilterDriver(session);
         return false;
+    }
+
+    static CaptureState Enumerate(std::vector<Binding>& devices) {
+        auto session = OpenFilterDriver();
+        if (!session) return CaptureState::Missing;
+        CaptureState state{};
+        if (Discover(session, devices, state) && !devices.empty()) state = CaptureState::Healthy;
+        CloseFilterDriver(session);
+        return state;
+    }
+
+    bool Refresh(const std::vector<Binding>& devices) {
+        if (!installed || devices.empty() || devices.size() > ADAPTER_LIST_SIZE || !OwnFilters(driver)) return false;
+        bool changed = devices.size() != channels.size();
+        for (const auto& device : devices) {
+            const auto found = std::find_if(channels.begin(), channels.end(),
+                [&](const auto& channel) { return channel->adapter == device.adapter; });
+            if (found == channels.end()) {
+                ADAPTER_MODE current{device.adapter, 0};
+                if (!GetAdapterMode(driver, &current) || current.dwFlags || !Add(device)) return false;
+                changed = true;
+            } else {
+                ADAPTER_MODE current{device.adapter, 0};
+                if (!GetAdapterMode(driver, &current)) return false;
+                if (!current.dwFlags) {
+                    if (!CapturePackets(*found)) return false;
+                } else if (current.dwFlags != Capture || !SetPacketEvent(driver, device.adapter, (*found)->ready)) return false;
+                (*found)->index = device.index;
+                (*found)->mtu = (std::min)(size_t(MAX_ETHER_FRAME - 14), size_t(device.mtu));
+            }
+        }
+        if (!changed) return true;
+        Filters filters(devices);
+        if (!SetPacketFilterTable(driver, &filters.table)) return false;
+        bindings = devices;
+        if (!OwnFilters(driver)) return false;
+        std::erase_if(channels, [&](const auto& channel) {
+            for (const auto& device : devices) if (device.adapter == channel->adapter) return false;
+            Release(channel);
+            return true;
+        });
+        next = 0;
+        for (auto& channel : channels)
+            if (!channel->capturing && !CapturePackets(channel)) return false;
+        return true;
     }
 
     bool Bind(HANDLE session, HANDLE device, uint32_t interfaceIndex, uint32_t interfaceMtu = MAX_ETHER_FRAME - 14) {
@@ -499,13 +589,7 @@ public:
 
     void Close() {
         for (const auto& channel : channels) {
-            ADAPTER_MODE current{channel->adapter, 0};
-            if (channel->capturing && GetAdapterMode(driver, &current) && current.dwFlags == Capture) {
-                current.dwFlags = 0;
-                SetAdapterMode(driver, &current);
-            }
-            if (channel->registered) SetPacketEvent(driver, channel->adapter, nullptr);
-            if (channel->ready) CloseHandle(channel->ready);
+            Release(channel);
         }
         if (installed && OwnFilters(driver)) ResetPacketFilterTable(driver);
         if (monitor) CloseFilterDriver(std::exchange(monitor, nullptr));

@@ -1,7 +1,13 @@
-param([Parameter(Mandatory)][string]$ProfileA, [Parameter(Mandatory)][string]$ProfileB, [switch]$Probes)
+param([Parameter(Mandatory)][string]$ProfileA, [Parameter(Mandatory)][string]$ProfileB, [switch]$Probes, [ValidateSet('restart','recovery','dual')][string]$Recovery)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if ((Get-CimInstance Win32_ComputerSystem).Model -notlike '*VirtualBox*') { throw 'isolated VM required' }
+if ($Recovery) {
+    $other = @(Get-NetAdapter | Where-Object ifIndex -ne 6)
+    if ($other.Count -ne 1) { throw 'expected two isolated VM interfaces' }
+    $other = $other[0]
+    Disable-NetAdapter -Name $other.Name -Confirm:$false
+}
 $up = @(Get-NetAdapter | Where-Object Status -eq Up)
 if ($up.Count -ne 1 -or !(Get-NetIPAddress -InterfaceIndex $up[0].ifIndex -IPAddress '192.0.2.130' -ErrorAction SilentlyContinue)) {
     throw 'expected one isolated lab interface'
@@ -67,6 +73,11 @@ function Test-Udp([string]$Expected, [string]$Target=$public, [string]$Message='
         }
         "PASS PowerShell UDP $Target $Expected"
     } finally { $socket.Dispose() }
+}
+
+function Test-Recovery {
+    Test-Udp A
+    Test-Tcp B
 }
 
 function Invoke-Diagnostic($Request) {
@@ -206,10 +217,99 @@ $client.StartInfo.RedirectStandardInput = $true
 $client.StartInfo.CreateNoWindow = $true
 [void]$client.Start()
 try {
-    $syntheticRoute = New-NetRoute -InterfaceIndex $up[0].ifIndex -DestinationPrefix '198.18.0.0/15' -NextHop '192.0.2.132' -PolicyStore ActiveStore
+    if (!$Recovery) {
+        $syntheticRoute = New-NetRoute -InterfaceIndex $up[0].ifIndex -DestinationPrefix '198.18.0.0/15' -NextHop '192.0.2.132' -PolicyStore ActiveStore
+    }
     Wait-Runtime 'READY'
     'STAGE ready'
     Start-Sleep -Seconds 10
+    if ($Recovery) {
+        Test-Recovery
+        if ($Recovery -eq 'restart') { return }
+        $primary = $up[0]
+        $counts = if ($Recovery -eq 'dual') { 2 } else { 1,2 }
+        foreach ($cards in $counts) {
+            if ($cards -eq 2) {
+                Enable-NetAdapter -Name $other.Name -Confirm:$false
+                Start-Sleep -Seconds 3
+                Set-NetIPInterface -InterfaceIndex $other.ifIndex -AddressFamily IPv4 -InterfaceMetric 90 -PolicyStore ActiveStore
+                if (!(Get-NetIPAddress -InterfaceIndex $other.ifIndex -IPAddress '192.0.2.134' -ErrorAction SilentlyContinue)) {
+                    New-NetIPAddress -InterfaceIndex $other.ifIndex -IPAddress '192.0.2.134' -PrefixLength 29 -PolicyStore ActiveStore | Out-Null
+                }
+                Start-Sleep -Seconds 3
+                New-NetRoute -InterfaceIndex $other.ifIndex -DestinationPrefix "$public/32" -NextHop '192.0.2.132' -RouteMetric 500 -PolicyStore ActiveStore | Out-Null
+                New-NetRoute -DestinationPrefix '192.0.2.131/32' -NextHop '0.0.0.0' -InterfaceIndex $other.ifIndex -PolicyStore ActiveStore | Out-Null
+                Test-Tcp B
+            }
+            "STAGE $cards route and gateway"
+            foreach ($gateway in '192.0.2.132','192.0.2.131') {
+                $route = New-NetRoute -DestinationPrefix '192.0.2.129/32' -InterfaceIndex $primary.ifIndex -NextHop $gateway -PolicyStore ActiveStore
+                try {
+                    Start-Sleep -Seconds 2
+                    Test-Udp A
+                    Test-Tcp B
+                } finally { $route | Remove-NetRoute -Confirm:$false }
+            }
+            "STAGE $cards source change"
+            $ip = New-NetIPAddress -InterfaceIndex $primary.ifIndex -IPAddress '192.0.2.133' -PrefixLength 29 -PolicyStore ActiveStore
+            try {
+                Set-NetIPAddress -InterfaceIndex $primary.ifIndex -IPAddress '192.0.2.130' -SkipAsSource $true -PolicyStore ActiveStore
+                Start-Sleep -Seconds 4
+                Test-Udp A
+                Test-Tcp B
+            } finally {
+                Set-NetIPAddress -InterfaceIndex $primary.ifIndex -IPAddress '192.0.2.130' -SkipAsSource $false -PolicyStore ActiveStore
+                $ip | Remove-NetIPAddress -Confirm:$false
+            }
+            "STAGE $cards original address"
+            Start-Sleep -Seconds 3
+            Test-Recovery
+            "STAGE $cards sleep"
+            Add-Type -AssemblyName System.Windows.Forms
+            $beforeSleep = Get-Date
+            if (![Windows.Forms.Application]::SetSuspendState([Windows.Forms.PowerState]::Suspend,$false,$false)) {
+                throw 'S1 unavailable'
+            }
+            Start-Sleep -Seconds 3
+            $events = Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';StartTime=$beforeSleep;Id=42,107}
+            if (42 -notin $events.Id -or 107 -notin $events.Id) { throw 'sleep/resume missing' }
+            Test-Recovery
+            "PASS $cards sleep"
+            "STAGE $cards disconnect"
+            Disable-NetAdapter -Name $primary.Name -Confirm:$false
+            Start-Sleep -Seconds 3
+            if ($cards -eq 2) { Test-Tcp B }
+            Enable-NetAdapter -Name $primary.Name -Confirm:$false
+            Start-Sleep -Seconds 4
+            if (!(Get-NetIPAddress -InterfaceIndex $primary.ifIndex -IPAddress '192.0.2.130' -ErrorAction SilentlyContinue)) {
+                New-NetIPAddress -InterfaceIndex $primary.ifIndex -IPAddress '192.0.2.130' -PrefixLength 29 -PolicyStore ActiveStore | Out-Null
+            }
+            foreach ($target in $public,$local) {
+                if (!(Get-NetRoute -InterfaceIndex $primary.ifIndex -DestinationPrefix "$target/32" -ErrorAction SilentlyContinue)) {
+                    New-NetRoute -InterfaceIndex $primary.ifIndex -DestinationPrefix "$target/32" -NextHop '192.0.2.132' -PolicyStore ActiveStore | Out-Null
+                }
+            }
+            Start-Sleep -Seconds 4
+            Test-Udp A
+            Test-Tcp B
+            Test-Udp local $local
+            "STAGE $cards unavailable gateway"
+            $missing = New-NetNeighbor -InterfaceIndex $primary.ifIndex -IPAddress '192.0.2.133' -LinkLayerAddress '02-00-00-00-00-7F' -State Permanent -PolicyStore ActiveStore
+            try {
+                $route = New-NetRoute -DestinationPrefix '192.0.2.129/32' -InterfaceIndex $primary.ifIndex -NextHop '192.0.2.133' -PolicyStore ActiveStore
+                try {
+                    Start-Sleep -Seconds 1
+                    Test-Udp blocked
+                    Test-Udp local $local
+                    Test-Tcp B
+                } finally { $route | Remove-NetRoute -Confirm:$false }
+            } finally { $missing | Remove-NetNeighbor -Confirm:$false }
+            Start-Sleep -Seconds 2
+            Test-Recovery
+            "PASS $cards adapters"
+        }
+        return
+    }
     if ($Probes) {
         Test-Probes
         return
@@ -288,6 +388,7 @@ try {
     if (!$client.HasExited) {
         $client.StandardInput.Close()
         if (!$client.WaitForExit(15000)) { throw 'stop timeout' }
+        if ($client.ExitCode) { throw "runtime exit $($client.ExitCode)" }
     }
     if ($syntheticRoute) { $syntheticRoute | Remove-NetRoute -Confirm:$false }
     $client.Dispose()

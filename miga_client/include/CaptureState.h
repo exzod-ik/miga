@@ -25,7 +25,7 @@ public:
         next = reason == CaptureState::Conflict || reason == CaptureState::Incompatible ?
             0 : now + 1000 * delays.Next().count();
     }
-    bool Due(uint64_t now) const { return next && now >= next; }
+    bool Due(uint64_t now, bool available = false) const { return next && (available || now >= next); }
     void Reset() { *this = {}; }
 };
 }

@@ -210,7 +210,11 @@ int main() {
             assert(!recovery.Due(now - 1));
             assert(recovery.Due(now));
         }
+        recovery.Failed(CaptureState::WaitingNetwork, now);
+        assert(!recovery.Due(now + 1));
+        assert(recovery.Due(now + 1, true));
         recovery.Failed(CaptureState::Conflict, now);
+        assert(!recovery.Due(now + 1, true));
         assert(!recovery.Due(now + 600000));
         recovery.Failed(CaptureState::Lost, now);
         recovery.Reset();
@@ -231,7 +235,8 @@ int main() {
         mode = 0;
         assert(control.Check(63001) == CaptureState::Lost);
     }
-    WinpkFilter io;
+    uint64_t liveRevision = 1;
+    WinpkFilter io([&] { return liveRevision; });
     mode = MSTCP_FLAG_SENT_LISTEN;
     assert(!io.Bind(adapter, adapter, 7));
     assert(io.Failure() == CaptureState::Conflict);
@@ -291,6 +296,12 @@ int main() {
     std::vector<uint8_t> expected{2, 6, 7, 8, 9, 10, 2, 1, 2, 3, 4, 5, 8, 0};
     expected.insert(expected.end(), udp, udp + sizeof udp);
     assert(wire == expected);
+    wire.clear();
+    bool rejected = false;
+    assert(io.Submit(datagram, [&](bool success) { rejected = !success; }));
+    ++liveRevision;
+    assert(io.Flush() && wire.empty() && rejected);
+    assert(io.Submit(datagram, {}) && io.Flush() && wire == expected);
     udp[17] = 9;
     path.index = 8;
     assert(!io.Submit(datagram, {}));
@@ -352,6 +363,22 @@ int main() {
     const auto now = Clock::now();
     TunnelRouteCache::Route current{path, 1500, 8, now};
     assert(current.Ready(8, now));
+    auto updated = current;
+    ++updated.revision;
+    assert(!updated.RequiresResume(current));
+    updated.path.nextHop = htonl(0xc0000203);
+    assert(updated.RequiresResume(current));
+    updated = current;
+    ++updated.resumeEpoch;
+    assert(updated.RequiresResume(current));
+    updated = current;
+    updated.mtu = 0;
+    assert(!updated.RequiresResume(current));
+    assert(current.RequiresResume(updated));
+    updated = current;
+    updated.path.nextMac = {};
+    assert(!updated.RequiresResume(current));
+    assert(current.RequiresResume(updated));
     assert(!current.Ready(9, now));
     assert(!current.Ready(8, now + std::chrono::seconds(5)));
     current.path.nextMac = {};
@@ -365,7 +392,16 @@ int main() {
     assert(io.Flush());
     assert(wire.size() == 62 && wire[12] == 0x86 && wire[13] == 0xdd && wire[14] == 0x60);
     io.Close();
-    assert(io.Bind(adapter, adapter, 7, 1280));
+    assert(io.Bind(adapter, adapter, 7, 1500));
+    HANDLE retained = eventHandle;
+    mode = 0;
+    eventHandle = nullptr;
+    assert(io.Refresh({{adapter, 7, 1500}}));
+    assert(mode && eventHandle == retained);
+    assert(io.Refresh({{adapter, 7, 1280}, {second, 8, 1500}}));
+    assert(secondMode && eventHandle == retained && rules.size() == 8);
+    assert(io.Refresh({{adapter, 7, 1280}}));
+    assert(!secondMode && eventHandle == retained && rules.size() == 4);
     offloadFrame.resize(1500);
     offloadFrame[0] = 0x45;
     offloadFrame[9] = 6;

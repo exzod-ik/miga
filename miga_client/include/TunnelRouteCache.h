@@ -32,6 +32,13 @@ public:
         uint32_t mtu = 0;
         uint64_t revision = 0;
         std::chrono::steady_clock::time_point checked{};
+#ifdef MIGA_WINPKFILTER
+        uint64_t resumeEpoch = 0;
+        bool RequiresResume(const Route& previous) const {
+            return mtu && path.HasEthernet() &&
+                (!previous.mtu || path != previous.path || resumeEpoch != previous.resumeEpoch);
+        }
+#endif
         bool Ready(uint64_t current, std::chrono::steady_clock::time_point now) const {
 #ifdef MIGA_WINPKFILTER
             if (!path.HasEthernet() || now - checked >= std::chrono::seconds(5)) return false;
@@ -42,6 +49,7 @@ public:
         }
     };
     uint64_t Revision() const;
+    HANDLE Changed() const { return changed_; }
     ~TunnelRouteCache();
     DWORD Start();
     void Stop();
@@ -54,6 +62,10 @@ private:
     std::unordered_multimap<uint32_t, uint32_t> localInterfaces_;
     uint64_t localInterfacesRevision_ = 0;
     std::atomic<uint64_t> revision_{1};
+    HANDLE changed_ = nullptr;
+    HANDLE power_ = nullptr;
+    std::atomic<uint64_t> resumeEpoch_{0};
+    void Invalidate();
     HANDLE routeNotification_ = nullptr;
     HANDLE addressNotification_ = nullptr;
     HANDLE interfaceNotification_ = nullptr;

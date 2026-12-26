@@ -1,5 +1,14 @@
 #include "TunnelRouteCache.h"
 #include <algorithm>
+#ifdef MIGA_WINPKFILTER
+#include <powrprof.h>
+#pragma comment(lib, "powrprof.lib")
+#endif
+
+void TunnelRouteCache::Invalidate() {
+    ++revision_;
+    if (changed_) SetEvent(changed_);
+}
 
 uint64_t TunnelRouteCache::Revision() const { return revision_.load(); }
 
@@ -7,6 +16,25 @@ TunnelRouteCache::~TunnelRouteCache() { Stop(); }
 
 DWORD TunnelRouteCache::Start() {
     Stop();
+    changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!changed_) return GetLastError();
+#ifdef MIGA_WINPKFILTER
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS subscription{};
+    subscription.Context = this;
+    subscription.Callback = [](PVOID context, ULONG type, PVOID) -> ULONG {
+        if (type == PBT_APMRESUMEAUTOMATIC) {
+            auto& cache = *static_cast<TunnelRouteCache*>(context);
+            ++cache.resumeEpoch_;
+            cache.Invalidate();
+        }
+        return ERROR_SUCCESS;
+    };
+    const auto registration = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, &subscription, &power_);
+    if (registration != ERROR_SUCCESS) {
+        Stop();
+        return registration;
+    }
+#endif
     auto code = NotifyRouteChange2(AF_INET, RouteChanged, this, FALSE, &routeNotification_);
     if (code == NO_ERROR) code = NotifyUnicastIpAddressChange(AF_UNSPEC, AddressChanged, this, FALSE, &addressNotification_);
     if (code == NO_ERROR) code = NotifyIpInterfaceChange(AF_INET, InterfaceChanged, this, FALSE, &interfaceNotification_);
@@ -20,6 +48,12 @@ void TunnelRouteCache::Stop() {
         if (*handle) CancelMibChangeNotify2(*handle);
         *handle = nullptr;
     }
+#ifdef MIGA_WINPKFILTER
+    if (power_) PowerUnregisterSuspendResumeNotification(power_);
+    power_ = nullptr;
+#endif
+    if (changed_) CloseHandle(changed_);
+    changed_ = nullptr;
 }
 
 DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
@@ -31,6 +65,9 @@ DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     if (route.mtu && route.revision == revision && now - route.checked < std::chrono::seconds(5)) return NO_ERROR;
 #endif
     route = {{}, 0, revision, now};
+#ifdef MIGA_WINPKFILTER
+    route.resumeEpoch = resumeEpoch_.load();
+#endif
     SOCKADDR_INET target{};
     target.Ipv4.sin_family = AF_INET;
     target.Ipv4.sin_addr.s_addr = destination;
@@ -112,13 +149,13 @@ uint32_t TunnelRouteCache::LocalInterface6(const std::array<uint8_t, 16>& addres
 }
 
 VOID CALLBACK TunnelRouteCache::RouteChanged(PVOID context, PMIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE) {
-    ++static_cast<TunnelRouteCache*>(context)->revision_;
+    static_cast<TunnelRouteCache*>(context)->Invalidate();
 }
 
 VOID CALLBACK TunnelRouteCache::AddressChanged(PVOID context, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) {
-    ++static_cast<TunnelRouteCache*>(context)->revision_;
+    static_cast<TunnelRouteCache*>(context)->Invalidate();
 }
 
 VOID CALLBACK TunnelRouteCache::InterfaceChanged(PVOID context, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
-    ++static_cast<TunnelRouteCache*>(context)->revision_;
+    static_cast<TunnelRouteCache*>(context)->Invalidate();
 }
