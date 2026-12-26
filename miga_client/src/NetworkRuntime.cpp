@@ -1108,7 +1108,7 @@ void NetworkRuntime::Impl::ResumeRoutes() {
     while (budget-- && !routeWaiting.empty()) {
         auto item = std::move(routeWaiting.front()); routeWaiting.pop_front();
         const auto found = routes.find(item.route.serverId);
-        const bool valid = found != routes.end() && found->second.mtu && found->second.revision == windowsRoutes.Revision();
+        const bool valid = found != routes.end() && found->second.Ready(windowsRoutes.Revision(), Clock::now());
         if (!valid && Clock::now() < item.expires && config->ById(item.route.serverId)) {
             routeWaiting.push_back(std::move(item)); continue;
         }
@@ -1139,7 +1139,7 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     const auto* server = config->ById(route.serverId);
     if (route.kind != FlowRoute::Kind::Tunnel || !server) {Drop("route_server_unavailable"); return;}
     auto ready = routes.find(route.serverId);
-    if (ready == routes.end() || !ready->second.mtu || ready->second.revision != windowsRoutes.Revision() ||
+    if (ready == routes.end() || !ready->second.Ready(windowsRoutes.Revision(), Clock::now()) ||
         (!resumed && routePendingServers.count(route.serverId))) {
         if (!config->fullRoutingServerId && packet.view.tuple.protocol == 17 && packet.view.tuple.remotePort == 53 &&
             packet.view.length >= packet.view.header + 20) {
@@ -1272,7 +1272,7 @@ void NetworkRuntime::Impl::SendCaptured(uint8_t* bytes, const PacketView& view, 
     if (route.kind != FlowRoute::Kind::Tunnel || !server) {Drop("route_server_unavailable"); return;}
     if (view.length > 65535) {Drop("tunnel_packet_too_large"); return;}
     auto ready = routes.find(route.serverId);
-    if (ready != routes.end() && ready->second.mtu && ready->second.revision == windowsRoutes.Revision() &&
+    if (ready != routes.end() && ready->second.Ready(windowsRoutes.Revision(), Clock::now()) &&
         !routePendingServers.count(route.serverId)) Transmit(bytes, view, address, route, false, *server, ready->second, timing);
     else Send({buffers.Copy(bytes, view.length), address, view, Clock::now(), timing.received, timing.waitedForRoute}, route, false);
 }

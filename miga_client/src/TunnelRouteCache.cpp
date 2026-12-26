@@ -25,7 +25,11 @@ void TunnelRouteCache::Stop() {
 DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     const auto revision = revision_.load();
     const auto now = std::chrono::steady_clock::now();
+#ifdef MIGA_WINPKFILTER
+    if (route.Ready(revision, now) && now - route.checked < std::chrono::seconds(1)) return NO_ERROR;
+#else
     if (route.mtu && route.revision == revision && now - route.checked < std::chrono::seconds(5)) return NO_ERROR;
+#endif
     route = {{}, 0, revision, now};
     SOCKADDR_INET target{};
     target.Ipv4.sin_family = AF_INET;
@@ -43,6 +47,27 @@ DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     if (source.Ipv4.sin_addr.s_addr == 0 || network.NlMtu < 68) return ERROR_BAD_NETPATH;
     route.path = {source.Ipv4.sin_addr.s_addr, best.InterfaceLuid.Value, best.NextHop.Ipv4.sin_addr.s_addr};
     route.mtu = network.NlMtu;
+#ifdef MIGA_WINPKFILTER
+    MIB_IF_ROW2 adapter{};
+    adapter.InterfaceLuid = best.InterfaceLuid;
+    code = GetIfEntry2(&adapter);
+    if (code != NO_ERROR) return code;
+    if (adapter.PhysicalAddressLength != 6 || adapter.OperStatus != IfOperStatusUp) return ERROR_BAD_NETPATH;
+    MIB_IPNET_ROW2 neighbor{};
+    neighbor.InterfaceLuid = best.InterfaceLuid;
+    neighbor.Address = route.path.nextHop ? best.NextHop : target;
+    code = GetIpNetEntry2(&neighbor);
+    if (code != NO_ERROR || neighbor.State == NlnsIncomplete || neighbor.State == NlnsUnreachable ||
+        neighbor.State == NlnsStale || neighbor.IsUnreachable) {
+        code = ResolveIpNetEntry2(&neighbor, &source);
+        if (code != NO_ERROR) return code;
+    }
+    if (neighbor.PhysicalAddressLength != 6 || neighbor.IsUnreachable || neighbor.State <= NlnsIncomplete)
+        return ERROR_BAD_NETPATH;
+    route.path.index = adapter.InterfaceIndex;
+    std::copy_n(adapter.PhysicalAddress, 6, route.path.sourceMac.begin());
+    std::copy_n(neighbor.PhysicalAddress, 6, route.path.nextMac.begin());
+#endif
     return NO_ERROR;
 }
 

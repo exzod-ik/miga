@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Peer4, [Parameter(Mandatory)][string]$Peer6)
+param([Parameter(Mandatory)][string]$Peer4, [Parameter(Mandatory)][string]$Peer6, [string]$TunnelConfig, [string]$VpsPeer)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -35,17 +35,22 @@ function Invoke-EchoCheck([string]$Target, [string]$Protocol, [bool]$Deny) {
     }
 }
 
-foreach ($mode in '--isolated-vm', '--deny-vm') {
+$modes = if ($TunnelConfig) { '--tunnel-vm' } else { '--isolated-vm', '--deny-vm' }
+foreach ($mode in $modes) {
     $output = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName())
-    $process = Start-Process -WindowStyle Hidden .\WinpkFilterVm.exe -ArgumentList $mode -PassThru -RedirectStandardOutput $output
+    $arguments = if ($TunnelConfig) { "$mode `"$TunnelConfig`"" } else { $mode }
+    $process = Start-Process -WindowStyle Hidden .\WinpkFilterVm.exe -ArgumentList $arguments -PassThru -RedirectStandardOutput $output
     try {
         $limit = [DateTime]::UtcNow.AddSeconds(5)
         while (!(Select-String -Path $output -Pattern '^(READY|DENY)$' -Quiet)) {
             if ($process.HasExited -or [DateTime]::UtcNow -ge $limit) { throw "startup failed $mode" }
             Start-Sleep -Milliseconds 100
         }
-        foreach ($ip in $Peer4,$Peer6) {
-            if ($mode -eq '--isolated-vm') { Invoke-EchoCheck $ip Tcp $false }
+        if ($TunnelConfig) { Start-Sleep -Seconds 6 }
+        $targets = @($Peer4, $Peer6)
+        if ($TunnelConfig -and $VpsPeer) { $targets += $VpsPeer }
+        foreach ($ip in $targets) {
+            if ($mode -ne '--deny-vm') { Invoke-EchoCheck $ip Tcp $false }
             Invoke-EchoCheck $ip Udp ($mode -eq '--deny-vm')
         }
         $process.WaitForExit()
@@ -54,6 +59,10 @@ foreach ($mode in '--isolated-vm', '--deny-vm') {
             if ($lines -notcontains 'blocked=2') { throw 'denial count' }
         } else {
             if ($lines -notcontains 'PASS') { throw 'runtime stopped or cleanup failed' }
+            if ($TunnelConfig) {
+                if (!($lines -match 'tunnel=[1-9]')) { throw 'no tunnel traffic' }
+                continue
+            }
             foreach ($protocol in 6,17) {
                 foreach ($direction in 0,1) {
                     $packets = $lines -match "packet_received protocol=$protocol .*:39011 .*outbound=$direction "
@@ -68,4 +77,4 @@ foreach ($mode in '--isolated-vm', '--deny-vm') {
         Remove-Item -LiteralPath $output
     }
 }
-'PASS WinpkFilter Split'
+if ($TunnelConfig) { 'PASS WinpkFilter tunnel' } else { 'PASS WinpkFilter Split' }

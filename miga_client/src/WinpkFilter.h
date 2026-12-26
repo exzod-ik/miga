@@ -126,20 +126,40 @@ public:
     }
 
     bool Submit(const IpBatch& packet, AsyncTunnelSender::Completion completion) {
-        const auto& context = packet.address;
+        auto context = packet.address;
+        if (packet.path) {
+            const auto& path = *packet.path;
+            uint32_t source = 0;
+            if (packet.size >= 20) memcpy(&source, packet.data + 12, 4);
+            if (!context.Outbound || !source || source != path.source || path.index != index ||
+                !path.HasEthernet() || packet.size < 28 || packet.data[0] != 0x45 || packet.data[9] != 17 ||
+                size_t(packet.data[2]) * 256 + packet.data[3] != packet.size ||
+                size_t(packet.data[24]) * 256 + packet.data[25] != packet.size - 20) {
+                if (completion) completion(false);
+                return false;
+            }
+            context.Network.IfIdx = path.index;
+            context.ethernet.outbound = true;
+            memcpy(context.ethernet.header, path.nextMac.data(), 6);
+            memcpy(context.ethernet.header + 6, path.sourceMac.data(), 6);
+            context.ethernet.header[12] = 8;
+            context.ethernet.header[13] = 0;
+        }
         const auto& link = context.ethernet;
         auto& batch = context.Outbound ? outbound : inbound;
         auto& count = batch.request.dwPacketsNumber;
-        if (!capturing || packet.path || packet.count != 1 || context.Network.IfIdx != index ||
+        if (!capturing || packet.count != 1 || context.Network.IfIdx != index ||
             packet.size > MAX_ETHER_FRAME - 14 || !packet.size || !link.header[12] ||
             (count == Capacity && !Send(batch))) {
             if (completion) completion(false);
             return false;
         }
         auto* frame = active;
-        if (!frame || frame->m_IBuffer + 14 != packet.data || link.outbound != context.Outbound) {
+        if (packet.path || !frame || frame->m_IBuffer + 14 != packet.data || link.outbound != context.Outbound) {
             frame = &frames[(context.Outbound ? Capacity : Capacity * 2) + count];
             memcpy(frame->m_IBuffer, link.header, 14);
+            frame->m_IBuffer[12] = context.IPv6 ? 0x86 : 8;
+            frame->m_IBuffer[13] = context.IPv6 ? 0xdd : 0;
             if (link.outbound != context.Outbound)
                 std::swap_ranges(frame->m_IBuffer, frame->m_IBuffer + 6, frame->m_IBuffer + 6);
             frame->m_8021q = link.vlan;
