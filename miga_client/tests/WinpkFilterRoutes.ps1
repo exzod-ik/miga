@@ -55,7 +55,8 @@ function Test-Udp([string]$Expected, [string]$Target=$public, [string]$Message='
         $socket.Connect($Target, 39011)
         $bytes = [Text.Encoding]::ASCII.GetBytes($Message)
         [void]$socket.Send($bytes,$bytes.Length)
-        $received = $socket.Client.Poll(3000000,'SelectRead')
+        $wait = if ($Message -eq 'timeout') {7000000} else {3000000}
+        $received = $socket.Client.Poll($wait,'SelectRead')
         if ($Expected -eq 'blocked') {
             if ($received) { throw 'UDP bypass' }
         } else {
@@ -65,6 +66,29 @@ function Test-Udp([string]$Expected, [string]$Target=$public, [string]$Message='
             if ($reply -ne $Expected) { throw "UDP expected $Expected got $reply" }
         }
         "PASS PowerShell UDP $Target $Expected"
+    } finally { $socket.Dispose() }
+}
+
+function Resolve-Lab([string]$Name, [byte]$Type=1) {
+    $socket = [Net.Sockets.UdpClient]::new()
+    try {
+        $socket.Connect($local,53)
+        $socket.Client.ReceiveTimeout = 7000
+        [byte[]]$query = @(42,23,1,0,0,1,0,0,0,0,0,0)
+        foreach ($label in $Name.Split('.')) {
+            $query += $label.Length
+            $query += [Text.Encoding]::ASCII.GetBytes($label)
+        }
+        $query += @(0,0,$Type,0,1)
+        [void]$socket.Send($query,$query.Length)
+        $peer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+        $reply = $socket.Receive([ref]$peer)
+        if ($peer.Address.ToString() -ne $local -or $peer.Port -ne 53 -or $reply[0] -ne 42 -or $reply[1] -ne 23 -or
+            !($reply[2] -band 128) -or ($reply[3] -band 15) -or $reply[7] -ne 1) {
+            throw "DNS $Name unexpected source or header $peer rcode=$($reply[3] -band 15)"
+        }
+        $size = if ($Type -eq 1) {4} else {16}
+        return [Net.IPAddress]::new([byte[]]$reply[(-$size)..-1]).ToString()
     } finally { $socket.Dispose() }
 }
 
@@ -79,9 +103,22 @@ $client.StartInfo.RedirectStandardInput = $true
 $client.StartInfo.CreateNoWindow = $true
 [void]$client.Start()
 try {
+    $syntheticRoute = New-NetRoute -InterfaceIndex $up[0].ifIndex -DestinationPrefix '198.18.0.0/15' -NextHop '192.0.2.132' -PolicyStore ActiveStore
     Wait-Runtime 'READY'
     'STAGE ready'
     Start-Sleep -Seconds 10
+    $settings.dns_resolver_enabled = $true
+    $b.redirect_domains = @('*.route.test')
+    Update-Rules
+    $target = Resolve-Lab 'first.route.test'
+    if ($target -notmatch '^198\.(18|19)\.') { throw "synthetic A expected, got $target" }
+    Test-Udp A-dns $target
+    if ((Resolve-Lab 'v6.route.test' 28) -ne '2001:db8:18:2::9') { throw 'real AAAA expected' }
+    'PASS Split synthetic A and real AAAA'
+    $settings.dns_resolver_enabled = $false
+    Update-Rules
+    if ((Resolve-Lab 'disabled.route.test') -ne '192.88.99.10') { throw 'resolver disabled expected A exit' }
+    'PASS resolver disabled'
     Test-Udp A
     Test-Tcp B
     Test-Udp local $local
@@ -90,6 +127,15 @@ try {
     Test-Tcp A
     $a.redirect_processes = @()
     $a.child_processes = @()
+    $settings.dns_resolver_enabled = $true
+    Update-Rules
+    Test-Tcp B-dns (Resolve-Lab 'domain.route.test')
+    Test-Udp blocked (Resolve-Lab 'timeout.route.test') timeout
+    Test-Udp no-bypass $local dns-check
+    $a.redirect_ips = @($public)
+    Update-Rules
+    Test-Udp A-dns (Resolve-Lab 'static.route.test')
+    $a.redirect_ips = @()
     $b.redirect_ips = @('192.88.99.0-192.88.99.255')
     Update-Rules
     Test-Tcp B
@@ -101,6 +147,8 @@ try {
     $settings.routing_mode = 'full'
     $settings.full_routing_profile_id = $ProfileA
     Update-Rules
+    if ((Resolve-Lab 'full.route.test') -ne '192.88.99.10') { throw 'Full expected A exit' }
+    'PASS Full real A'
     Test-Tcp A
     Test-Udp A
     Test-Tcp local $local
@@ -122,6 +170,8 @@ try {
     $settings.routing_mode = 'split'
     $settings.Remove('full_routing_profile_id')
     Update-Rules
+    if ((Resolve-Lab 'inactive.route.test') -ne $public) { throw 'inactive profiles expected direct DNS' }
+    'PASS no profiles real direct A'
     Test-Tcp direct
     Test-Udp direct
     $client.StandardInput.Close()
@@ -132,5 +182,6 @@ try {
         $client.StandardInput.Close()
         if (!$client.WaitForExit(15000)) { throw 'stop timeout' }
     }
+    if ($syntheticRoute) { $syntheticRoute | Remove-NetRoute -Confirm:$false }
     $client.Dispose()
 }
