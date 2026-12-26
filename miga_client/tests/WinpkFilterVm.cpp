@@ -93,7 +93,8 @@ int main(int argc, char** argv) {
         TestSessionIsolation();
         return 0;
     }
-    const bool tunnel = argc == 3 && std::string_view(argv[1]) == "--tunnel-vm";
+    const bool routes = argc == 3 && std::string_view(argv[1]) == "--routes-vm";
+    const bool tunnel = routes || (argc == 3 && std::string_view(argv[1]) == "--tunnel-vm");
     if (!tunnel && argc != 2) return 2;
     if (std::string_view(argv[1]) == "--deny-vm") {
         WinpkFilter capture;
@@ -123,7 +124,15 @@ int main(int argc, char** argv) {
     WinpkFilter conflict;
     if (conflict.Open()) return 4;
     std::cout << "READY" << std::endl;
-    for (unsigned i = 0; i < (tunnel ? 250u : 110u) && network.IsRunning(); ++i) Sleep(100);
+    if (routes) {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line != "reload" || !network.ReloadConfig(argv[2])) return 10;
+            std::cout << "RELOADED" << std::endl;
+        }
+    } else {
+        for (unsigned i = 0; i < (tunnel ? 250u : 110u) && network.IsRunning(); ++i) Sleep(100);
+    }
     const bool running = network.IsRunning();
     network.Stop();
     if (!running || !conflict.Open()) return 5;
