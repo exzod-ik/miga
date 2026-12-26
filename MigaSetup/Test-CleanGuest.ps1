@@ -1,10 +1,10 @@
-﻿param([switch]$InstallAndAcceptBothLicenses, [switch]$Upgrade, [switch]$ExpectRollback, [switch]$ReuseDriver, [switch]$ExpectRecoveryWarning)
+﻿param([switch]$ExpectUnknownDriver, [switch]$ExpectSharedDriver, [switch]$RemoveDriver, [switch]$Uninstall, [switch]$InstallAndAcceptBothLicenses, [switch]$Upgrade, [switch]$ExpectRollback, [switch]$ReuseDriver, [switch]$ExpectRecoveryWarning)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($Upgrade) {
     $priorState = (Get-Service MigaClient).Status
     $priorClient = (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash
-} elseif (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue) { throw 'Expected clean test VM.' }
+} elseif (!$Uninstall -and (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue)) { throw 'Expected clean test VM.' }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
@@ -33,14 +33,58 @@ function Invoke-Click($h) { [void][Ui]::Send($h,245,0) }
 if ($ReuseDriver) {
     $priorDriver = (Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash
 }
-$setup = Start-Process "$PSScriptRoot\MIGA-Setup.exe" -ArgumentList "/log $PSScriptRoot\burn.log" -PassThru
+$action = if ($Uninstall) { '/uninstall' } else { '/install' }
+$title = if ($Uninstall) { 'Удаление M.I.G.A.' } else { 'Установка M.I.G.A.' }
+$setup = Start-Process "$PSScriptRoot\MIGA-Setup.exe" -ArgumentList "$action /log $PSScriptRoot\burn.log" -PassThru
 $window = [IntPtr]::Zero
 for ($i=0; $i -lt 40 -and !$setup.HasExited; $i++) {
-    $window = [Ui]::Window('Установка M.I.G.A.')
+    $window = [Ui]::Window($title)
     if ($window.ToInt64()) { break }
     Start-Sleep -Milliseconds 500
 }
 if (!$window.ToInt64()) { throw "Missing wizard. Exit code $($setup.ExitCode)" }
+if ($Uninstall) {
+    $priorDriver = (Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash
+    $apply = Find-Control 'Удалить'
+    $driver = Find-Control 'Удалить драйвер WinpkFilter'
+    for ($i=0; $i -lt 40 -and ![Ui]::IsWindowEnabled($apply); $i++) { Start-Sleep -Milliseconds 250 }
+    Assert-Ready $true
+    if ([Ui]::Send($driver,240,0)) { throw 'Driver removal preselected.' }
+    if ($ExpectSharedDriver) {
+        if ([Ui]::IsWindowEnabled($driver)) { throw 'Shared driver removal enabled.' }
+        [void](Find-Control 'Обнаружены зависимости, правила или активные привязки WinpkFilter. Драйвер будет сохранён.')
+    }
+    if ($RemoveDriver) {
+        if ([Ui]::IsWindowEnabled($driver)) { throw 'Missing administrator inventory.' }
+        $inventory = Find-Control 'Я проверил установленные программы и службы. Других потребителей WinpkFilter нет.'
+        if (![Ui]::IsWindowEnabled($inventory) -or [Ui]::Send($inventory,240,0)) { throw 'Expected unchecked audit confirmation.' }
+        Invoke-Click $inventory
+        if (![Ui]::IsWindowEnabled($driver) -or [Ui]::Send($driver,240,0)) { throw 'Expected opt-in for owned unused driver.' }
+        Invoke-Click $driver
+        Invoke-Click $inventory
+        if ([Ui]::IsWindowEnabled($driver) -or [Ui]::Send($driver,240,0)) { throw 'Stale audit.' }
+        Invoke-Click $inventory
+        Invoke-Click $driver
+    }
+    Invoke-Click $apply
+    for ($i=0; $i -lt 180; $i++) {
+        Start-Sleep -Seconds 1
+        $close = [Ui]::Child($window,0,'Закрыть')
+        if ($close.ToInt64()) { Invoke-Click $close; break }
+    }
+    if (!$setup.WaitForExit(30000) -or $setup.ExitCode -notin 0,3010) { throw "Uninstall failed: $($setup.ExitCode)" }
+    if (Get-Service MigaClient -ErrorAction SilentlyContinue) { throw 'Client service remains.' }
+    if ($RemoveDriver) {
+        if (Get-Service ndisrd -ErrorAction SilentlyContinue) { throw 'Driver service remains.' }
+        if (Test-Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{4EC4289E-7F4B-424C-8EA9-B7AC9850FFBE}') { throw 'Driver MSI remains.' }
+        'Client and owned driver removed.'
+        return
+    }
+    if ((Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash -ne $priorDriver -or
+        (Get-Service ndisrd).Status -ne 'Running') { throw 'Driver was modified.' }
+    'Client removed, driver preserved.'
+    return
+}
 $apply = Find-Control 'Установить'
 $miga = Find-Control 'Я принимаю лицензию M.I.G.A.'
 $driver = Find-Control 'Я принимаю лицензию WinpkFilter 3.6.2.1'
@@ -67,6 +111,14 @@ Assert-Ready $false
 Invoke-Click $miga
 Assert-Ready $false
 Invoke-Click $driver
+if ($ExpectUnknownDriver) {
+    Assert-Ready $false
+    [void](Find-Control 'Не удалось проверить WinpkFilter. После удаления запустите мастер от имени администратора. Неизвестные файлы драйвера блокируют установку.')
+    Invoke-Click (Find-Control 'Закрыть')
+    if (!$setup.WaitForExit(30000) -or $setup.ExitCode -ne 1638) { throw 'Expected unverified driver rejection.' }
+    'Unverified driver rejected.'
+    return
+}
 if ($ReuseDriver) {
     Assert-Ready $false
     $reuse = [Ui]::Child($window,0,'Я согласен использовать установленный WinpkFilter без его замены')

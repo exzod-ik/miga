@@ -13,4 +13,14 @@ Test-Compatibility '3.6.2.0' '3.6.2.0' 0x06023000 $sample $false
 Test-Compatibility '3.6.2.2' '3.6.2.2' 0x06023000 $null $true
 Test-Compatibility '3.6.2.2' $package 0x06023000 $sample $false
 Test-Compatibility '3.6.2.2' '3.6.2.2' 0x06033000 $null $false
+if ([DriverCompatibility]::CanRemove($false, $true, $true)) { throw 'Driver removal requires an explicit choice.' }
+
+if ([DriverCompatibility]::CanRemove($true, $false, $true) -or
+    [DriverCompatibility]::CanRemove($true, $true, $false) -or
+    ![DriverCompatibility]::CanRemove($true, $true, $true)) { throw 'Invalid removal policy.' }
+if ([DriverCompatibility]::RemovalBlock('external', 'sample', $false) -ne 'External' -or
+    [DriverCompatibility]::RemovalBlock('sample', 'other', $false) -ne 'Unknown' -or
+    [DriverCompatibility]::RemovalBlock('sample', 'sample', $true) -ne 'Shared' -or
+    [DriverCompatibility]::RemovalBlock('sample', 'sample', $null) -ne 'Unknown' -or
+    [DriverCompatibility]::RemovalBlock('sample', 'sample', $false) -ne 'None') { throw 'Invalid ownership decision.' }
 'Driver compatibility checks passed.'

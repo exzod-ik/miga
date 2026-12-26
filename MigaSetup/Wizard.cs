@@ -4,7 +4,7 @@ using System.IO;
 using System.Windows.Forms;
 using WixToolset.BootstrapperApplicationApi;
 
-internal sealed class Wizard : BootstrapperApplication
+internal sealed partial class Wizard : BootstrapperApplication
 {
     private IBootstrapperCommand command;
     private int exitCode = 1602;
@@ -19,6 +19,13 @@ internal sealed class Wizard : BootstrapperApplication
 
     protected override void Run()
     {
+        if (command.Display == Display.Full && command.Action == LaunchAction.Uninstall)
+        {
+            Application.EnableVisualStyles();
+            Uninstall();
+            engine.Quit(exitCode);
+            return;
+        }
         if (command.Display != Display.Full || command.Action != LaunchAction.Install)
         {
             engine.Quit(1602);
@@ -105,7 +112,7 @@ internal sealed class Wizard : BootstrapperApplication
                 else if (!supported || ServiceExists("MigaClient") != (previousClient != null))
                     finish(1638, "Нет проверенного пути обновления для установленной версии клиента или драйвера. Изменения не внесены.");
                 else if (!DriverProbe.Matches(existingDriver))
-                    finish(1638, "Нельзя проверить происхождение, версию или доступность WinpkFilter. Изменения не внесены.");
+                    finish(1638, "Не удалось проверить WinpkFilter. После удаления запустите мастер от имени администратора. Неизвестные файлы драйвера блокируют установку.");
                 else
                 {
                     reuse.Visible = existingDriver != null;
@@ -135,6 +142,7 @@ internal sealed class Wizard : BootstrapperApplication
                 applying = true;
                 reuse.Enabled = miga.Enabled = driver.Enabled = cancel.Enabled = install.Enabled = false;
                 status.Text = "Подготовка к установке…";
+                engine.SetVariableString("DriverOwner", existingDriver == null ? "unknown" : "external", false);
                 engine.Plan(LaunchAction.Install, BundleScope.PerMachine);
             };
             PlanPackageBegin += (s, e) =>
@@ -144,9 +152,14 @@ internal sealed class Wizard : BootstrapperApplication
             ExecutePackageBegin += (s, e) =>
             {
                 if (!e.ShouldExecute) return;
-                if (e.PackageId == "Driver" ? !DriverProbe.Matches(null)
+                if (e.PackageId == "Driver" ? !DriverProbe.Matches(null, true)
                     : !DriverProbe.Matches(existingDriver ?? DriverCompatibility.Bundled))
                     e.Cancel = driverUnavailable = true;
+            };
+            ExecutePackageComplete += (s, e) =>
+            {
+                if (e.PackageId == "Driver" && e.Status >= 0 && existingDriver == null)
+                    engine.SetVariableString("DriverOwner", DriverRemoval.Identity() ?? "unknown", false);
             };
             PlanComplete += (s, e) => form.BeginInvoke(new Action(() =>
             {
