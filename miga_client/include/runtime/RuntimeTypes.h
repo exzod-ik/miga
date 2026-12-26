@@ -38,6 +38,11 @@ struct PacketContext {
     bool Outbound = false, Loopback = false, IPv6 = false;
     bool IPChecksum = false, TCPChecksum = false, UDPChecksum = false;
     bool Impostor = false, Sniffed = false;
+    struct Ethernet {
+        uint8_t header[14]{};
+        uint32_t vlan = 0;
+        bool outbound = false;
+    } ethernet{};
 };
 struct Packet {
     std::shared_ptr<std::vector<uint8_t>> bytes;

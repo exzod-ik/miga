@@ -1609,6 +1609,10 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, PacketContext address, const
 }
 
 bool NetworkRuntime::Impl::SwitchNetworkFilter(const Configuration& next) {
+#ifdef MIGA_WINPKFILTER
+    (void)next;
+    return true;
+#else
     if (network == INVALID_HANDLE_VALUE) return true;
     auto filter = DirectIp::NetworkFilter(next);
     if (networkFilter == filter) return true;
@@ -1628,6 +1632,7 @@ bool NetworkRuntime::Impl::SwitchNetworkFilter(const Configuration& next) {
     networkPriority = priority;
     networkFilter = std::move(filter);
     return true;
+#endif
 }
 
 bool NetworkRuntime::Impl::FinishRetiredReceive(const Receive& receive, DWORD error) {
@@ -1770,11 +1775,13 @@ void NetworkRuntime::Impl::ApplyPrepared() {
 }
 
 void NetworkRuntime::Impl::NetworkLoop() {
+#ifndef MIGA_WINPKFILTER
     std::array<Receive, 2> receive;
     size_t index = 0;
     if (!Issue(receive[index])) {Halt(); return;}
     size_t consecutiveBatchErrors = 0;
     uint64_t totalBatchErrors = 0;
+#endif
     while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         tunnel.Reap(); reinject.Reap();
         std::function<void()> command;
@@ -1790,6 +1797,23 @@ void NetworkRuntime::Impl::NetworkLoop() {
             DrainReady(); ExpireWaiting(); DrainSessions();
             if (Clock::now() >= routeResumeAt) ResumeRoutes();
         }
+#ifdef MIGA_WINPKFILTER
+        if (!prepared && WaitForSingleObject(filter.Event(), 0) == WAIT_OBJECT_0) {
+            const auto observed = Clock::now();
+            if (!filter.Read([&](uint8_t* bytes, size_t size, PacketContext address) {
+                if (address.Outbound && !UpdateChecksums(bytes, static_cast<UINT>(size), address)) {
+                    Drop("winpkfilter_checksum_failed");
+                    return;
+                }
+                PacketReceived(bytes, size, address, observed);
+            })) {
+                Error("winpkfilter_read_failed", GetLastError());
+                break;
+            }
+            logger->recordDelay(NetworkWarning::BatchProcessing, observed);
+        }
+        if (!filter.Flush()) Error("winpkfilter_send_failed", GetLastError());
+#else
         auto& current = receive[index];
         if (current.pending && WaitForSingleObject(current.operation.hEvent, 0) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
@@ -1877,6 +1901,7 @@ void NetworkRuntime::Impl::NetworkLoop() {
             logger->recordDelay(NetworkWarning::BatchProcessing, began);
             continue;
         }
+#endif
         const auto now = Clock::now();
         const bool busy = tunnel.Busy() || reinject.Busy() || prepared.has_value();
         const auto due = prepared ? now + std::chrono::milliseconds(10) :
@@ -1886,15 +1911,22 @@ void NetworkRuntime::Impl::NetworkLoop() {
         if (!sessionWaiting.empty()) wait = (std::min)(wait, DWORD(20));
         if (!readyWaiting.empty() && !prepared) wait = 0;
         if (!classificationRetries.empty() && !prepared) wait = (std::min)(wait, DWORD(1));
+#ifdef MIGA_WINPKFILTER
+        HANDLE events[]{stop, networkCommands.Event(), filter.Event()};
+        if (WaitForMultipleObjects(prepared ? 2 : 3, events, FALSE, wait) == WAIT_FAILED) break;
+#else
         HANDLE events[]{stop, receive[index].operation.hEvent, networkCommands.Event()};
         if (receive[index].ready) WaitForSingleObject(stop, wait);
         else WaitForMultipleObjects(3, events, FALSE, wait);
+#endif
     }
     Halt();
+#ifndef MIGA_WINPKFILTER
     api.shutdown(network, WINDIVERT_SHUTDOWN_RECV);
     for (auto& item : receive) if (item.pending) {
         api.cancel(item.handle, &item.operation); DWORD bytes = 0; api.result(item.handle, &item.operation, &bytes, TRUE); item.pending = false;
     }
+#endif
     tunnel.RequestStop(); reinject.RequestStop(); tunnel.Drain(); reinject.Drain();
 }
 
@@ -1932,10 +1964,14 @@ bool NetworkRuntime::Impl::Start() {
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
+#ifdef MIGA_WINPKFILTER
+    if (!filter.Open()) {Error("winpkfilter_open_failed", GetLastError()); return false;}
+#else
     networkFilter = DirectIp::NetworkFilter(*config);
     networkPriority = 0;
     network = api.open(networkFilter.c_str(), WINDIVERT_LAYER_NETWORK, networkPriority, 0);
     if (network == INVALID_HANDLE_VALUE) {Error("network_open_failed", GetLastError()); socketApi.close(socket); socket = INVALID_HANDLE_VALUE; return false;}
+#endif
     reinject.SetErrorHandler([this](DWORD code) {Error("reinject_send_failed", code);});
     tunnel.SetErrorHandler([this](DWORD code) {Error("tunnel_send_failed", code);});
     running.store(true);
@@ -2038,6 +2074,9 @@ void NetworkRuntime::Impl::Stop() {
     if (socket != INVALID_HANDLE_VALUE) socketApi.shutdown(socket, WINDIVERT_SHUTDOWN_RECV);
     for (auto* thread : {&networkThread, &socketThread, &classifierThread, &windowsThread, &maintenanceThread})
         if (thread->joinable()) thread->join();
+#ifdef MIGA_WINPKFILTER
+    filter.Close();
+#endif
     diagnostics.Stop();
     if (active) {lastSummary = Clock::now() - std::chrono::seconds(5); Summary();}
     windowsRoutes.Stop();

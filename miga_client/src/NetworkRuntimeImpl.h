@@ -10,6 +10,9 @@
 #include "runtime/SyntheticDnsResolver.h"
 #include "runtime/RuntimeMailbox.h"
 #include "WinDivertPacketIo.h"
+#ifdef MIGA_WINPKFILTER
+#include "WinpkFilter.h"
+#endif
 #include "TunnelDatagram.h"
 #include "WindowsProcessIdentity.h"
 #include "Ipv4Batch.h"
@@ -105,9 +108,18 @@ struct NetworkRuntime::Impl {
         void Record(std::span<const AsyncTunnelSender::Timing> packets, Clock::time_point submitted);
     } outboundDelay, inboundDelay;
     AsyncTunnelSender reinject, tunnel;
+#ifdef MIGA_WINPKFILTER
+    WinpkFilter filter;
+    PacketOutput packetOutput = [this](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
+        const bool ok = filter.Submit(batch, std::move(completion));
+        if (!ok) Drop("winpkfilter_submit_failed");
+        return ok;
+    };
+#else
     PacketOutput packetOutput = [this](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
         return SubmitWinDivert(network, batch.path ? tunnel : reinject, batch, std::move(completion));
     };
+#endif
     TunnelDatagram datagram;
     TunnelRouteCache windowsRoutes;
     std::atomic<std::shared_ptr<const Configuration>> published;

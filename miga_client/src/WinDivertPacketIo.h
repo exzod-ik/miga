@@ -42,7 +42,9 @@ inline WINDIVERT_ADDRESS ToWinDivert(const PacketContext& value) {
 inline bool UpdateChecksums(uint8_t* data, UINT length, PacketContext& context) {
     auto address = ToWinDivert(context);
     if (!WinDivertHelperCalcChecksums(data, length, &address, 0)) return false;
-    context = FromWinDivert(address);
+    context.IPChecksum = address.IPChecksum != 0;
+    context.TCPChecksum = address.TCPChecksum != 0;
+    context.UDPChecksum = address.UDPChecksum != 0;
     return true;
 }
 
