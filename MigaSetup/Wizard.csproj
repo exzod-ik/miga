@@ -7,6 +7,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="System.ServiceProcess" />
     <PackageReference Include="WixToolset.BootstrapperApplicationApi" Version="7.0.0" />
   </ItemGroup>
 </Project>

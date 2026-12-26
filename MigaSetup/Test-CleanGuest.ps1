@@ -1,7 +1,10 @@
-﻿param([switch]$InstallAndAcceptBothLicenses)
+﻿param([switch]$InstallAndAcceptBothLicenses, [switch]$Upgrade, [switch]$ExpectRollback, [switch]$ReuseDriver, [switch]$ExpectRecoveryWarning)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-if (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue) { throw 'Expected clean test VM.' }
+if ($Upgrade) {
+    $priorState = (Get-Service MigaClient).Status
+    $priorClient = (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash
+} elseif (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue) { throw 'Expected clean test VM.' }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
@@ -27,6 +30,9 @@ function Assert-Ready([bool]$enabled) {
     if ([Ui]::IsWindowEnabled($apply) -ne $enabled) { throw "Expected install enabled = $enabled" }
 }
 function Invoke-Click($h) { [void][Ui]::Send($h,245,0) }
+if ($ReuseDriver) {
+    $priorDriver = (Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash
+}
 $setup = Start-Process "$PSScriptRoot\MIGA-Setup.exe" -ArgumentList "/log $PSScriptRoot\burn.log" -PassThru
 $window = [IntPtr]::Zero
 for ($i=0; $i -lt 40 -and !$setup.HasExited; $i++) {
@@ -61,6 +67,24 @@ Assert-Ready $false
 Invoke-Click $miga
 Assert-Ready $false
 Invoke-Click $driver
+if ($ReuseDriver) {
+    Assert-Ready $false
+    $reuse = [Ui]::Child($window,0,'Я согласен использовать установленный WinpkFilter без его замены')
+    if (!$reuse.ToInt64() -or [Ui]::Send($reuse,240,0)) {
+        [void][Ui]::Send($window,16,0)
+        throw 'Expected separate driver consent.'
+    }
+    if (!$InstallAndAcceptBothLicenses) {
+        Invoke-Click (Find-Control 'Отмена')
+        if (!$setup.WaitForExit(30000) -or $setup.ExitCode -ne 1602) { throw 'Expected cancellation.' }
+        if ((Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash -ne $priorDriver -or
+            (Get-Service MigaClient).Status -ne $priorState -or
+            (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash -ne $priorClient) { throw 'Changes without consent.' }
+        'Declined existing driver.'
+        return
+    }
+    Invoke-Click $reuse
+}
 Assert-Ready $true
 Invoke-Click $miga
 Assert-Ready $false
@@ -68,7 +92,10 @@ Assert-Ready $false
 if (!$InstallAndAcceptBothLicenses) {
     Invoke-Click (Find-Control 'Отмена')
     if (!$setup.WaitForExit(30000) -or $setup.ExitCode -ne 1602) { throw 'Expected cancellation.' }
-    if (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue) { throw 'Unexpected installation.' }
+    if ($Upgrade) {
+        if ((Get-Service MigaClient).Status -ne $priorState -or
+            (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash -ne $priorClient) { throw 'Changed prior installation.' }
+    } elseif (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue) { throw 'Unexpected installation.' }
     'Cancellation passed.'
     return
 }
@@ -77,7 +104,30 @@ Invoke-Click $apply
 for ($i=0; $i -lt 300; $i++) {
     Start-Sleep -Seconds 1
     $close = [Ui]::Child($window,0,'Закрыть')
-    if ($close.ToInt64()) { Invoke-Click $close; break }
+    if ($close.ToInt64()) {
+        $warning = [Ui]::Child($window,0,'Не удалось подтвердить откат M.I.G.A. Проверьте клиент и службу MigaClient перед подключением.')
+        $restored = [Ui]::Child($window,0,'Установка не выполнена. Прежняя версия M.I.G.A. и состояние службы восстановлены.')
+        Invoke-Click $close
+        break
+    }
+}
+if ($ExpectRecoveryWarning) {
+    if (!$setup.WaitForExit(30000) -or $setup.ExitCode -in 0,3010 -or !$warning.ToInt64() -or
+        (Get-Service MigaClient).Status -eq $priorState) { throw 'Expected a failed recovery and a warning.' }
+    'Incomplete recovery warning confirmed.'
+    return
+}
+if ($ExpectRollback) {
+    if (!$setup.WaitForExit(30000) -or $setup.ExitCode -in 0,3010) { throw 'Expected failure.' }
+    if ((Get-Service MigaClient).Status -ne $priorState -or
+        (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash -ne $priorClient) { throw 'Rollback failed.' }
+    if (!$restored.ToInt64()) { throw 'Rollback not confirmed in UI.' }
+    'Rollback confirmed.'
+    return
 }
 if (!$setup.WaitForExit(30000) -or $setup.ExitCode -notin 0,3010) { throw "Install failed: $($setup.ExitCode)" }
+if ($ReuseDriver -and ((Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash -ne $priorDriver -or
+    (Get-Service ndisrd).Status -ne 'Running' -or (Select-String 'Applying execute package: Driver,' "$PSScriptRoot\burn.log"))) {
+    throw 'Driver was modified.'
+}
 "Installed: $($setup.ExitCode)"
