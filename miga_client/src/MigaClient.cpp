@@ -1,9 +1,7 @@
 #include <winsock2.h>
 #include "MigaClient.h"
-#ifdef MIGA_WINPKFILTER
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
-#endif
 #include "ServiceManager.h"
 #include "TunnelControl.h"
 #include "ProtocolProfiles.h"
@@ -128,7 +126,6 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
     DWORD result = publish(m_TunnelCommand ? SERVICE_START_PENDING : SERVICE_STOPPED);
     if (result != ERROR_SUCCESS) return result;
     if (!reportReady()) return ERROR_NOT_READY;
-#ifdef MIGA_WINPKFILTER
     HANDLE availability = nullptr, link = nullptr;
     NotifyUnicastIpAddressChange(AF_INET, [](PVOID context, PMIB_UNICASTIPADDRESS_ROW row, MIB_NOTIFICATION_TYPE change) {
         if (row && change != MibDeleteInstance) static_cast<CMigaClient*>(context)->NetworkAvailable();
@@ -136,7 +133,6 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
     NotifyIpInterfaceChange(AF_INET, [](PVOID context, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE change) {
         if (row && row->Connected && change != MibDeleteInstance) static_cast<CMigaClient*>(context)->NetworkAvailable();
     }, this, FALSE, &link);
-#endif
     std::unique_lock lock(m_ServiceMutex);
     while (!m_StopRequested) {
         m_ServiceWake.wait_for(lock, std::chrono::milliseconds(active ? 250 : 1000), [this] { return m_StopRequested || m_TunnelCommand || m_NetworkAvailable; });
@@ -205,10 +201,8 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
         if (result != ERROR_SUCCESS) break;
     }
     if (lock.owns_lock()) lock.unlock();
-#ifdef MIGA_WINPKFILTER
     if (availability) CancelMibChangeNotify2(availability);
     if (link) CancelMibChangeNotify2(link);
-#endif
     reportStopping();
     storage.Stop();
     if (active) StopTunnel();

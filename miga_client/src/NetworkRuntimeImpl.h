@@ -10,13 +10,10 @@
 #include "runtime/SyntheticDnsResolver.h"
 #include "runtime/RuntimeMailbox.h"
 #include "WinDivertPacketIo.h"
-#ifdef MIGA_WINPKFILTER
 #include "WinpkFilter.h"
-#endif
 #include "TunnelDatagram.h"
 #include "RouteQueue.h"
 #include "WindowsProcessIdentity.h"
-#include "Ipv4Batch.h"
 #include "runtime/WindowsSnapshot.h"
 #include <future>
 #include <thread>
@@ -25,22 +22,18 @@
 using namespace miga::runtime;
 
 struct NetworkRuntime::Impl {
-    static constexpr size_t MaximumConsecutiveBatchErrors = 32;
     struct DriverApi {
         decltype(&WinDivertRecvEx) receive = &WinDivertRecvEx;
         decltype(&GetOverlappedResult) result = &GetOverlappedResult;
         decltype(&CancelIoEx) cancel = &CancelIoEx;
-        decltype(&WinDivertOpen) open = &WinDivertOpen;
         decltype(&WinDivertClose) close = &WinDivertClose;
         decltype(&WinDivertShutdown) shutdown = &WinDivertShutdown;
-    } api, socketApi;
+    } socketApi;
     struct Receive {
-        std::vector<uint8_t> data = std::vector<uint8_t>(256 * 1024);
         std::array<WINDIVERT_ADDRESS, 64> addresses{};
         OVERLAPPED operation{};
-        UINT length = 0, addressLength = 0;
+        UINT addressLength = 0;
         bool pending = false, ready = false;
-        Clock::time_point observed{};
         HANDLE handle = INVALID_HANDLE_VALUE;
         DriverApi* api = nullptr;
         Receive();
@@ -89,10 +82,7 @@ struct NetworkRuntime::Impl {
     Logger* logger;
     std::atomic<bool> running{false};
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE network = INVALID_HANDLE_VALUE, socket = INVALID_HANDLE_VALUE;
-    HANDLE retiringNetwork = INVALID_HANDLE_VALUE;
-    INT16 networkPriority = 0;
-    std::string networkFilter;
+    HANDLE socket = INVALID_HANDLE_VALUE;
     std::thread networkThread, socketThread, classifierThread, windowsThread, maintenanceThread;
     const std::function<bool()> measureDelay = [this] {return logger->isEnabled(LOGGER_LEVEL_WARNING);};
     Mailbox<std::function<void()>, 2048> networkCommands{measureDelay};
@@ -108,8 +98,6 @@ struct NetworkRuntime::Impl {
         PacketStages knownPeak, waitedPeak;
         void Record(std::span<const AsyncTunnelSender::Timing> packets, Clock::time_point submitted);
     } outboundDelay, inboundDelay;
-    AsyncTunnelSender reinject, tunnel;
-#ifdef MIGA_WINPKFILTER
     WinpkFilter filter{[this] {
         const auto current = windowsRoutes.Revision();
         return current == bindingsRevision.load() ? current : UINT64_MAX;
@@ -124,14 +112,11 @@ struct NetworkRuntime::Impl {
             return false;
         }
         const bool ok = filter.Submit(batch, std::move(completion));
+        if (ok && batch.timing)
+            (batch.path ? outboundDelay : inboundDelay).Record({batch.timing, 1}, Clock::now());
         if (!ok) Drop("winpkfilter_submit_failed");
         return ok;
     };
-#else
-    PacketOutput packetOutput = [this](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
-        return SubmitWinDivert(network, batch.path ? tunnel : reinject, batch, std::move(completion));
-    };
-#endif
     TunnelDatagram datagram;
     TunnelRouteCache windowsRoutes;
     std::atomic<std::shared_ptr<const Configuration>> published;
@@ -245,9 +230,6 @@ struct NetworkRuntime::Impl {
     bool SyntheticAddress(uint32_t ip) const {
         return SyntheticDnsResolver::Contains(*config, ip);
     }
-    bool Issue(Receive& receive);
-    bool SwitchNetworkFilter(const Configuration& next);
-    bool FinishRetiredReceive(const Receive& receive, DWORD error);
     void ApplyPrepared();
     void PublishConfiguration(std::shared_ptr<const Configuration> next);
     std::shared_ptr<Transport> FindAdminTransport(const std::string& profile) const;

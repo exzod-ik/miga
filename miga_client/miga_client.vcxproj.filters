@@ -94,7 +94,7 @@
     </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\AsyncTunnelSender.cpp" />
+    <ClCompile Include="$(MigaNdisApiDirectory)\ndisapi\ndisapi.cpp" />
     <ClCompile Include="src\Ipv4Batch.cpp" />
     <ClCompile Include="src\PacketBufferPool.cpp" />
     <ClCompile Include="src\PacketTypes.cpp" />

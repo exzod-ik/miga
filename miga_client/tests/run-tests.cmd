@@ -5,7 +5,9 @@ if not exist Build\tests mkdir Build\tests
 set V2INCLUDES=/DSODIUM_STATIC /I dependencies\libsodium-1.0.22\src\libsodium\include /I dependencies\noise-c-cfe25410979a87391bb9ac8d4d4bef64e9f268c6\include
 set V2SOURCES=miga_client\src\ProtocolCatalog.cpp miga_client\src\V2Transport.cpp miga_client\src\V3Transport.cpp miga_client\src\ProtocolV3Session.cpp Shared\ProtocolV3.cpp miga_client\src\V2DirectAdmin.cpp Shared\DiagnosticLoad.cpp Shared\ProtocolV2.cpp Shared\ProtocolV2Packets.cpp Shared\InternetChecksum.cpp miga_client\src\ProtocolProfiles.cpp miga_client\src\ProtocolV2Session.cpp
 set V2LIBS=crypt32.lib advapi32.lib shell32.lib Build\protocol-v2\lib\libsodium.lib Build\protocol-v2\lib\noiseprotocol.lib
-copy /y miga_client\windivert\x64\WinDivert.dll Build\tests\WinDivert.dll >nul
+if not defined MigaNdisApiDirectory set "MigaNdisApiDirectory=%~1"
+if not defined MigaWinDivertDirectory set "MigaWinDivertDirectory=miga_client\windivert\x64"
+copy /y "%MigaWinDivertDirectory%\WinDivert.dll" Build\tests\WinDivert.dll >nul
 if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /MD /EHsc /std:c++20 /W4 /WX /I miga_client\include /I Shared miga_client\tests\RuntimeStateTests.cpp miga_client\src\PacketTypes.cpp miga_client\src\ProcessIdentityCache.cpp miga_client\src\runtime\FlowTable.cpp miga_client\src\runtime\RuntimeTypes.cpp miga_client\src\runtime\SocketDirectory.cpp /FoBuild\tests\ /FeBuild\tests\runtime-state-tests.exe /link ws2_32.lib
 if not "%errorlevel%"=="0" exit /b 1
@@ -23,7 +25,7 @@ cl /nologo /MD /EHsc /std:c++20 /W3 /I miga_client\include /I Shared %V2INCLUDES
 if not "%errorlevel%"=="0" exit /b 1
 Build\tests\routing-index-tests.exe
 if not "%errorlevel%"=="0" exit /b 1
-cl /nologo /O2 /MD /EHsc /std:c++20 /W3 /I miga_client\include /I Shared %V2INCLUDES% miga_client\tests\NetworkRuntimeTests.cpp %V2SOURCES% miga_client\src\DiagnosticSession.cpp Shared\LogFormat.cpp Shared\LogTime.cpp Shared\Logger.cpp miga_client\src\AsyncTunnelSender.cpp miga_client\src\ConfigManager.cpp miga_client\src\Ipv4Batch.cpp miga_client\src\NetworkRuntime.cpp miga_client\src\PacketBufferPool.cpp miga_client\src\PacketTypes.cpp miga_client\src\ProcessIdentityCache.cpp miga_client\src\TunnelDatagram.cpp miga_client\src\TunnelRouteCache.cpp miga_client\src\WindowsProcessIdentity.cpp miga_client\src\runtime\DnsClassifier.cpp miga_client\src\runtime\SyntheticDnsResolver.cpp miga_client\src\runtime\SyntheticDnsStore.cpp miga_client\src\runtime\SyntheticDnsWire.cpp miga_client\src\runtime\FlowTable.cpp miga_client\src\runtime\ProcessHistory.cpp miga_client\src\runtime\RuntimeConfig.cpp miga_client\src\runtime\RuntimeTypes.cpp miga_client\src\runtime\SocketDirectory.cpp miga_client\src\runtime\WindowsSnapshot.cpp /FoBuild\tests\ /FeBuild\tests\network-runtime-tests.exe /link %V2LIBS% tdh.lib advapi32.lib ws2_32.lib iphlpapi.lib miga_client\windivert\x64\WinDivert.lib
+cl /nologo /O2 /MD /EHsc /std:c++20 /W3 /I miga_client\include /I Shared %V2INCLUDES% /D_LIB /I "%MigaNdisApiDirectory%\include" "%MigaNdisApiDirectory%\ndisapi\ndisapi.cpp" miga_client\tests\NetworkRuntimeTests.cpp %V2SOURCES% miga_client\src\DiagnosticSession.cpp Shared\LogFormat.cpp Shared\LogTime.cpp Shared\Logger.cpp miga_client\src\AsyncTunnelSender.cpp miga_client\src\ConfigManager.cpp miga_client\src\Ipv4Batch.cpp miga_client\src\NetworkRuntime.cpp miga_client\src\PacketBufferPool.cpp miga_client\src\PacketTypes.cpp miga_client\src\ProcessIdentityCache.cpp miga_client\src\TunnelDatagram.cpp miga_client\src\TunnelRouteCache.cpp miga_client\src\WindowsProcessIdentity.cpp miga_client\src\runtime\DnsClassifier.cpp miga_client\src\runtime\SyntheticDnsResolver.cpp miga_client\src\runtime\SyntheticDnsStore.cpp miga_client\src\runtime\SyntheticDnsWire.cpp miga_client\src\runtime\FlowTable.cpp miga_client\src\runtime\ProcessHistory.cpp miga_client\src\runtime\RuntimeConfig.cpp miga_client\src\runtime\RuntimeTypes.cpp miga_client\src\runtime\SocketDirectory.cpp miga_client\src\runtime\WindowsSnapshot.cpp /FoBuild\tests\ /FeBuild\tests\network-runtime-tests.exe /link %V2LIBS% tdh.lib advapi32.lib ws2_32.lib iphlpapi.lib "%MigaWinDivertDirectory%\WinDivert.lib"
 if not "%errorlevel%"=="0" exit /b 1
 Build\tests\network-runtime-tests.exe
 if not "%errorlevel%"=="0" exit /b 1
@@ -40,7 +42,7 @@ if not "%errorlevel%"=="0" exit /b 1
 Build\tests\tunnel-send-tests.exe
 if not "%errorlevel%"=="0" exit /b 1
 for %%T in (ServiceLifecycle TunnelControl) do (
-    cl /nologo /MD /EHsc /std:c++20 /W3 /I miga_client\include /I Shared miga_client\tests\%%TTests.cpp /FoBuild\tests\ /FeBuild\tests\%%TTests.exe /link advapi32.lib || exit /b 1
+    cl /nologo /MD /EHsc /std:c++20 /W3 /I miga_client\include /I Shared miga_client\tests\%%TTests.cpp /FoBuild\tests\ /FeBuild\tests\%%TTests.exe /link advapi32.lib iphlpapi.lib || exit /b 1
     pushd Build\tests
     %%TTests.exe || (popd & exit /b 1)
     popd

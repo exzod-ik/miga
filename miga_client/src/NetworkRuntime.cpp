@@ -103,38 +103,6 @@ struct BootstrapScope {
     }
     ~BootstrapScope() { active.store(0, std::memory_order_release); }
 };
-
-class BatchScope {
-public:
-    BatchScope(AsyncTunnelSender& reinject, AsyncTunnelSender& tunnel, Logger* logger)
-        : reinject_(reinject), tunnel_(tunnel), logger_(logger) {
-        reinject_.BeginBatch();
-        tunnel_.BeginBatch();
-    }
-    ~BatchScope() noexcept { Finish(); }
-    BatchScope(const BatchScope&) = delete;
-    BatchScope& operator=(const BatchScope&) = delete;
-
-    void Finish() noexcept {
-        if (closed_) return;
-        closed_ = true;
-        try { tunnel_.EndBatch(); } catch (...) { LogCloseFailure(); }
-        try { reinject_.EndBatch(); } catch (...) { LogCloseFailure(); }
-    }
-
-private:
-    void LogCloseFailure() noexcept {
-        try {
-            if (logger_) logger_->log(LOGGER_LEVEL_ERROR, "network_batch_end_failed");
-        } catch (...) {
-        }
-    }
-
-    AsyncTunnelSender& reinject_;
-    AsyncTunnelSender& tunnel_;
-    Logger* logger_ = nullptr;
-    bool closed_ = false;
-};
 }
 
 NetworkRuntime::NetworkRuntime(ConfigManager* config, Logger* logger) : impl_(std::make_unique<Impl>(config, logger)) {}
@@ -167,24 +135,16 @@ bool NetworkRuntime::ReloadConfig(const std::string& path, std::string* revision
 bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitForSingleObject(impl_->stop, 0) == WAIT_TIMEOUT; }
 
 CaptureState NetworkRuntime::CheckCapture() {
-#ifdef MIGA_WINPKFILTER
     if (impl_->startupFailure != CaptureState::Healthy) return impl_->startupFailure;
     std::lock_guard guard(impl_->bindingsMutex);
     if (IsRunning()) return impl_->filter.Check(GetTickCount64());
     if (!impl_->running.load()) return CaptureState::SetupFailed;
-#else
-    if (IsRunning() || !impl_->running.load()) return CaptureState::Healthy;
-#endif
     return CaptureState::ReaderStopped;
 }
 
 bool NetworkRuntime::CanRetryCapture() {
-#ifdef MIGA_WINPKFILTER
     WinpkFilter probe;
     return probe.Open(true);
-#else
-    return true;
-#endif
 }
 
 NetworkRuntime::Impl::Receive::Receive() { operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
@@ -196,10 +156,7 @@ NetworkRuntime::Impl::Receive::~Receive() {
     if (operation.hEvent) CloseHandle(operation.hEvent);
 }
 
-NetworkRuntime::Impl::Impl(ConfigManager* source, Logger* output) : initial(source), logger(output), syntheticDns(output) {
-    tunnel.SetSubmissionHandler([this](auto packets, auto submitted) {outboundDelay.Record(packets, submitted);});
-    reinject.SetSubmissionHandler([this](auto packets, auto submitted) {inboundDelay.Record(packets, submitted);});
-}
+NetworkRuntime::Impl::Impl(ConfigManager* source, Logger* output) : initial(source), logger(output), syntheticDns(output) {}
 
 void NetworkRuntime::Impl::PacketDelays::Record(std::span<const AsyncTunnelSender::Timing> packets,
     Clock::time_point submitted) {
@@ -553,7 +510,6 @@ void NetworkRuntime::Impl::RefreshRoutes() {
     auto current = published.load();
     if (!current) {routeRefreshPending.store(false); return;}
     const auto revision = windowsRoutes.Revision();
-#ifdef MIGA_WINPKFILTER
     if (revision != bindingsRevision.load()) {
         std::vector<WinpkFilter::Binding> devices;
         const auto status = WinpkFilter::Enumerate(devices);
@@ -572,7 +528,6 @@ void NetworkRuntime::Impl::RefreshRoutes() {
             bindingsRevision.store(revision);
         });
     }
-#endif
     std::unordered_map<size_t, TunnelRouteCache::Route> updates;
     for (const auto& server : current->servers) {
         auto& route = routeCache[server.transport->id];
@@ -602,19 +557,12 @@ void NetworkRuntime::Impl::ApplyRoutes(const Configuration& current, std::unorde
             const auto& old = previous->second;
             if (route.revision < old.revision || (route.revision == old.revision && route.checked < old.checked))
                 route = old;
-#ifdef MIGA_WINPKFILTER
             if (!route.mtu) route.path.source = old.path.source;
             if (route.Ready(windowsRoutes.Revision(), Clock::now()) && route.RequiresResume(old)) {
                 server.transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
                 server.transport->session->ResumeOnNetwork(ntohl(route.path.source), old.path.source != route.path.source);
                 continue;
             }
-#else
-            if (!route.mtu)
-                route.path = old.path;
-            else if (old.path.source && route.path != old.path)
-                server.transport->session->RequestResume();
-#endif
         }
         server.transport->session->SetMaximumPayload(route.mtu > 28 ? route.mtu - 28 : 0);
     }
@@ -708,18 +656,8 @@ void NetworkRuntime::Impl::Summary() {
     const auto now = Clock::now();
     if (now - lastSummary < std::chrono::seconds(5)) return;
     lastSummary = now;
-#ifdef MIGA_WINPKFILTER
     if (const auto count = filter.TakeUnconfirmed())
         logger->log(LOGGER_LEVEL_WARNING, "winpkfilter_send_unconfirmed frames=" + std::to_string(count));
-#endif
-    const auto tunnelSends = tunnel.TakeCounters();
-    const auto reinjections = reinject.TakeCounters();
-    const auto rejected = tunnelSends.overflowSubmissions + reinjections.overflowSubmissions;
-    if (rejected) logger->log(LOGGER_LEVEL_WARNING, "send_pool_full rejected_submissions=" + std::to_string(rejected) +
-        " rejected_packets=" + std::to_string(tunnelSends.overflowPackets + reinjections.overflowPackets));
-    const auto failed = tunnelSends.failedSubmissions + reinjections.failedSubmissions;
-    if (failed) logger->log(LOGGER_LEVEL_WARNING, "send_failures failed_submissions=" + std::to_string(failed) +
-        " failed_packets=" + std::to_string(tunnelSends.failedPackets + reinjections.failedPackets));
     const auto ownerFailures = directory.TakeCapacityFailures();
     if (ownerFailures) logger->log(LOGGER_LEVEL_WARNING, "socket_owner_capacity count=" + std::to_string(ownerFailures));
     for (const auto& entry : dropSamples)
@@ -770,9 +708,6 @@ void NetworkRuntime::Impl::Summary() {
     logDelay("inbound", inboundDelay);
     logger->logLazy(LOGGER_LEVEL_DEBUG, [&] {
         return "runtime_counters captured=" + std::to_string(captured.exchange(0)) +
-            " direct=" + std::to_string(reinjections.directCompleted) +
-            " direct_selected=" + std::to_string(reinjections.directSelected) +
-            " direct_submitted=" + std::to_string(reinjections.directSubmitted) +
             " tunnel=" + std::to_string(sentTunnel.exchange(0)) +
             " deferred=" + std::to_string(deferred.exchange(0)) + " dropped=" + std::to_string(dropped.exchange(0));
     });
@@ -1485,12 +1420,10 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, PacketCon
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
         bytes = outerReassembled.data(); size = outerReassembled.size();
         if (config->dnsResolverEnabled) address.TCPChecksum = address.UDPChecksum = 0;
-#ifdef MIGA_WINPKFILTER
         if (address.Outbound && !UpdateChecksums(bytes, static_cast<UINT>(size), address)) {
             Drop("winpkfilter_checksum_failed");
             return;
         }
-#endif
     }
     PacketView view;
     if (!view.Read(bytes, size)) {
@@ -1686,58 +1619,6 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, PacketContext address, const
     Defer(bytes, view.length, address, view, {capturedAt, waitedForRoute || result.action != FlowTable::Action::Send});
 }
 
-bool NetworkRuntime::Impl::SwitchNetworkFilter(const Configuration& next) {
-#ifdef MIGA_WINPKFILTER
-    (void)next;
-    return true;
-#else
-    if (network == INVALID_HANDLE_VALUE) return true;
-    auto filter = DirectIp::NetworkFilter(next);
-    if (networkFilter == filter) return true;
-    const INT16 priority = networkPriority == 0 ? 1 : 0;
-    const auto replacement = api.open(filter.c_str(), WINDIVERT_LAYER_NETWORK, priority, 0);
-    if (replacement == INVALID_HANDLE_VALUE) {
-        Error("network_filter_open_failed", GetLastError());
-        return false;
-    }
-    if (!api.shutdown(network, WINDIVERT_SHUTDOWN_RECV)) {
-        const auto error = GetLastError();
-        api.close(replacement);
-        Error("network_filter_shutdown_failed", error);
-        return false;
-    }
-    retiringNetwork = std::exchange(network, replacement);
-    networkPriority = priority;
-    networkFilter = std::move(filter);
-    return true;
-#endif
-}
-
-bool NetworkRuntime::Impl::FinishRetiredReceive(const Receive& receive, DWORD error) {
-    if (error != ERROR_NO_DATA || retiringNetwork == INVALID_HANDLE_VALUE || receive.handle != retiringNetwork)
-        return false;
-    api.close(std::exchange(retiringNetwork, INVALID_HANDLE_VALUE));
-    return true;
-}
-
-bool NetworkRuntime::Impl::Issue(Receive& receive) {
-    receive.api = &api;
-    receive.handle = retiringNetwork != INVALID_HANDLE_VALUE ? retiringNetwork : network;
-    if (!receive.operation.hEvent) return false;
-    ResetEvent(receive.operation.hEvent);
-    receive.addressLength = static_cast<UINT>(sizeof(receive.addresses));
-    receive.length = 0; receive.ready = receive.pending = false;
-    if (api.receive(receive.handle, receive.data.data(), static_cast<UINT>(receive.data.size()), &receive.length,
-        0, receive.addresses.data(), &receive.addressLength, &receive.operation)) {
-        receive.observed = Clock::now();
-        receive.ready = true;
-    }
-    else if (GetLastError() == ERROR_IO_PENDING) receive.pending = true;
-    else if (FinishRetiredReceive(receive, GetLastError())) return Issue(receive);
-    else {ReceiveError("network_receive_failed"); return false;}
-    return true;
-}
-
 void NetworkRuntime::Impl::PublishConfiguration(std::shared_ptr<const Configuration> next) {
     std::lock_guard lock(publicationMutex);
     if (const auto previous = published.load()) {
@@ -1794,17 +1675,7 @@ std::string NetworkRuntime::Impl::RequestProfileAdmin(const std::string& profile
 }
 
 void NetworkRuntime::Impl::ApplyPrepared() {
-    if (!prepared || retiringNetwork != INVALID_HANDLE_VALUE) return;
-    tunnel.Reap(); reinject.Reap();
-    if (tunnel.Busy() || reinject.Busy()) return;
-    if (!SwitchNetworkFilter(*prepared->config)) {
-        preparingSessions.store({});
-        if (prepared->completion) prepared->completion->set_value(std::nullopt);
-        prepared.reset();
-        ResumeRoutes();
-        for (auto& entry : waiting) {entry.second.outstanding = false; Request(entry.first);}
-        return;
-    }
+    if (!prepared) return;
     if (!prepared->config->dnsResolverEnabled) {
         auto& next = *prepared->config;
         next.dnsResolverReservedThrough = (std::max)(next.dnsResolverReservedThrough, syntheticDns.LastAllocated());
@@ -1852,15 +1723,7 @@ void NetworkRuntime::Impl::ApplyPrepared() {
 }
 
 void NetworkRuntime::Impl::NetworkLoop() {
-#ifndef MIGA_WINPKFILTER
-    std::array<Receive, 2> receive;
-    size_t index = 0;
-    if (!Issue(receive[index])) {Halt(); return;}
-    size_t consecutiveBatchErrors = 0;
-    uint64_t totalBatchErrors = 0;
-#endif
     while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
-        tunnel.Reap(); reinject.Reap();
         std::function<void()> command;
         for (size_t i = 0; i < 32 && networkCommands.Pop(command); ++i) {command(); command = {};}
         ApplyPrepared();
@@ -1874,7 +1737,6 @@ void NetworkRuntime::Impl::NetworkLoop() {
             DrainReady(); ExpireWaiting(); DrainSessions();
             if (Clock::now() >= routeWaiting.Deadline()) ResumeRoutes();
         }
-#ifdef MIGA_WINPKFILTER
         if (!prepared && filter.Wait(0) < WAIT_ABANDONED_0) {
             const auto observed = Clock::now();
             if (!filter.Read([&](uint8_t* bytes, size_t size, PacketContext address) {
@@ -1886,97 +1748,8 @@ void NetworkRuntime::Impl::NetworkLoop() {
             logger->recordDelay(NetworkWarning::BatchProcessing, observed);
         }
         if (!filter.Flush()) Error("winpkfilter_send_failed", GetLastError());
-#else
-        auto& current = receive[index];
-        if (current.pending && WaitForSingleObject(current.operation.hEvent, 0) == WAIT_OBJECT_0) {
-            DWORD bytes = 0;
-            if (!api.result(current.handle, &current.operation, &bytes, FALSE)) {
-                const auto error = GetLastError();
-                if (error == ERROR_IO_INCOMPLETE) {
-                    ResetEvent(current.operation.hEvent);
-                } else {
-                    current.pending = false;
-                    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT &&
-                        (error == ERROR_OPERATION_ABORTED || error == ERROR_NO_DATA)) {
-                        break;
-                    }
-                    if (FinishRetiredReceive(current, error)) {
-                        if (!Issue(current)) break;
-                        continue;
-                    }
-                    Error("network_receive_failed", error);
-                    break;
-                }
-            } else {
-                current.observed = Clock::now();
-                current.length = bytes; current.pending = false; current.ready = true;
-            }
-        }
-        if (current.ready && (!prepared || retiringNetwork != INVALID_HANDLE_VALUE)) {
-            const auto filled = index;
-            index ^= 1;
-            if (!Issue(receive[index])) break;
-            auto& batch = receive[filled];
-            batch.ready = false;
-            const auto began = Clock::now();
-            BatchScope senders(reinject, tunnel, logger);
-
-            const auto addressBytes = size_t(batch.addressLength);
-            const auto dataBytes = size_t(batch.length);
-            const auto addressCount = addressBytes / sizeof(WINDIVERT_ADDRESS);
-            size_t parsed = 0;
-            const char* invalid = nullptr;
-            if (addressBytes > sizeof(batch.addresses)) invalid = "address_length";
-            else if (addressBytes % sizeof(WINDIVERT_ADDRESS)) invalid = "address_alignment";
-            else if (addressBytes == 0 && dataBytes != 0) invalid = "missing_addresses";
-            else if (addressBytes != 0 && dataBytes == 0) invalid = "empty_payload";
-            else if (dataBytes > batch.data.size()) invalid = "payload_overrun";
-            else {
-                size_t offset = 0;
-                while (parsed < addressCount) {
-                    const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
-                    if (!length) {invalid = "packet_length"; break;}
-                    offset += length;
-                    ++parsed;
-                }
-                if (!invalid && offset != dataBytes) invalid = "length_sum";
-            }
-
-            size_t offset = 0;
-            for (size_t i = 0; i < parsed; ++i) {
-                const auto length = Ipv4BatchPacketLength(batch.data.data(), dataBytes, offset);
-                PacketReceived(batch.data.data() + offset, length, FromWinDivert(batch.addresses[i]), batch.observed);
-                offset += length;
-            }
-
-            if (invalid) {
-                ++consecutiveBatchErrors;
-                ++totalBatchErrors;
-                if (consecutiveBatchErrors == 1) {
-                    logger->log(LOGGER_LEVEL_ERROR,
-                        "network_batch_invalid addresses=" + std::to_string(addressCount) +
-                        " parsed=" + std::to_string(parsed) +
-                        " dropped=" + std::to_string(addressCount - parsed) +
-                        " reason=" + invalid);
-                }
-                senders.Finish();
-                if (consecutiveBatchErrors >= MaximumConsecutiveBatchErrors) {
-                    logger->log(LOGGER_LEVEL_ERROR,
-                        "network_batch_unusable consecutive=" + std::to_string(consecutiveBatchErrors) +
-                        " total=" + std::to_string(totalBatchErrors));
-                    Halt();
-                    break;
-                }
-                continue;
-            }
-            consecutiveBatchErrors = 0;
-            senders.Finish();
-            logger->recordDelay(NetworkWarning::BatchProcessing, began);
-            continue;
-        }
-#endif
         const auto now = Clock::now();
-        const bool busy = tunnel.Busy() || reinject.Busy() || prepared.has_value();
+        const bool busy = prepared.has_value();
         const auto due = prepared ? now + std::chrono::milliseconds(10) :
             (std::min)(waitingDeadlines.Next(now + std::chrono::hours(24)), routeWaiting.Deadline());
         auto wait = static_cast<DWORD>((std::min)(int64_t(busy ? 10 : INFINITE - 1),
@@ -1984,33 +1757,18 @@ void NetworkRuntime::Impl::NetworkLoop() {
         if (!sessionWaiting.empty()) wait = (std::min)(wait, DWORD(20));
         if (!readyWaiting.empty() && !prepared) wait = 0;
         if (!classificationRetries.empty() && !prepared) wait = (std::min)(wait, DWORD(1));
-#ifdef MIGA_WINPKFILTER
         HANDLE events[]{stop, networkCommands.Event()};
         if ((prepared ? WaitForMultipleObjects(2, events, FALSE, wait) :
             filter.Wait(wait, stop, events[1])) == WAIT_FAILED) break;
-#else
-        HANDLE events[]{stop, receive[index].operation.hEvent, networkCommands.Event()};
-        if (receive[index].ready) WaitForSingleObject(stop, wait);
-        else WaitForMultipleObjects(3, events, FALSE, wait);
-#endif
     }
     Halt();
-#ifndef MIGA_WINPKFILTER
-    api.shutdown(network, WINDIVERT_SHUTDOWN_RECV);
-    for (auto& item : receive) if (item.pending) {
-        api.cancel(item.handle, &item.operation); DWORD bytes = 0; api.result(item.handle, &item.operation, &bytes, TRUE); item.pending = false;
-    }
-#endif
-    tunnel.RequestStop(); reinject.RequestStop(); tunnel.Drain(); reinject.Drain();
 }
 
 bool NetworkRuntime::Impl::Start() {
     if (running.load() && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) return true;
     if (!stop) return false;
     Stop();
-#ifdef MIGA_WINPKFILTER
     startupFailure = CaptureState::Healthy;
-#endif
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
     winsock = true;
@@ -2019,7 +1777,7 @@ bool NetworkRuntime::Impl::Start() {
     outboundDelay = {}; inboundDelay = {};
     ResetEvent(stop);
     networkCommands.Reset(); classifierCommands.Reset(); windowsCommands.Reset(); socketCommands.Reset();
-    if (windowsRoutes.Start() != NO_ERROR || !reinject.Reset() || !tunnel.Reset()) return false;
+    if (windowsRoutes.Start() != NO_ERROR) return false;
     const auto dnsEnabled = restartRules ? restartDnsResolverEnabled : initial->GetDnsResolverEnabled();
     const auto dnsGuard = syntheticDns.Preflight(dnsEnabled);
     if (!dnsGuard) {
@@ -2027,14 +1785,12 @@ bool NetworkRuntime::Impl::Start() {
         Stop();
         return false;
     }
-#ifdef MIGA_WINPKFILTER
     bindingsRevision.store(windowsRoutes.Revision());
     if (!filter.Open()) {
         startupFailure = filter.Failure();
         Error("winpkfilter_open_failed", GetLastError());
         return false;
     }
-#endif
     config = Prepare(restartRules ? *restartRules : initial->GetServers(),
         restartRules ? restartMss : initial->GetTunnelMaxMss(),
         restartRules ? restartLogLevel : initial->GetLogLevel(),
@@ -2042,21 +1798,13 @@ bool NetworkRuntime::Impl::Start() {
         dnsEnabled, *dnsGuard, {}, routes);
     if (!config) return false;
     published.store(config);
-    socket = socketApi.open("protocol == 6 or protocol == 17", WINDIVERT_LAYER_SOCKET, 0,
+    socket = WinDivertOpen("protocol == 6 or protocol == 17", WINDIVERT_LAYER_SOCKET, 0,
         WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
     if (socket == INVALID_HANDLE_VALUE) {Error("socket_open_failed", GetLastError()); return false;}
     ConfigureProbes();
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
-#ifndef MIGA_WINPKFILTER
-    networkFilter = DirectIp::NetworkFilter(*config);
-    networkPriority = 0;
-    network = api.open(networkFilter.c_str(), WINDIVERT_LAYER_NETWORK, networkPriority, 0);
-    if (network == INVALID_HANDLE_VALUE) {Error("network_open_failed", GetLastError()); socketApi.close(socket); socket = INVALID_HANDLE_VALUE; return false;}
-#endif
-    reinject.SetErrorHandler([this](DWORD code) {Error("reinject_send_failed", code);});
-    tunnel.SetErrorHandler([this](DWORD code) {Error("tunnel_send_failed", code);});
     running.store(true);
     classifierThread = std::thread([this] {Worker(classifierCommands, &Impl::DnsWait);});
     windowsThread = std::thread([this] {Worker(windowsCommands);});
@@ -2064,7 +1812,6 @@ bool NetworkRuntime::Impl::Start() {
     networkThread = std::thread([this] {
         try {NetworkLoop();} catch (...) {
             Error("network_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();
-            tunnel.RequestStop(); reinject.RequestStop(); tunnel.Drain(); reinject.Drain();
         }
     });
     profiles.Start([this](const std::string& profile) {
@@ -2148,7 +1895,7 @@ bool NetworkRuntime::Impl::Start() {
 }
 
 void NetworkRuntime::Impl::Stop() {
-    const bool active = running.load() || networkThread.joinable() || network != INVALID_HANDLE_VALUE || socket != INVALID_HANDLE_VALUE;
+    const bool active = running.load() || networkThread.joinable() || socket != INVALID_HANDLE_VALUE;
     running.store(false);
     SetEvent(stop);
     PublishConfiguration({});
@@ -2159,14 +1906,10 @@ void NetworkRuntime::Impl::Stop() {
         if (thread->joinable()) thread->join();
     diagnostics.Stop();
     if (active) {lastSummary = Clock::now() - std::chrono::seconds(5); Summary();}
-#ifdef MIGA_WINPKFILTER
     filter.Close();
-#endif
     windowsRoutes.Stop();
-    if (retiringNetwork != INVALID_HANDLE_VALUE) api.close(std::exchange(retiringNetwork, INVALID_HANDLE_VALUE));
-    if (network != INVALID_HANDLE_VALUE) api.close(network);
     if (socket != INVALID_HANDLE_VALUE) socketApi.close(socket);
-    network = socket = INVALID_HANDLE_VALUE;
+    socket = INVALID_HANDLE_VALUE;
     networkCommands.Reset(); classifierCommands.Reset(); windowsCommands.Reset(); socketCommands.Reset();
     waiting.clear(); waitingPorts.clear(); waitingDeadlines.Clear(); pendingPackets = pendingBytes = 0;
     readyWaiting.clear(); classificationRetries.clear(); routeRefreshPending.store(false); processes.Clear();

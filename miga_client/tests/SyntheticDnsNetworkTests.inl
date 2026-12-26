@@ -179,18 +179,11 @@
             UpdateChecksums(data, 28, packet.address);
             return packet;
         };
-        const auto captured = [](const Packet& packet) {
-            const auto address = ToWinDivert(packet.address);
-            return WinDivertHelperEvalFilter(DirectIp::Filter, packet.bytes->data(),
-                static_cast<UINT>(packet.bytes->size()), &address);
-        };
         auto echo = other(1, local, tunnelIp, 8, 10);
-        assert(captured(echo) && !captured(other(1, local, real, 8, 10)));
         before = submissions.size();
         receive(echo);
         assert(submissions.size() == before + 1 && submissions.back() == *other(1, local, real, 8, 10).bytes);
         const auto reply = other(1, real, local, 0, 10);
-        assert(captured(reply));
         auto unrelated = other(1, real, local, 0, 11);
         receive(unrelated);
         assert(submissions.back() == *unrelated.bytes);
@@ -214,7 +207,6 @@
         receive(expiredHop(submissions.back()));
         assert(submissions.back() == *expiredHop(*other(1, local, tunnelIp, 8, 12).bytes).bytes);
         auto generic = other(47, local, tunnelIp, 0, 0);
-        assert(captured(generic));
         receive(generic);
         assert(submissions.back() == *other(47, local, real, 0, 0).bytes);
         receive(other(47, real, local, 0, 0));

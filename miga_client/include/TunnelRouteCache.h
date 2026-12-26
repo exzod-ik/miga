@@ -17,14 +17,12 @@ public:
         uint32_t source = 0;
         uint64_t interfaceLuid = 0;
         uint32_t nextHop = 0;
-#ifdef MIGA_WINPKFILTER
         uint32_t index = 0;
         std::array<uint8_t, 6> sourceMac{}, nextMac{};
         bool HasEthernet() const {
             return index && interfaceLuid && source && !(nextMac.front() & 1) && !(sourceMac.front() & 1) &&
                 nextMac != std::array<uint8_t, 6>{} && sourceMac != std::array<uint8_t, 6>{};
         }
-#endif
         bool operator==(const Path&) const = default;
     };
     struct Route {
@@ -32,19 +30,13 @@ public:
         uint32_t mtu = 0;
         uint64_t revision = 0;
         std::chrono::steady_clock::time_point checked{};
-#ifdef MIGA_WINPKFILTER
         uint64_t resumeEpoch = 0;
         bool RequiresResume(const Route& previous) const {
             return mtu && path.HasEthernet() &&
                 (!previous.mtu || path != previous.path || resumeEpoch != previous.resumeEpoch);
         }
-#endif
         bool Ready(uint64_t current, std::chrono::steady_clock::time_point now) const {
-#ifdef MIGA_WINPKFILTER
             if (!path.HasEthernet() || now - checked >= std::chrono::seconds(5)) return false;
-#else
-            (void)now;
-#endif
             return mtu && revision == current;
         }
     };

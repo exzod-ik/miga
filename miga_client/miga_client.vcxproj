@@ -276,7 +276,7 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
   <ItemGroup>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\AsyncTunnelSender.cpp" />
+    <ClCompile Include="$(MigaNdisApiDirectory)\ndisapi\ndisapi.cpp" />
     <ClCompile Include="src\Ipv4Batch.cpp" />
     <ClCompile Include="src\PacketBufferPool.cpp" />
     <ClCompile Include="src\PacketTypes.cpp" />
@@ -296,6 +296,18 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClCompile Include="src\runtime\WindowsSnapshot.cpp" />
     <ClInclude Include="src\NetworkRuntimeImpl.h" />
   </ItemGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(MigaNdisApiDirectory)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <Target Name="CheckNdisApi" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(MigaNdisApiDirectory)' == '' Or !Exists('$(MigaNdisApiDirectory)\ndisapi\ndisapi.cpp')" Text="Set MigaNdisApiDirectory to the NDISAPI SDK source root (ab5e2fb7d13884c11fc02b56c65b17ada8cc12bc)." />
+  </Target>
+  <Target Name="CopyNdisApiLicense" AfterTargets="Build">
+    <Copy SourceFiles="$(MigaNdisApiDirectory)\LICENSE" DestinationFiles="$(OutDir)NDISAPI-LICENSE.txt" SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

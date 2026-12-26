@@ -1,6 +1,7 @@
 #include "../src/NetworkRuntimeImpl.h"
 #include "V2Transport.h"
 #include "runtime/ProcessHistory.h"
+#include "Ipv4Batch.h"
 
 static miga::v2::ProtocolV2Session& Native(const std::shared_ptr<miga::runtime::ClientSession>& session) {
     return dynamic_cast<miga::v2::V2Transport&>(*session).native;
@@ -289,18 +290,53 @@ struct SyntheticDnsResolverTestAccess {
 };
 }
 
+inline PacketContext FromWinDivert(const WINDIVERT_ADDRESS& value) {
+    return {value.Timestamp, {value.Network.IfIdx, value.Network.SubIfIdx},
+        value.Outbound != 0, value.Loopback != 0, value.IPv6 != 0,
+        value.IPChecksum != 0, value.TCPChecksum != 0, value.UDPChecksum != 0,
+        value.Impostor != 0, value.Sniffed != 0};
+}
+
+inline bool SubmitWinDivert(HANDLE network, AsyncTunnelSender& sender, const IpBatch& batch,
+    AsyncTunnelSender::Completion completion) {
+    auto address = ToWinDivert(batch.address);
+    std::array<WINDIVERT_ADDRESS, 64> fragments;
+    if (batch.count > fragments.size() || !batch.count) {
+        if (completion) completion(false);
+        return false;
+    }
+    const auto* addresses = &address;
+    if (batch.count > 1) {
+        std::fill_n(fragments.begin(), batch.count, address);
+        addresses = fragments.data();
+    }
+    if (completion)
+        return sender.SendObserved(network, batch.data, batch.size, addresses, batch.count, std::move(completion),
+            batch.timing, batch.direct);
+    return sender.Send(network, batch.data, batch.size, addresses, batch.count, batch.timing, batch.direct);
+}
+
 struct NetworkRuntimeTests {
 #include "SyntheticDnsNetworkTests.inl"
     using Impl = NetworkRuntime::Impl;
-    static std::unique_ptr<Impl> Fixture(Logger& logger, ConfigManager& source) {
-        auto runtime = std::make_unique<Impl>(&source, &logger);
+    struct TestRuntime : Impl {
+        using Impl::Impl;
+        AsyncTunnelSender reinject, tunnel;
+    };
+    static std::unique_ptr<TestRuntime> Fixture(Logger& logger, ConfigManager& source) {
+        auto runtime = std::make_unique<TestRuntime>(&source, &logger);
         runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
         runtime->published.store(runtime->config);
+        runtime->packetOutput = [fixture = runtime.get()](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
+            return SubmitWinDivert(INVALID_HANDLE_VALUE, batch.path ? fixture->tunnel : fixture->reinject, batch, std::move(completion));
+        };
+        runtime->tunnel.SetSubmissionHandler([fixture = runtime.get()](auto packets, auto time) {fixture->outboundDelay.Record(packets, time);});
+        runtime->reinject.SetSubmissionHandler([fixture = runtime.get()](auto packets, auto time) {fixture->inboundDelay.Record(packets, time);});
         assert(runtime->reinject.Reset() && runtime->tunnel.Reset());
         AsyncTunnelSender::Api api; api.send = SendMock;
         runtime->reinject.SetApi(api); runtime->tunnel.SetApi(api);
         for (const auto& server : runtime->config->servers)
-            runtime->routes[server.transport->id] = {{htonl(0xc0000201)}, 1500, runtime->windowsRoutes.Revision(), Clock::now()};
+            runtime->routes[server.transport->id] = {{htonl(0xc0000201), 1, 0, 1, {2, 1}, {2, 2}}, 1500, runtime->windowsRoutes.Revision(), Clock::now()};
         return runtime;
     }
     static void AdminLifecycle(Logger& logger, ConfigManager& source) {
@@ -414,33 +450,28 @@ struct NetworkRuntimeTests {
         const auto refresh = [&](const TunnelRouteCache::Route& route, bool resume) {
             auto updates = runtime->routes;
             updates[1] = route;
+            updates[1].checked = Clock::now();
             runtime->ApplyRoutes(*runtime->config, std::move(updates));
             assert(Access::TakeResume(session) == resume);
             assert(!Access::TakeResume(other));
         };
         auto route = runtime->routes.at(1);
-        ++route.revision;
         route.mtu = 1400;
         refresh(route, false);
         assert(Access::MaximumPayload(session) == 1372);
 
-        ++route.revision;
         route.path.interfaceLuid = 42;
         refresh(route, true);
-        ++route.revision;
         route.path.nextHop = htonl(0xc00002fe);
         refresh(route, true);
-        ++route.revision;
         route.path.source = htonl(0xc0000202);
         refresh(route, true);
 
-        refresh({{}, 0, ++route.revision, Clock::now()}, false);
+        refresh({{}, 0, route.revision, Clock::now()}, false);
         assert(!runtime->routes.at(1).mtu && Access::MaximumPayload(session) == 0);
-        assert(runtime->routes.at(1).path == route.path);
-        ++route.revision;
-        refresh(route, false);
-        refresh({{}, 0, ++route.revision, Clock::now()}, false);
-        ++route.revision;
+        assert(runtime->routes.at(1).path.source == route.path.source);
+        refresh(route, true);
+        refresh({{}, 0, route.revision, Clock::now()}, false);
         route.path.nextHop = htonl(0xc00002fd);
         refresh(route, true);
     }
@@ -573,115 +604,7 @@ struct NetworkRuntimeTests {
         submissions.clear();
         std::cout << "Alternative protocol round trip passed" << std::endl;
     }
-    static void NetworkFilterTests() {
-        const char* error = nullptr;
-        UINT position = 0;
-        if (!WinDivertHelperCompileFilter(DirectIp::Filter, WINDIVERT_LAYER_NETWORK, nullptr, 0, &error, &position))
-            throw std::runtime_error("WinDivert filter at " + std::to_string(position) + ": " + (error ? error : "invalid"));
-        auto config = ConfigurationFixture();
-        const auto split = DirectIp::NetworkFilter(config);
-        config.dnsResolverEnabled = true;
-        Check(DirectIp::NetworkFilter(config) == DirectIp::Filter, "resolver needs reverse translation");
-        config.dnsResolverEnabled = false;
-        config.fullRoutingServerId = 1;
-        Check(DirectIp::NetworkFilter(config) == DirectIp::Filter, "full routing needs inbound checks");
-        config.fullRoutingServerId = 0;
-        const auto captured = [](const Packet& packet, const char* filter = DirectIp::Filter) {
-            const auto address = ToWinDivert(packet.address);
-            return WinDivertHelperEvalFilter(filter, packet.bytes->data(),
-                static_cast<UINT>(packet.bytes->size()), &address) != FALSE;
-        };
-        for (size_t count : {0, 2, 128, 129}) {
-            config.inboundPorts.clear();
-            for (size_t i = count; i; --i) config.inboundPorts.emplace(static_cast<uint16_t>(60000 + i), i);
-            const auto filter = DirectIp::NetworkFilter(config);
-            if (!WinDivertHelperCompileFilter(filter.c_str(), WINDIVERT_LAYER_NETWORK, nullptr, 0, &error, &position))
-                throw std::runtime_error("split filter at " + std::to_string(position) + ": " + (error ? error : "invalid"));
-            if (count == 2) Check(filter == split, "tunnel order must not affect the filter");
-            auto packet = MakePacket(false, 20001, 60001);
-            packet.address.Outbound = 0;
-            Check(captured(packet, filter.c_str()) == (count != 0), "first tunnel port");
-            Write16(packet.bytes->data() + 22, static_cast<uint16_t>(60000 + count));
-            Check(captured(packet, filter.c_str()) == (count != 0), "last tunnel port");
-        }
-        for (bool tcp : {true, false}) {
-            auto packet = MakePacket(tcp);
-            auto* data = packet.bytes->data();
-            Write32(data + 12, 0xc0a80102);
-            for (uint32_t boundary : {0x0a000000u, 0x0b000000u, 0x7f000000u, 0x80000000u, 0xa9fe0000u,
-                    0xa9ff0000u, 0xac100000u, 0xac200000u, 0xc0a80000u, 0xc0a90000u, 0xe0000000u,
-                    0xf0000000u, 0xffffffffu, 0xc6120000u, 0xc6140000u}) {
-                for (auto ip : {boundary - 1, boundary}) {
-                    Write32(data + 16, ip);
-                    Check(captured(packet) == !Local(ip), "IPv4 filter disagrees with local routing");
-                    Check(captured(packet, split.c_str()) == captured(packet), "split outbound IPv4 changed");
-                }
-            }
-            Write32(data + 16, 0x7f000001);
-            packet.address.Loopback = 1;
-            Check(!captured(packet), "localhost bypass");
-            packet.address.Loopback = 0;
-            Write32(data + 16, 0xc0a80101);
-            Write16(data + 22, 53);
-            Check(captured(packet) == !tcp, "local UDP DNS must reach the resolver");
-            Write16(data + 22, 5000);
-            packet.address.Outbound = 0;
-            Check(captured(packet), "private unicast reply may need reverse translation");
-            for (auto ip : {0xe00000fbu, 0xffffffffu}) {
-                Write32(data + 16, ip);
-                Check(!captured(packet), "local multicast and broadcast bypass");
-                Write32(data + 12, 0xcb007101);
-                Check(captured(packet), "public source must reach full routing checks");
-                Write32(data + 12, 0xc0a80102);
-            }
-            Write32(data + 16, 0xc0a80103);
-            Write32(data + 12, 0xcb007101);
-            Check(captured(packet), "public TCP or UDP and tunnel replies");
-            Check(!captured(packet, split.c_str()), "direct inbound must bypass split capture");
-            if (tcp) {
-                for (auto flags : {0x10, 0x18, 0x11, 0x04}) {
-                    data[33] = static_cast<uint8_t>(flags);
-                    Check(captured(packet, split.c_str()) == ((flags & 5) != 0), "inbound TCP close flags");
-                }
-                data[33] = 0x10;
-            } else {
-                Write16(data + 20, 53);
-                Check(captured(packet, split.c_str()), "split DNS reply");
-            }
-            for (auto port : {67, 68}) {
-                Write16(data + 20, static_cast<uint16_t>(port));
-                Check(captured(packet) == tcp, "IPv4 DHCP exclusion only applies to UDP");
-            }
-            auto& v6 = *packet.bytes;
-            v6.assign(tcp ? 60 : 48, 0);
-            v6[0] = 0x60; v6[5] = tcp ? 20 : 8; v6[6] = tcp ? 6 : 17; v6[7] = 64;
-            if (tcp) v6[52] = 0x50;
-            else v6[45] = 8;
-            packet.address.IPv6 = 1;
-            for (bool outbound : {false, true}) {
-                packet.address.Outbound = outbound;
-                v6[outbound ? 8 : 24] = 0x20;
-                Write16(v6.data() + 40, 5000); Write16(v6.data() + 42, 443);
-                v6[outbound ? 24 : 8] = 0x20;
-                Check(captured(packet, split.c_str()) == outbound, "split IPv6 direction");
-                if (!outbound && tcp) {
-                    v6[53] = 0x11;
-                    Check(captured(packet, split.c_str()), "IPv6 FIN");
-                    v6[53] = 0;
-                }
-                for (auto prefix : {0, 0x1f, 0x20, 0x3f, 0x40, 0xfd, 0xfe, 0xff}) {
-                    v6[outbound ? 24 : 8] = static_cast<uint8_t>(prefix);
-                    Check(captured(packet) == ((prefix & 0xe0) == 0x20), "IPv6 remote address filter");
-                }
-                v6[outbound ? 24 : 8] = 0xfd;
-                Write16(v6.data() + (outbound ? 42 : 40), 53);
-                Check(captured(packet) == !tcp, "IPv6 local DNS exception");
-                Check(captured(packet, split.c_str()) == !tcp, "split IPv6 DNS exception");
-            }
-        }
-    }
     static void Run() {
-        NetworkFilterTests();
         Logger logger; logger.enable(LOGGER_LEVEL_NONE, false); ConfigManager source(&logger);
         AlternativeProtocol(logger, source);
         RouteRefresh(logger, source);
@@ -888,7 +811,7 @@ struct NetworkRuntimeTests {
         assert(!runtime->flows.Reverse(wire, 1, 210, Clock::now()));
         runtime->routes[2] = {};
         Receive(*runtime, translated); assert(runtime->routeWaiting.size() == 1);
-        runtime->routes[2] = {{htonl(0xc0000201)}, 1500, runtime->windowsRoutes.Revision(), Clock::now()};
+        runtime->routes[2] = {{htonl(0xc0000201), 1, 0, 1, {2, 1}, {2, 2}}, 1500, runtime->windowsRoutes.Revision(), Clock::now()};
         runtime->ResumeRoutes(); assert(runtime->routeWaiting.empty());
         auto reply = MakePacket(true, 443, 5002);
         Write32(reply.bytes->data() + 12, 0xcb007150); Write32(reply.bytes->data() + 16, 0xc0000201);
@@ -943,13 +866,9 @@ struct NetworkRuntimeTests {
         LocalDnsTests(logger, source);
         SyntheticDnsNetworkTests(logger, source);
         ResolverReloadTests(logger, source);
-        FilterReloadTests(logger, source);
         FullRoutingTests(logger, source);
         PacketDelayTests();
         BootstrapDnsTests(logger, source);
-        BatchErrorTests(logger, source);
-        BatchUnusableTests(logger, source);
-        LoopTests(logger, source);
         std::cout << "Network runtime routing and DNS tests passed\n";
     }
     static void DelayedConnect(Impl& runtime) {
@@ -1182,118 +1101,14 @@ struct NetworkRuntimeTests {
     }
     static void ReloadTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
-        AsyncTunnelSender::Api api; api.send = PendingSend; api.result = SendResult; api.cancel = CancelSend;
-        runtime->reinject.SetApi(api); runtime->tunnel.SetApi(api);
-        auto packet = MakePacket(false);
-        runtime->Send(packet, {}, false);
-        runtime->Send(packet, {FlowRoute::Kind::Tunnel, 1, 0}, false);
-        assert(pendingSends.size() == 2);
         Impl::Prepared reload;
         reload.config = std::make_shared<Configuration>(*runtime->config); reload.config->version = 2;
         std::swap(reload.config->servers[0], reload.config->servers[1]); reload.config->Index();
         reload.routes = runtime->routes; reload.completion = std::make_shared<std::promise<Impl::ReloadResult>>();
         reload.revision = "applied";
         auto future = reload.completion->get_future(); runtime->prepared.emplace(std::move(reload));
-        runtime->ApplyPrepared(); assert(runtime->config->version == 1);
-        auto pending = pendingSends.begin()->first; SetEvent(pending->hEvent);
-        runtime->ApplyPrepared(); assert(runtime->config->version == 1);
-        for (const auto& item : pendingSends) SetEvent(item.first->hEvent);
         runtime->ApplyPrepared(); assert(runtime->config->version == 2 && future.get() == "applied");
         assert(runtime->config->ById(1)->rules.processRules[0] == "chrome.exe");
-        runtime->Send(packet, {}, false); assert(pendingSends.size() == 1);
-        runtime->reinject.RequestStop(); runtime->reinject.Drain(); assert(pendingSends.empty());
-    }
-    static void FilterReloadTests(Logger& logger, ConfigManager& source) {
-        auto runtime = Fixture(logger, source);
-        static std::vector<HANDLE> closed;
-        static std::vector<INT16> priorities;
-        static std::vector<std::string> filters;
-        static bool failOpen, failShutdown;
-        static HANDLE exhausted;
-        exhausted = nullptr;
-        closed.clear(); priorities.clear(); filters.clear();
-        runtime->api.open = [](const char* filter, WINDIVERT_LAYER layer, INT16 priority, UINT64 flags) -> HANDLE {
-            assert(layer == WINDIVERT_LAYER_NETWORK && flags == 0);
-            if (failOpen) { SetLastError(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
-            filters.emplace_back(filter);
-            priorities.push_back(priority);
-            return reinterpret_cast<HANDLE>(filters.size() + 1);
-        };
-        runtime->api.shutdown = [](HANDLE handle, WINDIVERT_SHUTDOWN how) -> BOOL {
-            assert(how == WINDIVERT_SHUTDOWN_RECV);
-            if (failShutdown) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
-            if (handle == reinterpret_cast<HANDLE>(3)) exhausted = handle;
-            return TRUE;
-        };
-        runtime->api.close = [](HANDLE handle) -> BOOL {closed.push_back(handle); return TRUE;};
-        runtime->api.receive = [](HANDLE handle, void* bytes, UINT capacity, UINT* length, UINT64 flags,
-            WINDIVERT_ADDRESS* addresses, UINT* addressLength, OVERLAPPED* operation) -> BOOL {
-            if (handle == exhausted) { SetLastError(ERROR_NO_DATA); return FALSE; }
-            return ReceiveMock(handle, bytes, capacity, length, flags, addresses, addressLength, operation);
-        };
-        runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
-        runtime->network = reinterpret_cast<HANDLE>(1);
-        runtime->networkFilter = DirectIp::NetworkFilter(*runtime->config);
-        const auto split = runtime->networkFilter;
-        runtime->networkCommands.Reset();
-        runtime->running.store(true);
-        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
-        const auto queueReload = [&](bool enabled, bool removeServer = false) {
-            auto completion = std::make_shared<std::promise<Impl::ReloadResult>>();
-            auto result = completion->get_future();
-            Check(runtime->networkCommands.TryPush([&, enabled, removeServer, completion] {
-                Impl::Prepared next;
-                next.config = std::make_shared<Configuration>(*runtime->config);
-                ++next.config->version;
-                next.config->dnsResolverEnabled = enabled;
-                if (removeServer) {
-                    next.config->servers.pop_back();
-                    next.config->Index();
-                }
-                next.routes = runtime->routes;
-                next.completion = completion;
-                next.revision = "applied";
-                runtime->prepared.emplace(std::move(next));
-            }), "queue filter switch");
-            return result;
-        };
-        const auto applied = [](std::future<Impl::ReloadResult> result) {
-            Check(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready, "filter reload timed out");
-            return result.get().has_value();
-        };
-        const auto reload = [&](bool enabled) {return applied(queueReload(enabled));};
-        const auto pendingOn = [](size_t id) {
-            std::lock_guard lock(receiveMutex);
-            return receiveStates.size() == 1 && receiveStates.begin()->second.handle == reinterpret_cast<HANDLE>(id);
-        };
-        auto pending = WaitReceive();
-        Check(reload(false) && filters.empty(), "unchanged filter was reopened");
-        const auto original = runtime->published.load();
-        failOpen = true;
-        Check(!reload(true) && runtime->published.load() == original && pendingOn(1), "open failure changed config");
-        failOpen = false; failShutdown = true;
-        Check(!reload(true) && runtime->published.load() == original && pendingOn(1) &&
-            closed.size() == 1 && closed.front() == reinterpret_cast<HANDLE>(2), "shutdown rollback");
-        failShutdown = false;
-        Check(reload(true) && filters.size() == 2 && filters.back() == DirectIp::Filter && pendingOn(1), "enable resolver");
-        auto packet = MakePacket(false); packet.address.Outbound = 0;
-        CompleteReceive(pending, *packet.bytes, {ToWinDivert(packet.address)});
-        pending = WaitReceive(pending);
-        Check(pendingOn(1), "old receive queue was abandoned");
-        CompleteReceive(pending, {}, {}, true, ERROR_NO_DATA);
-        WaitFor([&] {return pendingOn(3);}, "did not resume on broad filter");
-        Check(runtime->captured.load() == 1 && closed.back() == reinterpret_cast<HANDLE>(1), "old queue drain");
-        Check(reload(false) && filters.back() == split && priorities.back() != priorities[1], "disable resolver");
-        auto remove = queueReload(false, true);
-        CompleteReceive(WaitReceive(), *packet.bytes, {ToWinDivert(packet.address)});
-        Check(applied(std::move(remove)) && pendingOn(4) && runtime->captured.load() == 2 &&
-            filters.back() != split && filters.back() == DirectIp::NetworkFilter(*runtime->published.load()),
-            "tunnel port change during synchronous drain");
-        runtime->Stop();
-        std::sort(closed.begin(), closed.end());
-        Check(receiveStates.empty() && closed.size() == 5, "stop leaked a receive or filter");
-        for (size_t i = 0; i < closed.size(); ++i)
-            Check(closed[i] == reinterpret_cast<HANDLE>(i + 1), "filter closed twice");
     }
     static void ResolverReloadTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
@@ -1987,150 +1802,6 @@ struct NetworkRuntimeTests {
         assert(runtime->routeWaiting.empty());
         Receive(*runtime, packet); Pump(*runtime);
         assert(submissions.size() == before + 2 && Read32(submissions.back().data() + 16) == 0xc6336401);
-    }
-    static void BatchErrorTests(Logger& logger, ConfigManager& source) {
-        auto runtime = Fixture(logger, source);
-        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
-        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
-        ResetEvent(runtime->stop); runtime->networkCommands.Reset();
-        runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
-        runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
-        Check(runtime->reinject.Reset() && runtime->tunnel.Reset(), "send queues reset");
-        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
-
-        auto packet = MakePacket(false); packet.address.Outbound = 0;
-        const std::vector<uint8_t> one(packet.bytes->begin(), packet.bytes->end());
-        const std::vector<WINDIVERT_ADDRESS> oneAddress{ToWinDivert(packet.address)};
-        auto pending = WaitReceive();
-        const auto capturedAtStart = runtime->captured.load();
-
-        auto reinjectEnds = runtime->reinject.BatchEnds();
-        auto tunnelEnds = runtime->tunnel.BatchEnds();
-        CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
-        WaitFor([&] {
-            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
-        }, "invalid first packet did not close both batches");
-        Check(runtime->captured.load() == capturedAtStart, "invalid first packet reached the runtime");
-        Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "send queues stayed in batch mode");
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, one, oneAddress);
-        WaitFor([&] {return runtime->captured.load() == capturedAtStart + 1;},
-            "correct batch after an invalid first packet was not processed");
-        Check(!runtime->reinject.Batching() && !runtime->tunnel.Batching(), "valid batch left batching mode");
-
-        auto captured = runtime->captured.load();
-        reinjectEnds = runtime->reinject.BatchEnds();
-        tunnelEnds = runtime->tunnel.BatchEnds();
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, {}, oneAddress, false, ERROR_INVALID_HANDLE, 100);
-        WaitFor([&] {
-            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
-        }, "overlong batch did not close both batches");
-        Check(runtime->captured.load() == captured, "overlong batch reached the runtime");
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, one, oneAddress);
-        WaitFor([&] {return runtime->captured.load() == captured + 1;},
-            "correct batch after an overlong batch was not processed");
-
-        captured = runtime->captured.load();
-        reinjectEnds = runtime->reinject.BatchEnds();
-        tunnelEnds = runtime->tunnel.BatchEnds();
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, one, oneAddress, false, ERROR_INVALID_HANDLE, 0,
-            static_cast<UINT>(sizeof(WINDIVERT_ADDRESS) + 1));
-        WaitFor([&] {
-            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
-        }, "misaligned batch did not close both batches");
-        Check(runtime->captured.load() == captured, "misaligned batch reached the runtime");
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, one, oneAddress);
-        WaitFor([&] {return runtime->captured.load() == captured + 1;},
-            "correct batch after a misaligned batch was not processed");
-
-        captured = runtime->captured.load();
-        reinjectEnds = runtime->reinject.BatchEnds();
-        tunnelEnds = runtime->tunnel.BatchEnds();
-        auto partial = one;
-        partial.resize(partial.size() + 3, 0);
-        const std::vector<WINDIVERT_ADDRESS> twoAddresses{ToWinDivert(packet.address), ToWinDivert(packet.address)};
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, partial, twoAddresses);
-        WaitFor([&] {
-            return runtime->captured.load() == captured + 1;
-        }, "valid prefix before a corrupt packet was not forwarded");
-        WaitFor([&] {
-            return runtime->reinject.BatchEnds() > reinjectEnds && runtime->tunnel.BatchEnds() > tunnelEnds;
-        }, "partially corrupt batch did not close both batches");
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, one, oneAddress);
-        WaitFor([&] {return runtime->captured.load() == captured + 2;},
-            "correct batch after a partially corrupt batch was not processed");
-
-        pending = WaitReceive(pending);
-        CompleteReceive(pending, {}, {}, true, ERROR_INVALID_HANDLE);
-        WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},
-            "fatal receive failure did not halt the network loop");
-        runtime->networkThread.join();
-        runtime->Stop();
-        Check(receiveStates.empty(), "pending receives survived the fatal loop exit");
-    }
-    static void BatchUnusableTests(Logger& logger, ConfigManager& source) {
-        auto runtime = Fixture(logger, source);
-        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
-        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
-        ResetEvent(runtime->stop); runtime->networkCommands.Reset();
-        runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
-        runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
-        Check(runtime->reinject.Reset() && runtime->tunnel.Reset(), "send queues reset");
-        runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
-
-        auto packet = MakePacket(false); packet.address.Outbound = 0;
-        const std::vector<WINDIVERT_ADDRESS> oneAddress{ToWinDivert(packet.address)};
-        auto pending = WaitReceive();
-        for (size_t i = 0; i < Impl::MaximumConsecutiveBatchErrors; ++i) {
-            CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
-            if (i + 1 < Impl::MaximumConsecutiveBatchErrors) pending = WaitReceive(pending);
-        }
-        WaitFor([&] {return WaitForSingleObject(runtime->stop, 0) == WAIT_OBJECT_0;},
-            "a run of corrupt batches did not stop the network loop");
-        runtime->networkThread.join();
-        runtime->Stop();
-        Check(receiveStates.empty(), "pending receives survived the unusable-batch stop");
-    }
-    static void LoopTests(Logger& logger, ConfigManager& source) {
-        auto runtime = Fixture(logger, source);
-        runtime->api.receive = ReceiveMock; runtime->api.result = ResultMock; runtime->api.cancel = CancelMock;
-        runtime->api.close = CloseMock; runtime->api.shutdown = ShutdownMock;
-        for (size_t iteration = 0; iteration < 3; ++iteration) {
-            ResetEvent(runtime->stop); runtime->networkCommands.Reset();
-            runtime->config = std::make_shared<Configuration>(ConfigurationFixture());
-            runtime->network = reinterpret_cast<HANDLE>(1); runtime->running.store(true);
-            assert(runtime->reinject.Reset() && runtime->tunnel.Reset());
-            runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
-            {
-                std::unique_lock lock(receiveMutex);
-                assert(receiveChanged.wait_for(lock, std::chrono::seconds(2), [] {return !receiveStates.empty();}));
-            }
-            std::promise<void> woke; auto future = woke.get_future();
-            assert(runtime->networkCommands.TryPush([&] {woke.set_value();}));
-            assert(future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-            auto packet = MakePacket(false); packet.address.Outbound = 0;
-            const auto before = runtime->captured.load();
-            {
-                std::lock_guard lock(receiveMutex);
-                auto& item = *receiveStates.begin();
-                std::memcpy(item.second.bytes, packet.bytes->data(), packet.bytes->size());
-                item.second.addresses[0] = ToWinDivert(packet.address); *item.second.addressLength = sizeof(WINDIVERT_ADDRESS);
-                item.second.length = static_cast<DWORD>(packet.bytes->size()); item.second.complete = true;
-                SetEvent(item.first->hEvent);
-            }
-            const auto deadline = Clock::now() + std::chrono::seconds(2);
-            while (runtime->captured.load() == before && Clock::now() < deadline) Sleep(1);
-            assert(runtime->captured.load() > before);
-            const auto stopped = Clock::now(); runtime->Stop();
-            assert(Clock::now() - stopped < std::chrono::seconds(2));
-            assert(receiveStates.empty());
-        }
     }
 };
 

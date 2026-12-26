@@ -376,8 +376,8 @@ int main() {
         TunnelRouteCache routes;
         Check(routes.Start() == NO_ERROR, "route notifications subscribe");
         TunnelRouteCache::Route route;
-        Check(routes.Resolve(htonl(INADDR_LOOPBACK), route) == NO_ERROR && route.path.source == htonl(INADDR_LOOPBACK) &&
-            route.path.interfaceLuid != 0, "source and interface route lookup");
+        Check(routes.Resolve(htonl(INADDR_LOOPBACK), route) == ERROR_BAD_NETPATH && !route.path.HasEthernet() && route.path.source == htonl(INADDR_LOOPBACK) &&
+            route.path.interfaceLuid != 0, "loopback has a local interface but no Ethernet path");
         NET_LUID loopback{};
         loopback.Value = route.path.interfaceLuid;
         NET_IFINDEX index = 0;

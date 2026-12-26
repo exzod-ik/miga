@@ -1,9 +1,7 @@
 #include "TunnelRouteCache.h"
 #include <algorithm>
-#ifdef MIGA_WINPKFILTER
 #include <powrprof.h>
 #pragma comment(lib, "powrprof.lib")
-#endif
 
 void TunnelRouteCache::Invalidate() {
     ++revision_;
@@ -18,7 +16,6 @@ DWORD TunnelRouteCache::Start() {
     Stop();
     changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!changed_) return GetLastError();
-#ifdef MIGA_WINPKFILTER
     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS subscription{};
     subscription.Context = this;
     subscription.Callback = [](PVOID context, ULONG type, PVOID) -> ULONG {
@@ -34,7 +31,6 @@ DWORD TunnelRouteCache::Start() {
         Stop();
         return registration;
     }
-#endif
     auto code = NotifyRouteChange2(AF_INET, RouteChanged, this, FALSE, &routeNotification_);
     if (code == NO_ERROR) code = NotifyUnicastIpAddressChange(AF_UNSPEC, AddressChanged, this, FALSE, &addressNotification_);
     if (code == NO_ERROR) code = NotifyIpInterfaceChange(AF_INET, InterfaceChanged, this, FALSE, &interfaceNotification_);
@@ -48,10 +44,8 @@ void TunnelRouteCache::Stop() {
         if (*handle) CancelMibChangeNotify2(*handle);
         *handle = nullptr;
     }
-#ifdef MIGA_WINPKFILTER
     if (power_) PowerUnregisterSuspendResumeNotification(power_);
     power_ = nullptr;
-#endif
     if (changed_) CloseHandle(changed_);
     changed_ = nullptr;
 }
@@ -59,15 +53,9 @@ void TunnelRouteCache::Stop() {
 DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     const auto revision = revision_.load();
     const auto now = std::chrono::steady_clock::now();
-#ifdef MIGA_WINPKFILTER
     if (route.Ready(revision, now) && now - route.checked < std::chrono::seconds(1)) return NO_ERROR;
-#else
-    if (route.mtu && route.revision == revision && now - route.checked < std::chrono::seconds(5)) return NO_ERROR;
-#endif
     route = {{}, 0, revision, now};
-#ifdef MIGA_WINPKFILTER
     route.resumeEpoch = resumeEpoch_.load();
-#endif
     SOCKADDR_INET target{};
     target.Ipv4.sin_family = AF_INET;
     target.Ipv4.sin_addr.s_addr = destination;
@@ -84,7 +72,6 @@ DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     if (source.Ipv4.sin_addr.s_addr == 0 || network.NlMtu < 68) return ERROR_BAD_NETPATH;
     route.path = {source.Ipv4.sin_addr.s_addr, best.InterfaceLuid.Value, best.NextHop.Ipv4.sin_addr.s_addr};
     route.mtu = network.NlMtu;
-#ifdef MIGA_WINPKFILTER
     MIB_IF_ROW2 adapter{};
     adapter.InterfaceLuid = best.InterfaceLuid;
     code = GetIfEntry2(&adapter);
@@ -104,7 +91,6 @@ DWORD TunnelRouteCache::Resolve(uint32_t destination, Route& route) const {
     route.path.index = adapter.InterfaceIndex;
     std::copy_n(adapter.PhysicalAddress, 6, route.path.sourceMac.begin());
     std::copy_n(neighbor.PhysicalAddress, 6, route.path.nextMac.begin());
-#endif
     return NO_ERROR;
 }
 
