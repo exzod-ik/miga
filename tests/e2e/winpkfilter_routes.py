@@ -1,6 +1,7 @@
 import os
 import select
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -90,6 +91,52 @@ def dns(ns, address, expected, target, started):
             sock.sendto(data[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + data[12:end + 5] + answer, source)
 
 
+def probes(ns, started):
+    lab.enter_namespace(ns)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    lab.run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=probe-b.test", "-keyout", "probe.key", "-out", "probe.pem")
+    context.load_cert_chain("probe.pem", "probe.key")
+    with ExitStack() as stack:
+        tcp = stack.enter_context(socket.socket())
+        udp = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+        syn = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP))
+        packet = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP))
+        syn.settimeout(3)
+        packet.settimeout(3)
+        tcp.bind((lab.ECHO4, 443))
+        udp.bind((lab.ECHO4, 3478))
+        tcp.listen()
+        started.set()
+        while True:
+            for listener in select.select([tcp, udp], [], [])[0]:
+                if listener is udp:
+                    data, source = udp.recvfrom(2048)
+                    if source[0] != "192.0.2.1" or len(data) not in (20, 1420):
+                        continue
+                    if data[:8] != struct.pack("!HHI", 1, len(data) - 20, 0x2112a442):
+                        continue
+                    wire = packet.recv(2048)
+                    if wire[28:] != data or len(data) > 20 and not wire[6] & 64:
+                        raise RuntimeError("unexpected STUN data or DF")
+                    mapped = struct.pack("!HHHHI", 32, 8, 1, source[1] ^ 0x2112, 0xc0000201 ^ 0x2112a442)
+                    udp.sendto(b"\x01\x01\x00\x0c" + data[4:20] + mapped, source)
+                else:
+                    conn, source = tcp.accept()
+                    with conn:
+                        conn.settimeout(10)
+                        if source[0] != "192.0.2.1":
+                            raise RuntimeError("wrong probe source")
+                        wire = syn.recv(2048)
+                        if not wire[33] & 2 or b"\x02\x04\x05\xb4" not in wire[40:]:
+                            raise RuntimeError("expected TCP SYN with original MSS 1460")
+                        with context.wrap_socket(conn, server_side=True) as tls:
+                            payload = tls.makefile("rb").read(262144)
+                            if payload != bytes(range(256)) * 1024:
+                                raise RuntimeError("upload mismatch")
+                            tls.sendall(b"B" + payload)
+
+
 def responder(*args, handler=serve):
     started = threading.Event()
     threading.Thread(target=handler, args=(*args, started), daemon=True).start()
@@ -111,6 +158,8 @@ with ExitStack() as stack:
         root.mkdir()
         invites.append(stack.enter_context(lab.start_server(vps, root, address)).decode("ascii"))
         responder(peer, label, lab.ECHO4, "192.0.2.1")
+        if label == "B" and "--probes" in sys.argv:
+            responder(peer, handler=probes)
         target = "192.88.99.10" if label == "A" else "192.88.99.11"
         lab.run("ip", "-n", peer, "addr", "add", target + "/32", "dev", "lo")
         responder(peer, label + "-dns", target, "192.0.2.1")

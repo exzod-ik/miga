@@ -857,11 +857,13 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
                 FlowRoute forcedRoute;
                 if (process->pid == 4 || process->pid == ownPid || process->IsInstalledAgent())
                     serverOverride = 0;
-                else if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(process, forcedRoute))
+                else if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(process, forcedRoute, packet.view.tuple))
                     serverOverride = forcedRoute.serverId;
                 syntheticDns.Route(packet, *current, inherited.empty() ? processName : inherited, buffers, now, decision, dnsOutput, serverOverride, failedServer);
-                if (decision.route.translatedIp && serverOverride)
+                if (decision.route.translatedIp && serverOverride) {
+                    decision.route.diagnostic = *serverOverride != 0;
                     decision.reason = *serverOverride ? "diagnostic_override" : "synthetic_direct_bypass";
+                }
             } else {
                 decision.route = {FlowRoute::Kind::Unavailable};
                 decision.reason = "synthetic_owner_unavailable";
@@ -872,7 +874,7 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
                 processName = owner->owner->process->Name();
                 const bool bypass = owner->owner->process->IsInstalledAgent();
                 const bool forced = !bypass && !Local(packet.view.tuple.remoteIp) &&
-                    diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(owner->owner->process, decision.route);
+                    diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.Route(owner->owner->process, decision.route, packet.view.tuple);
                 if (forced) decision.reason = "diagnostic_override";
                 if (bypass) decision.reason = "agent_control";
                 dnsQuery = !bypass && !forced && packet.view.tuple.protocol == 17 && packet.view.tuple.remotePort == 53;
@@ -1165,9 +1167,9 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
 
 void NetworkRuntime::Impl::Transmit(uint8_t* work, const PacketView& view, const PacketContext& address, const FlowRoute& route,
     bool dirty, const Server& server, const TunnelRouteCache::Route& ready, AsyncTunnelSender::Timing timing) {
-    if (config->fullRoutingServerId && route.serverId != config->fullRoutingServerId &&
-        !diagnostics.MatchesForcedFlow(view.tuple, route.serverId)) {
-        Drop("full_routing_wrong_server");
+    const bool secondary = config->fullRoutingServerId && route.serverId != config->fullRoutingServerId;
+    if ((route.diagnostic || secondary) && !diagnostics.MatchesForcedFlow(view.tuple, route.serverId)) {
+        Drop(secondary ? "full_routing_wrong_server" : "diagnostic_route_expired");
         return;
     }
     if (route.translatedIp) {Write32(work + 16, route.translatedIp); dirty = true;}
@@ -1289,6 +1291,10 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, PacketContext ad
         }
     }
     if (!remote) {
+        if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.RejectReply(view.IncomingTuple(), 0)) {
+            Drop("diagnostic_direct_reply");
+            return;
+        }
         if (!view.tuple.ipv6 && syntheticDns.Port() && view.tuple.protocol == 17 && view.tuple.remotePort == syntheticDns.Port()) {
             SyntheticResponse(bytes, address, view, 0, capturedAt);
             return;
@@ -1339,6 +1345,10 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, PacketContext ad
     if (interfaceIndex != address.Network.IfIdx) {
         address.Network.IfIdx = interfaceIndex;
         address.Network.SubIfIdx = 0;
+    }
+    if (diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.RejectReply(decoded.IncomingTuple(), serverId)) {
+        Drop("diagnostic_wrong_server");
+        return;
     }
     if (secondaryInFullRouting && !diagnostics.MatchesForcedFlow(decoded.IncomingTuple(), serverId)) {
         Drop("full_routing_wrong_server");
@@ -1573,7 +1583,7 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, PacketContext address, const
             const auto owner = directory.Find(view.tuple, address.Timestamp, view.syn, Clock::now());
             if (owner && diagnostics.Selected(owner->owner->process)) {
                 const auto& process = owner->owner->process;
-                const bool forced = diagnostics.TracksPort(view.tuple) && diagnostics.Route(process, route, &view.tuple);
+                const bool forced = diagnostics.TracksPort(view.tuple) && diagnostics.Route(process, route, view.tuple);
                 diagnostics.Observe(view.tuple, process, route, forced ? "diagnostic_override" : "full_routing");
             }
             if (diagnostics.TracksPort(view.tuple) && diagnostics.RejectFallback(view.tuple, route)) {
@@ -1589,6 +1599,8 @@ void NetworkRuntime::Impl::Outbound(uint8_t* bytes, PacketContext address, const
         return std::string("route_lookup reason=") + result.reason + Describe(view, address) +
             " generation=" + std::to_string(result.generation) + " server_id=" + std::to_string(result.route.serverId);
     });
+    if (result.action == FlowTable::Action::Send && result.route.diagnostic &&
+        !diagnostics.MatchesForcedFlow(view.tuple, result.route.serverId)) result.action = FlowTable::Action::Classify;
     if (result.action == FlowTable::Action::Send && diagnostics.enabled.load(std::memory_order_relaxed)) {
         if (result.owner && diagnostics.Selected(result.owner->owner->process))
             diagnostics.Observe(view.tuple, result.owner->owner->process, result.route, result.reason);

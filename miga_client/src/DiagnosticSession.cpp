@@ -121,12 +121,20 @@ void DiagnosticSession::Configure(ProcessOwner owner, size_t server, bool force)
     enabled.store(true);
 }
 
-bool DiagnosticSession::Route(const ProcessOwner& owner, FlowRoute& route, const SocketTuple* registered) {
+bool DiagnosticSession::Route(const ProcessOwner& owner, FlowRoute& route, const SocketTuple& tuple) {
     if (!Selected(owner)) return false;
     std::lock_guard lock(mutex_);
-    if (!force_ || !owner_ || owner != owner_ || !owner_->isAlive() || (registered && !IsRegistered(*registered))) return false;
-    route = {FlowRoute::Kind::Tunnel, server_, 0};
+    if (!force_ || !owner_ || owner != owner_ || !owner_->isAlive() || !IsRegistered(tuple)) return false;
+    route = {FlowRoute::Kind::Tunnel, server_, 0, true};
     return true;
+}
+
+bool DiagnosticSession::RejectReply(const SocketTuple& tuple, size_t server) {
+    if (!TracksPort(tuple)) return false;
+    std::lock_guard lock(mutex_);
+    if (!force_ || server == server_ || !IsRegistered(tuple)) return false;
+    const auto flow = flows_.find(FlowKey::From(tuple));
+    return flow != flows_.end() && flow->second == server_;
 }
 
 bool DiagnosticSession::MatchesForcedFlow(const SocketTuple& tuple, size_t server) {

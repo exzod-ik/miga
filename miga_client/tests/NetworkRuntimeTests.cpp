@@ -691,11 +691,27 @@ struct NetworkRuntimeTests {
         DiagnosticObservationTests();
         FullRoutingDiagnosticTests(logger, source);
         {
+            auto runtime = Fixture(logger, source);
+            auto owner = Identity(1299, "chrome.exe");
+            runtime->diagnostics.Configure(owner, 2, true);
+            auto packet = MakePacket(false, 5299);
+            runtime->directory.Observe(packet.view.tuple,
+                std::make_shared<const SocketOwner>(SocketOwner{owner, 45, 100}), Clock::now());
+            const auto before = submissions.size();
+            Receive(*runtime, packet);
+            Pump(*runtime);
+            Check(submissions.size() == before + 1 && Read16(submissions.back().data() + 22) == 20001,
+                "Split keeps unregistered traffic of the probe process on its normal server");
+            submissions.resize(before);
+        }
+        {
             auto diagnostic = Fixture(logger, source);
             diagnostic->config->dnsResolverEnabled = true;
             diagnostic->config->dnsResolverReserveRange = true;
             auto owner = Identity(1203, "miga_diagnostics.exe");
             diagnostic->diagnostics.Configure(owner, 2, true);
+            diagnostic->diagnostics.registrations_.insert((17u << 16) | 5203u);
+            diagnostic->diagnostics.MarkPort(17, 5203);
             auto probe = MakePacket(false, 5203, 47901);
             probe.bytes->resize(48);
             Write16(probe.bytes->data() + 2, 48);
@@ -766,12 +782,20 @@ struct NetworkRuntimeTests {
             auto diagnostic = Fixture(logger, source);
             auto owner = Identity(1201, "miga_diagnostics.exe");
             diagnostic->diagnostics.Configure(owner, 2, true);
+            diagnostic->diagnostics.registrations_.insert((17u << 16) | 5200u);
+            diagnostic->diagnostics.MarkPort(17, 5200);
             auto probe = MakePacket(false, 5200);
             diagnostic->directory.Observe(probe.view.tuple,
                 std::make_shared<const SocketOwner>(SocketOwner{owner, 37, 100}), Clock::now());
             Receive(*diagnostic, probe);
             Pump(*diagnostic);
             assert(submissions.size() == 1 && Read16(submissions.back().data() + 22) == 20002);
+            auto direct = MakePacket(false, probe.view.tuple.remotePort, probe.view.tuple.localPort);
+            Write32(direct.bytes->data() + 12, probe.view.tuple.remoteIp);
+            Write32(direct.bytes->data() + 16, probe.view.tuple.localIp);
+            direct.address.Outbound = 0;
+            Receive(*diagnostic, direct);
+            assert(submissions.size() == 1);
             diagnostic->diagnostics.sequencePort_ = 5200;
             probe.bytes->resize(30); Write16(probe.bytes->data() + 2, 30); Write16(probe.bytes->data() + 24, 10);
             (*probe.bytes)[28] = 0; (*probe.bytes)[29] = 0;
@@ -802,7 +826,7 @@ struct NetworkRuntimeTests {
             assert(!diagnostic->diagnostics.Options(different, 2).session);
             assert(!diagnostic->diagnostics.Options(probe.view.tuple, 1).session);
             FlowRoute isolated;
-            assert(!diagnostic->diagnostics.Route(Identity(1201, "replacement.exe"), isolated));
+            assert(!diagnostic->diagnostics.Route(Identity(1201, "replacement.exe"), isolated, probe.view.tuple));
             diagnostic->diagnostics.load.Configure({{"run", "000000000000007b"}, {"step", 1}, {"direction", 0}, {"rate", 10}, {"seconds", 1}});
             probe.bytes->resize(60); (*probe.bytes)[0] = 0x45;
             Write16(probe.bytes->data() + 2, 60); Write16(probe.bytes->data() + 24, 40);
@@ -819,6 +843,9 @@ struct NetworkRuntimeTests {
             diagnostic->diagnostics.Stop();
             assert(!diagnostic->diagnostics.load.enabled);
             assert(!diagnostic->diagnostics.enabled && !diagnostic->diagnostics.TracksPort(probe.view.tuple));
+            Receive(*diagnostic, probe);
+            Pump(*diagnostic);
+            assert(submissions.size() == 2 && submissions.back().size() == probe.view.length);
             submissions.clear();
         }
         auto runtime = Fixture(logger, source);
@@ -1557,16 +1584,16 @@ struct NetworkRuntimeTests {
         assert(Read16(submissions[before].data() + 22) == 20002);
         assert(Read16(submissions[before + 1].data() + 22) == 20001);
 
-        auto replyFromSecondary = [&](uint16_t destinationPort) {
+        auto replyFrom = [&](uint16_t destinationPort, uint16_t server = 2) {
             auto reply = MakePacket(false, 47901, destinationPort);
             Write32(reply.bytes->data() + 12, probe.view.tuple.remoteIp);
             Write32(reply.bytes->data() + 16, 0x0a420001);
-            const auto state = Native(runtime->config->ById(2)->transport->session).Snapshot();
+            const auto state = Native(runtime->config->ById(server)->transport->session).Snapshot();
             miga::v2::Bytes encrypted;
             assert(miga::v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, reply.bytes->data(), reply.bytes->size(), encrypted));
             TunnelDatagram wrapper;
-            assert(wrapper.Build(encrypted.data(), encrypted.size(), htonl(0xc6336402), htonl(0xc0000201),
-                20002, 60002, destinationPort, 1500, [&](const uint8_t* bytes, size_t size, size_t count, bool) {
+            assert(wrapper.Build(encrypted.data(), encrypted.size(), htonl(0xc6336400 + server), htonl(0xc0000201),
+                uint16_t(20000 + server), uint16_t(60000 + server), destinationPort, 1500, [&](const uint8_t* bytes, size_t size, size_t count, bool) {
                     assert(count == 1);
                     std::vector<uint8_t> wire(bytes, bytes + size);
                     PacketContext inbound{}; inbound.Timestamp = 250;
@@ -1574,12 +1601,14 @@ struct NetworkRuntimeTests {
                     return true;
                 }));
         };
-        replyFromSecondary(5205);
+        replyFrom(5204, 1);
         assert(submissions.size() == before + 2);
-        replyFromSecondary(5204);
+        replyFrom(5205);
+        assert(submissions.size() == before + 2);
+        replyFrom(5204);
         assert(submissions.size() == before + 3 && Read16(submissions.back().data() + 22) == 5204);
         runtime->diagnostics.Clear();
-        replyFromSecondary(5204);
+        replyFrom(5204);
         assert(submissions.size() == before + 3 && runtime->config->fullRoutingServerId == 1);
         submissions.resize(before);
     }

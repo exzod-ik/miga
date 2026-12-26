@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$ProfileA, [Parameter(Mandatory)][string]$ProfileB)
+param([Parameter(Mandatory)][string]$ProfileA, [Parameter(Mandatory)][string]$ProfileB, [switch]$Probes)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if ((Get-CimInstance Win32_ComputerSystem).Model -notlike '*VirtualBox*') { throw 'isolated VM required' }
@@ -69,6 +69,109 @@ function Test-Udp([string]$Expected, [string]$Target=$public, [string]$Message='
     } finally { $socket.Dispose() }
 }
 
+function Invoke-Diagnostic($Request) {
+    $writer.WriteLine(($Request | ConvertTo-Json -Compress))
+    $result = $reader.ReadLine() | ConvertFrom-Json
+    if (!$result.ok -and $Request.command -ne 'stats') { throw "diagnostic $($Request.command)" }
+    return $result
+}
+
+function Test-ProbeCleanup([string]$Action) {
+    $socket = [Net.Sockets.UdpClient]::new(0)
+    try {
+        $null = Invoke-Diagnostic @{command='register';protocol=17;local_port=$socket.Client.LocalEndPoint.Port}
+        $socket.Client.ReceiveTimeout = 4000
+        $socket.Connect($public,39011)
+        $peer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+        foreach ($expected in 'B','A') {
+            [void]$socket.Send([byte[]](65),1)
+            $reply = [Text.Encoding]::ASCII.GetString($socket.Receive([ref]$peer))
+            if ($reply -ne $expected) {throw "$Action expected $expected got $reply"}
+            if ($expected -eq 'B') {
+                if ($Action -eq 'disconnect') { $pipe.Dispose(); Start-Sleep -Milliseconds 500 }
+                else { $null = Invoke-Diagnostic @{command=$Action} }
+            }
+        }
+        "PASS $Action B to A on same socket"
+    } finally { $socket.Dispose() }
+}
+
+function Test-Probes {
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'MigaDiagnostics-v1', 'InOut')
+    try {
+        $pipe.Connect(5000)
+        $reader = [IO.StreamReader]::new($pipe)
+        $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false))
+        $writer.NewLine = [string][char]10
+        $writer.AutoFlush = $true
+        $begin = Invoke-Diagnostic @{command='begin';profile_id=$ProfileB;mode='tunnel'}
+        if ($begin.mode -ne 'tunnel') { throw 'B unavailable' }
+        Test-Udp A
+        $udp = [Net.Sockets.UdpClient]::new(0)
+        try {
+            $port = $udp.Client.LocalEndPoint.Port
+            $null = Invoke-Diagnostic @{command='register';protocol=17;local_port=$port}
+            $null = Invoke-Diagnostic @{command='options';mss=$true;probe_port=$port}
+            $udp.Client.ReceiveTimeout = 4000
+            $udp.Client.DontFragment = $true
+            $udp.Connect($public,3478)
+            foreach ($size in 20,1420,1424) {
+                $data = [byte[]]::new($size)
+                $data[1] = 1
+                $data[2] = ($size-20) -shr 8
+                $data[3] = ($size-20) -band 255
+                [byte[]](33,18,164,66) | ForEach-Object -Begin {$i=4} -Process {$data[$i++]=$_}
+                [Guid]::NewGuid().ToByteArray()[0..11].CopyTo($data,8)
+                if ($size -gt 20) {
+                    $data[21] = 38
+                    $data[22] = ($size-24) -shr 8
+                    $data[23] = ($size-24) -band 255
+                }
+                [void]$udp.Send($data,$size)
+                if ($size -gt 1420) {
+                    if ($udp.Client.Poll(500000,'SelectRead')) { throw 'oversize delivered' }
+                    if ((Invoke-Diagnostic @{command='stats'}).pre_send_rejected -ne 1) { throw 'DF rejection' }
+                    break
+                }
+                $peer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+                $reply = $udp.Receive([ref]$peer)
+                if ($reply.Length -ne 32 -or $reply[0] -ne 1 -or $reply[1] -ne 1 -or
+                    ($reply[4..19] -join ',') -ne ($data[4..19] -join ',')) { throw 'STUN mismatch' }
+                "PASS STUN B $size"
+            }
+            'PASS MTU DF'
+        } finally { $udp.Dispose() }
+        $tcp = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Any,0))
+        try {
+            $null = Invoke-Diagnostic @{command='register';protocol=6;local_port=$tcp.Client.LocalEndPoint.Port}
+            $tcp.ReceiveTimeout = 8000
+            $tcp.SendTimeout = 8000
+            $tcp.Connect($public,443)
+            $tls = [Net.Security.SslStream]::new($tcp.GetStream(),$false, {param($s,$cert) $cert.Subject -eq 'CN=probe-b.test'})
+            $tls.AuthenticateAsClient('probe-b.test')
+            [byte[]]$data = (0..255)*1024
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $tls.Write($data)
+            $bytes = [byte[]]::new(262145)
+            $count = 0
+            while ($count -lt $bytes.Length) {
+                $n = $tls.Read($bytes,$count,$bytes.Length-$count)
+                if (!$n) {throw 'early EOF'}
+                $count += $n
+            }
+            $clock.Stop()
+            if ($bytes[0] -ne 66 -or [Convert]::ToBase64String($bytes,1,$data.Length) -ne [Convert]::ToBase64String($data)) {throw 'download mismatch'}
+            "PASS TCP TLS MSS B 262144 bytes each way $([math]::Round(4.194304/$clock.Elapsed.TotalSeconds,2)) Mbps"
+        } finally { $tcp.Dispose() }
+        Test-ProbeCleanup finish_step
+        Test-ProbeCleanup end
+        $begin = Invoke-Diagnostic @{command='begin';profile_id=$ProfileB;mode='tunnel'}
+        if ($begin.mode -ne 'tunnel') { throw 'B unavailable after end' }
+        Test-ProbeCleanup disconnect
+        Test-Udp A
+    } finally { $pipe.Dispose() }
+}
+
 function Resolve-Lab([string]$Name, [byte]$Type=1) {
     $socket = [Net.Sockets.UdpClient]::new()
     try {
@@ -107,6 +210,10 @@ try {
     Wait-Runtime 'READY'
     'STAGE ready'
     Start-Sleep -Seconds 10
+    if ($Probes) {
+        Test-Probes
+        return
+    }
     $settings.dns_resolver_enabled = $true
     $b.redirect_domains = @('*.route.test')
     Update-Rules

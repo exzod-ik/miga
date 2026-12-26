@@ -4,9 +4,22 @@
 #include "ConfigManager.h"
 #include <iostream>
 #include "ProtocolV3.h"
+#include "V2Transport.h"
 #include <cassert>
 
 using namespace miga::runtime;
+
+namespace miga::v2 {
+struct ProtocolV2SessionTestAccess {
+    static void Ready(ProtocolV2Session& session) {
+        auto state = std::make_shared<SessionSnapshot>();
+        state->port = 20002;
+        state->addresses.emplace(0xc0000201, 0x0a420001);
+        state->keys = DeriveSession({1}, {2}, {3}, {4});
+        session.Publish(state);
+    }
+};
+}
 
 static void TestSessionIsolation() {
     using namespace miga;
@@ -14,11 +27,20 @@ static void TestSessionIsolation() {
     const v2::Bytes ip{0x45, 0, 0, 28, 0, 1, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 203, 0, 113, 1,
         0xff, 1, 0x10, 0, 0, 8, 0, 0};
     v2::Bytes wire, plain;
-    const auto active = v2::DeriveSession({1}, {2}, {3}, {4});
-    const auto foreign = v2::DeriveSession({1}, {2}, {3}, {5});
-    assert(v2::EncryptData(active.dataS2C, active.prefixS2C, ip.data(), ip.size(), wire));
-    assert(!v2::DecryptData(foreign.dataS2C, foreign.prefixS2C, wire.data(), wire.size(), plain));
-    assert(v2::DecryptData(active.dataS2C, active.prefixS2C, wire.data(), wire.size(), plain) && plain == ip);
+    v2::V2Transport transport(v2::Invitation{}, htonl(0xc6336402), INVALID_SOCKET);
+    v2::ProtocolV2SessionTestAccess::Ready(transport.native);
+    const auto state = transport.native.Snapshot();
+    std::string context;
+    auto response = ip;
+    const auto receive = [&](uint32_t address, uint16_t port) {
+        Write32(response.data() + 16, address);
+        assert(v2::EncryptData(state->keys.dataS2C, state->keys.prefixS2C, response.data(), response.size(), wire));
+        return transport.Decode(wire.data(), wire.size(), port, false, plain, context);
+    };
+    assert(!receive(0x0a420002, 20002).bytes);
+    assert(!receive(0x0a420001, 20001).bytes);
+    const auto delivered = receive(0x0a420001, 20002);
+    assert(delivered.bytes && delivered.length == ip.size() && Read32(delivered.bytes + 16) == 0xc0000201);
     v3::Path path{{1}, {2}, {3}, 1, 0x4001};
     auto other = path;
     other.session[0] = 4;

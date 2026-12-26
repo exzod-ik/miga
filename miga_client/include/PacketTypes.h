@@ -49,4 +49,5 @@ struct FlowRoute {
     Kind kind = Kind::Direct;
     size_t serverId = 0;
     uint32_t translatedIp = 0;
+    bool diagnostic = false;
 };
