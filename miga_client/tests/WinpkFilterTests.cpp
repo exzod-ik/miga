@@ -1,5 +1,6 @@
 #include "../src/WinpkFilter.h"
 #include <cassert>
+#include "TunnelDatagram.h"
 #include <iostream>
 
 using namespace miga::runtime;
@@ -52,6 +53,10 @@ void __stdcall CloseFilterDriver(HANDLE) {}
 
 static std::vector<unsigned> sent, received;
 static bool drained;
+static std::vector<std::vector<uint8_t>> fragments;
+static bool captureFragments;
+static std::vector<uint8_t> offloadFrame;
+static bool receiveCoalesced;
 static std::vector<uint8_t> wire;
 BOOL __stdcall GetAdapterPacketQueueSize(HANDLE, HANDLE, PDWORD queued) {
     *queued = 0;
@@ -59,6 +64,16 @@ BOOL __stdcall GetAdapterPacketQueueSize(HANDLE, HANDLE, PDWORD queued) {
 }
 BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
     assert(request->dwPacketsNumber == 64);
+    if (!offloadFrame.empty()) {
+        request->dwPacketsSuccess = 1;
+        auto& frame = *request->EthPacket[0].Buffer;
+        frame.m_dwDeviceFlags = receiveCoalesced ? PACKET_FLAG_ON_RECEIVE : PACKET_FLAG_ON_SEND;
+        frame.m_Length = DWORD(14 + offloadFrame.size());
+        frame.m_IBuffer[12] = 8;
+        frame.m_IBuffer[13] = 0;
+        std::copy(offloadFrame.begin(), offloadFrame.end(), frame.m_IBuffer + 14);
+        return TRUE;
+    }
     if (drained) return FALSE;
     request->dwPacketsSuccess = 5;
     for (unsigned i = 0; i < 5; ++i) {
@@ -77,6 +92,13 @@ BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
 }
 
 BOOL __stdcall SendPacketsToAdapter(HANDLE, PETH_M_REQUEST request) {
+    if (captureFragments) {
+        for (unsigned i = 0; i < request->dwPacketsNumber; ++i) {
+            auto& frame = *request->EthPacket[i].Buffer;
+            fragments.emplace_back(frame.m_IBuffer + 14, frame.m_IBuffer + frame.m_Length);
+        }
+        return TRUE;
+    }
     if (request->dwPacketsNumber == 1) {
         auto& frame = *request->EthPacket[0].Buffer;
         wire.assign(frame.m_IBuffer, frame.m_IBuffer + frame.m_Length);
@@ -88,6 +110,7 @@ BOOL __stdcall SendPacketsToAdapter(HANDLE, PETH_M_REQUEST request) {
 }
 
 BOOL __stdcall SendPacketsToMstcp(HANDLE, PETH_M_REQUEST request) {
+    if (captureFragments) return SendPacketsToAdapter(nullptr, request);
     if (request->dwPacketsNumber == 1) {
         auto& frame = *request->EthPacket[0].Buffer;
         wire.assign(frame.m_IBuffer, frame.m_IBuffer + frame.m_Length);
@@ -152,6 +175,54 @@ int main() {
     udp[25] = 9;
     assert(!io.Submit(datagram, {}));
     assert(io.Flush() && wire == expected);
+    captureFragments = true;
+    TunnelDatagram builder;
+    std::vector<uint8_t> payload(1473, 0xab);
+    auto submit = [&](const uint8_t* data, size_t size, size_t count, bool) {
+        return io.Submit({data, size, outer, false, nullptr, count, &path}, {});
+    };
+    auto send = [&](bool df) {
+        return builder.Build(payload.data(), payload.size(), path.source, htonl(0xcb007101), 6000, 6001, 8, 1500, submit, df);
+    };
+    assert(!send(true) && io.Flush() && fragments.empty());
+    if (!send(false) || !io.Flush() || fragments.size() != 2) {
+        std::cerr << "MTU+1: expected two IPv4 fragments" << std::endl;
+        return 1;
+    }
+    assert(fragments.front().size() == 1500 && fragments.back().size() == 21);
+    assert(fragments[0][6] == 32 && fragments[1][6] == 0 && fragments[1][7] == 185);
+    InternetChecksum checksum;
+    const uint8_t pseudo[]{0,17,5,201};
+    checksum.Add(fragments[0].data() + 12, 8);
+    checksum.Add(pseudo, 4);
+    for (const auto& part : fragments) {
+        InternetChecksum header;
+        header.Add(part.data(), 20);
+        assert(header.Value() == 0);
+        checksum.Add(part.data() + 20, part.size() - 20);
+    }
+    assert(checksum.Value() == 0);
+    std::vector<uint8_t> large(4100, 0x7b);
+    std::copy_n(udp, sizeof udp, large.data());
+    large[2] = 16;
+    large[3] = 4;
+    large[24] = 15;
+    large[25] = 240;
+    PacketContext inbound{};
+    inbound.Network.IfIdx = 7;
+    inbound.ethernet.header[12] = 8;
+    fragments.clear();
+    if (!io.Submit({large.data(), large.size(), inbound}, {}) || !io.Flush() || fragments.size() != 3) {
+        std::cerr << "Missing large inbound UDP" << std::endl;
+        return 1;
+    }
+    std::vector<uint8_t> assembled;
+    for (const auto& fragment : fragments) {
+        assert(fragment.size() <= 1500);
+        assembled.insert(assembled.end(), fragment.begin() + 20, fragment.end());
+    }
+    assert(std::equal(assembled.begin(), assembled.end(), large.begin() + 20, large.end()));
+    captureFragments = false;
     const auto now = Clock::now();
     TunnelRouteCache::Route current{path, 1500, 8, now};
     assert(current.Ready(8, now));
@@ -167,6 +238,60 @@ int main() {
     assert(io.Submit({inner, sizeof inner, reply}, {}));
     assert(io.Flush());
     assert(wire.size() == 62 && wire[12] == 0x86 && wire[13] == 0xdd && wire[14] == 0x60);
+    io.Close();
+    assert(io.Bind(adapter, adapter, 7, 1280));
+    offloadFrame.resize(1500);
+    offloadFrame[0] = 0x45;
+    offloadFrame[9] = 6;
+    offloadFrame[12] = 1;
+    offloadFrame[16] = 2;
+    offloadFrame[32] = 0x50;
+    offloadFrame[33] = 0x19;
+    for (size_t i = 40; i < offloadFrame.size(); ++i) offloadFrame[i] = uint8_t(i);
+    for (const bool receive : {false, true}) {
+        receiveCoalesced = receive;
+        offloadFrame[2] = receive ? 5 : 0;
+        offloadFrame[3] = receive ? 220 : 0;
+        size_t total = 0;
+        assert(io.Read([&](uint8_t* bytes, size_t size, PacketContext context) {
+            assert(context.Outbound != receive && context.TCPChecksum && context.IPChecksum);
+            assert(size <= 1280 && size > 40 && miga::v2::Get32(bytes + 24) == total);
+            assert(!memcmp(bytes + 40, offloadFrame.data() + 40 + total, size - 40));
+            total += size - 40;
+            assert(bytes[33] == (total == 1460 ? 0x19 : 0x10));
+            InternetChecksum tcp;
+            tcp.Add(bytes + 12, 8);
+            const uint8_t tail[]{0,6,uint8_t((size - 20) >> 8),uint8_t(size - 20)};
+            tcp.Add(tail, sizeof tail);
+            tcp.Add(bytes + 20, size - 20);
+            assert(tcp.Value() == 0);
+        }));
+        if (total != 1460) {
+            std::cerr << "Lost TCP offload payload" << std::endl;
+            return 1;
+        }
+    }
+    offloadFrame.resize(100);
+    offloadFrame[2] = 0;
+    offloadFrame[3] = 100;
+    receiveCoalesced = false;
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        PacketContext prepared{};
+        assert(UpdateChecksums(offloadFrame.data(), UINT(offloadFrame.size()), prepared));
+        const auto expectedPacket = offloadFrame;
+        if (mask & 1) offloadFrame[10] = offloadFrame[11] = 0;
+        if (mask & 2) offloadFrame[36] = offloadFrame[37] = 0x3f;
+        bool complete = false;
+        assert(io.Read([&](uint8_t* bytes, size_t size, PacketContext context) {
+            complete = context.TCPChecksum && context.IPChecksum && size == expectedPacket.size() &&
+                !memcmp(bytes, expectedPacket.data(), size);
+        }));
+        if (!complete) {
+            std::cerr << "Incomplete checksums mask=" << mask << std::endl;
+            return 1;
+        }
+    }
+    offloadFrame.clear();
     drained = true;
     assert(io.Read([](uint8_t*, size_t, PacketContext) { assert(false); }));
     io.Close();

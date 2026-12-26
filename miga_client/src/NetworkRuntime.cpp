@@ -1415,6 +1415,12 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, PacketCon
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
         bytes = outerReassembled.data(); size = outerReassembled.size();
         if (config->dnsResolverEnabled) address.TCPChecksum = address.UDPChecksum = 0;
+#ifdef MIGA_WINPKFILTER
+        if (address.Outbound && !UpdateChecksums(bytes, static_cast<UINT>(size), address)) {
+            Drop("winpkfilter_checksum_failed");
+            return;
+        }
+#endif
     }
     PacketView view;
     if (!view.Read(bytes, size)) {
@@ -1801,10 +1807,6 @@ void NetworkRuntime::Impl::NetworkLoop() {
         if (!prepared && WaitForSingleObject(filter.Event(), 0) == WAIT_OBJECT_0) {
             const auto observed = Clock::now();
             if (!filter.Read([&](uint8_t* bytes, size_t size, PacketContext address) {
-                if (address.Outbound && !UpdateChecksums(bytes, static_cast<UINT>(size), address)) {
-                    Drop("winpkfilter_checksum_failed");
-                    return;
-                }
                 PacketReceived(bytes, size, address, observed);
             })) {
                 Error("winpkfilter_read_failed", GetLastError());
