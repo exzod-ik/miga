@@ -94,7 +94,9 @@
             Packet packet;
             packet.bytes = std::make_shared<std::vector<uint8_t>>(2048);
             do {
-                auto length = receive(network, packet.address, packet.bytes->data(), 2048);
+                WINDIVERT_ADDRESS address{};
+                auto length = receive(network, address, packet.bytes->data(), 2048);
+                packet.address = FromWinDivert(address);
                 Check(packet.view.Read(packet.bytes->data(), length), "packet parse");
             } while (packet.view.tuple.remotePort != port);
             packet.bytes->resize(packet.view.length);

@@ -1,7 +1,7 @@
 #include "runtime/DnsClassifier.h"
 
 namespace miga::runtime {
-Packet MakeDnsPacket(const WINDIVERT_ADDRESS& address, const SocketTuple& tuple, bool outbound,
+Packet MakeDnsPacket(const PacketContext& address, const SocketTuple& tuple, bool outbound,
     std::span<const uint8_t> payload, PacketBufferPool& buffers, Clock::time_point now) {
     const size_t header = tuple.ipv6 ? 40 : 20;
     std::vector<uint8_t> bytes(header + 8 + payload.size());

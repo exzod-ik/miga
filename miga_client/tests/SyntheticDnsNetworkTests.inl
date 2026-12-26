@@ -86,6 +86,7 @@
         const auto learn = [&](const char* name, uint16_t id) {
             const auto wire = BuildSyntheticDnsQuery(name, 1, id);
             auto query = dns(wire, {17, 0xc0000201, 53000, resolver, 53}, true);
+            query.address.Network = {37, 9};
             if (id == 1000) observe(query, 100, "unrelated.exe");
             const auto before = submissions.size();
             receive(query);
@@ -101,6 +102,7 @@
             assert(submissions.size() == before + 5);
             fromServer(answer(firstQuery, shared), 1);
             assert(submissions.size() == before + 5);
+            assert(!lastSubmissionOutbound && lastInterface.IfIdx == 37 && lastInterface.SubIfIdx == 9);
             return dnsAddress(id);
         };
 
@@ -131,7 +133,7 @@
             return packet;
         };
         auto directReply = tcpReply(53200, direct.view.tuple.localIp);
-        assert(WinDivertHelperCalcChecksums(directReply.bytes->data(), static_cast<UINT>(directReply.bytes->size()), &directReply.address, 0));
+        assert(UpdateChecksums(directReply.bytes->data(), static_cast<UINT>(directReply.bytes->size()), directReply.address));
         assert(directReply.address.IPChecksum && directReply.address.TCPChecksum);
         auto expectedReply = *directReply.bytes;
         Write32(expectedReply.data() + 12, directIp);
@@ -174,12 +176,13 @@
             Write16(data + 2, 28); Write32(data + 12, src); Write32(data + 16, dst);
             data[20] = type; Write16(data + 24, 1234); Write16(data + 26, seq);
             packet.address.Outbound = src == local;
-            WinDivertHelperCalcChecksums(data, 28, &packet.address, 0);
+            UpdateChecksums(data, 28, packet.address);
             return packet;
         };
         const auto captured = [](const Packet& packet) {
+            const auto address = ToWinDivert(packet.address);
             return WinDivertHelperEvalFilter(DirectIp::Filter, packet.bytes->data(),
-                static_cast<UINT>(packet.bytes->size()), &packet.address);
+                static_cast<UINT>(packet.bytes->size()), &address);
         };
         auto echo = other(1, local, tunnelIp, 8, 10);
         assert(captured(echo) && !captured(other(1, local, real, 8, 10)));

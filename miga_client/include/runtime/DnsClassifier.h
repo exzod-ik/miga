@@ -5,7 +5,7 @@
 #include "../PacketBufferPool.h"
 
 namespace miga::runtime {
-Packet MakeDnsPacket(const WINDIVERT_ADDRESS& address, const SocketTuple& tuple, bool outbound,
+Packet MakeDnsPacket(const PacketContext& address, const SocketTuple& tuple, bool outbound,
     std::span<const uint8_t> payload, PacketBufferPool& buffers, Clock::time_point now);
 struct DnsMessage {
     std::string question;
@@ -43,7 +43,7 @@ private:
     struct Group {
         struct Answer {std::vector<std::pair<uint32_t, uint32_t>> addresses; Clock::time_point received;};
         uint16_t original = 0, type = 0, flags = 0;
-        WINDIVERT_ADDRESS address{};
+        PacketContext address{};
         bool failed = false;
         size_t primary = 0;
         std::string question;

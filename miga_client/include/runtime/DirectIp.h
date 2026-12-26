@@ -83,7 +83,7 @@ public:
         return true;
     }
 
-    void Restore(uint8_t* data, size_t size, WINDIVERT_ADDRESS& address, Clock::time_point now) {
+    void Restore(uint8_t* data, size_t size, PacketContext& address, Clock::time_point now) {
         if (replies_.empty()) return;
         Expire(now);
         PacketView view;

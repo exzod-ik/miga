@@ -53,7 +53,7 @@
             }
         }
         if (validChecksums)
-            assert(WinDivertHelperCalcChecksums(input.data(), static_cast<UINT>(input.size()), &packet.address, 0));
+            assert(UpdateChecksums(input.data(), static_cast<UINT>(input.size()), packet.address));
         AsyncTunnelSender::Api fast;
         fast.send = BenchmarkSend;
         runtime->reinject.SetApi(fast);

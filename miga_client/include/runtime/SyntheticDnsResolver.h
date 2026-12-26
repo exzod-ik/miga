@@ -47,7 +47,7 @@ private:
     struct QueryState {
         Key key;
         SocketTuple tuple;
-        WINDIVERT_ADDRESS address;
+        PacketContext address;
         std::vector<uint8_t> wire;
         Clock::time_point expires;
         uint32_t wakeAddress = 0;

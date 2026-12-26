@@ -54,6 +54,7 @@ namespace {
 std::vector<std::vector<uint8_t>> submissions;
 std::mutex submissionMutex;
 bool lastSubmissionOutbound = false;
+WINDIVERT_DATA_NETWORK lastInterface{};
 struct SendState {DWORD length; bool cancelled = false;};
 std::unordered_map<OVERLAPPED*, SendState> pendingSends;
 BOOL PendingSend(HANDLE, const VOID*, UINT length, UINT*, UINT64,
@@ -81,7 +82,7 @@ std::unordered_map<OVERLAPPED*, ReceiveState> receiveStates;
 BOOL ReceiveMock(HANDLE handle, void* bytes, UINT capacity, UINT*, UINT64, WINDIVERT_ADDRESS* addresses,
     UINT* addressLength, OVERLAPPED* operation) {
     std::lock_guard lock(receiveMutex);
-    assert(operation && bytes && capacity >= 65535);
+    assert(operation && ((bytes && capacity >= 65535) || (!bytes && !capacity)));
     receiveStates.emplace(operation, ReceiveState{handle, bytes, capacity, addresses, addressLength});
     receiveChanged.notify_all(); SetLastError(ERROR_IO_PENDING); return FALSE;
 }
@@ -110,6 +111,7 @@ BOOL ShutdownMock(HANDLE, WINDIVERT_SHUTDOWN) {return TRUE;}
 BOOL SendMock(HANDLE, const VOID* data, UINT length, UINT* sent, UINT64,
     const WINDIVERT_ADDRESS* metadata, UINT addresses, OVERLAPPED*) {
     std::lock_guard lock(submissionMutex);
+    lastInterface = metadata[addresses / sizeof(WINDIVERT_ADDRESS) - 1].Network;
     lastSubmissionOutbound = metadata[addresses / sizeof(WINDIVERT_ADDRESS) - 1].Outbound != 0;
     size_t offset = 0;
     for (UINT i = 0; i < addresses / sizeof(WINDIVERT_ADDRESS); ++i) {
@@ -564,7 +566,7 @@ struct NetworkRuntimeTests {
                 outer.assign(bytes, bytes + length);
                 return true;
             }));
-        WINDIVERT_ADDRESS inbound{};
+        PacketContext inbound{};
         runtime->PacketReceived(outer.data(), outer.size(), inbound);
         assert(submissions.size() == before + 2 && submissions.back().size() == reply.bytes->size());
         assert(Read16(submissions.back().data() + 22) == 5000);
@@ -585,8 +587,9 @@ struct NetworkRuntimeTests {
         Check(DirectIp::NetworkFilter(config) == DirectIp::Filter, "full routing needs inbound checks");
         config.fullRoutingServerId = 0;
         const auto captured = [](const Packet& packet, const char* filter = DirectIp::Filter) {
+            const auto address = ToWinDivert(packet.address);
             return WinDivertHelperEvalFilter(filter, packet.bytes->data(),
-                static_cast<UINT>(packet.bytes->size()), &packet.address) != FALSE;
+                static_cast<UINT>(packet.bytes->size()), &address) != FALSE;
         };
         for (size_t count : {0, 2, 128, 129}) {
             config.inboundPorts.clear();
@@ -825,6 +828,8 @@ struct NetworkRuntimeTests {
         Receive(*runtime, packet); assert(runtime->pendingPackets == 1); Pump(*runtime);
         assert(runtime->pendingPackets == 0 && submissions.size() == 1);
         auto encrypted = submissions.back();
+        assert(lastSubmissionOutbound && Read32(encrypted.data() + 12) == 0xc0000201 &&
+            Read32(encrypted.data() + 16) == 0xc6336401);
         const auto sentState = Native(runtime->config->servers[0].transport->session).Snapshot();
         miga::v2::Bytes plain;
         assert(miga::v2::DecryptData(sentState->keys.dataC2S, sentState->keys.prefixC2S, encrypted.data() + 28, encrypted.size() - 28, plain));
@@ -872,8 +877,11 @@ struct NetworkRuntimeTests {
             20002, 60002, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                 assert(count == 1); outer.assign(data, data + length); return true;
             }));
-        WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+        PacketContext inbound{}; inbound.Timestamp = 250;
+        inbound.Network = {21, 5};
         runtime->PacketReceived(outer.data(), outer.size(), inbound);
+        assert(!lastSubmissionOutbound && lastInterface.IfIdx == 21 && lastInterface.SubIfIdx == 5);
+        assert(Read32(submissions.back().data() + 16) == 0xc0000201);
         assert(submissions.back().size() == 40 && Read32(submissions.back().data() + 12) == 0xcb007101);
         InternetChecksum checksum; checksum.Add(submissions.back().data(), 20); assert(checksum.Value() == 0);
         auto unknown = MakePacket(false, 5003);
@@ -903,6 +911,8 @@ struct NetworkRuntimeTests {
         DnsTests();
         ReloadTests(logger, source);
         NoActiveServersTests(logger, source);
+        SocketOwnerTests(logger, source);
+        PacketOutputTests(logger, source);
         LocalDnsTests(logger, source);
         SyntheticDnsNetworkTests(logger, source);
         ResolverReloadTests(logger, source);
@@ -997,7 +1007,7 @@ struct NetworkRuntimeTests {
                     20001, 60001, 1, 1500, [&](const uint8_t* bytes, size_t length, size_t, bool) {
                         outer.assign(bytes, bytes + length); return true;
                     }));
-                WINDIVERT_ADDRESS address{}; address.Timestamp = 250;
+                PacketContext address{}; address.Timestamp = 250;
                 runtime->PacketReceived(outer.data(), outer.size(), address);
                 assert(submissions.size() == before + 2);
                 const auto& reply = submissions.back();
@@ -1052,7 +1062,7 @@ struct NetworkRuntimeTests {
                     outer.assign(data, data + length);
                     return true;
                 }));
-            WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+            PacketContext inbound{}; inbound.Timestamp = 250;
             runtime->PacketReceived(outer.data(), outer.size(), inbound);
         };
         const auto before = submissions.size();
@@ -1240,7 +1250,7 @@ struct NetworkRuntimeTests {
         failShutdown = false;
         Check(reload(true) && filters.size() == 2 && filters.back() == DirectIp::Filter && pendingOn(1), "enable resolver");
         auto packet = MakePacket(false); packet.address.Outbound = 0;
-        CompleteReceive(pending, *packet.bytes, {packet.address});
+        CompleteReceive(pending, *packet.bytes, {ToWinDivert(packet.address)});
         pending = WaitReceive(pending);
         Check(pendingOn(1), "old receive queue was abandoned");
         CompleteReceive(pending, {}, {}, true, ERROR_NO_DATA);
@@ -1248,7 +1258,7 @@ struct NetworkRuntimeTests {
         Check(runtime->captured.load() == 1 && closed.back() == reinterpret_cast<HANDLE>(1), "old queue drain");
         Check(reload(false) && filters.back() == split && priorities.back() != priorities[1], "disable resolver");
         auto remove = queueReload(false, true);
-        CompleteReceive(WaitReceive(), *packet.bytes, {packet.address});
+        CompleteReceive(WaitReceive(), *packet.bytes, {ToWinDivert(packet.address)});
         Check(applied(std::move(remove)) && pendingOn(4) && runtime->captured.load() == 2 &&
             filters.back() != split && filters.back() == DirectIp::NetworkFilter(*runtime->published.load()),
             "tunnel port change during synchronous drain");
@@ -1310,9 +1320,57 @@ struct NetworkRuntimeTests {
             assert(submissions.size() == before + 1 && submissions.back() == *packet.bytes);
         }
     }
+    static void SocketOwnerTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->socketApi.receive = ReceiveMock;
+        runtime->socketApi.result = ResultMock;
+        runtime->socketApi.cancel = CancelMock;
+        runtime->socketApi.close = CloseMock;
+        runtime->socketApi.shutdown = ShutdownMock;
+        runtime->socket = reinterpret_cast<HANDLE>(2);
+        runtime->socketThread = std::thread([&] {runtime->SocketLoop();});
+        WINDIVERT_ADDRESS event{};
+        event.Layer = WINDIVERT_LAYER_SOCKET;
+        event.Event = WINDIVERT_EVENT_SOCKET_CONNECT;
+        event.Timestamp = 100;
+        event.Socket.Protocol = 6;
+        event.Socket.ProcessId = GetCurrentProcessId();
+        event.Socket.EndpointId = 77;
+        event.Socket.LocalAddr[0] = 0xc0000201;
+        event.Socket.RemoteAddr[0] = 0xcb007101;
+        event.Socket.LocalPort = 5000;
+        event.Socket.RemotePort = 443;
+        CompleteReceive(WaitReceive(), {}, {event});
+        const auto packet = MakePacket(true);
+        WaitFor([&] {
+            auto match = runtime->directory.Find(packet.view.tuple, packet.address.Timestamp, true, Clock::now());
+            return match && match->owner->endpointId == 77 && match->owner->process->pid == GetCurrentProcessId();
+        }, "socket event did not identify TCP owner");
+        runtime->Stop();
+        assert(receiveStates.empty());
+    }
+    static void PacketOutputTests(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        auto packet = MakePacket(true);
+        packet.address.Network = {17, 3};
+        runtime->directory.Observe(packet.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(200, "unrelated.exe"), 20, 100}), Clock::now());
+        size_t delivered = 0;
+        runtime->packetOutput = [&](const IpBatch& batch, AsyncTunnelSender::Completion) {
+            ++delivered;
+            assert(batch.count == 1 && batch.size == 40 && !batch.path);
+            assert(batch.address.Outbound && batch.address.Network.IfIdx == 17 && batch.address.Network.SubIfIdx == 3);
+            assert(Read32(batch.data + 12) == 0xc0000201 && Read32(batch.data + 16) == 0xcb007101);
+            return true;
+        };
+        Receive(*runtime, packet);
+        Pump(*runtime);
+        assert(delivered == 1);
+    }
     static void LocalDnsTests(Logger& logger, ConfigManager& source) {
         auto runtime = Fixture(logger, source);
         auto query = DnsPacket(1234, false);
+        query.address.Network = {32, 8};
         const uint32_t resolver = 0xc0a80001;
         Write32(query.bytes->data() + 16, resolver);
         assert(WinDivertHelperCalcChecksums(query.bytes->data(), static_cast<UINT>(query.bytes->size()), nullptr, 0));
@@ -1324,6 +1382,7 @@ struct NetworkRuntimeTests {
         Receive(*runtime, query);
         Pump(*runtime);
         assert(submissions.size() == before + 1 && submissions.back() == *query.bytes);
+        assert(lastSubmissionOutbound && lastInterface.IfIdx == 32 && lastInterface.SubIfIdx == 8);
 
         auto rules = std::make_shared<Configuration>(*runtime->config);
         ++rules->version;
@@ -1354,6 +1413,7 @@ struct NetworkRuntimeTests {
                 state->port, server->transport->localPort, 1, 1500, [&](const uint8_t* data, size_t length, size_t count, bool) {
                     assert(count == 1);
                     auto outerReply = response;
+                    outerReply.address.Network = {24, 6};
                     outerReply.bytes = std::make_shared<std::vector<uint8_t>>(data, data + length);
                     Receive(*runtime, outerReply);
                     return true;
@@ -1364,6 +1424,7 @@ struct NetworkRuntimeTests {
         assert(submissions.size() == before + 3);
         reply(2, submissions[before + 1], 0xcb007110);
         assert(submissions.size() == before + 4);
+        assert(!lastSubmissionOutbound && lastInterface.IfIdx == 24 && lastInterface.SubIfIdx == 6);
         assert(Read32(submissions.back().data() + 12) == resolver &&
             Read32(submissions.back().data() + 16) == query.view.tuple.localIp &&
             Read16(submissions.back().data() + 28) == 1234);
@@ -1508,7 +1569,7 @@ struct NetworkRuntimeTests {
                 20002, 60002, destinationPort, 1500, [&](const uint8_t* bytes, size_t size, size_t count, bool) {
                     assert(count == 1);
                     std::vector<uint8_t> wire(bytes, bytes + size);
-                    WINDIVERT_ADDRESS inbound{}; inbound.Timestamp = 250;
+                    PacketContext inbound{}; inbound.Timestamp = 250;
                     runtime->PacketReceived(wire.data(), wire.size(), inbound);
                     return true;
                 }));
@@ -1910,7 +1971,7 @@ struct NetworkRuntimeTests {
 
         auto packet = MakePacket(false); packet.address.Outbound = 0;
         const std::vector<uint8_t> one(packet.bytes->begin(), packet.bytes->end());
-        const std::vector<WINDIVERT_ADDRESS> oneAddress{packet.address};
+        const std::vector<WINDIVERT_ADDRESS> oneAddress{ToWinDivert(packet.address)};
         auto pending = WaitReceive();
         const auto capturedAtStart = runtime->captured.load();
 
@@ -1962,7 +2023,7 @@ struct NetworkRuntimeTests {
         tunnelEnds = runtime->tunnel.BatchEnds();
         auto partial = one;
         partial.resize(partial.size() + 3, 0);
-        const std::vector<WINDIVERT_ADDRESS> twoAddresses{packet.address, packet.address};
+        const std::vector<WINDIVERT_ADDRESS> twoAddresses{ToWinDivert(packet.address), ToWinDivert(packet.address)};
         pending = WaitReceive(pending);
         CompleteReceive(pending, partial, twoAddresses);
         WaitFor([&] {
@@ -1995,7 +2056,7 @@ struct NetworkRuntimeTests {
         runtime->networkThread = std::thread([&] {runtime->NetworkLoop();});
 
         auto packet = MakePacket(false); packet.address.Outbound = 0;
-        const std::vector<WINDIVERT_ADDRESS> oneAddress{packet.address};
+        const std::vector<WINDIVERT_ADDRESS> oneAddress{ToWinDivert(packet.address)};
         auto pending = WaitReceive();
         for (size_t i = 0; i < Impl::MaximumConsecutiveBatchErrors; ++i) {
             CompleteReceive(pending, {0x45, 0x00, 0x00, 0x03}, oneAddress);
@@ -2030,7 +2091,7 @@ struct NetworkRuntimeTests {
                 std::lock_guard lock(receiveMutex);
                 auto& item = *receiveStates.begin();
                 std::memcpy(item.second.bytes, packet.bytes->data(), packet.bytes->size());
-                item.second.addresses[0] = packet.address; *item.second.addressLength = sizeof(WINDIVERT_ADDRESS);
+                item.second.addresses[0] = ToWinDivert(packet.address); *item.second.addressLength = sizeof(WINDIVERT_ADDRESS);
                 item.second.length = static_cast<DWORD>(packet.bytes->size()); item.second.complete = true;
                 SetEvent(item.first->hEvent);
             }

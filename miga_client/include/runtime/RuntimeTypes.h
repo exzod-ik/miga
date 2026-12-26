@@ -1,7 +1,6 @@
 #pragma once
 
 #include <winsock2.h>
-#include <windivert.h>
 #include "../PacketTypes.h"
 #include "../PacketStages.h"
 #include "../ProcessIdentityCache.h"
@@ -30,9 +29,19 @@ struct PacketView {
     bool Read(const uint8_t* data, size_t size);
     SocketTuple IncomingTuple() const;
 };
+struct PacketContext {
+    int64_t Timestamp = 0;
+    struct Interface {
+        uint32_t IfIdx = 0;
+        uint32_t SubIfIdx = 0;
+    } Network;
+    bool Outbound = false, Loopback = false, IPv6 = false;
+    bool IPChecksum = false, TCPChecksum = false, UDPChecksum = false;
+    bool Impostor = false, Sniffed = false;
+};
 struct Packet {
     std::shared_ptr<std::vector<uint8_t>> bytes;
-    WINDIVERT_ADDRESS address{};
+    PacketContext address{};
     PacketView view;
     Clock::time_point received;
     Clock::time_point captured{};
