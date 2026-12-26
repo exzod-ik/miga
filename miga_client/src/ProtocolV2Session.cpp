@@ -10,6 +10,7 @@
 #include <sodium.h>
 #ifdef _WIN32
 #include <windows.h>
+#include "../include/CaptureState.h"
 #else
 #include <poll.h>
 #endif
@@ -1132,6 +1133,12 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
     int64_t observedActivity = 0;
     int64_t keepaliveDeadline = 0;
     Clock::time_point resumeFailure{};
+#ifdef _WIN32
+    runtime::RetryDelays retries;
+    auto retryDelay = [&] { return retries.Next(); };
+#else
+    auto retryDelay = [] { return std::chrono::seconds(5); };
+#endif
     int64_t healthDeadline = NowMillis() + 90000 + Uniform(60001);
     int64_t healthObservedAt = 0;
     uint64_t healthSent = 0, healthAccepted = 0, healthGeneration = 0, healthSessionGeneration = 0;
@@ -1178,10 +1185,13 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
             } else {
                 resumeRequested_.store(true);
                 std::unique_lock lock(mutex_);
-                wake_.wait_for(lock, std::chrono::seconds(5), [this] { return stopping_.load(); });
+                wake_.wait_for(lock, retryDelay(), [this] { return stopping_.load(); });
             }
         } else {
             resumeFailure = {};
+#ifdef _WIN32
+            retries = {};
+#endif
             healthObservedAt = 0;
             healthSent = sent_.load(std::memory_order_relaxed);
         }
@@ -1310,14 +1320,14 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                     state_.store(State::Connecting);
                     continue;
                 }
-                MIGA_TRACE("connect: attempt failed, retrying in 5s");
+                MIGA_TRACE("connect: attempt failed, retry scheduled");
                 if (!pending_) entryPort_.store(0);
                 state_.store(State::Unavailable);
 #ifdef _WIN32
                 if (!pending_) CompleteFailedCompatibilityAttempt();
 #endif
                 std::unique_lock lock(mutex_);
-                wake_.wait_for(lock, std::chrono::seconds(5), [this] {
+                wake_.wait_for(lock, retryDelay(), [this] {
 #ifdef _WIN32
                     if (compatibilityRequest_.load()) return true;
 #endif
@@ -1326,6 +1336,9 @@ void ProtocolV2Session::Run(uint32_t localAddress) {
                 continue;
             }
             current = Snapshot();
+#ifdef _WIN32
+            retries = {};
+#endif
         }
 #ifdef _WIN32
         if (expiredDuringSleep) {

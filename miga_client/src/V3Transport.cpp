@@ -1,4 +1,5 @@
 #include "V3Transport.h"
+#include "CaptureState.h"
 #include "ProtocolProfiles.h"
 #include "ProtocolV2Packets.h"
 #include <sodium.h>
@@ -52,21 +53,26 @@ void Transport::Transmit(const Bytes& bytes) {
 }
 
 void Transport::Run() {
+    runtime::RetryDelays retries;
     std::unique_lock guard(lock_);
     while (!stop_) {
         const auto now = Clock::now();
         if (!local_ && !missing_.empty()) local_ = missing_.front();
+        if (client_->Phase() == Client::State::Failed && !candidate_ && retry_ == Clock::time_point{})
+            retry_ = now + retries.Next();
         if (local_ && (client_->Phase() == Client::State::Idle || client_->Phase() == Client::State::Failed) &&
             now >= retry_ && !candidate_) {
             client_ = std::make_unique<Client>(invitation_);
             port_ = client_->EntryPort(uint64_t(std::time(nullptr)) / 86400);
             client_->Start(local_, uint16_t(Administration | Diagnostics | (maximum_ >= 1304 ? Ipv6 : 0)), now);
-            retry_ = now + seconds(5);
+            retry_ = {};
+            recover_ = changedPath_ = false;
             nextProbe_ = now + seconds(20);
             probeUntil_ = {};
         }
         auto outgoing = client_->Poll(now);
         if (client_->Ready(now) && !candidate_) {
+            if (!recover_) retries = {};
             if (!saved_ && !profile_.empty() && now >= saveAfter_) {
                 const auto invitation = invitation_;
                 guard.unlock();
@@ -79,11 +85,12 @@ void Transport::Run() {
                 probeUntil_ = {};
                 recover_ = true;
             }
-            if (recover_ && !awaiting_) {
+            if (recover_ && now >= retry_ && !awaiting_) {
+                retry_ = {};
                 auto next = std::make_unique<Client>(invitation_);
                 if (next->Recover(*client_, !changedPath_, now)) candidate_ = std::move(next);
                 recover_ = false;
-            } else if (!awaiting_ && outgoing.empty() && (!missing_.empty() || now >= nextProbe_)) {
+            } else if (!recover_ && !awaiting_ && outgoing.empty() && (!missing_.empty() || now >= nextProbe_)) {
                 Id request;
                 v2::Random(request.data(), request.size());
                 const auto state = client_->Current(now);
@@ -104,11 +111,14 @@ void Transport::Run() {
             recovery = candidate_->Poll(now);
             if (candidate_->Phase() == Client::State::Failed) {
                 candidate_.reset();
-                if (!changedPath_ && client_->Ready(now)) {
+                if (client_->Ready(now)) {
                     changedPath_ = true;
                     recover_ = true;
-                } else changedPath_ = false;
-                nextProbe_ = now + seconds(10);
+                    retry_ = now + retries.Next();
+                } else {
+                    changedPath_ = false;
+                    recover_ = false;
+                }
             }
         }
         guard.unlock();
@@ -267,7 +277,7 @@ runtime::SessionStatus Transport::Details() const {
     static constexpr const char* phases[] = {"idle", "challenge", "allocate", "channel_bind", "noise", "bind",
         "probe", "commit", "status", "ready", "failed", "uncertain", "closed"};
     const auto phase = (candidate_ ? candidate_ : client_)->Phase();
-    return {candidate_ ? "recovering" : state ? "ready" : client_->Error().empty() ? "connecting" : "unavailable",
+    return {candidate_ || recover_ ? "recovering" : state ? "ready" : client_->Error().empty() ? "connecting" : "unavailable",
         candidate_ ? candidate_->Error() : client_->Error(), 0, "3.0",
         state && (state->capabilities & Administration) && admin_.load() && !candidate_,
         state ? state->path.generation : 0, state && (state->capabilities & Ipv6), phases[size_t(phase)]};

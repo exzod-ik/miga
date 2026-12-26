@@ -12,6 +12,32 @@ namespace MIGA_Agent.Services
     {
         private const string ServiceName = "MigaClient";
 
+        [DllImport("advapi32.dll")]
+        private static extern int RegNotifyChangeKeyValue(Microsoft.Win32.SafeHandles.SafeRegistryHandle key,
+            bool subtree, uint filter, Microsoft.Win32.SafeHandles.SafeWaitHandle signal, bool asynchronous);
+
+        public static async Task WatchTunnelAsync(Func<Task> refresh, CancellationToken cancellation)
+        {
+            try
+            {
+                using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                using var key = machine.OpenSubKey(@"SOFTWARE\MIGA\Tunnel");
+                if (key == null) return;
+                using var signal = new AutoResetEvent(false);
+                while (!cancellation.IsCancellationRequested &&
+                    RegNotifyChangeKeyValue(key.Handle, false, 0x10000004, signal.SafeWaitHandle, true) == 0)
+                {
+                    var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var wait = ThreadPool.RegisterWaitForSingleObject(signal, (_, _) => changed.TrySetResult(), null, -1, true);
+                    try { await changed.Task.WaitAsync(cancellation); }
+                    finally { wait.Unregister(null); }
+                    if (!cancellation.IsCancellationRequested) await refresh();
+                }
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException or System.Security.SecurityException) { }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct ServiceStatus
         {
@@ -61,18 +87,22 @@ namespace MIGA_Agent.Services
             finally { CloseServiceHandle(manager); }
         }
 
-        internal readonly record struct TunnelStatus(ulong Sequence, ServiceControllerStatus State, uint Error);
+        public CaptureState Capture { get; private set; }
+
+        internal readonly record struct TunnelStatus(ulong Sequence, ServiceControllerStatus State, uint Error, CaptureState Capture = CaptureState.Healthy);
 
         internal static TunnelStatus ParseTunnelStatus(string? value, uint processId)
         {
             var fields = value?.Split(':');
-            if (processId == 0 || fields is not { Length: 4 } ||
+            var capture = CaptureState.Healthy;
+            if (processId == 0 || fields is not { Length: 4 or 5 } ||
+                fields.Length == 5 && (!Enum.TryParse(fields[4], out capture) || !Enum.IsDefined(capture)) ||
                 !uint.TryParse(fields[0], out var pid) || pid != processId ||
                 !ulong.TryParse(fields[1], out var sequence) || sequence == 0 ||
                 !int.TryParse(fields[2], out var state) || state is < 1 or > 4 ||
                 !uint.TryParse(fields[3], out var error))
                 throw new InvalidOperationException("Нет подтверждения состояния туннеля от текущей службы MIGA. Проверьте версию службы.");
-            return new(sequence, (ServiceControllerStatus)state, error);
+            return new(sequence, (ServiceControllerStatus)state, error, capture);
         }
 
         private static TunnelStatus ReadTunnel(ServiceStatus service)
@@ -87,8 +117,10 @@ namespace MIGA_Agent.Services
         public ServiceControllerStatus? GetStatus()
         {
             if (QueryStatus() is not { } service) return null;
-            return service.State is ServiceControllerStatus.StartPending or ServiceControllerStatus.StopPending
-                ? service.State : ReadTunnel(service).State;
+            if (service.State is ServiceControllerStatus.StartPending or ServiceControllerStatus.StopPending) return service.State;
+            var tunnel = ReadTunnel(service);
+            Capture = tunnel.Capture;
+            return tunnel.State;
         }
 
         private static ServiceStatus RequireStatus() => QueryStatus() ??

@@ -64,8 +64,9 @@ static bool captureFragments;
 static std::vector<uint8_t> offloadFrame;
 static bool receiveCoalesced;
 static std::vector<uint8_t> wire;
+static DWORD pendingFrames;
 BOOL __stdcall GetAdapterPacketQueueSize(HANDLE, HANDLE, PDWORD queued) {
-    *queued = 0;
+    *queued = pendingFrames;
     return TRUE;
 }
 BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
@@ -200,9 +201,40 @@ static void RoutePressure() {
 
 int main() {
     RoutePressure();
+    {
+        TunnelRecovery recovery;
+        uint64_t now = 50;
+        for (auto delay : {1, 2, 5, 10, 20, 30, 30, 30}) {
+            recovery.Failed(CaptureState::WaitingNetwork, now);
+            now += 1000 * delay;
+            assert(!recovery.Due(now - 1));
+            assert(recovery.Due(now));
+        }
+        recovery.Failed(CaptureState::Conflict, now);
+        assert(!recovery.Due(now + 600000));
+        recovery.Failed(CaptureState::Lost, now);
+        recovery.Reset();
+        assert(!recovery.Due(now + 600000));
+        recovery.Failed(CaptureState::ReaderStopped, now);
+        assert(recovery.Due(now + 1000));
+    }
+    {
+        WinpkFilter control;
+        assert(control.Bind(adapter, adapter, 7));
+        assert(control.Check(1) == CaptureState::Healthy);
+        assert(control.Check(60000) == CaptureState::Healthy);
+        pendingFrames = 1;
+        assert(control.Check(60001) == CaptureState::Healthy);
+        pendingFrames = 30;
+        assert(control.Check(62001) == CaptureState::ReaderStopped);
+        pendingFrames = 0;
+        mode = 0;
+        assert(control.Check(63001) == CaptureState::Lost);
+    }
     WinpkFilter io;
     mode = MSTCP_FLAG_SENT_LISTEN;
     assert(!io.Bind(adapter, adapter, 7));
+    assert(io.Failure() == CaptureState::Conflict);
     assert(mode == MSTCP_FLAG_SENT_LISTEN && !eventHandle && rules.empty());
     mode = 0;
     rules.emplace_back().m_FilterAction = FILTER_PACKET_DROP;

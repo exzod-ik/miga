@@ -166,6 +166,26 @@ void NetworkRuntime::Stop() { impl_->Stop(); }
 bool NetworkRuntime::ReloadConfig(const std::string& path, std::string* revision) { return impl_->Reload(path, revision); }
 bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitForSingleObject(impl_->stop, 0) == WAIT_TIMEOUT; }
 
+CaptureState NetworkRuntime::CheckCapture() {
+#ifdef MIGA_WINPKFILTER
+    if (impl_->startupFailure != CaptureState::Healthy) return impl_->startupFailure;
+    if (IsRunning()) return impl_->filter.Check(GetTickCount64());
+    if (!impl_->running.load()) return CaptureState::SetupFailed;
+#else
+    if (IsRunning() || !impl_->running.load()) return CaptureState::Healthy;
+#endif
+    return CaptureState::ReaderStopped;
+}
+
+bool NetworkRuntime::CanRetryCapture() {
+#ifdef MIGA_WINPKFILTER
+    WinpkFilter probe;
+    return probe.Open(true);
+#else
+    return true;
+#endif
+}
+
 NetworkRuntime::Impl::Receive::Receive() { operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
 
 NetworkRuntime::Impl::Receive::~Receive() {
@@ -1945,6 +1965,9 @@ bool NetworkRuntime::Impl::Start() {
     if (running.load() && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) return true;
     if (!stop) return false;
     Stop();
+#ifdef MIGA_WINPKFILTER
+    startupFailure = CaptureState::Healthy;
+#endif
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
     winsock = true;
@@ -1961,6 +1984,13 @@ bool NetworkRuntime::Impl::Start() {
         Stop();
         return false;
     }
+#ifdef MIGA_WINPKFILTER
+    if (!filter.Open()) {
+        startupFailure = filter.Failure();
+        Error("winpkfilter_open_failed", GetLastError());
+        return false;
+    }
+#endif
     config = Prepare(restartRules ? *restartRules : initial->GetServers(),
         restartRules ? restartMss : initial->GetTunnelMaxMss(),
         restartRules ? restartLogLevel : initial->GetLogLevel(),
@@ -1975,9 +2005,7 @@ bool NetworkRuntime::Impl::Start() {
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
-#ifdef MIGA_WINPKFILTER
-    if (!filter.Open()) {Error("winpkfilter_open_failed", GetLastError()); return false;}
-#else
+#ifndef MIGA_WINPKFILTER
     networkFilter = DirectIp::NetworkFilter(*config);
     networkPriority = 0;
     network = api.open(networkFilter.c_str(), WINDIVERT_LAYER_NETWORK, networkPriority, 0);

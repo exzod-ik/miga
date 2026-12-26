@@ -9,6 +9,20 @@
 using namespace std;
 
 namespace {
+const wchar_t* CaptureSuffix(miga::runtime::CaptureState capture) {
+    using miga::runtime::CaptureState;
+    switch (capture) {
+    case CaptureState::Missing: return L":Missing";
+    case CaptureState::Conflict: return L":Conflict";
+    case CaptureState::Incompatible: return L":Incompatible";
+    case CaptureState::SetupFailed: return L":SetupFailed";
+    case CaptureState::ReaderStopped: return L":ReaderStopped";
+    case CaptureState::Lost: return L":Lost";
+    case CaptureState::WaitingNetwork: return L":WaitingNetwork";
+    default: return L"";
+    }
+}
+
 constexpr wchar_t appliedConfig[] = L"config.applied.sha256";
 constexpr wchar_t temporaryReceipt[] = L"config.applied.sha256.tmp";
 
@@ -90,53 +104,82 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
     DeleteFileW(appliedConfig);
     ProtocolProfiles storage;
     storage.StartStorage();
+    using namespace miga::runtime;
     unsigned long long sequence = 0;
+    CaptureState capture = CaptureState::Healthy;
+    TunnelRecovery recovery;
     auto publish = [&](DWORD state, DWORD error = ERROR_SUCCESS) {
         return WriteSetting(L"Status", std::to_wstring(GetCurrentProcessId()) + L":" + std::to_wstring(++sequence)
-            + L":" + std::to_wstring(state) + L":" + std::to_wstring(error));
+            + L":" + std::to_wstring(state) + L":" + std::to_wstring(error) + CaptureSuffix(capture));
     };
     bool active = false;
+    uint64_t nextCheck = 0;
     if (ReadSetting(L"Mode") == L"running") m_TunnelCommand = Connect;
     DWORD result = publish(m_TunnelCommand ? SERVICE_START_PENDING : SERVICE_STOPPED);
     if (result != ERROR_SUCCESS) return result;
     if (!reportReady()) return ERROR_NOT_READY;
     std::unique_lock lock(m_ServiceMutex);
     while (!m_StopRequested) {
-        m_ServiceWake.wait_for(lock, std::chrono::seconds(1), [this] { return m_StopRequested || m_TunnelCommand; });
+        m_ServiceWake.wait_for(lock, std::chrono::milliseconds(active ? 250 : 1000), [this] { return m_StopRequested || m_TunnelCommand; });
         if (m_StopRequested) break;
         const auto command = m_TunnelCommand;
         m_TunnelCommand = 0;
         m_CommandBusy = command != 0;
         lock.unlock();
-        if (active && !m_NetworkRuntime.IsRunning()) {
-            result = ERROR_GEN_FAILURE;
-            break;
-        }
         DWORD error = ERROR_SUCCESS;
-        if (command == Connect && !active) {
-            result = publish(SERVICE_START_PENDING);
-            if (result != ERROR_SUCCESS) break;
+        const auto now = GetTickCount64();
+        const bool pending = capture != CaptureState::Healthy;
+        const bool retry = !command && pending && (recovery.Due(now) ||
+            ((capture == CaptureState::Conflict || capture == CaptureState::Incompatible) &&
+                now >= nextCheck && m_NetworkRuntime.CanRetryCapture()));
+        if (pending && now >= nextCheck) nextCheck = now + 2000;
+        if (retry || (command == Connect && !active && !pending)) {
+            if (!retry) {
+                result = publish(SERVICE_START_PENDING);
+                if (result != ERROR_SUCCESS) break;
+            }
             error = StartTunnel();
             active = error == ERROR_SUCCESS;
+            capture = error == ERROR_NOT_READY ? m_NetworkRuntime.CheckCapture() : CaptureState::Healthy;
             if (!active) {
                 StopTunnel();
-                WriteSetting(L"Mode", L"stopped");
+                if (capture != CaptureState::Healthy && WriteSetting(L"Mode", L"running") == ERROR_SUCCESS) {
+                    recovery.Failed(capture, GetTickCount64());
+                    error = ERROR_SUCCESS;
+                } else {
+                    capture = CaptureState::Healthy;
+                    WriteSetting(L"Mode", L"stopped");
+                }
             }
-        } else if (command == Disconnect && active) {
+            if (capture == CaptureState::Healthy) recovery.Reset();
+        } else if (command == Disconnect && (active || pending)) {
             result = publish(SERVICE_STOP_PENDING);
             if (result != ERROR_SUCCESS) break;
             error = WriteSetting(L"Mode", L"stopped");
             if (error == ERROR_SUCCESS) {
-                error = StopTunnel();
+                recovery.Reset();
+                capture = CaptureState::Healthy;
+                if (active) error = StopTunnel();
                 active = false;
             }
         } else if (command == Reload && active) {
             error = ReloadConfig();
+        } else if (command == Reload && pending) {
+            error = ERROR_NOT_READY;
         } else if (!command && active) {
-            RememberNegotiatedProtocols();
+            capture = m_NetworkRuntime.CheckCapture();
+            if (capture != CaptureState::Healthy) {
+                result = publish(SERVICE_RUNNING);
+                StopTunnel();
+                active = false;
+                recovery.Failed(capture, GetTickCount64());
+            } else if (now >= nextCheck) {
+                RememberNegotiatedProtocols();
+                nextCheck = now + 1000;
+            }
         }
         lock.lock();
-        if (command) result = publish(active ? SERVICE_RUNNING : SERVICE_STOPPED, error);
+        if (command || retry) result = publish(active || capture != CaptureState::Healthy ? SERVICE_RUNNING : SERVICE_STOPPED, error);
         m_CommandBusy = false;
         if (result != ERROR_SUCCESS) break;
     }

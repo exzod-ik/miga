@@ -51,8 +51,9 @@ internal static class HomeRoutingTests
             if (query.TrySetResult(id)) return reply.Task;
             return Task.FromResult(state);
         });
-        var model = new MainViewModel(new SimulatedRuntime(ServiceControllerStatus.Running), storage,
-            DispatchProxy.Create<IDialogService, TestDialogs>(), profiles);
+        var service = new SimulatedRuntime(ServiceControllerStatus.Running);
+        var alerts = DispatchProxy.Create<IDialogService, TestDialogs>();
+        var model = new MainViewModel(service, storage, alerts, profiles);
         try
         {
             Check(await query.Task.WaitAsync(TimeSpan.FromSeconds(5)) == profile.ProfileId,
@@ -65,9 +66,27 @@ internal static class HomeRoutingTests
         Check(model.HomeSessionConfirmed && model.HomeDisplaySessionText.StartsWith("Подключено", StringComparison.Ordinal),
             "startup did not display the existing ready session");
 
+        foreach (var reason in new[] { "Missing", "Conflict", "Incompatible", "SetupFailed", "ReaderStopped", "Lost" })
+        {
+            service.Capture = LocalServiceManager.ParseTunnelStatus("42:8:4:0:" + reason, 42).Capture;
+            await model.RefreshHomeAsync();
+            Check(!model.HomeSessionConfirmed && model.HomeIndicator == "Red" &&
+                model.HomeDisplaySessionText.Contains("Ошибка драйвера") && model.HomeDisplaySessionText.Contains("напрямую"),
+                "a ready VPS masked a capture failure");
+        }
+        await model.RefreshHomeAsync();
+        Check(((TestDialogs)alerts).Warnings.Count == 1, "repeated warnings during one outage");
+        service.Capture = CaptureState.WaitingNetwork;
+        await model.RefreshHomeAsync();
+        Check(model.HomeIndicator == "Yellow" && model.HomeDisplaySessionText == "Ожидание сети", "missing network");
+        service.Capture = CaptureState.Healthy;
+        await model.RefreshHomeAsync();
+        Check(model.HomeSessionConfirmed && model.HomeIndicator == "Green", "capture did not recover");
         state = "connecting";
         await model.RefreshHomeAsync();
-        Check(model.HomeDisplaySessionText == "Подключение…", "a connecting session did not show connecting");
+        Check(model.HomeDisplaySessionText == "Подключение…" && model.HomeIndicator == "Yellow", "connecting");
+        await model.HomeToggleCommand.ExecuteAsync(null);
+        Check(model.HomeIndicator == "White" && model.HomeDisplaySessionText == "Отключено пользователем", "disconnect");
     }
 
     private static async Task CheckCorruptHomeConfigAsync(string directory)
@@ -469,6 +488,7 @@ internal static class HomeRoutingTests
         public List<string> Requests { get; } = [];
         public TaskCompletionSource? NextReceipt { get; set; }
         public bool FailNext { get; set; }
+        public CaptureState Capture { get; set; }
         public ServiceControllerStatus? GetStatus() => status;
         public void Start() => status = ServiceControllerStatus.Running;
         public void Stop() => status = ServiceControllerStatus.Stopped;

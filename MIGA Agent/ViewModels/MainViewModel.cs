@@ -605,6 +605,7 @@ namespace MIGA_Agent.ViewModels
                 if (request != _serviceStatusRequest) return;
                 var previous = _localState;
                 _localState = status;
+                SetCapture(status == ServiceControllerStatus.Running ? _localService.Capture : CaptureState.Healthy);
                 if (_localState != ServiceControllerStatus.Running) ResetHomeSessionStatus();
                 ServiceStatus = status switch
                 {
@@ -630,6 +631,7 @@ namespace MIGA_Agent.ViewModels
             {
                 if (request != _serviceStatusRequest) return;
                 _localState = null;
+                SetCapture(CaptureState.Healthy);
                 ResetHomeSessionStatus();
                 ServiceStatus = "Ошибка";
                 if (reportError) _dialogService.ShowError($"Не удалось получить статус локальной службы: {ex.Message}");
@@ -673,7 +675,8 @@ namespace MIGA_Agent.ViewModels
                     await prepare(starting, true);
                 }
                 await Task.Run(operation);
-                if (revision != null && !await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision))
+                if (revision != null && await Task.Run(_localService.GetStatus) == ServiceControllerStatus.Running &&
+                    _localService.Capture == CaptureState.Healthy && !await _localService.HasAppliedConfigurationAsync(_configService.ConfigFilePath, revision))
                 {
                     revisionUnconfirmed = true;
                     throw new InvalidOperationException("Локальная служба не подтвердила загруженную конфигурацию.");
@@ -698,6 +701,7 @@ namespace MIGA_Agent.ViewModels
             }
             if (error == null && _localState != expectedState)
                 error = "Туннель не остался в ожидаемом состоянии.";
+            if (error == null && _capture != CaptureState.Healthy) return true;
             if (error == null) _dialogService.ShowInfo(success);
             else _dialogService.ShowError(error, failure);
             return error == null;

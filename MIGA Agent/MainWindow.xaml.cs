@@ -86,9 +86,13 @@ namespace MIGA_Agent.Views
                 else if (ManagedServersPane.IsVisible && _adminPanel != null)
                     await _adminPanel.RefreshSelectedAdminAccessAsync(vpnOnly: true);
             };
+            var tunnelWatch = new CancellationTokenSource();
+            _ = viewModel.WatchTunnelAsync(tunnelWatch.Token);
             Loaded += (_, _) => _homeRefreshTimer.Start();
             Closed += (_, _) =>
             {
+                tunnelWatch.Cancel();
+                tunnelWatch.Dispose();
                 _homeRefreshTimer.Stop();
                 _adminPanel?.Dispose();
             };

@@ -379,7 +379,7 @@
                                             Visibility="{Binding HomeShowTunnelAction, Converter={StaticResource BooleanVisibility}}"/>
                                 </Grid>
                                 <StackPanel Visibility="{Binding HasSavedClientProfiles, Converter={StaticResource BooleanVisibility}}" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,16">
-                                    <Ellipse Width="7" Height="7" Fill="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <Ellipse Width="10" Height="10" Fill="{Binding HomeIndicator}" Stroke="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
                                     <TextBlock Text="{Binding HomeDisplaySessionText}" FontSize="13" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" TextWrapping="Wrap" MaxWidth="380" AutomationProperties.LiveSetting="Polite"/>
                                 </StackPanel>

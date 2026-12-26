@@ -18,6 +18,34 @@ public partial class MainViewModel
     private ServiceControllerStatus? _localState;
     private string? _runningRoutingMode;
     private bool _homePolling;
+    private CaptureState _capture;
+    private bool _warned;
+
+    private string? DriverError => _capture switch
+    {
+        CaptureState.Missing => "WinpkFilter недоступен",
+        CaptureState.Conflict => "перехват занят другой программой",
+        CaptureState.Incompatible => "несовместимая версия WinpkFilter",
+        CaptureState.SetupFailed => "не удалось настроить перехват",
+        CaptureState.ReaderStopped => "чтение пакетов остановлено",
+        CaptureState.Lost => "потерян контроль над перехватом",
+        _ => null
+    };
+
+    public string HomeIndicator => DriverError != null ? "Red" :
+        HomeSessionConfirmed ? "Green" : _localState == ServiceControllerStatus.Stopped ? "White" : "Yellow";
+
+    private void SetCapture(CaptureState state)
+    {
+        if (_capture != state) ResetHomeSessionStatus();
+        _capture = state;
+        if (DriverError == null) _warned = false;
+        else if (!_warned)
+        {
+            _warned = true;
+            _dialogService.ShowWarning(HomeDisplaySessionText);
+        }
+    }
     private bool _homeBusy;
     private bool _applyingConfiguration;
     private long _homeSequence;
@@ -42,7 +70,7 @@ public partial class MainViewModel
     public bool CanToggleHomeSplit => CanInteractWithConfiguration && !_serviceTransitionInProgress &&
         !Servers.Any(server => server.IsBusy) && HomeHasProfiles;
     public bool CanAssignRoutes => HomeHasProfiles && CanEditRules;
-    public bool HomeSessionConfirmed => _localState == ServiceControllerStatus.Running && !_exchangeNeedsReload &&
+    public bool HomeSessionConfirmed => _capture == CaptureState.Healthy && _localState == ServiceControllerStatus.Running && !_exchangeNeedsReload &&
         !_applyingConfiguration && !HomeSelectionPending && !ReconnectRequired && _homeSessionState == "ready";
     public bool HomeHasProfiles => HomeProfiles.Any();
     public bool HomeNeedsProfile => !HomeHasProfiles;
@@ -77,10 +105,12 @@ public partial class MainViewModel
     {
         get
         {
+            if (DriverError is { } reason) return $"Ошибка драйвера — {reason}. Трафик может идти напрямую.";
+            if (_capture == CaptureState.WaitingNetwork) return "Ожидание сети";
             if (IsApplyingConfiguration) return HomeSessionText;
             if (HomeSessionConfirmed)
                 return _savedRoutingMode == "split" ? "Подключено · Трафик по правилам" : "Подключено · " + HomePrimary?.DisplayName;
-            if (_localState == ServiceControllerStatus.Stopped && !_serviceTransitionInProgress) return "Не подключено";
+            if (_localState == ServiceControllerStatus.Stopped && !_serviceTransitionInProgress) return "Отключено пользователем";
             return HomeSessionText switch
             {
                 "Запускается…" or "Ожидаем ответа сервера" => "Подключение…",
@@ -104,8 +134,8 @@ public partial class MainViewModel
         {
             "ready" => "Сессия подтверждена сервером",
             "connecting" => "Ожидаем ответа сервера",
-            "recovering" => "Восстанавливаем сессию",
-            "unavailable" => "Сервер не подтвердил сессию",
+            "recovering" => "Переподключение",
+            "unavailable" => "Переподключение",
             "partial" => "Часть маршрутов недоступна",
             "error" => "Не удалось проверить сессию",
             _ => "Проверка состояния…"
@@ -170,11 +200,17 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(HomeSessionText));
         OnPropertyChanged(nameof(HomeDisplaySessionText));
         OnPropertyChanged(nameof(HomeSessionConfirmed));
+        OnPropertyChanged(nameof(HomeIndicator));
         OnPropertyChanged(nameof(HomeShowCompatibility));
         HomeCompatibilityCommand.NotifyCanExecuteChanged();
         HomeToggleCommand.NotifyCanExecuteChanged();
         ApplyConfigurationCommand.NotifyCanExecuteChanged();
     }
+
+    internal Task WatchTunnelAsync(CancellationToken cancellation) =>
+        _localService is LocalServiceManager ?
+            LocalServiceManager.WatchTunnelAsync(() => _serviceTransitionInProgress ?
+                Task.CompletedTask : UpdateServiceStatusAsync(reportError: false), cancellation) : Task.CompletedTask;
 
     public async Task RefreshHomeAsync()
     {
@@ -190,7 +226,7 @@ public partial class MainViewModel
 
     private async Task RefreshHomeSessionAsync()
     {
-        if (_localState != ServiceControllerStatus.Running || _serviceTransitionInProgress || _exchangeNeedsReload || HomeSelectionPending || ReconnectRequired ||
+        if (_capture != CaptureState.Healthy || _localState != ServiceControllerStatus.Running || _serviceTransitionInProgress || _exchangeNeedsReload || HomeSelectionPending || ReconnectRequired ||
             HomePrimary?.ProfileId is not { } id) return;
 
         long sequence = ++_homeSequence;

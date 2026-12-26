@@ -111,6 +111,7 @@ struct NetworkRuntime::Impl {
     AsyncTunnelSender reinject, tunnel;
 #ifdef MIGA_WINPKFILTER
     WinpkFilter filter;
+    CaptureState startupFailure = CaptureState::Healthy;
     PacketOutput packetOutput = [this](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
         const bool ok = filter.Submit(batch, std::move(completion));
         if (!ok) Drop("winpkfilter_submit_failed");
