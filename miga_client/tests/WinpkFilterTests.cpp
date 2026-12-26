@@ -1,4 +1,5 @@
 #include "../src/WinpkFilter.h"
+#include "../src/RouteQueue.h"
 #include <cassert>
 #include "TunnelDatagram.h"
 #include <iostream>
@@ -6,25 +7,27 @@
 using namespace miga::runtime;
 
 static HANDLE adapter = reinterpret_cast<HANDLE>(1);
-static DWORD mode;
+static HANDLE second = reinterpret_cast<HANDLE>(2);
+static DWORD mode, secondMode;
+static HANDLE secondEvent;
 static bool rejectMode;
 static HANDLE eventHandle;
 static std::vector<STATIC_FILTER> rules;
 
 BOOL __stdcall GetAdapterMode(HANDLE, PADAPTER_MODE value) {
-    assert(value->hAdapterHandle == adapter);
-    value->dwFlags = mode;
+    assert(value->hAdapterHandle == adapter || value->hAdapterHandle == second);
+    value->dwFlags = value->hAdapterHandle == adapter ? mode : secondMode;
     return TRUE;
 }
 
 BOOL __stdcall SetAdapterMode(HANDLE, PADAPTER_MODE value) {
     if (rejectMode) return FALSE;
-    mode = value->dwFlags;
+    (value->hAdapterHandle == adapter ? mode : secondMode) = value->dwFlags;
     return TRUE;
 }
 
-BOOL __stdcall SetPacketEvent(HANDLE, HANDLE, HANDLE event) {
-    eventHandle = event;
+BOOL __stdcall SetPacketEvent(HANDLE, HANDLE device, HANDLE event) {
+    (device == adapter ? eventHandle : secondEvent) = event;
     return TRUE;
 }
 
@@ -52,7 +55,10 @@ BOOL __stdcall ResetPacketFilterTable(HANDLE) {
 void __stdcall CloseFilterDriver(HANDLE) {}
 
 static std::vector<unsigned> sent, received;
-static bool drained;
+static unsigned fastReads, slowReads, fastFrames, slowFrames;
+static INTERMEDIATE_BUFFER* borrowed[2][64];
+static bool stress;
+static bool drained, failAfterFirst;
 static std::vector<std::vector<uint8_t>> fragments;
 static bool captureFragments;
 static std::vector<uint8_t> offloadFrame;
@@ -64,6 +70,28 @@ BOOL __stdcall GetAdapterPacketQueueSize(HANDLE, HANDLE, PDWORD queued) {
 }
 BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
     assert(request->dwPacketsNumber == 64);
+    if (stress) {
+        const bool slow = request->hAdapterHandle == second;
+        if (slow) assert(++slowReads == fastReads);
+        else assert(++fastReads == slowReads + 1);
+        request->dwPacketsSuccess = slow ? 1 : 64;
+        for (unsigned i = 0; i < request->dwPacketsSuccess; ++i) {
+            auto& frame = *request->EthPacket[i].Buffer;
+            borrowed[slow][i] = &frame;
+            frame.m_dwDeviceFlags = i % 2 ? PACKET_FLAG_ON_SEND : PACKET_FLAG_ON_RECEIVE;
+            frame.m_Length = 42;
+            auto* bytes = frame.m_IBuffer;
+            std::fill_n(bytes, 42, uint8_t{});
+            bytes[0] = uint8_t(i);
+            bytes[1] = uint8_t(slow ? slowReads : fastReads);
+            bytes[12] = 8;
+            bytes[14] = 0x45;
+            bytes[17] = 28;
+            bytes[23] = 17;
+            bytes[39] = 8;
+        }
+        return TRUE;
+    }
     if (!offloadFrame.empty()) {
         request->dwPacketsSuccess = 1;
         auto& frame = *request->EthPacket[0].Buffer;
@@ -91,7 +119,26 @@ BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
     return TRUE;
 }
 
+static BOOL CheckGroup(PETH_M_REQUEST request, bool outbound) {
+    const bool slow = request->hAdapterHandle == second;
+    assert(!slow || !outbound);
+    assert(request->dwPacketsNumber == (slow ? 1u : 32u));
+    for (unsigned i = 0; i < request->dwPacketsNumber; ++i) {
+        auto* frame = request->EthPacket[i].Buffer;
+        const unsigned position = i * 2 + outbound;
+        assert(frame == borrowed[slow][position] && frame->m_IBuffer[0] == position);
+        assert(frame->m_IBuffer[1] == uint8_t(slow ? slowReads : fastReads));
+        ++(slow ? slowFrames : fastFrames);
+    }
+    return TRUE;
+}
+
 BOOL __stdcall SendPacketsToAdapter(HANDLE, PETH_M_REQUEST request) {
+    if (stress) return CheckGroup(request, true);
+    if (failAfterFirst) {
+        sent.push_back(request->EthPacket[0].Buffer->m_IBuffer[0]);
+        return FALSE;
+    }
     if (captureFragments) {
         for (unsigned i = 0; i < request->dwPacketsNumber; ++i) {
             auto& frame = *request->EthPacket[i].Buffer;
@@ -110,6 +157,7 @@ BOOL __stdcall SendPacketsToAdapter(HANDLE, PETH_M_REQUEST request) {
 }
 
 BOOL __stdcall SendPacketsToMstcp(HANDLE, PETH_M_REQUEST request) {
+    if (stress) return CheckGroup(request, false);
     if (captureFragments) return SendPacketsToAdapter(nullptr, request);
     if (request->dwPacketsNumber == 1) {
         auto& frame = *request->EthPacket[0].Buffer;
@@ -121,7 +169,37 @@ BOOL __stdcall SendPacketsToMstcp(HANDLE, PETH_M_REQUEST request) {
     return TRUE;
 }
 
+static void RoutePressure() {
+    RouteQueue queue;
+    const auto now = Clock::time_point{};
+    const FlowRoute route{FlowRoute::Kind::Tunnel, 1};
+    for (const unsigned length : {28u, 8192u}) {
+        const unsigned limit = length == 28 ? 1024 : 512;
+        for (unsigned i = 0; i < 4096; ++i) {
+            Packet packet{};
+            packet.address.Timestamp = i;
+            packet.bytes = std::make_shared<std::vector<uint8_t>>(length, uint8_t(i));
+            const auto result = queue.Push(packet, route, false, now, false);
+            if (i < limit) assert(result == RouteQueue::Result::Queued);
+            else assert(result == (length == 28 ? RouteQueue::Result::Packets : RouteQueue::Result::Bytes));
+        }
+        assert(queue.Pending(1) && queue.size() == limit);
+        unsigned finished = 0;
+        auto finish = [&](const auto& item, RouteQueue::Result result) {
+            assert(item.packet.address.Timestamp == finished && item.packet.bytes->back() == uint8_t(finished));
+            assert(result == (length == 28 ? RouteQueue::Result::Ready : RouteQueue::Result::Expired));
+            ++finished;
+        };
+        queue.Drain(now + std::chrono::milliseconds(4999), [](size_t) { return RouteQueue::Result::Queued; }, finish);
+        assert(!finished && queue.Pending(1));
+        queue.Drain(now + std::chrono::milliseconds(length == 28 ? 4999 : 5000),
+            [](size_t) { return RouteQueue::Result::Ready; }, finish);
+        assert(finished == limit && queue.empty() && !queue.Pending(1));
+    }
+}
+
 int main() {
+    RoutePressure();
     WinpkFilter io;
     mode = MSTCP_FLAG_SENT_LISTEN;
     assert(!io.Bind(adapter, adapter, 7));
@@ -150,6 +228,22 @@ int main() {
     assert(packets == 5);
     assert((sent == std::vector<unsigned>{0, 4}));
     assert((received == std::vector<unsigned>{1, 3}));
+    failAfterFirst = true;
+    sent.clear();
+    unsigned failures = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        PacketContext direct{};
+        direct.Network.IfIdx = 7;
+        direct.Outbound = direct.ethernet.outbound = true;
+        direct.ethernet.header[0] = uint8_t(i);
+        direct.ethernet.header[12] = 8;
+        uint8_t data[20]{0x45};
+        assert(io.Submit({data, sizeof data, direct}, [&](bool ok) { assert(!ok); ++failures; }));
+    }
+    assert(!io.Flush() && failures == 64 && io.Flush());
+    assert(sent == std::vector<unsigned>{0});
+    assert(io.TakeUnconfirmed() == 64 && io.TakeUnconfirmed() == 0);
+    failAfterFirst = false;
     PacketContext outer{};
     outer.Outbound = true;
     uint8_t udp[28]{0x45, 0, 0, 28, 0, 1, 0, 0, 64, 17, 0, 0, 192, 0, 2, 2, 203, 0, 113, 1,
@@ -296,6 +390,24 @@ int main() {
     assert(io.Read([](uint8_t*, size_t, PacketContext) { assert(false); }));
     io.Close();
     assert(!mode && !eventHandle && rules.empty());
+    stress = true;
+    assert(io.Bind(adapter, {{adapter, 7}, {second, 8}}));
+    assert(rules.size() == 8 && rules[4].m_Adapter.QuadPart == 2);
+    SetEvent(eventHandle);
+    for (unsigned round = 1; round <= 1024; ++round) {
+        SetEvent(secondEvent);
+        for (unsigned index : {7u, 8u}) {
+            assert(io.Read([&](uint8_t* data, size_t length, PacketContext address) {
+                assert(address.Network.IfIdx == index);
+                assert(io.Submit({data, length, address}, {}));
+            }));
+            assert(io.Flush());
+        }
+        assert(fastFrames == round * 64 && slowFrames == round);
+    }
+    io.Close();
+    assert(!mode && !secondMode && !eventHandle && !secondEvent && rules.empty());
+    stress = false;
     assert(io.Bind(adapter, adapter, 7));
     rules[0].m_FilterAction = FILTER_PACKET_DROP;
     mode = MSTCP_FLAG_RECV_LISTEN;

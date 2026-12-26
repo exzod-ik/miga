@@ -8,37 +8,9 @@
 #include <ndisapi.h>
 
 namespace miga::runtime {
-class WinpkFilter {
+class WinpkChannel {
+    friend class WinpkFilter;
     static constexpr DWORD Capture = MSTCP_FLAG_SENT_TUNNEL | MSTCP_FLAG_RECV_TUNNEL;
-    struct Filters {
-        STATIC_FILTER_TABLE table{};
-        STATIC_FILTER extra[3]{};
-
-        explicit Filters(HANDLE adapter) {
-            table.m_TableSize = 4;
-            for (unsigned i = 0; i < table.m_TableSize; ++i) {
-                auto& rule = table.m_StaticFilters[i];
-                rule.m_Adapter.QuadPart = reinterpret_cast<uintptr_t>(adapter);
-                rule.m_dwDirectionFlags = PACKET_FLAG_ON_SEND | PACKET_FLAG_ON_RECEIVE;
-                rule.m_FilterAction = FILTER_PACKET_PASS;
-                if (i == 3) break;
-                if (i == 1) {
-                    rule.m_ValidFields = NETWORK_LAYER_VALID;
-                    rule.m_NetworkFilter.m_dwUnionSelector = IPV6;
-                    rule.m_NetworkFilter.m_IPv6.m_ValidFields = IP_V6_FILTER_PROTOCOL;
-                    rule.m_NetworkFilter.m_IPv6.m_Protocol = 58;
-                    continue;
-                }
-                rule.m_FilterAction = FILTER_PACKET_REDIRECT;
-                rule.m_ValidFields = DATA_LINK_LAYER_VALID;
-                rule.m_DataLinkFilter.m_dwUnionSelector = ETH_802_3;
-                auto& ethernet = rule.m_DataLinkFilter.m_Eth8023Filter;
-                ethernet.m_ValidFields = ETH_802_3_PROTOCOL;
-                ethernet.m_Protocol = i == 0 ? 0x0800 : 0x86dd;
-            }
-        }
-    };
-
     HANDLE driver = nullptr, adapter = nullptr, ready = nullptr;
     uint32_t index = 0;
     size_t mtu = MAX_ETHER_FRAME - 14;
@@ -73,22 +45,7 @@ class WinpkFilter {
             consume(part, prefix + chunk, context);
         }
     }
-    bool installed = false, registered = false, capturing = false;
-
-    bool OwnFilters() const {
-        DWORD count = 0;
-        Filters actual(adapter), expected(adapter);
-        if (!GetPacketFilterTableSize(driver, &count) || count != expected.table.m_TableSize ||
-            !GetPacketFilterTable(driver, &actual.table) || actual.table.m_TableSize != count) return false;
-        for (unsigned i = 0; i < count; ++i) {
-            auto& entry = actual.table.m_StaticFilters[i];
-            const auto& wanted = expected.table.m_StaticFilters[i];
-            if (memcmp(&entry, &wanted, offsetof(STATIC_FILTER, m_LastReset)) ||
-                memcmp(&entry.m_DataLinkFilter, &wanted.m_DataLinkFilter,
-                    sizeof(STATIC_FILTER) - offsetof(STATIC_FILTER, m_DataLinkFilter))) return false;
-        }
-        return true;
-    }
+    bool registered = false, capturing = false;
 
     static constexpr unsigned Capacity = 64;
     struct Batch {
@@ -99,6 +56,9 @@ class WinpkFilter {
     std::unique_ptr<INTERMEDIATE_BUFFER[]> frames = std::make_unique<INTERMEDIATE_BUFFER[]>(Capacity * 3);
     INTERMEDIATE_BUFFER* active = nullptr;
 
+    bool borrowed = false;
+    uint64_t unconfirmed = 0;
+
     bool Send(Batch& batch) {
         auto& request = batch.request;
         const auto count = request.dwPacketsNumber;
@@ -106,6 +66,7 @@ class WinpkFilter {
         request.hAdapterHandle = adapter;
         const bool success = (&batch == &outbound ?
             SendPacketsToAdapter(driver, &request) : SendPacketsToMstcp(driver, &request)) != FALSE;
+        if (!success) unconfirmed += count;
         request.dwPacketsNumber = 0;
         for (unsigned i = 0; i < count; ++i)
             if (auto callback = std::move(batch.callbacks[i])) callback(success);
@@ -113,10 +74,12 @@ class WinpkFilter {
     }
 
 public:
-    HANDLE Event() const { return ready; }
+    uint64_t TakeUnconfirmed() { return std::exchange(unconfirmed, 0); }
+
 
     template<typename Consumer>
     bool Read(Consumer&& consume) {
+        if (borrowed && !Flush()) return false;
         auto& request = input.request;
         request.hAdapterHandle = adapter;
         request.dwPacketsNumber = Capacity;
@@ -261,6 +224,7 @@ public:
             frame->m_dwDeviceFlags = context.Outbound ? PACKET_FLAG_ON_SEND : PACKET_FLAG_ON_RECEIVE;
             memcpy(frame->m_IBuffer + 14, packet.data, packet.size);
         }
+        if (frame == active) borrowed = true;
         frame->m_Length = static_cast<DWORD>(packet.size + 14);
         batch.request.EthPacket[count].Buffer = frame;
         batch.callbacks[count++] = std::move(completion);
@@ -268,10 +232,107 @@ public:
     }
 
     bool Flush() {
+        borrowed = false;
         const bool sent = Send(outbound);
         return Send(inbound) && sent;
     }
 
+};
+
+class WinpkFilter {
+public:
+    struct Binding {
+        HANDLE adapter;
+        uint32_t index;
+        uint32_t mtu = MAX_ETHER_FRAME - 14;
+    };
+
+private:
+    static constexpr DWORD Capture = WinpkChannel::Capture;
+    HANDLE driver = nullptr;
+    bool installed = false;
+    std::vector<Binding> bindings;
+    std::vector<std::unique_ptr<WinpkChannel>> channels;
+    size_t next = 0;
+
+    struct Filters {
+        STATIC_FILTER_TABLE table{};
+        STATIC_FILTER extra[4 * ADAPTER_LIST_SIZE - 1]{};
+
+        explicit Filters(const std::vector<Binding>& bindings) {
+            for (const auto& binding : bindings) Append(binding.adapter);
+        }
+
+        void Append(HANDLE adapter) {
+            for (unsigned i = 0; i < 4; ++i) {
+                auto& rule = table.m_StaticFilters[table.m_TableSize++];
+                rule.m_Adapter.QuadPart = reinterpret_cast<uintptr_t>(adapter);
+                rule.m_dwDirectionFlags = PACKET_FLAG_ON_SEND | PACKET_FLAG_ON_RECEIVE;
+                rule.m_FilterAction = FILTER_PACKET_PASS;
+                if (i == 3) break;
+                if (i == 1) {
+                    rule.m_ValidFields = NETWORK_LAYER_VALID;
+                    rule.m_NetworkFilter.m_dwUnionSelector = IPV6;
+                    rule.m_NetworkFilter.m_IPv6.m_ValidFields = IP_V6_FILTER_PROTOCOL;
+                    rule.m_NetworkFilter.m_IPv6.m_Protocol = 58;
+                    continue;
+                }
+                rule.m_FilterAction = FILTER_PACKET_REDIRECT;
+                rule.m_ValidFields = DATA_LINK_LAYER_VALID;
+                rule.m_DataLinkFilter.m_dwUnionSelector = ETH_802_3;
+                auto& ethernet = rule.m_DataLinkFilter.m_Eth8023Filter;
+                ethernet.m_ValidFields = ETH_802_3_PROTOCOL;
+                ethernet.m_Protocol = i == 0 ? 0x0800 : 0x86dd;
+            }
+        }
+    };
+
+    bool OwnFilters() const {
+        DWORD count = 0;
+        Filters actual(bindings), expected(bindings);
+        if (!GetPacketFilterTableSize(driver, &count) || count != expected.table.m_TableSize ||
+            !GetPacketFilterTable(driver, &actual.table) || actual.table.m_TableSize != count) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            auto& entry = actual.table.m_StaticFilters[i];
+            const auto& wanted = expected.table.m_StaticFilters[i];
+            if (memcmp(&entry, &wanted, offsetof(STATIC_FILTER, m_LastReset)) ||
+                memcmp(&entry.m_DataLinkFilter, &wanted.m_DataLinkFilter,
+                    sizeof(STATIC_FILTER) - offsetof(STATIC_FILTER, m_DataLinkFilter))) return false;
+        }
+        return true;
+    }
+
+    bool Activate() {
+        DWORD count = 0;
+        if (!driver || bindings.empty() || bindings.size() > ADAPTER_LIST_SIZE ||
+            !GetPacketFilterTableSize(driver, &count) || count) return false;
+        for (const auto& device : bindings) {
+            if (!device.adapter || !device.index) return false;
+            for (const auto& existing : channels)
+                if (existing->adapter == device.adapter || existing->index == device.index) return false;
+            ADAPTER_MODE current{device.adapter, 0};
+            if (!GetAdapterMode(driver, &current) || current.dwFlags) return false;
+            auto& channel = *channels.emplace_back(std::make_unique<WinpkChannel>());
+            channel.driver = driver;
+            channel.adapter = device.adapter;
+            channel.index = device.index;
+            channel.mtu = (std::min)(size_t(MAX_ETHER_FRAME - 14), size_t(device.mtu));
+            channel.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!channel.ready) return false;
+        }
+        Filters filters(bindings);
+        installed = SetPacketFilterTable(driver, &filters.table) != FALSE;
+        if (!installed || !OwnFilters()) return false;
+        for (auto& channel : channels) {
+            ADAPTER_MODE current{channel->adapter, 0}, requested{channel->adapter, Capture};
+            if (!(channel->registered = SetPacketEvent(driver, channel->adapter, channel->ready) != FALSE) ||
+                !(channel->capturing = SetAdapterMode(driver, &requested) != FALSE) ||
+                !GetAdapterMode(driver, &current) || current.dwFlags != Capture) return false;
+        }
+        return true;
+    }
+
+public:
     WinpkFilter() = default;
     WinpkFilter(const WinpkFilter&) = delete;
     WinpkFilter& operator=(const WinpkFilter&) = delete;
@@ -292,19 +353,17 @@ public:
         auto session = OpenFilterDriver();
         if (!session) return false;
         TCP_AdapterList adapters{};
-        HANDLE selected = nullptr;
-        uint32_t interfaceIndex = 0, interfaceMtu = 0;
+        std::vector<Binding> devices;
         if (IsDriverLoaded(session) && GetDriverVersion(session) && GetTcpipBoundAdaptersInfo(session, &adapters) &&
             adapters.m_nAdapterCount <= ADAPTER_LIST_SIZE) {
             for (auto* row = addresses; row; row = row->Next) {
                 if (row->OperStatus != IfOperStatusUp || row->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
                     !row->FirstUnicastAddress) continue;
-                if (interfaceIndex || row->PhysicalAddressLength != 6 || !row->IfIndex) {
+                if (row->PhysicalAddressLength != 6 || !row->IfIndex) {
                     CloseFilterDriver(session);
                     return false;
                 }
-                interfaceIndex = row->IfIndex;
-                interfaceMtu = row->Mtu;
+                HANDLE selected = nullptr;
                 for (DWORD i = 0; i < adapters.m_nAdapterCount; ++i) {
                     if (memcmp(adapters.m_czCurrentAddress[i], row->PhysicalAddress, 6)) continue;
                     if (selected) {
@@ -313,50 +372,88 @@ public:
                     }
                     selected = adapters.m_nAdapterHandle[i];
                 }
+                if (!selected) {
+                    CloseFilterDriver(session);
+                    return false;
+                }
+                devices.push_back({selected, row->IfIndex, row->Mtu});
             }
         }
-        if (selected) return Bind(session, selected, interfaceIndex, interfaceMtu);
+        if (!devices.empty()) return Bind(session, std::move(devices));
         CloseFilterDriver(session);
         return false;
     }
 
     bool Bind(HANDLE session, HANDLE device, uint32_t interfaceIndex, uint32_t interfaceMtu = MAX_ETHER_FRAME - 14) {
+        return Bind(session, {{device, interfaceIndex, interfaceMtu}});
+    }
+
+    bool Bind(HANDLE session, std::vector<Binding> devices) {
         Close();
-        mtu = (std::min)(size_t(MAX_ETHER_FRAME - 14), size_t(interfaceMtu));
         driver = session;
-        adapter = device;
-        index = interfaceIndex;
-        ADAPTER_MODE current{adapter, 0}, requested{adapter, Capture};
-        Filters filters(adapter);
-        DWORD count = 0;
-        if (GetAdapterMode(driver, &current) && !current.dwFlags &&
-            GetPacketFilterTableSize(driver, &count) && !count &&
-            (ready = CreateEventW(nullptr, TRUE, FALSE, nullptr)) &&
-            (installed = SetPacketFilterTable(driver, &filters.table) != FALSE) && OwnFilters() &&
-            (registered = SetPacketEvent(driver, adapter, ready) != FALSE) &&
-            (capturing = SetAdapterMode(driver, &requested) != FALSE) &&
-            GetAdapterMode(driver, &current) && current.dwFlags == Capture) return true;
+        bindings = std::move(devices);
+        if (Activate()) return true;
         Close();
         return false;
     }
 
+    DWORD Wait(DWORD timeout, HANDLE stop = nullptr, HANDLE command = nullptr) const {
+        HANDLE events[ADAPTER_LIST_SIZE + 2];
+        DWORD count = 0;
+        if (stop) events[count++] = stop;
+        if (command) events[count++] = command;
+        for (const auto& channel : channels) events[count++] = channel->ready;
+        return WaitForMultipleObjects(count, events, FALSE, timeout);
+    }
+
+    template<typename Consumer>
+    bool Read(Consumer&& consume) {
+        for (size_t i = 0; i < channels.size(); ++i) {
+            auto& channel = *channels[next];
+            next = (next + 1) % channels.size();
+            if (channels.size() == 1 || WaitForSingleObject(channel.ready, 0) == WAIT_OBJECT_0)
+                return channel.Read(consume);
+        }
+        return false;
+    }
+
+    bool Submit(const IpBatch& packet, AsyncTunnelSender::Completion completion) {
+        const auto index = packet.path ? packet.path->index : packet.address.Network.IfIdx;
+        for (const auto& channel : channels)
+            if (channel->index == index) return channel->Submit(packet, std::move(completion));
+        if (completion) completion(false);
+        return false;
+    }
+
+    bool Flush() {
+        bool ok = true;
+        for (const auto& channel : channels) if (!channel->Flush()) ok = false;
+        return ok;
+    }
+
+    uint64_t TakeUnconfirmed() {
+        uint64_t count = 0;
+        for (const auto& channel : channels) count += channel->TakeUnconfirmed();
+        return count;
+    }
+
     void Close() {
-        active = nullptr;
-        for (auto* batch : {&outbound, &inbound}) {
-            for (unsigned i = 0; i < batch->request.dwPacketsNumber; ++i) batch->callbacks[i] = {};
-            batch->request.dwPacketsNumber = 0;
+        for (const auto& channel : channels) {
+            ADAPTER_MODE current{channel->adapter, 0};
+            if (channel->capturing && GetAdapterMode(driver, &current) && current.dwFlags == Capture) {
+                current.dwFlags = 0;
+                SetAdapterMode(driver, &current);
+            }
+            if (channel->registered) SetPacketEvent(driver, channel->adapter, nullptr);
+            if (channel->ready) CloseHandle(channel->ready);
         }
-        ADAPTER_MODE current{adapter, 0};
-        if (capturing && GetAdapterMode(driver, &current) && current.dwFlags == Capture) {
-            current.dwFlags = 0;
-            SetAdapterMode(driver, &current);
-        }
-        if (registered) SetPacketEvent(driver, adapter, nullptr);
         if (installed && OwnFilters()) ResetPacketFilterTable(driver);
         if (driver) CloseFilterDriver(driver);
-        if (ready) CloseHandle(ready);
-        driver = adapter = ready = nullptr;
-        registered = capturing = installed = false;
+        driver = nullptr;
+        installed = false;
+        bindings.clear();
+        channels.clear();
+        next = 0;
     }
 };
 }

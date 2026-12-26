@@ -14,6 +14,7 @@
 #include "WinpkFilter.h"
 #endif
 #include "TunnelDatagram.h"
+#include "RouteQueue.h"
 #include "WindowsProcessIdentity.h"
 #include "Ipv4Batch.h"
 #include "runtime/WindowsSnapshot.h"
@@ -143,11 +144,7 @@ struct NetworkRuntime::Impl {
     std::unordered_multimap<uint32_t, FlowKey> waitingPorts;
     DeadlineIndex<FlowKey, FlowKeyHash> waitingDeadlines;
     size_t pendingPackets = 0, pendingBytes = 0;
-    struct RouteWait { Packet packet; FlowRoute route; bool dirty; Clock::time_point expires; };
-    std::deque<RouteWait> routeWaiting;
-    Clock::time_point routeResumeAt = (Clock::time_point::max)();
-    size_t routePendingBytes = 0;
-    std::unordered_map<size_t, size_t> routePendingServers;
+    RouteQueue routeWaiting;
     std::deque<FlowKey> readyWaiting;
     std::deque<FlowKey> classificationRetries;
     std::atomic<bool> routeRefreshPending{false};

@@ -645,6 +645,10 @@ void NetworkRuntime::Impl::Summary() {
     const auto now = Clock::now();
     if (now - lastSummary < std::chrono::seconds(5)) return;
     lastSummary = now;
+#ifdef MIGA_WINPKFILTER
+    if (const auto count = filter.TakeUnconfirmed())
+        logger->log(LOGGER_LEVEL_WARNING, "winpkfilter_send_unconfirmed frames=" + std::to_string(count));
+#endif
     const auto tunnelSends = tunnel.TakeCounters();
     const auto reinjections = reinject.TakeCounters();
     const auto rejected = tunnelSends.overflowSubmissions + reinjections.overflowSubmissions;
@@ -1106,22 +1110,18 @@ void NetworkRuntime::Impl::ExpireWaiting() {
 
 void NetworkRuntime::Impl::ResumeRoutes() {
     if (prepared) return;
-    size_t budget = routeWaiting.size();
-    while (budget-- && !routeWaiting.empty()) {
-        auto item = std::move(routeWaiting.front()); routeWaiting.pop_front();
-        const auto found = routes.find(item.route.serverId);
-        const bool valid = found != routes.end() && found->second.Ready(windowsRoutes.Revision(), Clock::now());
-        if (!valid && Clock::now() < item.expires && config->ById(item.route.serverId)) {
-            routeWaiting.push_back(std::move(item)); continue;
-        }
-        routePendingBytes -= item.packet.bytes->size();
-        if (!--routePendingServers[item.route.serverId]) routePendingServers.erase(item.route.serverId);
-        if (valid) {
+    using Result = RouteQueue::Result;
+    const auto now = Clock::now();
+    routeWaiting.Drain(now, [&](size_t id) {
+        const auto found = routes.find(id);
+        if (found != routes.end() && found->second.Ready(windowsRoutes.Revision(), now)) return Result::Ready;
+        return config->ById(id) ? Result::Queued : Result::Unavailable;
+    }, [&](RouteQueue::Entry& item, Result result) {
+        if (result == Result::Ready) {
             if (logger->isEnabled(LOGGER_LEVEL_WARNING)) item.packet.stages.Switch(PacketStages::Count, Clock::now());
             Send(item.packet, item.route, item.dirty, true);
-        } else Drop("interface_route_unavailable");
-    }
-    routeResumeAt = routeWaiting.empty() ? (Clock::time_point::max)() : routeWaiting.front().expires;
+        } else Drop(result == Result::Expired ? "interface_route_timeout" : "interface_route_unavailable");
+    });
 }
 
 void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bool dirty, bool resumed) {
@@ -1142,21 +1142,18 @@ void NetworkRuntime::Impl::Send(const Packet& packet, const FlowRoute& route, bo
     if (route.kind != FlowRoute::Kind::Tunnel || !server) {Drop("route_server_unavailable"); return;}
     auto ready = routes.find(route.serverId);
     if (ready == routes.end() || !ready->second.Ready(windowsRoutes.Revision(), Clock::now()) ||
-        (!resumed && routePendingServers.count(route.serverId))) {
+        (!resumed && routeWaiting.Pending(route.serverId))) {
         if (!config->fullRoutingServerId && packet.view.tuple.protocol == 17 && packet.view.tuple.remotePort == 53 &&
             packet.view.length >= packet.view.header + 20) {
             QueueRouteRefresh();
             DnsSendFailed(packet.view.tuple, route.serverId, Read16(bytes + packet.view.header + 8));
             return;
         }
-        if (routeWaiting.size() >= 1024 || packet.bytes->size() > 4 * 1024 * 1024 - routePendingBytes) {
-            Drop("interface_route_queue_full"); return;
+        const auto result = routeWaiting.Push(packet, route, dirty, Clock::now(), logger->isEnabled(LOGGER_LEVEL_WARNING));
+        if (result != RouteQueue::Result::Queued) {
+            Drop(result == RouteQueue::Result::Bytes ? "interface_route_queue_bytes" : "interface_route_queue_full");
+            return;
         }
-        routeWaiting.push_back({packet, route, dirty, Clock::now() + std::chrono::seconds(5)});
-        if (logger->isEnabled(LOGGER_LEVEL_WARNING))
-            routeWaiting.back().packet.stages.Switch(PacketStages::Interface, routeWaiting.back().expires - std::chrono::seconds(5));
-        routeResumeAt = (std::min)(routeResumeAt, routeWaiting.back().expires);
-        routePendingBytes += packet.bytes->size(); ++routePendingServers[route.serverId];
         QueueRouteRefresh(); return;
     }
     if (packet.view.length > 65535) {Drop("tunnel_packet_too_large"); return;}
@@ -1275,7 +1272,7 @@ void NetworkRuntime::Impl::SendCaptured(uint8_t* bytes, const PacketView& view, 
     if (view.length > 65535) {Drop("tunnel_packet_too_large"); return;}
     auto ready = routes.find(route.serverId);
     if (ready != routes.end() && ready->second.Ready(windowsRoutes.Revision(), Clock::now()) &&
-        !routePendingServers.count(route.serverId)) Transmit(bytes, view, address, route, false, *server, ready->second, timing);
+        !routeWaiting.Pending(route.serverId)) Transmit(bytes, view, address, route, false, *server, ready->second, timing);
     else Send({buffers.Copy(bytes, view.length), address, view, Clock::now(), timing.received, timing.waitedForRoute}, route, false);
 }
 
@@ -1758,8 +1755,7 @@ void NetworkRuntime::Impl::ApplyPrepared() {
         directIp.Clear();
         waiting.clear(); waitingPorts.clear(); waitingDeadlines.Clear(); pendingPackets = pendingBytes = 0;
         readyWaiting.clear(); classificationRetries.clear();
-        routeWaiting.clear(); routePendingServers.clear(); routePendingBytes = 0;
-        routeResumeAt = (Clock::time_point::max)();
+        routeWaiting.clear();
         sessionWaiting.clear(); sessionWaitingBytes = 0;
     }
     restartRules.emplace(); restartRules->reserve(config->servers.size());
@@ -1813,10 +1809,10 @@ void NetworkRuntime::Impl::NetworkLoop() {
                 Request(key);
             }
             DrainReady(); ExpireWaiting(); DrainSessions();
-            if (Clock::now() >= routeResumeAt) ResumeRoutes();
+            if (Clock::now() >= routeWaiting.Deadline()) ResumeRoutes();
         }
 #ifdef MIGA_WINPKFILTER
-        if (!prepared && WaitForSingleObject(filter.Event(), 0) == WAIT_OBJECT_0) {
+        if (!prepared && filter.Wait(0) < WAIT_ABANDONED_0) {
             const auto observed = Clock::now();
             if (!filter.Read([&](uint8_t* bytes, size_t size, PacketContext address) {
                 PacketReceived(bytes, size, address, observed);
@@ -1919,15 +1915,16 @@ void NetworkRuntime::Impl::NetworkLoop() {
         const auto now = Clock::now();
         const bool busy = tunnel.Busy() || reinject.Busy() || prepared.has_value();
         const auto due = prepared ? now + std::chrono::milliseconds(10) :
-            (std::min)(waitingDeadlines.Next(now + std::chrono::hours(24)), routeResumeAt);
+            (std::min)(waitingDeadlines.Next(now + std::chrono::hours(24)), routeWaiting.Deadline());
         auto wait = static_cast<DWORD>((std::min)(int64_t(busy ? 10 : INFINITE - 1),
             (std::max)(int64_t(0), std::chrono::duration_cast<std::chrono::milliseconds>(due - now).count())));
         if (!sessionWaiting.empty()) wait = (std::min)(wait, DWORD(20));
         if (!readyWaiting.empty() && !prepared) wait = 0;
         if (!classificationRetries.empty() && !prepared) wait = (std::min)(wait, DWORD(1));
 #ifdef MIGA_WINPKFILTER
-        HANDLE events[]{stop, networkCommands.Event(), filter.Event()};
-        if (WaitForMultipleObjects(prepared ? 2 : 3, events, FALSE, wait) == WAIT_FAILED) break;
+        HANDLE events[]{stop, networkCommands.Event()};
+        if ((prepared ? WaitForMultipleObjects(2, events, FALSE, wait) :
+            filter.Wait(wait, stop, events[1])) == WAIT_FAILED) break;
 #else
         HANDLE events[]{stop, receive[index].operation.hEvent, networkCommands.Event()};
         if (receive[index].ready) WaitForSingleObject(stop, wait);
@@ -2088,11 +2085,11 @@ void NetworkRuntime::Impl::Stop() {
     if (socket != INVALID_HANDLE_VALUE) socketApi.shutdown(socket, WINDIVERT_SHUTDOWN_RECV);
     for (auto* thread : {&networkThread, &socketThread, &classifierThread, &windowsThread, &maintenanceThread})
         if (thread->joinable()) thread->join();
+    diagnostics.Stop();
+    if (active) {lastSummary = Clock::now() - std::chrono::seconds(5); Summary();}
 #ifdef MIGA_WINPKFILTER
     filter.Close();
 #endif
-    diagnostics.Stop();
-    if (active) {lastSummary = Clock::now() - std::chrono::seconds(5); Summary();}
     windowsRoutes.Stop();
     if (retiringNetwork != INVALID_HANDLE_VALUE) api.close(std::exchange(retiringNetwork, INVALID_HANDLE_VALUE));
     if (network != INVALID_HANDLE_VALUE) api.close(network);
@@ -2100,11 +2097,10 @@ void NetworkRuntime::Impl::Stop() {
     network = socket = INVALID_HANDLE_VALUE;
     networkCommands.Reset(); classifierCommands.Reset(); windowsCommands.Reset(); socketCommands.Reset();
     waiting.clear(); waitingPorts.clear(); waitingDeadlines.Clear(); pendingPackets = pendingBytes = 0;
-    readyWaiting.clear(); classificationRetries.clear(); routePendingServers.clear(); routeRefreshPending.store(false); processes.Clear();
-    routeResumeAt = (Clock::time_point::max)();
+    readyWaiting.clear(); classificationRetries.clear(); routeRefreshPending.store(false); processes.Clear();
     sessionWaiting.clear(); sessionWaitingBytes = 0; reassembler.Clear(); innerReassembler.Clear();
     dropSamples.clear();
-    flows.Clear(); directIp.Clear(); directory.Clear(); dns.Clear(); routes.clear(); routeCache.clear(); routeWaiting.clear(); routePendingBytes = 0; prepared.reset(); config.reset();
+    flows.Clear(); directIp.Clear(); directory.Clear(); dns.Clear(); routes.clear(); routeCache.clear(); routeWaiting.clear(); prepared.reset(); config.reset();
     preparingSessions.store({});
     syntheticDns.Stop();
     if (winsock) {WSACleanup(); winsock = false;}

@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
         unsigned blocked = 0;
         const auto end = Clock::now() + std::chrono::seconds(8);
         while (Clock::now() < end) {
-            if (WaitForSingleObject(capture.Event(), 100) != WAIT_OBJECT_0) continue;
+            if (capture.Wait(100) >= WAIT_ABANDONED_0) continue;
             if (!capture.Read([&](uint8_t* data, size_t length, PacketContext address) {
                 PacketView packet{};
                 if (address.Outbound && packet.Read(data, length) && packet.tuple.protocol == 17 &&
