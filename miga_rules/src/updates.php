@@ -11,10 +11,15 @@ function releaseMetadata(string $url, string $version, string $size, string $has
     return ['version'=>$version, 'size'=>(int)$size, 'sha256'=>strtolower($hash), 'changes'=>$changes];
 }
 
-function publishedUpdate(array $options, string $platform): ?array {
+function windowsSetupUrl(string $url): bool {
+    return str_ends_with(strtolower((string)parse_url($url, PHP_URL_PATH)), '.exe');
+}
+
+function publishedUpdate(array $options, string $platform, string $format = ''): ?array {
     ensure(isset(CLIENTS[$platform]));
     $data = $options[$platform.'_release'] ?? null;
     if (!$data) return null;
+    if ($platform === 'windows' && ($format !== 'exe' || !windowsSetupUrl($options['windows_url']))) return null;
     return ['url'=>$options[$platform.'_url']] + json_decode($data,true,8,JSON_THROW_ON_ERROR);
 }
 
@@ -34,9 +39,10 @@ function githubRelease(string $link, string $platform, ?callable $get = null): a
     ensure(($release['tag_name'] ?? '') === $tag && empty($release['draft']) && empty($release['prerelease']),
         'Требуется опубликованный стабильный релиз.');
     $files = [];
-    $suffix = $platform === 'windows' ? '.msi' : '.apk';
+    $suffix = $platform === 'windows' ? '.exe' : '.apk';
     foreach ($release['assets'] ?? [] as $asset) {
         if (($asset['state'] ?? '') !== 'uploaded' || !str_ends_with(strtolower($asset['name']),$suffix)) continue;
+        if ($platform === 'windows' && strcasecmp($asset['name'], 'MIGA-Setup.exe') !== 0) continue;
         $url = $asset['browser_download_url'];
         if (!str_starts_with($url,'https://github.com/')) continue;
         $files[] = ['name'=>$asset['name'], 'url'=>$url, 'version'=>$version, 'size'=>$asset['size'],

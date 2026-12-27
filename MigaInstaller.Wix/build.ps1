@@ -10,6 +10,8 @@ param(
     [string]$DotNetRuntimeVersion = '10.0.14',
     [string]$WinDivertArchive,
     [string]$OutputDirectory,
+    [string]$DriverMsi = $env:MigaDriverMsi,
+    [string]$DriverLicense = $env:MigaDriverLicense,
     [string]$VerificationDirectory,
     [string]$StageForWix,
     [switch]$Verify
@@ -17,6 +19,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = Split-Path $PSScriptRoot -Parent
+if (!$StageForWix -and (!$DriverMsi -or !$DriverLicense)) {
+    throw 'Specify -DriverMsi and -DriverLicense or set MigaDriverMsi and MigaDriverLicense.'
+}
 if (!$PSBoundParameters.ContainsKey('DotNetRoot') -and
     !(Test-Path -LiteralPath (Join-Path $DotNetRoot "host\fxr\$DotNetRuntimeVersion\hostfxr.dll"))) {
     $localRuntime = Join-Path $repoRoot "Artifacts\toolchains\dotnet-$DotNetRuntimeVersion"
@@ -125,17 +130,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed.' }
     $relativePackage = "MigaInstaller.Wix\bin\Release\ru-RU\MIGA-$ProductVersion-x64.msi"
     $package = Join-Path $env:MigaOutputRoot $relativePackage
-    $finalPackage = if ($OutputDirectory) { Join-Path $OutputDirectory (Split-Path $package -Leaf) }
-        else { Join-Path (Join-Path $repoRoot 'Build') $relativePackage }
-    $finalPackage = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($finalPackage)
+    if (!$OutputDirectory) { $OutputDirectory = Join-Path $repoRoot 'Build\MigaInstaller.Wix\bin\Release\ru-RU' }
     if ($Verify) {
         $verificationWork = Join-Path $work 'verification'
         $verifyShell = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Process -Id $PID).Path } else { (Get-Command pwsh.exe -ErrorAction Stop).Source }
-        & $verifyShell -NoProfile -File (Join-Path $PSScriptRoot 'tests\VerifyPackage.ps1') -MsiPath $package -PayloadDir $payload -BuildOutputRoot $env:MigaOutputRoot -RuntimeVersion $DotNetRuntimeVersion -ReportDirectory $verificationWork -PublishedMsiPath $finalPackage
+        & $verifyShell -NoProfile -File (Join-Path $PSScriptRoot 'tests\VerifyPackage.ps1') -MsiPath $package -PayloadDir $payload -BuildOutputRoot $env:MigaOutputRoot -RuntimeVersion $DotNetRuntimeVersion -ReportDirectory $verificationWork
         if ($LASTEXITCODE -ne 0) { throw 'MSI payload verification failed.' }
     }
-    New-Item -ItemType Directory -Path (Split-Path $finalPackage -Parent) -Force | Out-Null
-    Copy-Item -LiteralPath $package -Destination $finalPackage -Force
+    & (Join-Path $repoRoot 'MigaSetup\build-lab.ps1') -ClientMsi $package -DriverMsi $DriverMsi -DriverLicense $DriverLicense -OutputDirectory $OutputDirectory -Updater "$payload\MigaUpdater.exe"
     if ($Verify) {
         if (!$VerificationDirectory) { $VerificationDirectory = Join-Path $repoRoot 'Artifacts\msi-verification' }
         New-Item -ItemType Directory -Path $VerificationDirectory -Force | Out-Null
@@ -143,7 +145,6 @@ try {
         Copy-Item -LiteralPath (Join-Path $verificationWork 'verification.json') -Destination $report -Force
         Write-Host "MSI verification report: $report"
     }
-    Write-Output $finalPackage
 } finally {
     $env:MigaWorkRoot = $previousWork
     $env:MigaOutputRoot = $previousOutput

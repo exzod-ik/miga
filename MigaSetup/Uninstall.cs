@@ -7,6 +7,45 @@ using WixToolset.BootstrapperApplicationApi;
 
 internal sealed partial class Wizard
 {
+    private void RemoveSupersededBundle()
+    {
+        using (var window = new Form())
+        using (var context = new ApplicationContext())
+        {
+            var parent = window.Handle;
+            bool replaced = false, newer = false;
+            Action<int> finish = status => { exitCode = status; context.ExitThread(); };
+            DetectRelatedMsiPackage += (s, e) =>
+            {
+                if (e.PackageId == "Client" && e.PerMachine && e.Operation == RelatedOperation.Downgrade)
+                    newer = true;
+            };
+            DetectPackageComplete += (s, e) =>
+            {
+                if (e.PackageId == "Client" && e.Status >= 0)
+                    replaced = e.State == PackageState.Absent || e.State == PackageState.Obsolete || e.State == PackageState.Superseded;
+            };
+            DetectComplete += (s, e) => window.BeginInvoke(new Action(() =>
+            {
+                if (e.Status < 0 || !replaced || !newer) finish(e.Status < 0 ? e.Status : 1638);
+                else engine.Plan(LaunchAction.Uninstall, BundleScope.PerMachine);
+            }));
+            PlanPackageBegin += (s, e) => e.State = RequestState.None;
+            PlanComplete += (s, e) => window.BeginInvoke(new Action(() =>
+            {
+                if (e.Status < 0) finish(e.Status);
+                else engine.Apply(parent);
+            }));
+            ApplyComplete += (s, e) =>
+            {
+                e.Action = BOOTSTRAPPER_APPLYCOMPLETE_ACTION.None;
+                window.BeginInvoke(new Action(() => finish(e.Status)));
+            };
+            engine.Detect(parent);
+            Application.Run(context);
+        }
+    }
+
     private void Uninstall()
     {
         using (var form = new Form

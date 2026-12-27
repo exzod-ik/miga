@@ -32,7 +32,7 @@ try {
     if (($_GET['action'] ?? '') === 'update') {
         $settings = sql($db, 'SELECT * FROM miga_settings WHERE id=1')->fetch();
         header('Cache-Control: no-store');
-        echo json_encode(['update'=>publishedUpdate($settings,$_GET['platform'] ?? '')],JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        echo json_encode(['update'=>publishedUpdate($settings,$_GET['platform'] ?? '',$_GET['format'] ?? '')],JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
         exit;
     }
     $rows = catalog($db, $_GET['platform'] ?? '', trim($_GET['q'] ?? ''), (int)($_GET['id'] ?? 0), (int)($_GET['page'] ?? 1),

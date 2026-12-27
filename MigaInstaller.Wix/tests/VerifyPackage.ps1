@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$MsiPath,
-    [string]$PublishedMsiPath,
+    [Parameter(Mandatory)][string]$MsiPath,
     [string]$ReportDirectory,
     [Parameter(Mandatory)][string]$PayloadDir,
     [string]$BuildOutputRoot,
@@ -10,11 +9,6 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-if (!$MsiPath) {
-    $packages = @(Get-ChildItem (Join-Path $repo 'Build\MigaInstaller.Wix\bin\Release\ru-RU') -Filter 'MIGA-*-x64.msi' -File)
-    if ($packages.Count -ne 1) { throw 'Specify -MsiPath to select the package to verify.' }
-    $MsiPath = $packages[0].FullName
-}
 if (!$ReportDirectory) { $ReportDirectory = Join-Path $repo 'Artifacts\msi-verification' }
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
@@ -127,9 +121,9 @@ if (!$service -or $componentFeatures[[string]$service.ParentNode.Id] -ne 'Client
 $msiSigner = (Get-AuthenticodeSignature -LiteralPath $MsiPath).SignerCertificate
 if ($msiSigner) {
     $updater = Join-Path $stage 'MigaUpdater.exe'
-    & $updater --verify $MsiPath $productVersion | Out-Null
+    & $updater --verify-msi $MsiPath $productVersion | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Updater rejected signed MSI.' }
-    & $updater --verify $MsiPath '0.0.0' | Out-Null
+    & $updater --verify-msi $MsiPath '0.0.0' | Out-Null
     if ($LASTEXITCODE -ne 1620) { throw 'Updater failed version check.' }
     $damaged = Join-Path $ReportDirectory 'damaged.msi'
     Copy-Item -LiteralPath $MsiPath -Destination $damaged
@@ -140,7 +134,7 @@ if ($msiSigner) {
         $stream.Position--
         $stream.WriteByte($byte -bxor 1)
     } finally { $stream.Dispose() }
-    & $updater --verify $damaged $productVersion | Out-Null
+    & $updater --verify-msi $damaged $productVersion | Out-Null
     if ($LASTEXITCODE -ne 13) { throw 'Updater failed integrity check.' }
 }
 $clientDeps = Get-Content -LiteralPath (Join-Path $BuildOutputRoot 'MIGA Agent\bin\Release\net10.0-windows\win-x64\MIGA.deps.json') -Raw
@@ -292,7 +286,7 @@ if ((Get-ExtractedSha256 (Join-Path $extracted 'Binary\MigaServiceState')) -ne $
     throw 'Packaged service-state helper does not match the build.'
 }
 $result = [pscustomobject]@{
-    msi=[IO.Path]::GetFullPath($(if ($PublishedMsiPath) { $PublishedMsiPath } else { $MsiPath }))
+    msi=[IO.Path]::GetFileName($MsiPath)
     product_version=$productVersion
     product_code=$productCode
     sha256=(Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash

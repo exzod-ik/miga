@@ -19,6 +19,13 @@ internal sealed partial class Wizard : BootstrapperApplication
 
     protected override void Run()
     {
+        if (command.Relation == RelationType.Upgrade && command.Action == LaunchAction.Uninstall &&
+            (command.Display == Display.Embedded || command.Display == Display.None))
+        {
+            RemoveSupersededBundle();
+            engine.Quit(exitCode);
+            return;
+        }
         if (command.Display == Display.Full && command.Action == LaunchAction.Uninstall)
         {
             Application.EnableVisualStyles();

@@ -221,6 +221,7 @@ function handle(PDO $db, string $action, ?array $user, int $version): void {
                 parse_url($url, PHP_URL_SCHEME) === 'https' && parse_url($url, PHP_URL_USER) === null), 'Нужна HTTPS-ссылка');
             $item = releaseMetadata($url,trim(param($platform.'_version')),trim(param($platform.'_size')),
                 trim(param($platform.'_sha256')),trim(param($platform.'_changes')));
+            ensure($platform !== 'windows' || $item === null || windowsSetupUrl($url), 'Для обновления Windows укажите ссылку на MIGA-Setup.exe.');
             $metadata[] = $item === null ? null : json_encode($item,JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
         }
         ensure(param('captcha_settings') === '1', 'Обновите страницу настроек.');
@@ -307,7 +308,7 @@ function page(PDO $db, string $page, ?array $user, int $version): void {
         foreach (CLIENTS as $key => $label) {
             $release = publishedUpdate($options,$key);
             $url = $options[$key.'_url'];
-            if (preg_match('~^https://localhost(?::[0-9]+)?(/downloads/[a-z0-9_.-]+\.(?:msi|apk))$~iD', $url, $match))
+            if (preg_match('~^https://localhost(?::[0-9]+)?(/downloads/[a-z0-9_.-]+\.(?:exe|apk))$~iD', $url, $match))
                 $url = $match[1];
             echo '<article class="panel"><span class="file ',$key,'">',icon($key),'</span><h2>',h($label),'</h2>',
                 $release ? '<p>Версия '.h($release['version']).' · '.round($release['size']/1048576,1).' МБ</p>' : '',

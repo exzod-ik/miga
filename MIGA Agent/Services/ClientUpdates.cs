@@ -22,6 +22,9 @@ internal sealed record ClientRelease(string Version, string Url, long Size, stri
             || item.Changes is null or { Length: > 32768 } || item.Url is null or { Length: > 1024 }
             || !Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) || !ValidLink(uri))
             throw new InvalidDataException("Проверьте данные обновления на портале.");
+        if (uri.AbsolutePath.EndsWith(".msi", StringComparison.OrdinalIgnoreCase)) return null;
+        if (!uri.AbsolutePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Ожидается установщик MIGA-Setup.exe.");
         return number > current ? item : null;
     }
 
@@ -82,12 +85,12 @@ internal sealed class ClientUpdates
     internal static async Task<ClientRelease?> Check(string source)
     {
         if (!RuleCatalog.Valid(source)) throw new InvalidDataException("Проверьте адрес источника.");
-        var url = source.TrimEnd('/') + "/api.php?action=update&platform=windows";
+        var url = source.TrimEnd('/') + "/api.php?action=update&platform=windows&format=exe";
         var body = await RuleCatalog.ReadDocument(url);
         return ClientRelease.Parse(body, Current);
     }
 
-    private static string Package(ClientRelease item) => Path.Combine(Folder, item.Sha256 + ".msi");
+    private static string Package(ClientRelease item) => Path.Combine(Folder, item.Sha256 + ".exe");
 
     internal static bool Cached(ClientRelease item) => File.Exists(Package(item));
 
@@ -97,8 +100,8 @@ internal sealed class ClientUpdates
         foreach (var path in Directory.EnumerateFiles(Folder))
         {
             var name = Path.GetFileName(path);
-            if (!Regex.IsMatch(name, @"\A([0-9a-fA-F]{64}\.msi(\.part)?|updater-[0-9a-f]{32}\.exe)\z")) continue;
-            if (name.EndsWith(".msi") && File.GetLastWriteTimeUtc(path) > DateTime.UtcNow.AddDays(-7)) continue;
+            if (!Regex.IsMatch(name, @"\A([0-9a-fA-F]{64}\.(?:msi|exe)(\.part)?|updater-[0-9a-f]{32}\.exe)\z")) continue;
+            if (name.EndsWith(".exe") && !name.StartsWith("updater-", StringComparison.Ordinal) && File.GetLastWriteTimeUtc(path) > DateTime.UtcNow.AddDays(-7)) continue;
             try { File.Delete(path); } catch (IOException) { }
         }
     }

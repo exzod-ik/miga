@@ -100,20 +100,47 @@ bool CheckPackage(const wchar_t* path, const wchar_t* version) {
         Property(db, L"UpgradeCode") == L"{2654C1FC-1389-4A26-8E91-7BC1FEF638DC}";
 }
 
+bool CheckBundle(const wchar_t* path, const wchar_t* version) {
+    DWORD binary = 0;
+    if (!GetBinaryTypeW(path, &binary) || binary != SCS_64BIT_BINARY) return false;
+    const DWORD size = GetFileVersionInfoSizeW(path, nullptr);
+    if (!size || size > 1024 * 1024) return false;
+    auto data = std::make_unique<BYTE[]>(size);
+    if (!GetFileVersionInfoW(path, 0, size, data.get())) return false;
+    struct Translation { WORD language, codepage; };
+    void* translations = nullptr;
+    UINT length = 0;
+    if (!VerQueryValueW(data.get(), L"\\VarFileInfo\\Translation", &translations, &length) ||
+        length < sizeof(Translation)) return false;
+    const auto& entry = *static_cast<const Translation*>(translations);
+    const auto matches = [&](const wchar_t* field, const wchar_t* expected) {
+        wchar_t key[128]{};
+        swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\%s", entry.language, entry.codepage, field);
+        void* value = nullptr;
+        UINT count = 0;
+        return VerQueryValueW(data.get(), key, &value, &count) && count >= wcslen(expected) + 1 &&
+            wmemcmp(static_cast<const wchar_t*>(value), expected, wcslen(expected) + 1) == 0;
+    };
+    return matches(L"ProductName", L"M.I.G.A.") && matches(L"CompanyName", L"Exzod") &&
+        matches(L"OriginalFilename", L"MIGA-Setup.exe") && matches(L"InternalName", L"burn") &&
+        matches(L"ProductVersion", version) && matches(L"FileVersion", version);
+}
+
 struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
 using Handle = std::unique_ptr<void, Close>;
 
 int Run(int count, wchar_t** args) {
     if (count != 4 && count != 6) return ERROR_INVALID_PARAMETER;
-    if (count == 4 && wcscmp(args[1],L"--verify")) return ERROR_INVALID_PARAMETER;
+    const bool verifyMsi = count == 4 && wcscmp(args[1], L"--verify-msi") == 0;
+    if (count == 4 && !verifyMsi && wcscmp(args[1],L"--verify")) return ERROR_INVALID_PARAMETER;
     if (count == 6 && wcscmp(args[1],L"--install")) return ERROR_INVALID_PARAMETER;
     const std::wstring path = args[2];
-    if (path.size() < 5 || path.substr(path.size()-4) != L".msi" || path.find(L'"') != std::wstring::npos)
+    if (path.size() < 5 || path.substr(path.size()-4) != (verifyMsi ? L".msi" : L".exe") || path.find(L'"') != std::wstring::npos)
         return ERROR_INVALID_PARAMETER;
     Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (file.get() == INVALID_HANDLE_VALUE) { file.release(); return ERROR_FILE_NOT_FOUND; }
     if (!SignedByPublisher(path.c_str(),file.get())) return ERROR_INVALID_DATA;
-    if (!CheckPackage(path.c_str(),args[3])) return ERROR_INSTALL_PACKAGE_INVALID;
+    if (!(verifyMsi ? CheckPackage : CheckBundle)(path.c_str(), args[3])) return ERROR_INSTALL_PACKAGE_INVALID;
     if (count == 4) return 0;
 
     Handle parent(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, wcstoul(args[4],nullptr,10)));
@@ -122,18 +149,17 @@ int Run(int count, wchar_t** args) {
     DWORD size = _countof(client);
     if (!parent || !started || !QueryFullProcessImageNameW(parent.get(),0,client,&size) ||
         !GetSystemDirectoryW(system,_countof(system))) return ERROR_INVALID_PARAMETER;
-    const std::wstring executable = std::wstring(system) + L"\\msiexec.exe";
-    const std::wstring options = L"/i \"" + path + L"\" /passive /norestart";
     SHELLEXECUTEINFOW launch{};
     launch.cbSize = sizeof(launch);
     launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-    launch.lpVerb = L"runas";
-    launch.lpFile = executable.c_str();
+    launch.lpVerb = L"open";
+    launch.lpFile = path.c_str();
     launch.lpDirectory = system;
-    launch.lpParameters = options.c_str();
+    launch.lpParameters = L"/install /norestart";
     launch.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&launch)) return static_cast<int>(InstallerResult::Failed(GetLastError()).code);
     Handle installer(launch.hProcess);
+    if (!installer) return ERROR_INVALID_HANDLE;
     SetEvent(started.get());
     const auto result = WaitForInstaller(installer.get());
     const DWORD code = result.code;
@@ -144,8 +170,8 @@ int Run(int count, wchar_t** args) {
             MessageBoxW(nullptr,L"Для завершения обновления перезагрузите компьютер.",L"M.I.G.A.",MB_ICONINFORMATION);
             return static_cast<int>(code);
         }
-    } else {
-        std::wstring message = L"Не удалось обновить M.I.G.A. Код Windows Installer: " + std::to_wstring(code);
+    } else if (code != ERROR_INSTALL_USEREXIT && code != ERROR_CANCELLED) {
+        std::wstring message = L"Не удалось обновить M.I.G.A. Код установщика: " + std::to_wstring(code);
         MessageBoxW(nullptr,message.c_str(),L"M.I.G.A.",MB_ICONERROR);
     }
     if (result.completed && WaitForSingleObject(parent.get(),30000) == WAIT_OBJECT_0 &&

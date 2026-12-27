@@ -38,7 +38,7 @@ if ($CreateKey) {
     return
 }
 if (!(Test-Path -LiteralPath $path)) {
-    Write-Warning 'No local release key. This MSI cannot be used for in-app updates.'
+    Write-Warning 'No local release key. This package cannot be used for in-app updates.'
     return
 }
 $pin = [IO.File]::ReadAllText($pinPath).Trim()
@@ -48,10 +48,10 @@ finally { [Array]::Clear($plain,0,$plain.Length) }
 try {
     if ((Get-PublisherHash $cert) -ne $pin -or !$cert.HasPrivateKey -or $cert.NotAfter -le (Get-Date)) { throw 'Invalid release key.' }
     $file = (Resolve-Path -LiteralPath $MsiPath).ProviderPath
-    if ([IO.Path]::GetExtension($file) -ne '.msi') { throw 'Expected MSI.' }
+    if ([IO.Path]::GetExtension($file) -ne '.msi' -and [IO.Path]::GetFileName($file) -notin 'MIGA-Setup.exe','engine.exe') { throw 'Expected MSI or MIGA Burn executable.' }
     $signed = Set-AuthenticodeSignature -LiteralPath $file -Certificate $cert -HashAlgorithm SHA256 -IncludeChain Signer
     $check = Get-AuthenticodeSignature -LiteralPath $file
     if (!$check.SignerCertificate -or $check.Status -notin 'Valid','UnknownError','NotTrusted' -or
-        $check.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "MSI signature failed: $($signed.StatusMessage)" }
-    Write-Host 'Signed MIGA MSI (Exzod)'
+        $check.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "Package signature failed: $($signed.StatusMessage)" }
+    Write-Host 'Signed MIGA package (Exzod)'
 } finally { $cert.Dispose() }
