@@ -122,6 +122,7 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
     };
     bool active = false;
     uint64_t nextCheck = 0;
+    uint64_t rebindDeadline = 0;
     if (ReadSetting(L"Mode") == L"running") m_TunnelCommand = Connect;
     DWORD result = publish(m_TunnelCommand ? SERVICE_START_PENDING : SERVICE_STOPPED);
     if (result != ERROR_SUCCESS) return result;
@@ -145,7 +146,7 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
         lock.unlock();
         DWORD error = ERROR_SUCCESS;
         const auto now = GetTickCount64();
-        const bool pending = capture != CaptureState::Healthy;
+        const bool pending = !active && capture != CaptureState::Healthy;
         const bool retry = !command && pending && (recovery.Due(now, available) ||
             ((capture == CaptureState::Conflict || capture == CaptureState::Incompatible) &&
                 now >= nextCheck && m_NetworkRuntime.CanRetryCapture()));
@@ -184,9 +185,14 @@ std::uint32_t CMigaClient::RunService(bool (*reportReady)(), void (*reportStoppi
         } else if (command == Reload && pending) {
             error = ERROR_NOT_READY;
         } else if (!command && active) {
+            const auto previous = capture;
             capture = m_NetworkRuntime.CheckCapture();
-            if (capture != CaptureState::Healthy) {
-                result = publish(SERVICE_RUNNING);
+            if (capture != previous) result = publish(SERVICE_RUNNING);
+            if (capture == CaptureState::Lost && previous != capture) rebindDeadline = now + 2000;
+            if (capture == CaptureState::WaitingNetwork ||
+                (capture == CaptureState::Lost && now < rebindDeadline)) {
+                nextCheck = now;
+            } else if (capture != CaptureState::Healthy) {
                 StopTunnel();
                 active = false;
                 recovery.Failed(capture, GetTickCount64());

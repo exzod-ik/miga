@@ -86,6 +86,7 @@ function Invoke-Exchange([Net.IPAddress]$Address, [int]$Port, [byte[]]$Data, [bo
                 if (!$count) { throw 'Premature TCP close' }
                 $offset += $count
             }
+            if ($stream.ReadByte() -ne -1) { throw 'Unexpected TCP bytes' }
             return ,$answer
         } finally { $socket.Dispose() }
     }
@@ -101,6 +102,7 @@ function Invoke-Exchange([Net.IPAddress]$Address, [int]$Port, [byte[]]$Data, [bo
             throw
         }
         if ($Offline) { throw 'UDP replied without a tunnel' }
+        if ($socket.Client.Poll(100000,'SelectRead')) { throw 'Unexpected second UDP response' }
         return ,$reply
     } finally { $socket.Dispose() }
 }
@@ -167,13 +169,14 @@ function Test-Stream {
 function Test-Traffic([string]$Phase) {
     foreach ($address in @($v4, $v6)) {
         $family = if ($address.Equals($v4)) { 'v4' } else { 'v6' }
-        foreach ($size in @(48, 4096, 1200)) {
-            $protocol = if ($size -eq 4096) { 'tcp' } else { 'udp' }
+        foreach ($probe in 'udp-48', 'tcp-48', 'tcp-4096', 'udp-1200') {
+            $protocol, $size = $probe.Split('-')
+            $port = if ($probe -eq 'tcp-48') { 42021 } else { 42018 }
             $name = "$family-$protocol-$size"
             Write-Output "STAGE $Phase $name"
             $bytes = [byte[]]::new($size)
             $random.GetBytes($bytes)
-            $reply = Invoke-Exchange $address 42018 $bytes ($protocol -eq 'tcp') $false
+            $reply = Invoke-Exchange $address $port $bytes ($protocol -eq 'tcp') $false
             Confirm-Probe $Phase $name $bytes $reply $bytes
         }
     }

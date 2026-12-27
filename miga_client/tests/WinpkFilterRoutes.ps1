@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$ProfileA, [Parameter(Mandatory)][string]$ProfileB, [switch]$Probes, [ValidateSet('restart','recovery','dual')][string]$Recovery)
+param([Parameter(Mandatory)][string]$ProfileA, [Parameter(Mandatory)][string]$ProfileB, [switch]$Probes, [switch]$Installed, [switch]$SkipSleep, [ValidateSet('restart','recovery','dual')][string]$Recovery)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if ((Get-CimInstance Win32_ComputerSystem).Model -notlike '*VirtualBox*') { throw 'isolated VM required' }
@@ -40,8 +40,29 @@ function Wait-Runtime([string]$Expected) {
     throw "timeout $Expected"
 }
 
+function Set-ServiceRules([int]$Code) {
+    [IO.File]::Copy($file, $staged, $true)
+    if (Test-Path $serviceConfig) { [IO.File]::Replace($staged, $serviceConfig, "$staged.old") }
+    else { [IO.File]::Move($staged, $serviceConfig) }
+    $serviceId = (Get-CimInstance Win32_Service -Filter "Name='MigaClient'").ProcessId
+    $hash = (Get-FileHash -LiteralPath $file).Hash
+    $null = & sc.exe control MigaClient $Code
+    if ($LASTEXITCODE) { throw "Service control $Code failed" }
+    $end = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        if (Test-Path $receipt) {
+            $rows = [IO.File]::ReadAllLines($receipt)
+            if ($rows.Length -eq 3 -and $rows[0] -eq $hash -and $rows[1].StartsWith("$serviceId" + ':') -and
+                $rows[2] -eq "routing_mode=$($settings.routing_mode)") { return }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $end)
+    throw "Service config timeout $Code"
+}
+
 function Update-Rules {
     Write-Settings
+    if ($Installed) { Set-ServiceRules 128; return }
     ++$script:reloads
     $client.StandardInput.WriteLine('reload')
     Wait-Runtime 'RELOADED'
@@ -207,20 +228,31 @@ function Resolve-Lab([string]$Name, [byte]$Type=1) {
 }
 
 Write-Settings
-[IO.File]::WriteAllText($output, '')
-$client = [Diagnostics.Process]::new()
-$client.StartInfo.FileName = $env:ComSpec
-$client.StartInfo.WorkingDirectory = $PSScriptRoot
-$client.StartInfo.Arguments = '/d /c WinpkFilterVm.exe --routes-vm routes.json > runtime.log'
-$client.StartInfo.UseShellExecute = $false
-$client.StartInfo.RedirectStandardInput = $true
-$client.StartInfo.CreateNoWindow = $true
-[void]$client.Start()
+if ($Installed) {
+    $install = Join-Path $env:ProgramFiles 'M.I.G.A'
+    $serviceConfig = Join-Path $install 'config.json'
+    $receipt = Join-Path $install 'config.applied.sha256'
+    $registry = 'HKLM:\SOFTWARE\MIGA\Tunnel'
+    if ((Get-ItemPropertyValue $registry Status) -notmatch ':1:0$') { throw 'Expected stopped tunnel' }
+    $backup = Join-Path $install ([guid]::NewGuid().ToString('N') + '.backup')
+    $staged = "$backup.next"
+    if (Test-Path $serviceConfig) { [IO.File]::Move($serviceConfig, $backup) }
+} else {
+    [IO.File]::WriteAllText($output, '')
+    $client = [Diagnostics.Process]::new()
+    $client.StartInfo.FileName = $env:ComSpec
+    $client.StartInfo.WorkingDirectory = $PSScriptRoot
+    $client.StartInfo.Arguments = '/d /c WinpkFilterVm.exe --routes-vm routes.json > runtime.log'
+    $client.StartInfo.UseShellExecute = $false
+    $client.StartInfo.RedirectStandardInput = $true
+    $client.StartInfo.CreateNoWindow = $true
+    [void]$client.Start()
+}
 try {
     if (!$Recovery) {
         $syntheticRoute = New-NetRoute -InterfaceIndex $up[0].ifIndex -DestinationPrefix '198.18.0.0/15' -NextHop '192.0.2.132' -PolicyStore ActiveStore
     }
-    Wait-Runtime 'READY'
+    if ($Installed) { Set-ServiceRules 129 } else { Wait-Runtime 'READY' }
     'STAGE ready'
     Start-Sleep -Seconds 10
     if ($Recovery) {
@@ -264,17 +296,21 @@ try {
             "STAGE $cards original address"
             Start-Sleep -Seconds 3
             Test-Recovery
-            "STAGE $cards sleep"
-            Add-Type -AssemblyName System.Windows.Forms
-            $beforeSleep = Get-Date
-            if (![Windows.Forms.Application]::SetSuspendState([Windows.Forms.PowerState]::Suspend,$false,$false)) {
-                throw 'S1 unavailable'
+            if ($SkipSleep) {
+                "SKIP $cards sleep"
+            } else {
+                "STAGE $cards sleep"
+                Add-Type -AssemblyName System.Windows.Forms
+                $beforeSleep = Get-Date
+                if (![Windows.Forms.Application]::SetSuspendState([Windows.Forms.PowerState]::Suspend,$false,$false)) {
+                    throw 'S1 unavailable'
+                }
+                Start-Sleep -Seconds 3
+                $events = Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';StartTime=$beforeSleep;Id=42,107}
+                if (42 -notin $events.Id -or 107 -notin $events.Id) { throw 'sleep/resume missing' }
+                Test-Recovery
+                "PASS $cards sleep"
             }
-            Start-Sleep -Seconds 3
-            $events = Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';StartTime=$beforeSleep;Id=42,107}
-            if (42 -notin $events.Id -or 107 -notin $events.Id) { throw 'sleep/resume missing' }
-            Test-Recovery
-            "PASS $cards sleep"
             "STAGE $cards disconnect"
             Disable-NetAdapter -Name $primary.Name -Confirm:$false
             Start-Sleep -Seconds 3
@@ -381,15 +417,36 @@ try {
     'PASS no profiles real direct A'
     Test-Tcp direct
     Test-Udp direct
-    $client.StandardInput.Close()
-    Wait-Runtime 'PASS'
-    if (!$client.WaitForExit(5000) -or $client.ExitCode) { throw 'client cleanup' }
-} finally {
-    if (!$client.HasExited) {
+    if (!$Installed) {
         $client.StandardInput.Close()
-        if (!$client.WaitForExit(15000)) { throw 'stop timeout' }
-        if ($client.ExitCode) { throw "runtime exit $($client.ExitCode)" }
+        Wait-Runtime 'PASS'
+        if (!$client.WaitForExit(5000) -or $client.ExitCode) { throw 'client cleanup' }
     }
-    if ($syntheticRoute) { $syntheticRoute | Remove-NetRoute -Confirm:$false }
-    $client.Dispose()
+} finally {
+    try {
+        if ($Installed) {
+            try {
+                $null = & sc.exe control MigaClient 130
+                $end = [DateTime]::UtcNow.AddSeconds(30)
+                while ((Get-ItemPropertyValue $registry Status) -notmatch ':1:0$') {
+                    if ([DateTime]::UtcNow -ge $end) { throw 'Service stop timeout' }
+                    Start-Sleep -Milliseconds 200
+                }
+            } finally {
+                [IO.File]::Delete($serviceConfig)
+                if (Test-Path $backup) { [IO.File]::Move($backup, $serviceConfig) }
+                [IO.File]::Delete("$staged.old")
+                [IO.File]::Delete($staged)
+            }
+        } else {
+            if (!$client.HasExited) {
+                $client.StandardInput.Close()
+                if (!$client.WaitForExit(15000)) { throw 'stop timeout' }
+                if ($client.ExitCode) { throw "runtime exit $($client.ExitCode)" }
+            }
+            $client.Dispose()
+        }
+    } finally {
+        if ($syntheticRoute) { $syntheticRoute | Remove-NetRoute -Confirm:$false }
+    }
 }

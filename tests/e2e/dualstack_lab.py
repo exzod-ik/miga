@@ -180,7 +180,7 @@ def responder(sock, family, protocol):
             with client:
                 client.settimeout(6)
                 try:
-                    data = receive(client, 4096)
+                    data = receive(client, 48 if sock.getsockname()[1] == 42021 else 4096)
                     client.sendall(data)
                 except (OSError, EOFError):
                     emit(f"TCP_ERROR {family}")
@@ -251,10 +251,10 @@ def start_responders(peer):
             listener.bind((host, 42020))
             listener.listen()
             threading.Thread(target=tcp_continuity, args=(listener, "v6" if ipv6 else "v4"), daemon=True).start()
-        for protocol in (["dns"] if host == DNS else ["tcp", "udp"]):
+        for protocol, port in ([("dns", 53)] if host == DNS else [("tcp", 42018), ("udp", 42018), ("tcp", 42021)]):
             sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET,
                                  socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM)
-            sock.bind((host, 53 if host == DNS else 42018))
+            sock.bind((host, port))
             if protocol == "tcp":
                 sock.listen()
             threading.Thread(target=responder, args=(sock, "v6" if ipv6 else "v4", protocol), daemon=True).start()

@@ -10,6 +10,7 @@ import tempfile
 
 from dualstack import EXPECTED, lab, verify_protocol
 
+EXPECTED = EXPECTED | {"v4-tcp-48", "v6-tcp-48"}
 PHASES = ("split", "full", "restart")
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 

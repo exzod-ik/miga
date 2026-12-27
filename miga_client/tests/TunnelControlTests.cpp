@@ -126,6 +126,15 @@ int main() {
     simulatedCapture = miga::runtime::CaptureState::Healthy;
     Await(L":20:4:0");
     Check(running && fs::exists(appliedConfig), "startup did not recover after conflict");
+    simulatedCapture = miga::runtime::CaptureState::Lost;
+    Await(L":21:4:0:Lost");
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    simulatedCapture = miga::runtime::CaptureState::WaitingNetwork;
+    Await(L":22:4:0:WaitingNetwork");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    simulatedCapture = miga::runtime::CaptureState::Healthy;
+    Await(L":23:4:0");
+    Check(running && events == "start stop flush start flush ", "link loss restarted established sessions");
     client.RequestStop();
     Check(service.get() == ERROR_SUCCESS && mode == L"running" && events == "start stop flush start flush stop flush ",
         "SCM shutdown must preserve desired state and flush DNS");

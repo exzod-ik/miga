@@ -377,6 +377,13 @@ private:
         }
         if (result == ERROR_NO_DATA) failure = CaptureState::WaitingNetwork;
         if (result != NO_ERROR) return false;
+        auto* first = addresses;
+        while (first && (first->OperStatus != IfOperStatusUp || first->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+            !first->FirstUnicastAddress)) first = first->Next;
+        if (!first) {
+            failure = CaptureState::WaitingNetwork;
+            return true;
+        }
         failure = CaptureState::Missing;
 
         TCP_AdapterList adapters{};
@@ -390,7 +397,7 @@ private:
         if (failure == CaptureState::SetupFailed && GetTcpipBoundAdaptersInfo(session, &adapters) &&
             adapters.m_nAdapterCount <= ADAPTER_LIST_SIZE) {
             failure = CaptureState::WaitingNetwork;
-            for (auto* row = addresses; row; row = row->Next) {
+            for (auto* row = first; row; row = row->Next) {
                 if (row->OperStatus != IfOperStatusUp || row->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
                     !row->FirstUnicastAddress) continue;
                 failure = CaptureState::SetupFailed;

@@ -137,7 +137,15 @@ bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitFor
 CaptureState NetworkRuntime::CheckCapture() {
     if (impl_->startupFailure != CaptureState::Healthy) return impl_->startupFailure;
     std::lock_guard guard(impl_->bindingsMutex);
-    if (IsRunning()) return impl_->filter.Check(GetTickCount64());
+    if (IsRunning()) {
+        const auto status = impl_->filter.Check(GetTickCount64());
+        if (status == CaptureState::Lost) {
+            std::vector<WinpkFilter::Binding> devices;
+            if (WinpkFilter::Enumerate(devices) == CaptureState::WaitingNetwork)
+                return CaptureState::WaitingNetwork;
+        }
+        return status;
+    }
     if (!impl_->running.load()) return CaptureState::SetupFailed;
     return CaptureState::ReaderStopped;
 }
