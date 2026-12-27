@@ -1,0 +1,49 @@
+name: Network tests
+on:
+  push:
+    paths: &network
+      - 'Shared/**'
+      - 'miga_client/**'
+      - 'miga_server/**'
+      - 'dependencies/**'
+      - 'tests/**'
+      - 'build-support.ps1'
+      - '.github/workflows/network.yml'
+  pull_request:
+    paths: *network
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests/performance
+      - run: python3 -B miga_server/tests/run-v2-tests.py
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned SDK and libraries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force Build | Out-Null
+          Invoke-WebRequest https://api.github.com/repos/basil00/WinDivert/releases/assets/78510020 -Headers @{Accept='application/octet-stream'} -OutFile Build\sdk.zip
+          .\dependencies\prepare-windivert.ps1 -Archive Build\sdk.zip -Destination Build\sdk
+          New-Item -ItemType Directory -Force miga_client\windivert\x64 | Out-Null
+          Copy-Item Build\sdk\WinDivert.dll,Build\sdk\WinDivert.lib miga_client\windivert\x64
+          .\dependencies\build-windows.ps1 -MSBuild "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe" -VisualStudio vs2022
+      - name: Client unit tests
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          call miga_client\tests\run-tests.cmd

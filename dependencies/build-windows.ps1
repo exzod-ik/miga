@@ -1,4 +1,6 @@
-param([string]$MSBuild = 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe')
+param([string]$MSBuild = 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe',
+      [ValidateSet('vs2022','vs2026')][string]$VisualStudio = 'vs2026')
+$toolset = if ($VisualStudio -eq 'vs2022') { 'v143' } else { 'v145' }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $root 'Build\protocol-v2'
@@ -52,7 +54,7 @@ try {
     }
     $runtime = Join-Path $generated 'sodium-runtime.props'
     Write-Source $runtime '<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003"><ItemDefinitionGroup><ClCompile><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary><DebugInformationFormat>OldStyle</DebugInformationFormat></ClCompile></ItemDefinitionGroup></Project>'
-    & $MSBuild (Join-Path $sodium 'builds\msvc\vs2026\libsodium\libsodium.vcxproj') /t:Build /p:Configuration=ReleaseLIB /p:Platform=x64 ('/p:OutDir=' + $lib + '\') ('/p:IntDir=' + $work + '\obj\sodium\') ('/p:ForceImportBeforeCppTargets=' + $runtime) /p:PreferredToolArchitecture=x64 /m /v:minimal
+    & $MSBuild (Join-Path $sodium "builds\msvc\$VisualStudio\libsodium\libsodium.vcxproj") /t:Build /p:Configuration=ReleaseLIB /p:Platform=x64 ('/p:OutDir=' + $lib + '\') ('/p:IntDir=' + $work + '\obj\sodium\') ('/p:ForceImportBeforeCppTargets=' + $runtime) /p:PreferredToolArchitecture=x64 /m /v:minimal
     if ($LASTEXITCODE -ne 0) { throw 'libsodium build failed' }
     $dh = [IO.File]::ReadAllText((Join-Path $noise 'src\protocol\dhstate.c'))
     foreach ($algorithm in @('CURVE448','NEWHOPE')) {
@@ -75,7 +77,7 @@ try {
     <ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration></ItemGroup>
     <PropertyGroup Label="Globals"><ProjectGuid>{A059DC49-5180-4432-9073-D28F6C67A10F}</ProjectGuid><WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion></PropertyGroup>
     <Import Project="`$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-    <PropertyGroup Label="Configuration"><ConfigurationType>StaticLibrary</ConfigurationType><PlatformToolset>v145</PlatformToolset></PropertyGroup>
+    <PropertyGroup Label="Configuration"><ConfigurationType>StaticLibrary</ConfigurationType><PlatformToolset>$toolset</PlatformToolset></PropertyGroup>
     <Import Project="`$(VCTargetsPath)\Microsoft.Cpp.props" />
     <PropertyGroup><OutDir>$lib\</OutDir><IntDir>$work\obj\noise\</IntDir><TargetName>noiseprotocol</TargetName></PropertyGroup>
     <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>$noise\include;$noise\src;$noise\src\protocol;$sodium\src\libsodium\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>USE_LIBSODIUM=1;SODIUM_STATIC;WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary><Optimization>MaxSpeed</Optimization><WarningLevel>Level3</WarningLevel><DebugInformationFormat>OldStyle</DebugInformationFormat><CompileAs>CompileAsC</CompileAs><LanguageStandard_C>stdc11</LanguageStandard_C></ClCompile></ItemDefinitionGroup>
