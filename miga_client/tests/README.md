@@ -1,5 +1,7 @@
 # Client regression tests
 
+See [CPU measurements on an isolated VM](../../tests/performance/README.md) for the separate A/A and A/B procedure.
+
 ### Optional Windows VM inheritance test
 
 Use an isolated Windows VM with explicit approval to load WinDivert. The normal test run skips this probe. Place the x64 network runtime test executable in a dedicated working directory with WinDivert.dll, WinDivert64.sys and the matching Visual C++ runtime. Make three copies of the executable named `launcher38.exe`, `middle38.exe` and `child38.exe` in that directory. Run `network-runtime-tests.exe --inheritance-vm` there as administrator.

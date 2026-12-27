@@ -62,7 +62,7 @@ def configure(server, peer):
 
 
 @contextmanager
-def start_server(ns, root, host, *, local_observer=False):
+def start_server(ns, root, host, *, local_observer=False, require_ipv6=True):
     config = root / "fixture.json"
     settings = dict(protocol=2, host=host, interface="wan", virtual_subnet="10.82.0.0/16",
                     control_ports=[26010, 26019], max_sessions=4, dns_server=DNS,
@@ -78,9 +78,9 @@ def start_server(ns, root, host, *, local_observer=False):
             if server.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError("MIGA did not start")
             time.sleep(0.1)
-        if "fd53:4d49:4741::/96" not in run("ip", "-n", ns, "-6", "route", "show", "dev", "tun_miga"):
+        if require_ipv6 and "fd53:4d49:4741::/96" not in run("ip", "-n", ns, "-6", "route", "show", "dev", "tun_miga"):
             raise RuntimeError("Missing tunnel IPv6 route")
-        for tool in ["iptables", "ip6tables"]:
+        for tool in (["iptables", "ip6tables"] if require_ipv6 else ["iptables"]):
             rules = run("ip", "netns", "exec", ns, tool, "-t", "nat", "-S", "MIGA_V2_NAT")
             if "MASQUERADE" not in rules:
                 raise RuntimeError(f"Missing {tool} NAT")
