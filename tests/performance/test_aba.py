@@ -118,3 +118,29 @@ class Acceptance(unittest.TestCase):
             with self.subTest(row=invalid):
                 result = compare('many', [sample(20), sample(15) | invalid, sample(20)])
                 self.assertEqual(result['verdict'], 'incomplete')
+
+    def test_measured_series_requires_matching_installed_clients_and_lab(self):
+        cfg = dict(mode='aba', seconds=120, warm=30, rate=2000, transport='3.0',
+                   cases=['idle', 'direct', 'many', 'mixed', 'split', 'full'],
+                   hash_a='a' * 64, hash_b='b' * 64)
+        data = {f'{case}-{slot}': sample(cpu, sec=120, service=2, dpc=1, irq=1, generator=5,
+                                         p50=1, background=1, lag=0, pid=4, udpSent=120000)
+                for case in cfg['cases'] for slot, cpu in [('A1', 30), ('B2', 15), ('A3', 30)]}
+        for slot in ('A1', 'B2', 'A3'):
+            data['idle-' + slot]['udpSent'] = 0
+        state = dict(config=cfg, samples=data, server='f' * 64, env='ENV Windows',
+                     A='BUILD 1.4 ' + cfg['hash_a'], B='BUILD 1.4 ' + cfg['hash_b'])
+        self.assertEqual(evaluate(state)['verdict'], 'pass')
+        with self.assertRaises(ValueError):
+            evaluate(state | {'B': state['A']})
+        for key in ('sec', 'service', 'dpc', 'irq', 'generator', 'p50', 'pid', 'lag', 'background'):
+            incomplete = {k: v for k, v in data['many-B2'].items() if k != key}
+            with self.subTest(missing=key):
+                result = evaluate(state | {'samples': data | {'many-B2': incomplete}})
+                self.assertEqual(result['cases']['many']['verdict'], 'incomplete')
+        data['mixed-B2']['p95'] = 30
+        repeat = state | {'config': cfg | {'cases': ['mixed']},
+                          'samples': {k: v for k, v in data.items() if k.startswith('mixed-')}}
+        for key in ('env', 'server'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                evaluate(state, repeat | {key: 'e' * 64})

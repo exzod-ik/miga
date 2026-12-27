@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -70,9 +71,34 @@ def compare(case, rows):
 
 def series(state, case):
     try:
-        return compare(case, [state['samples'][f'{case}-{slot}'] for slot in ('A1', 'B2', 'A3')])
+        rows = [state['samples'][f'{case}-{slot}'] for slot in ('A1', 'B2', 'A3')]
+        if 'hash_a' in state['config']:
+            counters = ('sec', 'service', 'dpc', 'irq', 'generator', 'p50', 'pid', 'lag', 'background')
+            if any(Fraction(str(row[key])) < 0 for row in rows for key in counters):
+                return dict(verdict='incomplete')
+        return compare(case, rows)
     except (KeyError, ValueError, ZeroDivisionError):
         return dict(verdict='incomplete')
+
+
+def validate_lab(state, *repeats):
+    config = state['config']
+    if not any(key in config for key in ('hash_a', 'hash_b')):
+        return
+    server = state.get('server', '')
+    if not state.get('env') or not re.fullmatch('[0-9a-fA-F]{64}', server):
+        raise ValueError('Missing environment or server hash')
+    hashes = []
+    for label in ('A', 'B'):
+        digest = config.get('hash_' + label.lower(), '')
+        if not re.fullmatch('[0-9a-fA-F]{64}', digest) or not state.get(label, '').endswith(' ' + digest):
+            raise ValueError(f'Installed build mismatch for {label}')
+        hashes.append(digest.lower())
+    if hashes[0] == hashes[1]:
+        raise ValueError('Identical builds')
+    for repeat in repeats:
+        if any(repeat.get(key) != state[key] for key in ('env', 'server', 'A', 'B')):
+            raise ValueError('Repeat environment or build mismatch')
 
 
 def evaluate(state, *repeats):
@@ -80,6 +106,7 @@ def evaluate(state, *repeats):
     standard = dict(mode='aba', seconds=120, warm=30, rate=2000, transport='3.0')
     if any(config.get(k) != value for k, value in standard.items()):
         return dict(verdict='partial', cases={}, repeat=[])
+    validate_lab(state, *repeats)
     cases = {case: series(state, case) for case in (*SPREAD, *GROWTH)}
     disputed = ('review', 'uncertain')
     quality_retries = set()
