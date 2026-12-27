@@ -10,7 +10,13 @@
 #include <ndisapi.h>
 
 namespace miga::runtime {
+struct WinpkReadStats {
+    uint64_t empty = 0, retries = 0, recovered = 0, failed = 0;
+    DWORD peak = 0, lastError = 0;
+};
+
 class WinpkChannel {
+    WinpkReadStats readStats;
     friend class WinpkFilter;
     static constexpr DWORD Capture = MSTCP_FLAG_SENT_TUNNEL | MSTCP_FLAG_RECV_TUNNEL;
     HANDLE driver = nullptr, adapter = nullptr, ready = nullptr;
@@ -60,7 +66,7 @@ class WinpkChannel {
     std::unique_ptr<INTERMEDIATE_BUFFER[]> frames = std::make_unique<INTERMEDIATE_BUFFER[]>(Capacity * 3);
     INTERMEDIATE_BUFFER* active = nullptr;
 
-    bool borrowed = false;
+    bool borrowed = false, readRetry = false;
     uint64_t unconfirmed = 0;
     std::function<uint64_t()> currentRevision;
     std::array<uint64_t, Capacity> routeRevisions{};
@@ -111,12 +117,35 @@ public:
             request.EthPacket[i].Buffer = &frames[i];
         ResetEvent(ready);
         if (!ReadPackets(driver, &request)) {
+            const auto error = GetLastError();
+            readStats.lastError = error;
             DWORD queued = 0;
             ADAPTER_MODE current{adapter, 0};
-            return GetAdapterPacketQueueSize(driver, adapter, &queued) && !queued &&
-                GetAdapterMode(driver, &current) && current.dwFlags == Capture;
+            if (GetAdapterPacketQueueSize(driver, adapter, &queued) &&
+                GetAdapterMode(driver, &current) && current.dwFlags == Capture) {
+                readStats.peak = (std::max)(readStats.peak, queued);
+                if (!queued) {
+                    ++readStats.empty;
+                    readRetry = false;
+                    return true;
+                }
+                if (!readRetry && SetEvent(ready)) {
+                    ++readStats.retries;
+                    readRetry = true;
+                    return true;
+                }
+            }
+            ++readStats.failed;
+            SetLastError(error);
+            return false;
         }
-        if (request.dwPacketsSuccess > Capacity) return false;
+        if (request.dwPacketsSuccess > Capacity) {
+            ++readStats.failed;
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
+        if (readRetry && request.dwPacketsSuccess) ++readStats.recovered;
+        readRetry = false;
         if (request.dwPacketsSuccess) batches.fetch_add(1, std::memory_order_relaxed);
         if (request.dwPacketsSuccess == Capacity) SetEvent(ready);
         LARGE_INTEGER timestamp{};
@@ -586,6 +615,20 @@ public:
         bool ok = true;
         for (const auto& channel : channels) if (!channel->Flush()) ok = false;
         return ok;
+    }
+
+    WinpkReadStats TakeReadStats() {
+        WinpkReadStats total;
+        for (const auto& channel : channels) {
+            const auto stats = std::exchange(channel->readStats, WinpkReadStats{});
+            total.empty += stats.empty;
+            total.retries += stats.retries;
+            total.recovered += stats.recovered;
+            total.failed += stats.failed;
+            total.peak = (std::max)(total.peak, stats.peak);
+            if (stats.lastError) total.lastError = stats.lastError;
+        }
+        return total;
     }
 
     uint64_t TakeUnconfirmed() {

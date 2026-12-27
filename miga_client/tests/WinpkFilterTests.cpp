@@ -67,6 +67,7 @@ static std::vector<uint8_t> wire;
 static DWORD pendingFrames;
 BOOL __stdcall GetAdapterPacketQueueSize(HANDLE, HANDLE, PDWORD queued) {
     *queued = pendingFrames;
+    SetLastError(ERROR_SUCCESS);
     return TRUE;
 }
 BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
@@ -103,7 +104,10 @@ BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
         std::copy(offloadFrame.begin(), offloadFrame.end(), frame.m_IBuffer + 14);
         return TRUE;
     }
-    if (drained) return FALSE;
+    if (drained) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     request->dwPacketsSuccess = 5;
     for (unsigned i = 0; i < 5; ++i) {
         auto& frame = *request->EthPacket[i].Buffer;
@@ -456,6 +460,24 @@ int main() {
     offloadFrame.clear();
     drained = true;
     assert(io.Read([](uint8_t*, size_t, PacketContext) { assert(false); }));
+    pendingFrames = 1;
+    assert(io.Read([](uint8_t*, size_t, PacketContext) { assert(false); }));
+    assert(io.Wait(0) == WAIT_OBJECT_0);
+    pendingFrames = 0;
+    drained = false;
+    unsigned arrived = 0;
+    assert(io.Read([&](uint8_t*, size_t, PacketContext) { ++arrived; }));
+    assert(arrived == 5 && io.Wait(0) == WAIT_TIMEOUT);
+    drained = true;
+    pendingFrames = 2;
+    assert(io.Read([](uint8_t*, size_t, PacketContext) { assert(false); }));
+    assert(!io.Read([](uint8_t*, size_t, PacketContext) { assert(false); }));
+    assert(GetLastError() == ERROR_INVALID_PARAMETER);
+    const auto stats = io.TakeReadStats();
+    assert(stats.empty == 1 && stats.retries == 2 && stats.recovered == 1 && stats.failed == 1);
+    assert(stats.peak == 2 && stats.lastError == ERROR_INVALID_PARAMETER);
+    assert(io.TakeReadStats().retries == 0);
+    pendingFrames = 0;
     io.Close();
     assert(!mode && !eventHandle && rules.empty());
     stress = true;

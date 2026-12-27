@@ -664,6 +664,12 @@ void NetworkRuntime::Impl::Summary() {
     const auto now = Clock::now();
     if (now - lastSummary < std::chrono::seconds(5)) return;
     lastSummary = now;
+    const auto reads = filter.TakeReadStats();
+    if (reads.empty || reads.retries || reads.failed || reads.recovered)
+        logger->log(LOGGER_LEVEL_INFO, "winpkfilter_reads empty=" + std::to_string(reads.empty) +
+            " retries=" + std::to_string(reads.retries) + " recovered=" + std::to_string(reads.recovered) +
+            " failed=" + std::to_string(reads.failed) + " queued_after_miss_max=" + std::to_string(reads.peak) +
+            " last_read_error=" + std::to_string(reads.lastError));
     if (const auto count = filter.TakeUnconfirmed())
         logger->log(LOGGER_LEVEL_WARNING, "winpkfilter_send_unconfirmed frames=" + std::to_string(count));
     const auto ownerFailures = directory.TakeCapacityFailures();
