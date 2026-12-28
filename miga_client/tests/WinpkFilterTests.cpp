@@ -1,4 +1,30 @@
+#include "../src/WinDivertPacketIo.h"
+#include <iphlpapi.h>
+
+static IP_ADAPTER_ADDRESSES lanAdapter{}, pppAdapter{};
+static std::vector<MIB_IPFORWARD_ROW2> routes;
+static bool routeError;
+static ULONG TestAddresses(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES rows, PULONG) {
+    *rows = lanAdapter;
+    return NO_ERROR;
+}
+
+inline DWORD TestRoutes(ADDRESS_FAMILY family, PMIB_IPFORWARD_TABLE2* table) {
+    if (routeError || family != AF_UNSPEC) return ERROR_NOT_FOUND;
+    *table = static_cast<PMIB_IPFORWARD_TABLE2>(std::malloc(sizeof(MIB_IPFORWARD_TABLE2) +
+        routes.size() * sizeof(MIB_IPFORWARD_ROW2)));
+    (*table)->NumEntries = static_cast<ULONG>(routes.size());
+    std::copy(routes.begin(), routes.end(), (*table)->Table);
+    return NO_ERROR;
+}
+
+#define GetAdaptersAddresses TestAddresses
+#define GetIpForwardTable2 TestRoutes
+#define FreeMibTable std::free
 #include "../src/WinpkFilter.h"
+#undef FreeMibTable
+#undef GetIpForwardTable2
+#undef GetAdaptersAddresses
 #include "../src/RouteQueue.h"
 #include <cassert>
 #include "TunnelDatagram.h"
@@ -203,7 +229,95 @@ static void RoutePressure() {
     }
 }
 
+HANDLE __stdcall OpenFilterDriver(const TCHAR*) { return adapter; }
+BOOL __stdcall IsDriverLoaded(HANDLE) { return TRUE; }
+DWORD __stdcall GetDriverVersion(HANDLE) { return MAKELONG(NDISRD_MAJOR_VERSION << 12, NDISRD_MINOR_VERSION); }
+BOOL __stdcall GetTcpipBoundAdaptersInfo(HANDLE, PTCP_AdapterList list) {
+    list->m_nAdapterCount = 1;
+    list->m_nAdapterHandle[0] = adapter;
+    list->m_czCurrentAddress[0][0] = 1;
+    return TRUE;
+}
+
+static MIB_IPFORWARD_ROW2 Route(const IP_ADAPTER_ADDRESSES& device, ADDRESS_FAMILY family, BYTE first, BYTE bits) {
+    MIB_IPFORWARD_ROW2 route{};
+    route.InterfaceLuid = device.Luid;
+    route.InterfaceIndex = device.IfIndex;
+    route.ValidLifetime = INFINITE;
+    auto& prefix = route.DestinationPrefix;
+    prefix.Prefix.si_family = family;
+    prefix.PrefixLength = bits;
+    if (family == AF_INET) prefix.Prefix.Ipv4.sin_addr.S_un.S_un_b.s_b1 = first;
+    else prefix.Prefix.Ipv6.sin6_addr.u.Byte[0] = first;
+    return route;
+}
+
+static void VpnDiscovery() {
+    IP_ADAPTER_UNICAST_ADDRESS address{};
+    lanAdapter.FirstUnicastAddress = &address;
+    lanAdapter.OperStatus = IfOperStatusUp;
+    lanAdapter.IfIndex = 14;
+    lanAdapter.Luid.Value = 14;
+    lanAdapter.IfType = IF_TYPE_ETHERNET_CSMACD;
+    lanAdapter.PhysicalAddressLength = 6;
+    lanAdapter.PhysicalAddress[0] = 1;
+    lanAdapter.Mtu = 1500;
+    pppAdapter = lanAdapter;
+    pppAdapter.IfIndex = 52;
+    pppAdapter.Luid.Value = 52;
+    pppAdapter.IfType = IF_TYPE_PPP;
+    pppAdapter.PhysicalAddressLength = 0;
+    pppAdapter.Mtu = 1400;
+    auto check = [](CaptureState expected) {
+        std::vector<WinpkFilter::Binding> devices;
+        assert(WinpkFilter::Enumerate(devices) == expected);
+        if (expected == CaptureState::Healthy) {
+            assert(devices.size() == 1 && devices[0].adapter == adapter);
+            assert(devices[0].index == 14 && devices[0].mtu == 1500);
+        }
+    };
+    routes = { Route(lanAdapter, AF_INET, 0, 0) };
+    check(CaptureState::Healthy);
+    lanAdapter.Next = &pppAdapter;
+    routes.push_back(Route(pppAdapter, AF_INET, 10, 8));
+    check(CaptureState::Healthy);
+    routes.push_back(Route(pppAdapter, AF_INET, 0, 0));
+    check(CaptureState::SetupFailed);
+    lanAdapter.Ipv4Metric = 10;
+    pppAdapter.Ipv4Metric = 5;
+    check(CaptureState::SetupFailed);
+    routes.back().Metric = 200;
+    check(CaptureState::Healthy);
+    routes.back() = Route(pppAdapter, AF_INET, 0, 1);
+    routes.push_back(Route(pppAdapter, AF_INET, 128, 1));
+    check(CaptureState::SetupFailed);
+    routes.resize(2);
+    for (int first : {0, 64, 128, 192}) routes.push_back(Route(pppAdapter, AF_INET, static_cast<BYTE>(first), 2));
+    check(CaptureState::SetupFailed);
+    routes.resize(2);
+    routes.push_back(Route(pppAdapter, AF_INET6, 0, 0));
+    check(CaptureState::SetupFailed);
+    routes.back() = Route(pppAdapter, AF_INET6, 0x20, 3);
+    check(CaptureState::SetupFailed);
+    routes.back() = Route(pppAdapter, AF_INET6, 0xfd, 48);
+    check(CaptureState::Healthy);
+    routeError = true;
+    check(CaptureState::SetupFailed);
+    routeError = false;
+    pppAdapter.IfType = IF_TYPE_TUNNEL;
+    check(CaptureState::SetupFailed);
+    pppAdapter.IfType = IF_TYPE_PPP;
+    lanAdapter.OperStatus = IfOperStatusDown;
+    check(CaptureState::SetupFailed);
+    lanAdapter.Next = nullptr;
+    check(CaptureState::WaitingNetwork);
+    lanAdapter.OperStatus = IfOperStatusUp;
+    check(CaptureState::Healthy);
+    lanAdapter = pppAdapter = {};
+}
+
 int main() {
+    VpnDiscovery();
     RoutePressure();
     {
         TunnelRecovery recovery;

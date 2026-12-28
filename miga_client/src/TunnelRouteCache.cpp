@@ -31,9 +31,9 @@ DWORD TunnelRouteCache::Start() {
         Stop();
         return registration;
     }
-    auto code = NotifyRouteChange2(AF_INET, RouteChanged, this, FALSE, &routeNotification_);
+    auto code = NotifyRouteChange2(AF_UNSPEC, RouteChanged, this, FALSE, &routeNotification_);
     if (code == NO_ERROR) code = NotifyUnicastIpAddressChange(AF_UNSPEC, AddressChanged, this, FALSE, &addressNotification_);
-    if (code == NO_ERROR) code = NotifyIpInterfaceChange(AF_INET, InterfaceChanged, this, FALSE, &interfaceNotification_);
+    if (code == NO_ERROR) code = NotifyIpInterfaceChange(AF_UNSPEC, InterfaceChanged, this, FALSE, &interfaceNotification_);
     if (code != NO_ERROR) Stop();
     ++revision_;
     return code;

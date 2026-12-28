@@ -3,6 +3,7 @@
 #include "WinDivertPacketIo.h"
 #include "CaptureState.h"
 #include <atomic>
+#include <bitset>
 #include <tchar.h>
 #include "ProtocolV2Packets.h"
 #include <iphlpapi.h>
@@ -394,6 +395,57 @@ private:
         return true;
     }
 
+    static bool IsPppWithoutMac(const IP_ADAPTER_ADDRESSES& row) {
+        return row.IfType == IF_TYPE_PPP && !row.PhysicalAddressLength;
+    }
+
+    static bool SplitVpn(const IP_ADAPTER_ADDRESSES* first) {
+        PMIB_IPFORWARD_TABLE2 table = nullptr;
+        if (GetIpForwardTable2(AF_UNSPEC, &table) != NO_ERROR || !table) return false;
+        struct Coverage {
+            uint64_t defaultCost = UINT64_MAX;
+            bool pppDefault = false;
+            std::bitset<256> prefixes;
+
+            void Include(const MIB_IPFORWARD_ROW2& route, ULONG interfaceMetric, bool ppp, BYTE octet) {
+                const auto bits = route.DestinationPrefix.PrefixLength;
+                if (!bits) {
+                    const auto cost = uint64_t(route.Metric) + interfaceMetric;
+                    if (cost < defaultCost || (cost == defaultCost && ppp)) {
+                        defaultCost = cost;
+                        pppDefault = ppp;
+                    }
+                } else if (ppp) {
+                    const unsigned size = 256u >> bits;
+                    const unsigned begin = octet & ~(size - 1);
+                    for (unsigned i = begin; i < begin + size; ++i) prefixes[i] = true;
+                }
+            }
+
+            bool Covers(unsigned begin, unsigned end) const {
+                if (pppDefault) return true;
+                for (unsigned i = begin; i < end; ++i) if (!prefixes[i]) return false;
+                return true;
+            }
+        };
+        Coverage ipv4, ipv6;
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& route = table->Table[i];
+            const auto& prefix = route.DestinationPrefix;
+            if (!route.ValidLifetime || prefix.PrefixLength > 8) continue;
+            auto* row = first;
+            while (row && row->Luid.Value != route.InterfaceLuid.Value) row = row->Next;
+            if (!row || row->OperStatus != IfOperStatusUp || !row->FirstUnicastAddress ||
+                row->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            if (prefix.Prefix.si_family == AF_INET)
+                ipv4.Include(route, row->Ipv4Metric, IsPppWithoutMac(*row), prefix.Prefix.Ipv4.sin_addr.S_un.S_un_b.s_b1);
+            else if (prefix.Prefix.si_family == AF_INET6)
+                ipv6.Include(route, row->Ipv6Metric, IsPppWithoutMac(*row), prefix.Prefix.Ipv6.sin6_addr.u.Byte[0]);
+        }
+        FreeMibTable(table);
+        return !ipv4.Covers(1, 224) && !ipv6.Covers(0x20, 0x40);
+    }
+
     static bool Discover(HANDLE session, std::vector<Binding>& devices, CaptureState& failure) {
         ULONG size = 16384;
         std::vector<uint8_t> storage(size);
@@ -425,11 +477,15 @@ private:
         }
         if (failure == CaptureState::SetupFailed && GetTcpipBoundAdaptersInfo(session, &adapters) &&
             adapters.m_nAdapterCount <= ADAPTER_LIST_SIZE) {
-            failure = CaptureState::WaitingNetwork;
+            bool checkedVpn = false;
             for (auto* row = first; row; row = row->Next) {
                 if (row->OperStatus != IfOperStatusUp || row->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
                     !row->FirstUnicastAddress) continue;
-                failure = CaptureState::SetupFailed;
+                if (IsPppWithoutMac(*row)) {
+                    if (!checkedVpn && !SplitVpn(first)) return false;
+                    checkedVpn = true;
+                    continue;
+                }
                 if (row->PhysicalAddressLength != 6 || !row->IfIndex) {
                     return false;
                 }
