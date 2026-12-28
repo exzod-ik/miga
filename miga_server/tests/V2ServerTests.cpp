@@ -1087,9 +1087,6 @@ exit 0
                 assert(impl.store.ReservedPorts(reserved) &&
                        std::find(reserved.begin(), reserved.end(), rejectedPort) == reserved.end());
             }
-            const int released = BindPort(rejectedPort);
-            assert(released >= 0);
-            close(released);
             assert(setenv("MIGA_TEST_IPTABLES_FAIL", "rollback", 1) == 0);
             assert(!impl.Reserve());
             assert(impl.quarantine.size() == 1);

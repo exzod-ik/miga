@@ -25,6 +25,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s tests/performance
+      - name: Allow 8 MiB UDP receive buffers for server tests
+        run: sudo sysctl -w net.core.rmem_max=8388608
       - run: python3 -B miga_server/tests/run-v2-tests.py
   windows:
     runs-on: windows-2022
@@ -37,6 +39,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force Build | Out-Null
+          Invoke-WebRequest https://api.github.com/repos/wiresock/ndisapi/zipball/ab5e2fb7d13884c11fc02b56c65b17ada8cc12bc -OutFile Build\ndisapi.zip
+          Expand-Archive Build\ndisapi.zip -DestinationPath Build\ndisapi
+          $sdk = Get-ChildItem Build\ndisapi -Directory
+          if ($sdk.Count -ne 1 -or !(Test-Path "$($sdk.FullName)\ndisapi\ndisapi.cpp") -or !(Test-Path "$($sdk.FullName)\include\Common.h")) { throw 'Invalid NDISAPI SDK' }
+          "MigaNdisApiDirectory=$($sdk.FullName)" >> $env:GITHUB_ENV
           Invoke-WebRequest https://api.github.com/repos/basil00/WinDivert/releases/assets/78510020 -Headers @{Accept='application/octet-stream'} -OutFile Build\sdk.zip
           .\dependencies\prepare-windivert.ps1 -Archive Build\sdk.zip -Destination Build\sdk
           New-Item -ItemType Directory -Force miga_client\windivert\x64 | Out-Null
