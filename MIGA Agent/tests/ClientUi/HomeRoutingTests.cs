@@ -27,6 +27,7 @@ internal static class HomeRoutingTests
         {
             await CheckServerStatusesAsync(directory);
             await CheckFullStatusesAsync(directory);
+            await CheckFailureDetailsAsync(directory);
             await CheckStartupSessionAsync(directory);
             await CheckCardAsync(directory, 0);
             await CheckCardAsync(directory, 1);
@@ -147,6 +148,86 @@ internal static class HomeRoutingTests
             dot.ActualWidth == 10 && dot.ActualHeight == 10 && dot.Fill is SolidColorBrush fill && fill.Color == color) &&
             Visuals(root).OfType<TextBlock>().Any(block => block.IsVisible && block.DataContext == server &&
                 block.Text == server.DisplayedConnectionStatus), "status indicator: " + server.DisplayedConnectionStatus);
+    }
+
+    private static async Task CheckFailureDetailsAsync(string directory)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, "connection-details.json"));
+        var first = Profile('a', "First");
+        var second = Profile('b', "Second");
+        await storage.SaveAsync(new ClientConfig { RoutingMode = "split", PrimaryProfileId = first.ProfileId!, Servers = [first, second] });
+        ProfileSessionStatus? reply = new("unavailable", Reason: "invitation_busy", RetryAfterMs: 1501);
+        var profiles = new Profiles
+        {
+            ReadSession = id => id == first.ProfileId ? reply ?? throw new IOException() : new("recovering", Reason: "login_timeout")
+        };
+        var model = new MainViewModel(new SimulatedRuntime(ServiceControllerStatus.Running), storage,
+            DispatchProxy.Create<IDialogService, TestDialogs>(), profiles);
+        await model.Initialization;
+        var a = model.Servers.Single(server => server.ProfileId == first.ProfileId);
+        var b = model.Servers.Single(server => server.ProfileId == second.ProfileId);
+        var window = new MainWindow(model, new NotificationCenter(), DispatchProxy.Create<IDialogService, TestDialogs>());
+        try
+        {
+            window.Show();
+            ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await LayoutAsync(window);
+            var table = (ScrollViewer)window.FindName("VpnTable");
+            var open = Visuals(table).OfType<Button>().Single(button => button.DataContext == a &&
+                System.Windows.Automation.AutomationProperties.GetName(button) == a.DisplayName);
+            Check(!Visuals(table).OfType<TextBlock>().Any(block => block.IsVisible && block.Text.Contains("Повтор через")), "retry leaked into server list");
+            const string details = "Достигнут лимит одновременных подключений по приглашению. Повтор через 2 с.";
+            var tip = open.ToolTip as ToolTip ?? new ToolTip { Content = open.ToolTip };
+            tip.PlacementTarget = open;
+            tip.IsOpen = true;
+            try
+            {
+                await LayoutAsync(window);
+                bool TipShows(string text) => Visuals(tip).OfType<TextBlock>().Any(block => block.IsVisible && block.Text == text);
+                Check(TipShows(details), "missing retry in row tooltip");
+                reply = reply with { RetryAfterMs = 1000 };
+                await model.RefreshHomeAsync();
+                Check(TipShows("Достигнут лимит одновременных подключений по приглашению. Повтор через 1 с."), "open tooltip did not refresh");
+                reply = reply with { RetryAfterMs = 1501 };
+                await model.RefreshHomeAsync();
+            }
+            finally { tip.IsOpen = false; }
+            open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await LayoutAsync(window);
+            var card = (ScrollViewer)window.FindName("VpnCard");
+            bool CardShows(string text) => Visuals(card).OfType<TextBlock>().Any(block => block.IsVisible && block.Text == text);
+            Check(CardShows(details), "missing invitation retry in card");
+            Check(b.ConnectionDetails == "Сервер не ответил вовремя при входе.", "independent login timeout without retry");
+            foreach (var (reason, expected) in new[]
+            {
+                ("invitation_limit", "Достигнут лимит одновременных подключений по приглашению."),
+                ("server_limit", "Достигнут лимит подключений к серверу."),
+                ("server_busy", "Достигнут лимит подключений к серверу."),
+                ("allocate_denied", "Сервер отказал в выделении ресурсов для подключения."),
+                ("binding_denied", "Сервер отклонил привязку канала."),
+                ("probe_timeout", "Сервер не ответил вовремя при проверке связи."),
+                ("commit_unknown", "Не удалось подтвердить установку соединения."),
+                ("commit_expired", "Истёк срок подтверждения соединения."),
+                ("channel_expired", "Истёк срок действия канала."),
+                ("allocation_expired", "Истёк срок выделения ресурсов для подключения."),
+                ("renewal_timeout", "Сервер не ответил вовремя при продлении соединения.")
+            })
+            {
+                reply = new("connecting", Reason: reason);
+                await model.RefreshHomeAsync();
+                Check(a.ConnectionDetails == expected && CardShows(expected), reason);
+            }
+            foreach (ProfileSessionStatus? next in new ProfileSessionStatus?[] { new("unavailable"), null, new("ready") })
+            {
+                reply = new("unavailable", Reason: "invitation_busy", RetryAfterMs: 1501);
+                await model.RefreshHomeAsync();
+                Check(CardShows(details), "retry did not return");
+                reply = next;
+                await model.RefreshHomeAsync();
+                Check(a.ConnectionDetails == null && !CardShows(details), "stale or invented failure details");
+            }
+        }
+        finally { window.Close(); }
     }
 
     private static async Task CheckStartupSessionAsync(string directory)
