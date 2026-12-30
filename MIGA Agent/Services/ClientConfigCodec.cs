@@ -57,6 +57,7 @@ public static class ClientConfigCodec
         {
             MaxProtocolVersion = ReadString(root, "max_protocol_version", "auto"),
             LogLevel = ReadString(root, "log_level", "none"),
+            KernelRules = ReadBoolean(root, "experimental_kernel_rules", true),
             DnsResolverEnabled = ReadBoolean(root, "dns_resolver_enabled", true),
             RoutingMode = ReadString(root, "routing_mode", "split"),
             FullRoutingProfileId = ReadString(root, "full_routing_profile_id", ""),

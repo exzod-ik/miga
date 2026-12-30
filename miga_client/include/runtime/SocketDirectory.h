@@ -22,7 +22,17 @@ public:
     void Cleanup(Clock::time_point now, size_t budget = 128);
     void Probed(const Probe& probe, std::optional<bool> present, Clock::time_point now);
     void Clear();
+#ifndef MIGA_LAB_NO_PASS
+    struct TcpClosures {
+        std::vector<FlowKey> keys;
+        bool overflow = false;
+    };
+    TcpClosures TakeTcpClosures();
+#endif
 private:
+#ifndef MIGA_LAB_NO_PASS
+    TcpClosures tcpClosures_;
+#endif
     static int64_t Due(const SocketRecord& record);
     void Erase(OwnerRecord record);
     mutable std::shared_mutex mutex_;

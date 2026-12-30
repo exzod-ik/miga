@@ -23,10 +23,10 @@ public partial class MainViewModel
 
     internal string ClientLogPath => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(_configService.ConfigFilePath))!, "session.log");
 
-    private sealed record OptionBases(int? Mss, string? Log, bool? Dns, string? Maximum);
-    private sealed record PendingEdits(bool RulesChanged, string? Mss, string? Log, bool? Dns, OptionBases? Bases = null, string? Maximum = null)
+    private sealed record OptionBases(int? Mss, string? Log, bool? Dns, string? Maximum, bool? KernelRules);
+    private sealed record PendingEdits(bool RulesChanged, string? Mss, string? Log, bool? Dns, OptionBases? Bases = null, string? Maximum = null, bool? KernelRules = null)
     {
-        public bool IsEmpty => !RulesChanged && Mss is null && Log is null && Dns is null && Maximum is null;
+        public bool IsEmpty => !RulesChanged && Mss is null && Log is null && Dns is null && Maximum is null && KernelRules is null;
     }
 
     internal static string RuleProfileKey(ServerEntry entry) => !string.IsNullOrEmpty(entry.SharedId) ? "shared:" + entry.SharedId :
@@ -76,12 +76,14 @@ public partial class MainViewModel
         string? pendingLog = log == active.LogLevel ? null : log;
         bool? pendingDns = dns == active.DnsResolverEnabled ? null : dns;
         string? maximum = MaxProtocolVersion == active.MaxProtocolVersion ? null : MaxProtocolVersion;
+        bool? kernel = KernelRules == active.KernelRules ? null : KernelRules;
         var bases = new OptionBases(
             pendingMss is null ? null : _pendingOptions?.Mss != null ? _pendingOptions.Bases?.Mss : active.TunnelMaxMss,
             pendingLog is null ? null : _pendingOptions?.Log != null ? _pendingOptions.Bases?.Log : active.LogLevel,
             pendingDns is null ? null : _pendingOptions?.Dns != null ? _pendingOptions.Bases?.Dns : active.DnsResolverEnabled,
-            maximum is null ? null : _pendingOptions?.Maximum != null ? _pendingOptions.Bases?.Maximum : active.MaxProtocolVersion);
-        return new(rulesChanged, pendingMss, pendingLog, pendingDns, bases, maximum);
+            maximum is null ? null : _pendingOptions?.Maximum != null ? _pendingOptions.Bases?.Maximum : active.MaxProtocolVersion,
+            kernel is null ? null : _pendingOptions?.KernelRules != null ? _pendingOptions.Bases?.KernelRules : active.KernelRules);
+        return new(rulesChanged, pendingMss, pendingLog, pendingDns, bases, maximum, kernel);
     }
 
     private IReadOnlyList<string> PendingOptionConflicts(PendingEdits edits)
@@ -95,6 +97,9 @@ public partial class MainViewModel
         if (edits.Log is { } log && edits.Bases?.Log != active.LogLevel)
             conflicts.Add(Describe("Уровень журнала", LogLabel(active.LogLevel), LogLabel(log),
                 edits.Bases?.Log is { } oldLog ? LogLabel(oldLog) : null));
+        if (edits.KernelRules is { } kernel && edits.Bases?.KernelRules != active.KernelRules)
+            conflicts.Add(Describe("Правила уровня ядра", OnOff(active.KernelRules), OnOff(kernel),
+                edits.Bases?.KernelRules is { } oldKernel ? OnOff(oldKernel) : null));
         if (edits.Dns is { } dns && edits.Bases?.Dns != active.DnsResolverEnabled)
             conflicts.Add(Describe("Встроенный DNS", OnOff(active.DnsResolverEnabled), OnOff(dns),
                 edits.Bases?.Dns is { } oldDns ? OnOff(oldDns) : null));
@@ -167,6 +172,7 @@ public partial class MainViewModel
             OnPropertyChanged(nameof(DirectAdminAllowed));
         }
         _savedTunnelMaxMss = config.TunnelMaxMss.ToString();
+        _savedKernelRules = config.KernelRules;
         _savedDnsResolverEnabled = config.DnsResolverEnabled;
         _savedRoutingMode = config.RoutingMode;
         _savedFullRoutingProfileId = config.FullRoutingProfileId;
@@ -202,6 +208,7 @@ public partial class MainViewModel
             MaxProtocolVersion = pending.Maximum ?? current.MaxProtocolVersion;
             TunnelMaxMss = pending.Mss ?? current.TunnelMaxMss.ToString();
             LogLevel = pending.Log ?? current.LogLevel;
+            KernelRules = pending.KernelRules ?? current.KernelRules;
             DnsResolverEnabled = pending.Dns ?? current.DnsResolverEnabled;
             _pendingOptions = pending with { RulesChanged = false };
         }

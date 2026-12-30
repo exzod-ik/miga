@@ -68,26 +68,12 @@ constexpr uint16_t BootstrapDnsPayload = 1232;
 constexpr size_t MaximumHostsBytes = 1024 * 1024;
 
 bool BootstrapAddress(uint32_t address) {
-    return address >= 0x01000000 && address < 0xe0000000 && !SyntheticDnsStore::Contains(address);
+    return UdpDnsCoverage::BootstrapAddress(address);
 }
 
 std::vector<uint32_t> BootstrapDnsServers() {
-    ULONG length = 0;
-    if (GetNetworkParams(nullptr, &length) != ERROR_BUFFER_OVERFLOW || !length || length > 1024 * 1024)
-        return {};
-    std::vector<uint8_t> buffer(length);
-    auto* info = reinterpret_cast<FIXED_INFO*>(buffer.data());
-    if (GetNetworkParams(info, &length) != NO_ERROR)
-        return {};
-    std::vector<uint32_t> servers;
-    for (const auto* item = &info->DnsServerList; item && servers.size() < 3; item = item->Next) {
-        in_addr address{};
-        if (inet_pton(AF_INET, item->IpAddress.String, &address) != 1)
-            continue;
-        const auto ip = ntohl(address.s_addr);
-        if (BootstrapAddress(ip) && std::find(servers.begin(), servers.end(), ip) == servers.end())
-            servers.push_back(ip);
-    }
+    auto servers = UdpDnsCoverage::System().value_or(std::vector<uint32_t>{});
+    if (servers.size() > 3) servers.resize(3);
     return servers;
 }
 
@@ -136,10 +122,26 @@ bool NetworkRuntime::IsRunning() const { return impl_->running.load() && WaitFor
 
 CaptureState NetworkRuntime::CheckCapture() {
     if (impl_->startupFailure != CaptureState::Healthy) return impl_->startupFailure;
-    std::lock_guard guard(impl_->bindingsMutex);
+    std::unique_lock guard(impl_->bindingsMutex);
     if (IsRunning()) {
         const auto status = impl_->filter.Check(GetTickCount64());
+#ifndef MIGA_LAB_NO_PASS
+        if (status == CaptureState::Healthy) impl_->captureUncertain.store(false);
+#endif
         if (status == CaptureState::Lost) {
+#ifndef MIGA_LAB_NO_PASS
+            impl_->captureUncertain.store(true);
+            if (impl_->filter.PassingTcp()) {
+                guard.unlock();
+                auto result = std::make_shared<std::promise<bool>>();
+                auto future = result->get_future();
+                if (impl_->networkCommands.TryPush([state = impl_.get(), result] {
+                    std::lock_guard lock(state->bindingsMutex);
+                    result->set_value(state->SetPassLocked(false));
+                }) && future.wait_for(std::chrono::seconds(2)) == std::future_status::ready && future.get())
+                    return CaptureState::Healthy;
+            }
+#endif
             std::vector<WinpkFilter::Binding> devices;
             if (WinpkFilter::Enumerate(devices) == CaptureState::WaitingNetwork)
                 return CaptureState::WaitingNetwork;
@@ -231,6 +233,145 @@ void NetworkRuntime::Impl::Halt() {
     networkCommands.Close(); classifierCommands.Close(); windowsCommands.Close(); socketCommands.Close();
 }
 
+#ifndef MIGA_LAB_NO_PASS
+bool NetworkRuntime::Impl::CaptureFailure() {
+    if (!captureLost) {
+        captureLost = true;
+        Error("winpkfilter_capture_lost", ERROR_INVALID_STATE);
+        Halt();
+    }
+    return false;
+}
+
+bool NetworkRuntime::Impl::SetPassLocked(bool enable) {
+    if (!captureManaged) return true;
+    if (captureLost) return false;
+    const bool wasPassing = filter.PassingTcp();
+    enable = enable && config->kernelRules;
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    const bool wasPassingUdp = filter.PassingUdp();
+#endif
+    const auto revision = bindingsRevision.load();
+    enable = enable && splitReady && !config->fullRoutingServerId && !diagnostics.enabled.load() &&
+        !captureUncertain.load() && revision == windowsRoutes.Revision();
+    const auto enablePass = [&] {
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+        if (udpDnsReady) return filter.EnableSplitPass(DnsPorts());
+#endif
+        return filter.EnableTcpPass();
+    };
+    if (!(enable ? enablePass() : filter.RestoreCapture())) return CaptureFailure();
+    if (enable && (revision != bindingsRevision.load() || revision != windowsRoutes.Revision())) {
+        if (!filter.RestoreCapture()) return CaptureFailure();
+        enable = false;
+    }
+    if (captureUncertain.load()) {
+        if (filter.Check(GetTickCount64()) != CaptureState::Healthy) return CaptureFailure();
+        captureUncertain.store(false);
+    }
+    if (wasPassing != filter.PassingTcp())
+        logger->log(LOGGER_LEVEL_INFO, filter.PassingTcp() ? "kernel_tcp_pass_enabled" : "kernel_tcp_pass_disabled");
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    if (wasPassingUdp != filter.PassingUdp())
+        logger->log(LOGGER_LEVEL_INFO, filter.PassingUdp() ? "kernel_udp_pass_enabled" : "kernel_udp_pass_disabled");
+    if (enable && !filter.PassingUdp()) logger->log(LOGGER_LEVEL_WARNING, "udp_pass_fallback");
+#endif
+    if (enable && !filter.PassingTcp()) logger->log(LOGGER_LEVEL_WARNING, "tcp_pass_fallback");
+    return true;
+}
+
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+bool NetworkRuntime::Impl::OpenResolverPort() {
+    std::lock_guard lock(bindingsMutex);
+    const bool resume = filter.PassingUdp();
+    if (captureLost || (resume && !SetPassLocked(false))) return false;
+    const bool opened = syntheticDns.Preflight(true).has_value();
+    return (!resume || SetPassLocked(true)) && opened;
+}
+
+bool NetworkRuntime::Impl::RequireUdp(uint32_t ip) {
+    std::lock_guard lock(bindingsMutex);
+    if (!ip || captureLost) return false;
+    if (captureUncertain.load() || bindingsRevision.load() != windowsRoutes.Revision()) {
+        if (filter.PassingTcp()) SetPassLocked(false);
+        return false;
+    }
+    const bool optimized = filter.PassingUdp();
+    if (!filter.RequireUdp(ip)) return CaptureFailure();
+    if (optimized && !filter.PassingUdp()) logger->log(LOGGER_LEVEL_WARNING, "udp_redirect_add_fallback");
+    if (bindingsRevision.load() != windowsRoutes.Revision()) {
+        if (!filter.ReleaseUdp(ip)) return CaptureFailure();
+        SetPassLocked(false);
+        return false;
+    }
+    return true;
+}
+
+void NetworkRuntime::Impl::ReleaseUdp(uint32_t ip) {
+    std::lock_guard lock(bindingsMutex);
+    if (!filter.ReleaseUdp(ip)) CaptureFailure();
+}
+
+bool NetworkRuntime::Impl::OnNetwork(std::function<bool()> work) {
+    if (!captureManaged) return work();
+    if (!running.load()) return false;
+    auto completion = std::make_shared<std::promise<bool>>();
+    auto future = completion->get_future();
+    if (!networkCommands.TryPush([work = std::move(work), completion] {
+        completion->set_value(work());
+    })) return false;
+    return future.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+        future.get() && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT;
+}
+#endif
+
+bool NetworkRuntime::Impl::RequireTcp(uint32_t ip) {
+    std::lock_guard lock(bindingsMutex);
+    if (captureLost) return false;
+    if (captureUncertain.load() || bindingsRevision.load() != windowsRoutes.Revision()) {
+        if (filter.PassingTcp()) SetPassLocked(false);
+        return false;
+    }
+    const bool optimized = filter.PassingTcp();
+    if (!filter.RequireTcp(ip)) return CaptureFailure();
+    if (optimized && !filter.PassingTcp()) logger->log(LOGGER_LEVEL_WARNING, "tcp_redirect_add_fallback");
+    return true;
+}
+
+void NetworkRuntime::Impl::ReleaseTcp(uint32_t ip) {
+    std::lock_guard lock(bindingsMutex);
+    if (!filter.ReleaseTcp(ip)) CaptureFailure();
+}
+
+void NetworkRuntime::Impl::ProtectWaiting(Waiting& group, const SocketTuple& tuple) {
+    if (!captureManaged || group.protectedIp || tuple.ipv6 || tuple.protocol != 6 ||
+        SyntheticAddress(tuple.remoteIp) || config->fullRoutingServerId) return;
+    if (RequireTcp(tuple.remoteIp)) group.protectedIp = tuple.remoteIp;
+}
+
+void NetworkRuntime::Impl::ClearWaitingCoverage() {
+    for (auto& [key, group] : waiting)
+        if (group.protectedIp) ReleaseTcp(std::exchange(group.protectedIp, 0));
+}
+
+void NetworkRuntime::Impl::MaintainCapture() {
+    if (!captureManaged || captureLost) return;
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    udpServers.Cleanup(*this);
+    udpDns.Cleanup(Clock::now(), *this);
+    if (captureLost) return;
+#endif
+    std::lock_guard lock(bindingsMutex);
+    if (resumeAfterDiagnostics && !diagnostics.enabled.load()) {
+        resumeAfterDiagnostics = false;
+        SetPassLocked(!config->fullRoutingServerId);
+    } else if (filter.PassingTcp()) {
+        if (!filter.MaintainTcp(Clock::now())) CaptureFailure();
+        else if (!filter.PassingTcp()) logger->log(LOGGER_LEVEL_WARNING, "tcp_redirect_cleanup_fallback");
+    }
+}
+#endif
+
 void NetworkRuntime::Impl::SeedSockets() {
     LARGE_INTEGER timestamp{}; QueryPerformanceCounter(&timestamp);
     uint64_t endpoint = 0;
@@ -238,7 +379,12 @@ void NetworkRuntime::Impl::SeedSockets() {
     for (bool udp : {false, true}) {
         WindowsSnapshot snapshot;
         const auto error = snapshot.Read(udp);
-        if (error != NO_ERROR) Error("socket_snapshot_failed", error);
+        if (error != NO_ERROR) {
+#ifndef MIGA_LAB_NO_PASS
+            splitReady = false;
+#endif
+            Error("socket_snapshot_failed", error);
+        }
         for (const auto& item : snapshot.entries) {
             auto identity = processes.Get(item.pid, LoadWindowsProcessIdentity);
             if (!identity->isAlive()) continue;
@@ -380,7 +526,14 @@ std::vector<uint32_t> NetworkRuntime::Impl::ResolveBootstrapIpv4(std::string_vie
         uint16_t id = 0;
         randombytes_buf(&id, sizeof(id));
         const auto query = BuildSyntheticDnsQuery(*name, 1, id, BootstrapDnsPayload);
-        if (query.empty() || send(channel.handle, reinterpret_cast<const char*>(query.data()), static_cast<int>(query.size()), 0)
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        lab253::Event("bootstrap-request", server, id);
+#endif
+        if (query.empty()) continue;
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+        if (!OnNetwork([this, server] { return udpDns.Require(server, Clock::now(), *this); })) continue;
+#endif
+        if (send(channel.handle, reinterpret_cast<const char*>(query.data()), static_cast<int>(query.size()), 0)
             != static_cast<int>(query.size()))
             continue;
         std::array<uint8_t, BootstrapDnsPayload> response{};
@@ -500,6 +653,11 @@ std::shared_ptr<Configuration> NetworkRuntime::Impl::Prepare(const std::vector<S
             result->fullRoutingServerId = transport->id;
         result->servers.push_back({rules, std::move(transport)});
     }
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    if (!newTransports.empty() && !OnNetwork([this, transports = newTransports] {
+        return udpServers.Acquire(transports, *this);
+    })) return {};
+#endif
     if (previous && !newSessions->empty()) preparingSessions.store(newSessions);
     for (const auto& transport : newTransports)
         if (!transport->session->Start(ntohl(ready.at(transport->id).path.source))) return {};
@@ -521,10 +679,19 @@ void NetworkRuntime::Impl::RefreshRoutes() {
     if (revision != bindingsRevision.load()) {
         std::vector<WinpkFilter::Binding> devices;
         const auto status = WinpkFilter::Enumerate(devices);
-        networkCommands.Push([this, revision, status, devices = std::move(devices)] {
+        networkCommands.Push([this, revision, status, devices = std::move(devices)
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+            , addresses = UdpDnsCoverage::System()
+#endif
+        ] {
             if (revision != windowsRoutes.Revision()) return;
-            std::lock_guard guard(bindingsMutex);
-            if (status == CaptureState::WaitingNetwork) return;
+            std::unique_lock guard(bindingsMutex);
+            if (status == CaptureState::WaitingNetwork) {
+#ifndef MIGA_LAB_NO_PASS
+                if (filter.PassingTcp()) SetPassLocked(false);
+#endif
+                return;
+            }
             if (status != CaptureState::Healthy || !filter.Refresh(devices)) {
                 if (!filter.Open()) {
                     Error("winpkfilter_refresh_failed", DWORD(filter.Failure()));
@@ -534,6 +701,15 @@ void NetworkRuntime::Impl::RefreshRoutes() {
                 if (revision != windowsRoutes.Revision()) return;
             }
             bindingsRevision.store(revision);
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+            guard.unlock();
+            udpDnsReady = addresses && udpDns.Refresh(*addresses, *this);
+            guard.lock();
+            if (captureLost) return;
+#endif
+#ifndef MIGA_LAB_NO_PASS
+            SetPassLocked(!config->fullRoutingServerId);
+#endif
         });
     }
     std::unordered_map<size_t, TunnelRouteCache::Route> updates;
@@ -648,6 +824,12 @@ void NetworkRuntime::Impl::Maintenance() {
             continue;
         }
         deadline = Clock::now() + std::chrono::seconds(1);
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        if (DeleteFileW(LR"(C:\Program Files\MIGA-253\bootstrap.once)")) {
+            const auto result = ResolveBootstrapIpv4("tag.dns-bootstrap.issue18.test");
+            lab253::Event("bootstrap-result", result.empty() ? 0 : result.front(), unsigned(result.size()));
+        }
+#endif
         socketCommands.TryPush([this] {directory.Cleanup(Clock::now());});
         classifierCommands.TryPush([this] {
             dns.Cleanup(Clock::now());
@@ -656,7 +838,13 @@ void NetworkRuntime::Impl::Maintenance() {
         });
         QueueRouteRefresh();
         if (++ticks % 30 == 0) windowsCommands.TryPush([this] {processes.Cleanup();});
-        networkCommands.TryPush([this] {flows.Cleanup(Clock::now()); Summary();});
+        networkCommands.TryPush([this] {
+            flows.Cleanup(Clock::now());
+#ifndef MIGA_LAB_NO_PASS
+            MaintainCapture();
+#endif
+            Summary();
+        });
     }
 }
 
@@ -673,6 +861,13 @@ void NetworkRuntime::Impl::Summary() {
     if (const auto count = filter.TakeUnconfirmed())
         logger->log(LOGGER_LEVEL_WARNING, "winpkfilter_send_unconfirmed frames=" + std::to_string(count));
     const auto ownerFailures = directory.TakeCapacityFailures();
+#ifndef MIGA_LAB_NO_PASS
+    if (ownerFailures && captureManaged) {
+        std::lock_guard lock(bindingsMutex);
+        splitReady = false;
+        SetPassLocked(false);
+    }
+#endif
     if (ownerFailures) logger->log(LOGGER_LEVEL_WARNING, "socket_owner_capacity count=" + std::to_string(ownerFailures));
     for (const auto& entry : dropSamples)
         logger->log(LOGGER_LEVEL_WARNING, "runtime_drop reason=" + std::string(entry.first) +
@@ -815,10 +1010,13 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
     auto found = waiting.find(key);
     if (prepared || found == waiting.end() || found->second.outstanding || found->second.retryQueued || found->second.packets.empty()) return;
     auto& group = found->second;
-    const auto& head = group.packets.front();
+#ifndef MIGA_LAB_NO_PASS
+    if (group.readyQueued && flows.PinnedDirectTcp(key, group.readyGeneration)) return;
+#endif
+    auto& head = group.packets.front();
     group.candidate = 0;
     if (key.proto == 6 && !head.view.syn && group.synCount &&
-        flows.Lookup(head.view, head.address.Timestamp, Clock::now()).action == FlowTable::Action::Wait) {
+        flows.LookupQueued(head, Clock::now()).action == FlowTable::Action::Wait) {
         for (size_t i = 1; i < group.packets.size(); ++i) {
             const auto& next = group.packets[i];
             if (next.address.Timestamp < group.packets[i - 1].address.Timestamp) break;
@@ -827,6 +1025,9 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
         }
     }
     auto& candidate = group.packets[group.candidate];
+#ifndef MIGA_LAB_NO_PASS
+    flows.RememberConflict(candidate, Clock::now());
+#endif
     if (logger->isEnabled(LOGGER_LEVEL_WARNING))
         candidate.stages.Switch(PacketStages::ClassifierQueue, Clock::now());
     const auto packet = candidate;
@@ -923,6 +1124,10 @@ void NetworkRuntime::Impl::Request(const FlowKey& key, size_t failedServer) {
 }
 
 void NetworkRuntime::Impl::RemoveWaiting(const FlowKey& key) {
+#ifndef MIGA_LAB_NO_PASS
+    if (auto it = waiting.find(key); it != waiting.end() && it->second.protectedIp)
+        ReleaseTcp(it->second.protectedIp);
+#endif
     waiting.erase(key); waitingDeadlines.Erase(key);
     const auto port = (uint32_t(key.proto == 17) << 16) | key.srcPort;
     const auto range = waitingPorts.equal_range(port);
@@ -946,6 +1151,9 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
     if (prepared) return;
     if (decision.configVersion != config->version) {Request(key); return;}
     auto& first = group.packets[group.candidate];
+#ifndef MIGA_LAB_NO_PASS
+    flows.RememberConflict(first, Clock::now());
+#endif
     first.failure = nullptr;
     const bool measure = logger->isEnabled(LOGGER_LEVEL_WARNING);
     if (measure && finished != Clock::time_point{}) {
@@ -960,6 +1168,9 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
                 first.failure = latest ? "owner_changed" : "owner_missing";
                 first.stages.Switch(PacketStages::Owner, Clock::now());
             }
+#ifndef MIGA_LAB_NO_PASS
+            ProtectWaiting(group, first.view.tuple);
+#endif
             if (latest) Request(key);
             return;
         }
@@ -1003,8 +1214,17 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
             Send(item.packet, item.route, true);
         }
     } else {
-        if (!flows.Commit(first.view, first.address.Timestamp, decision, Clock::now(),
-            measure ? &first.failure : nullptr)) {
+        FlowTable::CommitFailure failure;
+        if (!flows.CommitQueued(first, decision, Clock::now(), &failure)) {
+            if (failure.action == FlowTable::FailureAction::Drop) {
+                while (!group.packets.empty()) {
+                    Take(group);
+                    Drop(failure.detail);
+                }
+                RemoveWaiting(key);
+                return;
+            }
+            if (measure) first.failure = failure.detail;
             if (measure) first.stages.Switch(PacketStages::FlowQueue, Clock::now());
             return;
         }
@@ -1013,7 +1233,7 @@ void NetworkRuntime::Impl::Classified(const FlowKey& key, const RouteDecision& d
             --group.candidate;
             Drop("older_flow_generation", "superseded_by_syn");
         }
-        group.readyGeneration = flows.Lookup(first.view, first.address.Timestamp, Clock::now()).generation;
+        group.readyGeneration = flows.LookupQueued(first, Clock::now()).generation;
         logger->logLazy(LOGGER_LEVEL_DEBUG, [&] {
             auto description = "route_created" + Describe(first.view, first.address) +
                 " generation=" + std::to_string(group.readyGeneration) + " server_id=" + std::to_string(decision.route.serverId);
@@ -1043,8 +1263,8 @@ void NetworkRuntime::Impl::DrainReady() {
         auto& group = found->second; group.readyQueued = false;
         while (budget && !group.packets.empty()) {
             --budget;
-            const auto& packet = group.packets.front();
-            auto result = flows.Lookup(packet.view, packet.address.Timestamp, Clock::now());
+            auto& packet = group.packets.front();
+            auto result = flows.LookupQueued(packet, Clock::now());
             if (result.action != FlowTable::Action::Send) {group.readyGeneration = 0; Request(key); break;}
             auto ready = Take(group);
             if (logger->isEnabled(LOGGER_LEVEL_WARNING)) ready.stages.Switch(PacketStages::Count, Clock::now());
@@ -1065,6 +1285,10 @@ void NetworkRuntime::Impl::Defer(const uint8_t* bytes, size_t size, const Packet
     auto [position, created] = waiting.try_emplace(key);
     auto& group = position->second;
     group.packets.push_back({buffers.Copy(bytes, size), address, view, Clock::now(), timing.received, timing.waitedForRoute});
+#ifndef MIGA_LAB_NO_PASS
+    flows.RememberConflict(group.packets.back(), group.packets.back().received);
+    if (group.packets.back().conflict.generation) ProtectWaiting(group, view.tuple);
+#endif
     if (logger->isEnabled(LOGGER_LEVEL_WARNING))
         group.packets.back().stages.Switch(PacketStages::FlowQueue, group.packets.back().received);
     if (view.syn) ++group.synCount;
@@ -1073,9 +1297,9 @@ void NetworkRuntime::Impl::Defer(const uint8_t* bytes, size_t size, const Packet
         waitingPorts.emplace(PortKey(view.tuple), key);
         waitingDeadlines.Set(key, group.packets.front().received + std::chrono::seconds(5));
     }
-    const auto& head = group.packets.front();
+    auto& head = group.packets.front();
     if (view.syn && group.synCount == 1 && group.outstanding && !head.view.syn &&
-        flows.Lookup(head.view, head.address.Timestamp, Clock::now()).action == FlowTable::Action::Wait) {
+        flows.LookupQueued(head, Clock::now()).action == FlowTable::Action::Wait) {
         group.request = ++nextRequest;
         group.outstanding = false;
     }
@@ -1103,7 +1327,7 @@ void NetworkRuntime::Impl::ExpireWaiting() {
                 Drop("ipv6_owner_unresolved");
                 continue;
             }
-            auto result = flows.Expire(packet.view, packet.address.Timestamp, now);
+            auto result = flows.ExpireQueued(packet, now);
             if (!result.owner && diagnostics.enabled.load(std::memory_order_relaxed) && diagnostics.TracksPort(packet.view.tuple))
                 diagnostics.ObserveUnowned(packet.view.tuple);
             logger->logLazy(LOGGER_LEVEL_DEBUG, [&] {return std::string("pending_timeout reason=") + result.reason + Describe(packet.view, packet.address);});
@@ -1320,6 +1544,9 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, PacketContext ad
             })) ++dnsObservationsLost;
         }
         if (auto original = flows.Inbound(view, address.Timestamp, 0, Clock::now(), config->dnsResolverEnabled)) {
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+            lab253::Event("reverse", view.tuple.remotePort, *original);
+#endif
             TranslateDirect(bytes, view, address, *original, true);
         }
         packetOutput({bytes, size, address, true}, {}); return;
@@ -1333,6 +1560,10 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, PacketContext ad
     std::string context;
     auto payload = remote->transport->session->Decode(bytes + view.header + 8, length, view.tuple.localPort,
         adminOnly, decodedPayload, context);
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    lab253::Event(payload.error || (!payload.bytes && context == "lab253-ignored") ? "tunnel-reject" : "tunnel-decode",
+        view.tuple.localIp, Read16(bytes + 4));
+#endif
     if (payload.error) {Drop(payload.error); return;}
     if (!payload.bytes) return;
     if (adminOnly) {Drop("full_routing_wrong_server"); return;}
@@ -1348,6 +1579,10 @@ void NetworkRuntime::Impl::Inbound(uint8_t* bytes, size_t size, PacketContext ad
     }
     PacketView decoded;
     if (!decoded.Read(inner, innerLength)) {Drop("invalid_inner_packet"); return;}
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    if (decoded.tuple.protocol == 17)
+        lab253::Event("inner", decoded.tuple.remotePort, Read16(bytes + 4));
+#endif
     address.IPv6 = decoded.tuple.ipv6;
     const auto interfaceIndex = decoded.tuple.ipv6 ? windowsRoutes.LocalInterface6(decoded.tuple.remote6, address.Network.IfIdx)
         : windowsRoutes.LocalInterface(htonl(decoded.tuple.remoteIp), address.Network.IfIdx);
@@ -1431,6 +1666,10 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, PacketCon
     if (size >= 20 && (bytes[0] >> 4) == 4 && (Read16(bytes + 6) & 0x3fff) && (bytes[9] == 6 || bytes[9] == 17)) {
         const auto result = reassembler.Add(bytes, size, outerReassembled, {}, &capturedAt);
         if (result == miga::v2::Ipv4Reassembler::Result::Rejected) {Drop("ipv4_fragment_invalid"); return;}
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        lab253::Event(result == miga::v2::Ipv4Reassembler::Result::Waiting ? "fragment-wait" : "fragment-complete",
+            Read16(bytes + 4), Read16(bytes + 6) & 8191);
+#endif
         if (result == miga::v2::Ipv4Reassembler::Result::Waiting) return;
         bytes = outerReassembled.data(); size = outerReassembled.size();
         if (config->dnsResolverEnabled) address.TCPChecksum = address.UDPChecksum = 0;
@@ -1485,12 +1724,20 @@ void NetworkRuntime::Impl::PacketReceived(uint8_t* bytes, size_t size, PacketCon
             }
         }
     }
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    if (!address.Outbound && !view.tuple.ipv6 && view.tuple.protocol == 17)
+        lab253::Event("arrived", view.tuple.localIp, Read16(bytes + 4));
+#endif
     if (!address.Outbound) {Inbound(bytes, size, address, view, capturedAt); return;}
     Outbound(bytes, address, view, true, capturedAt);
 }
 
 void NetworkRuntime::Impl::SyntheticResponse(uint8_t* bytes, const PacketContext& address, const PacketView& view,
     size_t server, Clock::time_point capturedAt) {
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    if (!config->dnsResolverEnabled && view.length >= view.header + 10)
+        lab253::Event("dns-disabled", view.tuple.localIp, Read16(bytes + view.header + 8));
+#endif
     if (!config->dnsResolverEnabled) return;
     auto current = config;
     Packet packet{buffers.Copy(bytes, view.length), address, view, Clock::now(), capturedAt};
@@ -1696,22 +1943,57 @@ void NetworkRuntime::Impl::ApplyPrepared() {
         next.dnsResolverReserveRange = next.dnsResolverReservedThrough != 0;
     }
     const auto transition = RoutingTransition::Between(*config, *prepared->config);
+#ifndef MIGA_LAB_NO_PASS
+    bool refreshPass = transition.resetFlows;
+    refreshPass = refreshPass || config->kernelRules != prepared->config->kernelRules;
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    const bool dnsChange = config->hasDomainRules != prepared->config->hasDomainRules;
+    refreshPass = refreshPass || dnsChange;
+    if (transition.resetFlows || (refreshPass && filter.PassingTcp())) {
+#else
+    if (transition.resetFlows) {
+#endif
+        std::lock_guard lock(bindingsMutex);
+        if (!SetPassLocked(false)) {
+            if (prepared->completion) prepared->completion->set_value(std::nullopt);
+            prepared.reset();
+            return;
+        }
+    }
+#endif
     config = std::move(prepared->config);
     ApplyRoutes(*config, std::move(prepared->routes));
     if (transition.resetFlows) flows.Clear();
+#ifndef MIGA_LAB_NO_PASS
+    if (transition.invalidateUdp) flows.ApplyPolicy(!config->fullRoutingServerId);
+#endif
     if (transition.resetPending) {
+#ifndef MIGA_LAB_NO_PASS
+        ClearWaitingCoverage();
+#endif
         directIp.Clear();
         waiting.clear(); waitingPorts.clear(); waitingDeadlines.Clear(); pendingPackets = pendingBytes = 0;
         readyWaiting.clear(); classificationRetries.clear();
         routeWaiting.clear();
         sessionWaiting.clear(); sessionWaitingBytes = 0;
     }
+#ifndef MIGA_LAB_NO_PASS
+    if (refreshPass && !config->fullRoutingServerId) {
+        std::lock_guard lock(bindingsMutex);
+        if (!SetPassLocked(true)) {
+            if (prepared->completion) prepared->completion->set_value(std::nullopt);
+            prepared.reset();
+            return;
+        }
+    }
+#endif
     restartRules.emplace(); restartRules->reserve(config->servers.size());
     restartFullRoutingProfileId.clear();
     for (const auto& server : config->servers) {
         restartRules->push_back(server.rules);
         if (server.transport->id == config->fullRoutingServerId) restartFullRoutingProfileId = server.rules.profileId;
     }
+    restartKernelRules = config->kernelRules;
     restartMss = config->mss; restartLogLevel = config->logLevel;
     restartDnsResolverEnabled = config->dnsResolverEnabled;
     PublishConfiguration(config);
@@ -1737,10 +2019,26 @@ void NetworkRuntime::Impl::ApplyPrepared() {
 }
 
 void NetworkRuntime::Impl::NetworkLoop() {
+#ifndef MIGA_LAB_NO_PASS
+    {
+        std::lock_guard lock(bindingsMutex);
+        if (!SetPassLocked(!config->fullRoutingServerId)) return;
+    }
+#endif
     while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         std::function<void()> command;
         for (size_t i = 0; i < 32 && networkCommands.Pop(command); ++i) {command(); command = {};}
+#ifndef MIGA_LAB_NO_PASS
+        if (captureLost) break;
+        if (bindingsRevision.load() != windowsRoutes.Revision() && filter.PassingTcp()) {
+            std::lock_guard lock(bindingsMutex);
+            if (!SetPassLocked(false)) break;
+        }
+#endif
         ApplyPrepared();
+#ifndef MIGA_LAB_NO_PASS
+        if (captureLost) break;
+#endif
         if (!prepared) {
             const auto retryCount = (std::min)(classificationRetries.size(), size_t(32));
             for (size_t i = 0; i < retryCount; ++i) {
@@ -1761,6 +2059,9 @@ void NetworkRuntime::Impl::NetworkLoop() {
             }
             logger->recordDelay(NetworkWarning::BatchProcessing, observed);
         }
+#ifndef MIGA_LAB_NO_PASS
+        if (captureLost) break;
+#endif
         if (!filter.Flush()) Error("winpkfilter_send_failed", GetLastError());
         const auto now = Clock::now();
         const bool busy = prepared.has_value();
@@ -1805,12 +2106,33 @@ bool NetworkRuntime::Impl::Start() {
         Error("winpkfilter_open_failed", GetLastError());
         return false;
     }
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    captureLost = false;
+    captureUncertain.store(false);
+    const auto addresses = UdpDnsCoverage::System();
+    udpDnsReady = addresses && udpDns.Refresh(*addresses, *this);
+    if (captureLost) return false;
+#endif
     config = Prepare(restartRules ? *restartRules : initial->GetServers(),
         restartRules ? restartMss : initial->GetTunnelMaxMss(),
         restartRules ? restartLogLevel : initial->GetLogLevel(),
         restartRules ? restartFullRoutingProfileId : initial->GetFullRoutingProfileId(),
         dnsEnabled, *dnsGuard, {}, routes);
     if (!config) return false;
+#ifndef MIGA_LAB_NO_PASS
+    flows.ApplyPolicy(!config->fullRoutingServerId);
+    config->kernelRules = restartRules ? restartKernelRules : initial->GetKernelRules();
+    captureManaged = true;
+    splitReady = true;
+    captureLost = resumeAfterDiagnostics = false;
+    captureUncertain.store(false);
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    flows.SetUdpCoverage([this](uint32_t ip) { return RequireUdp(ip); },
+        [this](uint32_t ip) { ReleaseUdp(ip); });
+#endif
+    flows.SetTcpCoverage([this](uint32_t ip) { return RequireTcp(ip); },
+        [this](uint32_t ip) { ReleaseTcp(ip); });
+#endif
     published.store(config);
     socket = WinDivertOpen("protocol == 6 or protocol == 17", WINDIVERT_LAYER_SOCKET, 0,
         WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
@@ -1818,6 +2140,12 @@ bool NetworkRuntime::Impl::Start() {
     ConfigureProbes();
     socketThread = std::thread([this] {try {SocketLoop();} catch (...) {Error("socket_thread_failed", ERROR_NOT_ENOUGH_MEMORY); Halt();}});
     SeedSockets();
+#ifndef MIGA_LAB_NO_PASS
+    if (const auto failures = directory.TakeCapacityFailures()) {
+        splitReady = false;
+        logger->log(LOGGER_LEVEL_WARNING, "socket_owner_capacity count=" + std::to_string(failures));
+    }
+#endif
     if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
     running.store(true);
     classifierThread = std::thread([this] {Worker(classifierCommands, &Impl::DnsWait);});
@@ -1897,11 +2225,27 @@ bool NetworkRuntime::Impl::Start() {
             if (selected) return Json{{"ok", false}, {"error", "ambiguous_server"}};
             selected = &item;
         }
-        if (selected && selected->transport->session && selected->transport->session->Status() == "ready") {
-            diagnostics.Configure(owner, selected->transport->id, force);
+        const bool ready = selected && selected->transport->session && selected->transport->session->Status() == "ready";
+#ifndef MIGA_LAB_NO_PASS
+        auto completion = std::make_shared<std::promise<bool>>();
+        auto result = completion->get_future();
+        if (!networkCommands.TryPush([this, completion, owner, server = ready ? selected->transport->id : 0, force, ready] {
+            std::lock_guard lock(bindingsMutex);
+            if (!SetPassLocked(false)) {completion->set_value(false); return;}
+            resumeAfterDiagnostics = true;
+            diagnostics.Configure(owner, server, ready && force);
+            completion->set_value(true);
+        })) return Json{{"ok", false}, {"error", "capture_unavailable"}};
+        while (result.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready)
+            if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT)
+                return Json{{"ok", false}, {"error", "capture_stopped"}};
+        if (!result.get()) return Json{{"ok", false}, {"error", "capture_unconfirmed"}};
+#else
+        diagnostics.Configure(owner, ready ? selected->transport->id : 0, ready && force);
+#endif
+        if (ready) {
             return Json{{"ok", true}, {"pid", owner->pid}, {"server_id", selected->transport->id}, {"mode", force ? "tunnel" : "rules"}};
         }
-        diagnostics.Configure(owner, 0, false);
         return Json{{"ok", true}, {"pid", owner->pid}, {"local_only", true}, {"mode", "rules"}};
     });
     logger->log(LOGGER_LEVEL_INFO, "network_runtime_started");
@@ -1920,7 +2264,18 @@ void NetworkRuntime::Impl::Stop() {
         if (thread->joinable()) thread->join();
     diagnostics.Stop();
     if (active) {lastSummary = Clock::now() - std::chrono::seconds(5); Summary();}
+#ifndef MIGA_LAB_NO_PASS
+    captureManaged = false;
+#endif
     filter.Close();
+#ifndef MIGA_LAB_NO_PASS
+#ifndef MIGA_LAB_TCP_ONLY
+    udpServers.Clear(*this);
+    udpDns.Clear(*this);
+    udpDnsReady = false;
+#endif
+    ClearWaitingCoverage();
+#endif
     windowsRoutes.Stop();
     if (socket != INVALID_HANDLE_VALUE) socketApi.close(socket);
     socket = INVALID_HANDLE_VALUE;
@@ -1943,6 +2298,12 @@ void NetworkRuntime::Impl::ReadReload(const std::string& path, const ReloadCompl
         return;
     }
     const auto resolverEnabled = next.GetDnsResolverEnabled();
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    if (resolverEnabled && !syntheticDns.Port() && !OnNetwork([this] { return OpenResolverPort(); })) {
+        completion->set_value(std::nullopt);
+        return;
+    }
+#endif
     const auto guard = syntheticDns.Preflight(resolverEnabled);
     if (!guard) {
         Error("synthetic_dns_init_failed", ERROR_NOT_READY);
@@ -1951,6 +2312,7 @@ void NetworkRuntime::Impl::ReadReload(const std::string& path, const ReloadCompl
     }
     ReloadInput input{next.GetServers(), next.GetTunnelMaxMss(), next.GetLogLevel(), next.GetFullRoutingProfileId(),
                       resolverEnabled, *guard, next.GetRevision(), published.load()};
+    input.kernelRules = next.GetKernelRules();
     if (!windowsCommands.Push([this, input = std::move(input), completion] { PrepareReload(input, completion); }))
         completion->set_value(std::nullopt);
 }
@@ -1959,6 +2321,7 @@ void NetworkRuntime::Impl::PrepareReload(const ReloadInput& input, const ReloadC
     Prepared next;
     next.config = Prepare(input.servers, input.mss, input.level, input.fullProfileId, input.resolverEnabled,
                           input.reservedThrough, input.previous, next.routes);
+    if (next.config) next.config->kernelRules = input.kernelRules;
     next.completion = completion;
     next.revision = input.revision;
     if (!next.config || !networkCommands.Push([this, next = std::move(next), previous = input.previous]() mutable {

@@ -22,6 +22,9 @@ namespace MIGA_Agent.Models
         [JsonPropertyName("tunnel_max_mss")]
         public int TunnelMaxMss { get; set; } = 1400;
 
+        [JsonPropertyName("experimental_kernel_rules")]
+        public bool KernelRules { get; set; } = true;
+
         [JsonPropertyName("dns_resolver_enabled")]
         public bool DnsResolverEnabled { get; set; } = true;
 

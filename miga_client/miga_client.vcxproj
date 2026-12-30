@@ -264,6 +264,7 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClInclude Include="include\WindowsProcessIdentity.h" />
     <ClInclude Include="include\runtime\ProcessHistory.h" />
     <ClInclude Include="include\MigaClient.h" />
+    <ClInclude Include="include\ClientInstance.h" />
     <ClInclude Include="include\ServiceManager.h" />
     <ClInclude Include="include\TunnelControl.h" />
     <ClInclude Include="include\ServiceRecovery.h" />
@@ -295,11 +296,16 @@ copy /y "$(MigaWinDivertDirectory)\WinDivert64.sys" "$(OutDir)"</Command>
     <ClCompile Include="src\runtime\SocketDirectory.cpp" />
     <ClCompile Include="src\runtime\WindowsSnapshot.cpp" />
     <ClInclude Include="src\NetworkRuntimeImpl.h" />
+    <ClInclude Include="src\WinpkRedirects.h" />
+    <ClInclude Include="src\UdpDnsCoverage.h" />
+    <ClInclude Include="src\UdpServerCoverage.h" />
   </ItemGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <AdditionalIncludeDirectories>$(MigaNdisApiDirectory)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MigaUdpFunctionalLab)' == 'true' And '$(MigaKernelRulesDiagnostic)' == 'true'">MIGA_UDP_FUNCTIONAL_LAB=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MigaKernelRulesDiagnostic)' == 'true' And '$(MigaUdpPassLab)' == 'false'">MIGA_LAB_TCP_ONLY=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <Target Name="CheckNdisApi" BeforeTargets="PrepareForBuild">

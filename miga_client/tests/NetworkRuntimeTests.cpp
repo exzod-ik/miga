@@ -13,6 +13,13 @@ static miga::v2::ProtocolV2Session& Native(const std::shared_ptr<miga::runtime::
 #include <filesystem>
 #include <stdexcept>
 
+#ifdef MIGA_UDP_RUNTIME_TEST
+#include "WinpkTableMock.h"
+BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST) { return FALSE; }
+BOOL __stdcall SendPacketsToAdapter(HANDLE, PETH_M_REQUEST) { return FALSE; }
+BOOL __stdcall SendPacketsToMstcp(HANDLE, PETH_M_REQUEST) { return FALSE; }
+#endif
+
 namespace miga::v2 {
 struct ProtocolV2SessionTestAccess {
     static void Ready(ProtocolV2Session& session, uint16_t port, bool ipv6 = false, uint32_t local = 0xc0000201) {
@@ -604,6 +611,75 @@ struct NetworkRuntimeTests {
         submissions.clear();
         std::cout << "Alternative protocol round trip passed" << std::endl;
     }
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+#ifdef MIGA_UDP_RUNTIME_TEST
+#include "UdpSwitchTests.inl"
+#endif
+    static void UdpServerTests(Logger& logger, ConfigManager& source) {
+        struct Coverage {
+            std::unordered_map<uint32_t, size_t> refs;
+            uint32_t rejected = 0;
+            bool RequireUdp(uint32_t ip) {
+                if (ip == rejected) return false;
+                ++refs[ip];
+                return true;
+            }
+            void ReleaseUdp(uint32_t ip) {
+                assert(refs.contains(ip));
+                if (!--refs.at(ip)) refs.erase(ip);
+            }
+        } owner;
+        UdpServerCoverage servers;
+        auto live = ConfigurationFixture();
+        const auto first = 0xc6336401u, backup = 0xc6336402u;
+        owner.rejected = backup;
+        auto acquire = [&] {
+            return servers.Acquire({live.servers[0].transport, live.servers[1].transport}, owner);
+        };
+        assert(!acquire() && owner.refs.empty());
+        owner.rejected = 0;
+        assert(acquire() && owner.refs.at(first) == 1 && owner.refs.at(backup) == 1);
+        auto next = ConfigurationFixture();
+        next.servers[0].transport->destination = htonl(backup);
+        next.servers[0].transport->localPort = 62000;
+        assert(servers.Acquire({next.servers[0].transport}, owner));
+        assert(owner.refs.at(backup) == 2 && owner.refs.at(first) == 1);
+        auto old = live.servers[0].transport->session;
+        live.servers.clear();
+        servers.Cleanup(owner);
+        assert(owner.refs.at(backup) == 1 && owner.refs.at(first) == 1);
+        old.reset();
+        servers.Cleanup(owner);
+        assert(!owner.refs.contains(first) && owner.refs.at(backup) == 1);
+        servers.Clear(owner);
+        assert(owner.refs.empty());
+
+        auto runtime = Fixture(logger, source);
+        auto bad = MakePacket(false, 20001, 60001);
+        Write32(bad.bytes->data() + 12, first);
+        Write32(bad.bytes->data() + 16, 0xc0000201);
+        bad.address.Outbound = 0;
+        const auto before = submissions.size();
+        logger.setLevel(LOGGER_LEVEL_WARNING);
+        Receive(*runtime, bad);
+        assert(submissions.size() == before && runtime->dropSamples.contains("invalid_tunnel_payload"));
+        logger.setLevel(LOGGER_LEVEL_NONE);
+        runtime->config->hasDomainRules = true;
+        assert(runtime->DnsPorts().domainRules && !runtime->DnsPorts().resolver);
+        auto udp = MakePacket(false, 5288);
+        const auto key = FlowKey::From(udp.view.tuple);
+        runtime->flows.SetUdpCoverage([](uint32_t) { return false; }, {});
+        runtime->Defer(udp.bytes->data(), udp.view.length, udp.address, udp.view, {});
+        RouteDecision decision{{FlowRoute::Kind::Direct, 0, 0}, {}};
+        decision.ownerIndependent = true;
+        decision.configVersion = runtime->config->version;
+        decision.request = runtime->waiting.at(key).request;
+        runtime->Classified(key, decision, false, {}, {}, {}, {});
+        assert(!runtime->waiting.contains(key) && !runtime->pendingPackets && !runtime->pendingBytes);
+        assert(!runtime->flows.Size() && submissions.size() == before);
+    }
+#endif
+
     static void Run() {
         Logger logger; logger.enable(LOGGER_LEVEL_NONE, false); ConfigManager source(&logger);
         AlternativeProtocol(logger, source);
@@ -1477,11 +1553,147 @@ struct NetworkRuntimeTests {
             submissions.back().size() == 40 && Read32(submissions.back().data() + 24) == 124,
             "new SYN blocked behind ambiguous ACK");
     }
+#ifndef MIGA_LAB_NO_PASS
+    static void TcpPassTest(Logger& logger, ConfigManager& source) {
+        auto runtime = Fixture(logger, source);
+        runtime->config->dnsResolverEnabled = true;
+        const auto before = submissions.size();
+        auto tcp = MakePacket(true, 5288);
+        constexpr uint32_t logical = 0xc6120001;
+        const auto real = tcp.view.tuple.remoteIp;
+        Write32(tcp.bytes->data() + 16, logical);
+        assert(tcp.view.Read(tcp.bytes->data(), tcp.bytes->size()));
+        bool covered = false;
+        runtime->flows.SetTcpCoverage([&](uint32_t ip) {
+            Check(ip == real && submissions.size() == before, "coverage must precede first SYN");
+            return covered;
+        }, {});
+        const auto key = FlowKey::From(tcp.view.tuple);
+        runtime->Defer(tcp.bytes->data(), tcp.view.length, tcp.address, tcp.view, {});
+        RouteDecision decision{{FlowRoute::Kind::Direct, 0, real}, {}};
+        decision.ownerIndependent = true;
+        decision.configVersion = runtime->config->version;
+        decision.request = runtime->waiting.at(key).request;
+        const auto deliver = [&] {
+            runtime->Classified(key, decision, false, {}, {}, {}, {});
+            runtime->DrainReady();
+        };
+        deliver();
+        Check(!runtime->flows.Size() && submissions.size() == before, "uncovered SYN escaped");
+        covered = true;
+        deliver();
+        Check(submissions.size() == before + 1 && Read32(submissions.back().data() + 16) == real,
+            "covered SYN missing");
+        auto reply = MakePacket(true, 443, 5288);
+        reply.address.Outbound = 0;
+        ++reply.address.Timestamp;
+        Write32(reply.bytes->data() + 12, real);
+        Write32(reply.bytes->data() + 16, tcp.view.tuple.localIp);
+        reply.bytes->at(33) = 0x12;
+        Receive(*runtime, reply);
+        Check(submissions.size() == before + 2 && Read32(submissions.back().data() + 12) == logical,
+            "first SYN ACK was not translated");
+        submissions.resize(before);
+        runtime->captureManaged = true;
+        Impl::Prepared next;
+        next.config = std::make_shared<Configuration>(*runtime->config);
+        next.config->fullRoutingServerId = 1;
+        runtime->prepared.emplace(std::move(next));
+        runtime->ApplyPrepared();
+        Check(runtime->captureLost && !runtime->config->fullRoutingServerId && !runtime->prepared,
+            "Full applied without confirmed capture");
+    }
+
+    static void DirectReloadTest(Logger& logger, ConfigManager& source, bool queued) {
+        auto runtime = Fixture(logger, source);
+        runtime->config->dnsResolverReservedThrough = 0;
+        auto tcp = MakePacket(true, 5207);
+        auto udp = MakePacket(false, 5208);
+        auto process = Identity(500, "reload.exe");
+        for (auto* packet : {&tcp, &udp}) {
+            runtime->directory.Observe(packet->view.tuple, std::make_shared<const SocketOwner>(
+                SocketOwner{process, packet->view.tuple.localPort, 100}), Clock::now());
+            Receive(*runtime, *packet);
+        }
+        if (queued) {
+            std::function<void()> command;
+            while (runtime->classifierCommands.Pop(command)) command();
+            while (runtime->networkCommands.Pop(command)) command();
+            Check(runtime->readyWaiting.size() == 2, "expected two classified groups before reload");
+        } else Pump(*runtime);
+        const auto lookup = [&](const Packet& packet) {
+            return runtime->flows.Lookup(packet.view, packet.address.Timestamp, Clock::now());
+        };
+        const auto pinned = lookup(tcp);
+        Check(pinned.generation && pinned.route.kind == FlowRoute::Kind::Direct &&
+            lookup(udp).action == FlowTable::Action::Send && lookup(udp).route.kind == FlowRoute::Kind::Direct,
+            "expected initial direct TCP and UDP");
+        Impl::Prepared next;
+        next.config = std::make_shared<Configuration>(*runtime->config);
+        ++next.config->version;
+        next.config->servers[0].rules.processRules.push_back("reload.exe");
+        next.config->Index();
+        next.routes = runtime->routes;
+        runtime->prepared.emplace(std::move(next));
+        runtime->ApplyPrepared();
+        ++udp.address.Timestamp;
+        ++tcp.address.Timestamp;
+        if (queued) Check(runtime->pendingPackets == 2, "policy-only reload discarded pending packets");
+        else Receive(*runtime, udp);
+        Pump(*runtime);
+        Check(!runtime->pendingPackets, "reload left a classified packet pending");
+        Check(lookup(udp).route.serverId == 1, "first UDP after rule change must use new server");
+        const auto retained = lookup(tcp);
+        Check(retained.action == FlowTable::Action::Send && retained.generation == pinned.generation &&
+            retained.route.kind == FlowRoute::Kind::Direct, "TCP route changed on policy reload");
+    }
+
+    static void TcpCleanupTest(Logger& logger, ConfigManager& source, bool replaceOwner) {
+        auto runtime = Fixture(logger, source);
+        auto original = MakePacket(true);
+        const auto key = FlowKey::From(original.view.tuple);
+        const auto now = Clock::now();
+        const auto old = now - std::chrono::minutes(4);
+        const auto owner = runtime->directory.Observe(original.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(100, "chrome.exe"), 10, 100}), old);
+        original.view.tcp.flags |= 4;
+        Check(runtime->flows.Commit(original.view, 110, {{FlowRoute::Kind::Tunnel, 1, 0}, owner}, old), "first TCP generation");
+        const auto before = submissions.size();
+        auto next = MakePacket(true, 5000, 443, 124);
+        Receive(*runtime, next);
+        Check(runtime->pendingPackets == 1, "conflicting SYN must wait");
+        runtime->flows.Cleanup(now);
+        Check(runtime->flows.Size() == 0, "expired TCP generation must be removed");
+        if (replaceOwner) {
+            runtime->directory.Close(next.view.tuple, 10, 100, 150, now);
+            runtime->directory.Observe(next.view.tuple, std::make_shared<const SocketOwner>(
+                SocketOwner{Identity(200, "other.exe"), 11, 160, false, SocketOrigin::Connect}), now);
+        }
+        Pump(*runtime);
+        if (replaceOwner) {
+            Check(!runtime->pendingPackets && submissions.size() == before + 1, "confirmed successor SYN must be classified");
+            return;
+        }
+        Check(runtime->pendingPackets == 1 && submissions.size() == before, "cleanup must not authorize stale classification");
+        runtime->waiting.at(key).packets.front().received -= std::chrono::seconds(6);
+        runtime->waitingDeadlines.Set(key, Clock::now());
+        runtime->ExpireWaiting();
+        Check(!runtime->pendingPackets && submissions.size() == before && !runtime->flows.Size(),
+            "cleanup must not turn a conflicting SYN into deadline Direct");
+    }
+#endif
     static void PacketDelayTests() {
         Logger logger;
         logger.enable(LOGGER_LEVEL_WARNING, false);
         ConfigManager source(&logger);
         const auto original = submissions.size();
+#ifndef MIGA_LAB_NO_PASS
+        TcpPassTest(logger, source);
+        DirectReloadTest(logger, source, false);
+        DirectReloadTest(logger, source, true);
+        TcpCleanupTest(logger, source, false);
+        TcpCleanupTest(logger, source, true);
+#endif
         TcpQueueTest(logger, source, false, true);
         TcpQueueTest(logger, source, false, false);
         TcpQueueTest(logger, source, true, false);
@@ -1815,6 +2027,33 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories("Build/tests/runtime");
     assert(SetCurrentDirectoryW(L"Build/tests/runtime"));
     const std::string_view option = argc == 2 ? argv[1] : "";
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+#ifdef MIGA_UDP_RUNTIME_TEST
+    if (option == "--udp-switch" || option == "--pass-integration") {
+        Logger logger;
+        logger.enable(LOGGER_LEVEL_NONE, false);
+        ConfigManager source(&logger);
+        WSADATA winsock{};
+        assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+        NetworkRuntimeTests::UdpSwitchTests(logger, source, option == "--pass-integration");
+        WSACleanup();
+        std::cout << "UDP live-flow switch with simulated driver passed\n";
+        return 0;
+    }
+#endif
+    if (option == "--udp-coverage") {
+        Logger logger;
+        logger.enable(LOGGER_LEVEL_NONE, false);
+        ConfigManager source(&logger);
+        NetworkRuntimeTests::UdpServerTests(logger, source);
+        DnsTests();
+        NetworkRuntimeTests::SyntheticDnsNetworkTests(logger, source);
+        NetworkRuntimeTests::BootstrapDnsTests(logger, source);
+        NetworkRuntimeTests::FullRoutingTests(logger, source);
+        std::cout << "UDP coverage, DNS, control and routing tests passed\n";
+        return 0;
+    }
+#endif
     if (option == "--alternate-protocol") {
         Logger logger;
         ConfigManager source(&logger);
@@ -1831,7 +2070,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (option == "--packet-delay") {
-        NetworkRuntimeTests::PacketDelayTests();
+        try { NetworkRuntimeTests::PacketDelayTests(); }
+        catch (const std::exception& error) { std::cerr << error.what() << std::endl; return 1; }
         return 0;
     }
     if (option == "--full-routing" || option == "--control-entry-target") {

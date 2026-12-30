@@ -689,6 +689,12 @@
                                         </StackPanel>
                                     </StackPanel>
                                     <StackPanel IsEnabled="{Binding CanInteractWithConfiguration}">
+                                        <StackPanel Margin="0,0,0,16">
+                                            <TextBlock Text="Обработка входящего трафика" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                            <CheckBox x:Name="KernelRulesCheckBox" Content="Правила уровня ядра (WinpkFilter)" IsChecked="{Binding KernelRules}"/>
+                                            <TextBlock Margin="0,6,0,0" TextWrapping="Wrap" MaxWidth="410" HorizontalAlignment="Left"
+                                                       Text="В раздельном режиме WinpkFilter пропускает часть входящих пакетов TCP и UDP по IPv4 напрямую в Windows. Снимите флажок для полного перехвата. Нажмите «Применить» для переключения без перезапуска службы."/>
+                                        </StackPanel>
                                         <TextBlock Text="Диагностика" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
                                         <Grid Width="410" HorizontalAlignment="Left">
                                             <Grid.ColumnDefinitions>

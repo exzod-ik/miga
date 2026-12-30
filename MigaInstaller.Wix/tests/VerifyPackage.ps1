@@ -89,6 +89,20 @@ foreach ($file in $xml.SelectNodes('//*[local-name()="File"]')) {
     $output = Join-Path $extracted ("File\" + $file.Id)
     $hash = Get-ExtractedSha256 $output
     if ($hash -ne (Get-FileHash -LiteralPath $input -Algorithm SHA256).Hash) { throw "Payload hash mismatch: $name" }
+    if ($name -match '^(udp_rules|WinpkFilterVm|ClientUiTests|network-runtime-tests)\.exe$|^(reference\.(txt|ack)|fault\.txt|events\.tsv|capture\.tsv)$') {
+        throw "Unexpected test file: $relative"
+    }
+    if ($name -eq 'miga_client.exe') {
+        $bytes = [IO.File]::ReadAllBytes($output)
+        $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+        foreach ($marker in 'experimental_kernel_rules','kernel_tcp_pass_enabled','kernel_udp_pass_enabled') {
+            if (!$ascii.Contains($marker)) { throw "Missing kernel rules support: $marker" }
+        }
+        $wide = [Text.Encoding]::Unicode.GetString($bytes)
+        foreach ($marker in 'MIGA-253','reference.txt','reference.ack','fixture-on','partial-install','initial-read-failure') {
+            if ($ascii.Contains($marker) -or $wide.Contains($marker)) { throw "Unexpected lab hook: $marker" }
+        }
+    }
     $version = $null
     if ($name -in @('MIGA.exe','miga_client.exe','miga_diagnostics.exe')) {
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($output).FileVersion
@@ -107,7 +121,7 @@ if ($shortcuts.Count -ne 2 -or @($shortcuts | Where-Object Name -ne 'MIGA').Coun
     @($shortcuts | Where-Object Directory -eq 'DesktopFolder').Count -ne 1) {
     throw 'Expected one MIGA shortcut in the Start menu and one on the desktop.'
 }
-foreach ($required in @('MIGA.exe','MigaUpdater.exe','miga_client.exe','miga_diagnostics.exe','miga_server','install.sh','install-v2.sh','update-v2.py','ServerVersion.inc','prepare-dependencies.sh')) {
+foreach ($required in @('LICENSE.txt','NDISAPI-LICENSE.txt','WinDivert-LICENSE.txt','OpenSSL-LICENSE.txt','Noise-C-LICENSE.txt','libsodium-LICENSE.txt','ZXing-LICENSE.txt','WinDivert.dll','WinDivert64.sys','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','MIGA.exe','MigaUpdater.exe','miga_client.exe','miga_diagnostics.exe','miga_server','install.sh','install-v2.sh','update-v2.py','ServerVersion.inc','prepare-dependencies.sh')) {
     if (!$targetPaths.ContainsKey($required)) { throw "Missing unified payload: $required" }
 }
 $service = $xml.SelectSingleNode('//*[local-name()="ServiceInstall" and @Name="MigaClient"]')

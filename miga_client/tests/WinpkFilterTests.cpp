@@ -1,5 +1,6 @@
 #include "../src/WinDivertPacketIo.h"
 #include <iphlpapi.h>
+#include "ClientInstance.h"
 
 static IP_ADAPTER_ADDRESSES lanAdapter{}, pppAdapter{};
 static std::vector<MIB_IPFORWARD_ROW2> routes;
@@ -32,53 +33,7 @@ inline DWORD TestRoutes(ADDRESS_FAMILY family, PMIB_IPFORWARD_TABLE2* table) {
 
 using namespace miga::runtime;
 
-static HANDLE adapter = reinterpret_cast<HANDLE>(1);
-static HANDLE second = reinterpret_cast<HANDLE>(2);
-static DWORD mode, secondMode;
-static HANDLE secondEvent;
-static bool rejectMode;
-static HANDLE eventHandle;
-static std::vector<STATIC_FILTER> rules;
-
-BOOL __stdcall GetAdapterMode(HANDLE, PADAPTER_MODE value) {
-    assert(value->hAdapterHandle == adapter || value->hAdapterHandle == second);
-    value->dwFlags = value->hAdapterHandle == adapter ? mode : secondMode;
-    return TRUE;
-}
-
-BOOL __stdcall SetAdapterMode(HANDLE, PADAPTER_MODE value) {
-    if (rejectMode) return FALSE;
-    (value->hAdapterHandle == adapter ? mode : secondMode) = value->dwFlags;
-    return TRUE;
-}
-
-BOOL __stdcall SetPacketEvent(HANDLE, HANDLE device, HANDLE event) {
-    (device == adapter ? eventHandle : secondEvent) = event;
-    return TRUE;
-}
-
-BOOL __stdcall GetPacketFilterTableSize(HANDLE, PDWORD size) {
-    *size = static_cast<DWORD>(rules.size());
-    return TRUE;
-}
-
-BOOL __stdcall SetPacketFilterTable(HANDLE, PSTATIC_FILTER_TABLE value) {
-    rules.assign(value->m_StaticFilters, value->m_StaticFilters + value->m_TableSize);
-    return TRUE;
-}
-
-BOOL __stdcall GetPacketFilterTable(HANDLE, PSTATIC_FILTER_TABLE value) {
-    if (value->m_TableSize != rules.size()) return FALSE;
-    std::copy(rules.begin(), rules.end(), value->m_StaticFilters);
-    return TRUE;
-}
-
-BOOL __stdcall ResetPacketFilterTable(HANDLE) {
-    rules.clear();
-    return TRUE;
-}
-
-void __stdcall CloseFilterDriver(HANDLE) {}
+#include "WinpkTableMock.h"
 
 static std::vector<unsigned> sent, received;
 static unsigned fastReads, slowReads, fastFrames, slowFrames;
@@ -90,12 +45,6 @@ static bool captureFragments;
 static std::vector<uint8_t> offloadFrame;
 static bool receiveCoalesced;
 static std::vector<uint8_t> wire;
-static DWORD pendingFrames;
-BOOL __stdcall GetAdapterPacketQueueSize(HANDLE, HANDLE, PDWORD queued) {
-    *queued = pendingFrames;
-    SetLastError(ERROR_SUCCESS);
-    return TRUE;
-}
 BOOL __stdcall ReadPackets(HANDLE, PETH_M_REQUEST request) {
     assert(request->dwPacketsNumber == 64);
     if (stress) {
@@ -229,15 +178,6 @@ static void RoutePressure() {
     }
 }
 
-HANDLE __stdcall OpenFilterDriver(const TCHAR*) { return adapter; }
-BOOL __stdcall IsDriverLoaded(HANDLE) { return TRUE; }
-DWORD __stdcall GetDriverVersion(HANDLE) { return MAKELONG(NDISRD_MAJOR_VERSION << 12, NDISRD_MINOR_VERSION); }
-BOOL __stdcall GetTcpipBoundAdaptersInfo(HANDLE, PTCP_AdapterList list) {
-    list->m_nAdapterCount = 1;
-    list->m_nAdapterHandle[0] = adapter;
-    list->m_czCurrentAddress[0][0] = 1;
-    return TRUE;
-}
 
 static MIB_IPFORWARD_ROW2 Route(const IP_ADAPTER_ADDRESSES& device, ADDRESS_FAMILY family, BYTE first, BYTE bits) {
     MIB_IPFORWARD_ROW2 route{};
@@ -316,7 +256,217 @@ static void VpnDiscovery() {
     lanAdapter = pppAdapter = {};
 }
 
-int main() {
+#ifndef MIGA_LAB_NO_PASS
+static void UdpCaptureTests() {
+    WinpkFilter filter;
+    assert(filter.Bind(adapter, adapter, 7));
+    assert(filter.Refresh({{adapter, 7}, {second, 8}}));
+    const auto standard = rules;
+    constexpr uint32_t ip = 0xc0000201;
+    assert(filter.RequireUdp(ip) && filter.RequireTcp(ip));
+    assert(filter.EnableTcpPass() && filter.PassingTcp() && !filter.PassingUdp());
+    assert(rules.size() == 12);
+    assert(filter.RestoreCapture());
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    assert(filter.EnableSplitPass({true, 49152}) && filter.PassingTcp() && filter.PassingUdp());
+    assert(rules.size() == 20);
+    assert(!memcmp(&rules[12], standard.data(), standard.size() * sizeof(STATIC_FILTER)));
+    for (size_t i = 0; i < 12; ++i) {
+        const auto& rule = rules[i];
+        assert(rule.m_dwDirectionFlags == PACKET_FLAG_ON_RECEIVE && rule.m_NetworkFilter.m_dwUnionSelector == IPV4);
+        assert(rule.m_FilterAction == DWORD(i < 8 ? FILTER_PACKET_REDIRECT : FILTER_PACKET_PASS));
+        const auto& net = rule.m_NetworkFilter.m_IPv4;
+        if (i < 4) {
+            assert(net.m_Protocol == (i < 2 ? IPPROTO_TCP : IPPROTO_UDP));
+            assert(net.m_SrcAddress.m_IpSubnet.m_Ip == htonl(ip));
+            assert(rule.m_ValidFields == NETWORK_LAYER_VALID);
+        } else if (i < 8) {
+            assert(net.m_Protocol == IPPROTO_UDP && rule.m_ValidFields == (NETWORK_LAYER_VALID | TRANSPORT_LAYER_VALID));
+            assert(rule.m_TransportFilter.m_dwUnionSelector == TCPUDP);
+            const auto& ports = rule.m_TransportFilter.m_TcpUdp;
+            assert(ports.m_ValidFields == DWORD(i % 2 ? TCPUDP_DEST_PORT : TCPUDP_SRC_PORT));
+            const auto& range = i % 2 ? ports.m_DestPort : ports.m_SourcePort;
+            assert(range.m_StartRange == (i % 2 ? 49152 : 53) && range.m_StartRange == range.m_EndRange);
+        } else {
+            assert(net.m_Protocol == (i % 2 ? IPPROTO_UDP : IPPROTO_TCP));
+            assert(net.m_ValidFields == IP_V4_FILTER_PROTOCOL && rule.m_ValidFields == NETWORK_LAYER_VALID);
+        }
+    }
+    assert(filter.RequireUdp(ip) && filter.ReleaseUdp(ip) && filter.RequiresUdp(ip));
+    assert(filter.ReleaseUdp(ip) && filter.RequireUdp(ip));
+    auto now = WinpkRedirects::Clock::now();
+    assert(filter.MaintainTcp(now) && rules.size() == 20);
+    assert(filter.ReleaseTcp(ip) && filter.MaintainTcp(now) && rules.size() == 18);
+    assert(filter.RequiresUdp(ip) && !filter.RequiresTcp(ip));
+    assert(filter.RequireTcp(ip) && filter.ReleaseTcp(ip) && filter.ReleaseUdp(ip));
+    assert(filter.MaintainTcp(now + std::chrono::seconds(2)) && rules.size() == 16);
+    assert(filter.EnableSplitPass({false, 49152}) && rules.size() == 14);
+    assert(rules.front().m_TransportFilter.m_TcpUdp.m_ValidFields == TCPUDP_DEST_PORT);
+    assert(filter.EnableSplitPass({true, 0}) && rules.size() == 14);
+    assert(rules.front().m_TransportFilter.m_TcpUdp.m_ValidFields == TCPUDP_SRC_PORT);
+    assert(filter.EnableSplitPass({false, 0}) && rules.size() == 12);
+    failSecond = true;
+    assert(filter.RequireUdp(ip) && !filter.PassingUdp() && !filter.PassingTcp());
+    assert(rules.size() == 8 && filter.RequiresUdp(ip));
+    assert(filter.EnableSplitPass({false, 0}) && rules.size() == 14);
+    failInstall = true;
+    assert(!filter.RequireUdp(ip + 1) && !filter.RequiresUdp(ip + 1));
+    failInstall = failSecond = false;
+    assert(filter.RestoreCapture() && filter.ReleaseUdp(ip));
+#else
+    assert(!filter.EnableSplitPass({true, 49152}) && !filter.PassingUdp() && rules.size() == 8);
+#endif
+    filter.Close();
+}
+
+static void RecoveryTests() {
+    WinpkFilter filter;
+    constexpr uint32_t ip = 0xc0000201;
+    assert(filter.Bind(adapter, adapter, 7));
+    const auto standard = rules;
+    assert(filter.RequireUdp(ip));
+    for (bool initial : {true, false}) {
+        for (bool mismatch : {true, false}) {
+            int writes = 0;
+            bool injected = false;
+            afterTableWrite = [&] { ++writes; };
+            afterTableRead = [&](PSTATIC_FILTER_TABLE value) -> BOOL {
+                if (injected || (writes == 0) != initial) return TRUE;
+                injected = true;
+                if (!mismatch) return FALSE;
+                value->m_StaticFilters[value->m_TableSize - 1].m_FilterAction = 0;
+                return TRUE;
+            };
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+            assert(filter.EnableSplitPass({true, 49152}));
+#else
+            assert(filter.EnableTcpPass());
+#endif
+            afterTableRead = {};
+            afterTableWrite = {};
+            assert(injected && writes == (initial ? 1 : 2));
+            assert(!filter.PassingTcp() && !filter.PassingUdp() && filter.RequiresUdp(ip));
+            assert(rules.size() == standard.size() && !memcmp(rules.data(), standard.data(), rules.size() * sizeof(STATIC_FILTER)));
+        }
+    }
+    rules.front().m_FilterAction = FILTER_PACKET_PASS;
+    assert(filter.RestoreCapture() && rules.front().m_FilterAction == FILTER_PACKET_REDIRECT);
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    afterTableRead = [](PSTATIC_FILTER_TABLE) -> BOOL { return FALSE; };
+    assert(!filter.RestoreCapture());
+    afterTableRead = {};
+    filter.Close();
+    assert(rules.empty());
+    assert(filter.Bind(adapter, adapter, 7));
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    rules = standard;
+    rules.back().m_FilterAction = 0;
+    filter.Close();
+    assert(rules.size() == standard.size() && rules.back().m_FilterAction == 0);
+    rules.clear();
+}
+
+static void SplitCaptureTests() {
+    WinpkFilter filter;
+    assert(filter.Bind(adapter, adapter, 7));
+    const auto standard = rules;
+    assert(standard.size() == 4 && standard[0].m_FilterAction == FILTER_PACKET_REDIRECT);
+    constexpr uint32_t ip = 0xc0000201;
+    assert(filter.RequireTcp(ip));
+    assert(filter.RequiresTcp(ip) && !filter.RequiresTcp(ip + 1));
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    assert(filter.Check(1) == CaptureState::Healthy);
+    assert(rules.size() == 6 && rules[0].m_FilterAction == FILTER_PACKET_REDIRECT);
+    assert(rules[0].m_NetworkFilter.m_IPv4.m_SrcAddress.m_IpSubnet.m_Ip == htonl(ip));
+    const auto& pass = rules[1];
+    assert(pass.m_dwDirectionFlags == PACKET_FLAG_ON_RECEIVE && pass.m_FilterAction == FILTER_PACKET_PASS);
+    assert(pass.m_ValidFields == NETWORK_LAYER_VALID && pass.m_NetworkFilter.m_dwUnionSelector == IPV4);
+    assert(pass.m_NetworkFilter.m_IPv4.m_ValidFields == IP_V4_FILTER_PROTOCOL &&
+        pass.m_NetworkFilter.m_IPv4.m_Protocol == IPPROTO_TCP);
+    assert(!memcmp(&rules[2], standard.data(), standard.size() * sizeof(STATIC_FILTER)));
+    assert(filter.RequireTcp(ip) && filter.ReleaseTcp(ip) && rules.size() == 6);
+    assert(filter.Refresh({{adapter, 7}, {second, 8}}));
+    assert(!filter.PassingTcp() && rules.size() == 8);
+    assert(filter.EnableTcpPass() && filter.PassingTcp() && rules.size() == 12);
+    for (int i = 0; i < 2; ++i) {
+        assert(rules[i].m_FilterAction == FILTER_PACKET_REDIRECT);
+        assert(rules[i].m_Adapter.QuadPart == reinterpret_cast<uintptr_t>(i ? second : adapter));
+        assert(rules[i + 2].m_FilterAction == FILTER_PACKET_PASS);
+    }
+    assert(filter.ReleaseTcp(ip) && !filter.RequiresTcp(ip));
+    assert(filter.MaintainTcp(WinpkRedirects::Clock::now()) && rules.size() == 10);
+    assert(filter.RequireTcp(ip + 1) && rules.size() == 12);
+    assert(filter.RestoreCapture() && !filter.PassingTcp() && rules.size() == 8);
+    assert(filter.RequiresTcp(ip + 1) && filter.EnableTcpPass() && rules.size() == 12);
+    for (int i = 0; i < 2; ++i) {
+        assert(rules[i].m_FilterAction == FILTER_PACKET_REDIRECT);
+        assert(rules[i].m_NetworkFilter.m_IPv4.m_SrcAddress.m_IpSubnet.m_Ip == htonl(ip + 1));
+        assert(rules[i + 2].m_FilterAction == FILTER_PACKET_PASS);
+    }
+    assert(filter.RestoreCapture() && !filter.PassingTcp() && rules.size() == 8);
+    failInstall = true;
+    assert(filter.EnableTcpPass() && !filter.PassingTcp() && rules.size() == 8);
+    failInstall = false;
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    rules[0].m_FilterAction = FILTER_PACKET_PASS;
+    assert(filter.Check(2) == CaptureState::Lost);
+    assert(filter.RestoreCapture() && filter.Check(3) == CaptureState::Healthy);
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    failAdd = true;
+    assert(filter.RequireTcp(ip + 2) && !filter.PassingTcp() && rules.size() == 8);
+    assert(filter.ReleaseTcp(ip + 2));
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    failInstall = true;
+    assert(!filter.RequireTcp(ip + 3));
+    assert(!filter.RestoreCapture());
+    failInstall = failAdd = false;
+    assert(filter.RestoreCapture() && filter.ReleaseTcp(ip + 1));
+    assert(filter.EnableTcpPass() && filter.PassingTcp());
+    failInstall = failAdd = true;
+    assert(!filter.RequireTcp(ip + 4));
+    filter.Close();
+    failInstall = failAdd = false;
+    assert(rules.empty() && !mode && !secondMode);
+}
+#endif
+
+static void InstanceTests() {
+    const auto name = L"Global\\MIGA.Tests.Client." + std::to_wstring(GetCurrentProcessId());
+    {
+        ClientInstance first(name.c_str());
+        assert(first.Error() == ERROR_SUCCESS);
+        ClientInstance secondInstance(name.c_str());
+        assert(secondInstance.Error() == ERROR_ALREADY_EXISTS);
+        wchar_t path[MAX_PATH]{};
+        const auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        assert(length && length < MAX_PATH);
+        auto command = std::wstring(L"\"") + path + L"\" --instance " + name;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        assert(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &startup, &child));
+        assert(WaitForSingleObject(child.hProcess, 10000) == WAIT_OBJECT_0);
+        DWORD code = 0;
+        assert(GetExitCodeProcess(child.hProcess, &code) && code == ERROR_ALREADY_EXISTS);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
+    ClientInstance restarted(name.c_str());
+    assert(restarted.Error() == ERROR_SUCCESS);
+    ClientInstance invalid(L"Global\\MIGA.Tests\\invalid");
+    assert(invalid.Error() != ERROR_SUCCESS && invalid.Error() != ERROR_ALREADY_EXISTS);
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && !wcscmp(argv[1], L"--instance"))
+        return static_cast<int>(ClientInstance(argv[2]).Error());
+    InstanceTests();
+#ifndef MIGA_LAB_NO_PASS
+    RecoveryTests();
+    SplitCaptureTests();
+    UdpCaptureTests();
+#endif
     VpnDiscovery();
     RoutePressure();
     {
@@ -354,7 +504,8 @@ int main() {
         assert(control.Check(63001) == CaptureState::Lost);
     }
     uint64_t liveRevision = 1;
-    WinpkFilter io([&] { return liveRevision; });
+    unsigned staleFrames = 0;
+    WinpkFilter io([&] { return liveRevision; }, [&] { ++staleFrames; });
     mode = MSTCP_FLAG_SENT_LISTEN;
     assert(!io.Bind(adapter, adapter, 7));
     assert(io.Failure() == CaptureState::Conflict);
@@ -420,6 +571,26 @@ int main() {
     ++liveRevision;
     assert(io.Flush() && wire.empty() && rejected);
     assert(io.Submit(datagram, {}) && io.Flush() && wire == expected);
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    assert(io.RequireUdp(0xcb007101) && io.EnableSplitPass({false, 0}) && io.PassingUdp());
+    PacketContext directUdp{};
+    directUdp.Network.IfIdx = 7;
+    directUdp.Outbound = directUdp.ethernet.outbound = true;
+    directUdp.ethernet.header[12] = 8;
+    wire.clear();
+    rejected = false;
+    assert(io.Submit({udp, sizeof udp, directUdp, true}, [&](bool success) { rejected = !success; }));
+    ++liveRevision;
+    assert(io.Flush() && wire.empty() && rejected);
+    const auto beforeStale = staleFrames;
+    assert(io.Submit({udp, sizeof udp, directUdp, true}, {}));
+    ++liveRevision;
+    assert(io.Flush() && wire.empty() && staleFrames == beforeStale + 1);
+    assert(io.Submit({udp, sizeof udp, directUdp, true}, {}) && io.Flush());
+    assert(wire.size() == sizeof udp + 14 && !memcmp(wire.data() + 14, udp, sizeof udp));
+    assert(io.RestoreCapture() && io.ReleaseUdp(0xcb007101));
+    assert(io.Submit(datagram, {}) && io.Flush() && wire == expected);
+#endif
     udp[17] = 9;
     path.index = 8;
     assert(!io.Submit(datagram, {}));

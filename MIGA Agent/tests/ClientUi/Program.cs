@@ -116,6 +116,14 @@ internal static class Program
                     app.Shutdown();
                     return;
                 }
+                if (args is ["--pass-integration"])
+                {
+                    directory = Directory.CreateTempSubdirectory("miga-kernel-rules-");
+                    var export = Directory.CreateDirectory(Path.Combine("Build", "tests", "runtime"));
+                    await PendingOptionTests.CheckKernelRulesAsync(directory.FullName, export.FullName);
+                    app.Shutdown();
+                    return;
+                }
                 if (args is ["--pending-edits"])
                 {
                     directory = Directory.CreateTempSubdirectory("miga-client-edits-test-");
@@ -568,6 +576,9 @@ internal static class Program
             if (!((FrameworkElement)main.FindName("PreferencesPanel")).IsVisible ||
                 settings.IsChecked != true || share.IsChecked != false)
                 throw new Exception("preferences should select Settings and clear the previous page");
+            var kernelRules = (CheckBox)main.FindName("KernelRulesCheckBox");
+            if (!kernelRules.IsVisible || kernelRules.IsChecked != model.KernelRules)
+                throw new Exception("preferences must expose the current kernel rules setting");
 
             var portal = (Hyperlink)main.FindName("PortalLink");
             var address = (TextBox)main.FindName("RulesUrl");

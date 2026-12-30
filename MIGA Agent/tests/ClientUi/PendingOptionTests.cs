@@ -14,6 +14,7 @@ internal static class PendingOptionTests
 {
     internal static async Task RunAsync(string directory)
     {
+        await CheckKernelRulesAsync(directory);
         await CheckApplyAsync(directory);
         await CheckStartAsync(directory);
         await CheckClosingAsync(directory);
@@ -268,6 +269,41 @@ internal static class PendingOptionTests
         row.ConnectionName = "Unconfirmed";
         Check(await model.SaveAndApplyConfigurationAsync() && (await ssh.LoadAsync()).Single().Name == "Edited",
             "applying VPN changes saved an unconfirmed SSH edit");
+    }
+
+    internal static async Task CheckKernelRulesAsync(string directory, string? export = null)
+    {
+        const string key = "experimental_kernel_rules";
+        Check(new ClientConfig().KernelRules, "new configs must enable kernel rules");
+        var store = await CreateAsync(directory, "kernel-rules");
+        var config = await store.LoadAsync();
+        config.RoutingMode = "split";
+        config.FullRoutingProfileId = "";
+        config.Servers.Single().RedirectDomains.Add("rule.example");
+        await store.SaveAsync(config);
+        var legacy = JsonNode.Parse(await File.ReadAllTextAsync(store.ConfigFilePath))!.AsObject();
+        legacy.Remove(key);
+        await File.WriteAllTextAsync(store.ConfigFilePath, legacy.ToJsonString());
+        if (export != null) File.Copy(store.ConfigFilePath, Path.Combine(export, "pass-legacy.json"));
+        var runtime = new Runtime(store, ServiceControllerStatus.Running);
+        var dialogs = DispatchProxy.Create<IDialogService, Decisions>();
+        var model = await OpenAsync(runtime, store, dialogs);
+        Check(model.KernelRules, "missing kernel rules key must default to on");
+        Check(model.RoutingMode == "split" && !model.NeedsCloseConfirmation, "loading default must not create edits");
+        foreach (bool enabled in new[] { false, true })
+        {
+            int applied = runtime.Applied;
+            model.KernelRules = enabled;
+            Check(model.NeedsCloseConfirmation && model.ApplyConfigurationCommand.CanExecute(null) &&
+                !model.ReconnectRequired, "kernel rules should be a pending live edit");
+            Check(await model.SaveAndApplyConfigurationAsync() && runtime.Applied == applied + 1 &&
+                runtime.Starts == 0 && runtime.Stops == 0 && !model.NeedsCloseConfirmation &&
+                (await store.LoadAsync()).KernelRules == enabled, "kernel rules did not reload in place");
+            var saved = JsonNode.Parse(await File.ReadAllTextAsync(store.ConfigFilePath))!;
+            Check(saved[key]?.GetValue<bool>() == enabled, "explicit kernel rules choice missing from config");
+            if (export != null) File.Copy(store.ConfigFilePath, Path.Combine(export, enabled ? "pass-on.json" : "pass-off.json"));
+        }
+        Console.WriteLine("Kernel rules toggled twice without restarting the mock service");
     }
 
     private static async Task CheckApplyAsync(string directory)

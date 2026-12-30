@@ -247,6 +247,9 @@ runtime::DecodedPacket Transport::Decode(const uint8_t* input, size_t size, uint
         }
     }
     if (event != Client::Event::Data) {
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        if (event == Client::Event::Ignored) context = "lab253-ignored";
+#endif
         if (event == Client::Event::Alive) probeUntil_ = {};
         if (awaiting_ && event == *awaiting_) {
             response_ = decoded;

@@ -8,6 +8,36 @@ Use an isolated Windows VM with explicit approval to load WinDivert. The normal 
 
 The probe uses real ETW and WinDivert SOCKET and NETWORK events for 60 first packets to the documentation address 203.0.113.1 on ports 38100–38159. It checks direct output and two tunnel destinations at the mock send boundary. It covers a terminated launcher, inheritance off, a child override, a terminated intermediate process, nearest ancestor priority and a live launcher. It also checks a mismatched creation time for the same PID and a new ETW session without prior history. Remove the temporary driver registration and probe files after testing if the test created them.
 
+### Windows TCP and UDP PASS integration
+
+From an x64 Visual Studio Developer PowerShell with `MigaNdisApiDirectory` set, run `./miga_client/tests/test-pass-integration.ps1`. The script uses an isolated workspace under `Build/.work`. It requires the local WinDivert import library and DLL, the .NET SDK and read access to the Windows UDP owner table.
+
+The agent tests save a synthetic legacy configuration and both explicit settings. The native test loads the same files through ConfigManager and applies the resulting options to a simulated runtime with active translated TCP and UDP flows. It checks generation continuity, DNS and server exceptions, both traffic directions, fallback after a failed table write, explicit re-enabling and Full routing. The script also runs the standalone switch, packet queue and UDP coverage suites. Service control and WinpkFilter are simulated. The tests do not establish live driver delivery or performance.
+
+### Windows Split lab tests
+
+From an x64 Visual Studio Developer PowerShell, set `MigaNdisApiDirectory` to the NDISAPI SDK source directory used for the [lab builds](../../tests/performance/README.md). Run the socket generation and filter table tests together in the TCP-only reference configuration.
+
+```powershell
+.\miga_client\tests\test-split-lab.ps1
+```
+
+The tests use an isolated directory under `Build\.work` and a simulated filter driver. They do not start a service, load a driver, or verify live packet delivery. The standard suite below uses the normal build settings.
+
+The lab tests also check that incoming traffic cannot refresh ordinary DIRECT routes, the 124-minute TCP probe preserves the route while Windows confirms its state, and a cached address cannot collide with a reverse translation. The clock is advanced in the tests. Build `NetworkRuntimeTests` with the normal client settings and run `--packet-delay` to exercise policy changes before and after a queued send. The first UDP datagram uses the new policy while the established TCP generation keeps its route.
+
+The same packet-delay run checks that the prototype withholds a synthetic TCP SYN until capture is confirmed, translates the first SYN-ACK and rejects a switch to Full when capture cannot be verified. The state tests cover a failed translation replacement and reference release.
+
+For the adapter tests, build `WinpkFilterTests.cpp` with the command from `build-winpkfilter.cmd`. The simulated driver checks the priority of source TCP redirects over receive-only IPv4 TCP PASS, preservation of the standard rules, adapter changes, failed updates and recovery. Live delivery and the continuity of table replacement require a separate isolated test.
+
+The standard build covers TCP and UDP PASS. The simulated adapter tests check port exceptions, independent TCP and UDP references, batch cleanup and recovery after one adapter rejects a rule. Use `/DMIGA_LAB_TCP_ONLY=1` on all translation units to check the TCP-only reference against the same simulator.
+
+On Windows the kernel rules setting defaults to enabled when `experimental_kernel_rules` is absent. An explicit `false` selects full capture. An unavailable DNS snapshot keeps UDP captured. For a TCP-only reference client use `/p:MigaKernelRulesDiagnostic=true /p:MigaUdpPassLab=false`. Functional fault injection requires the separate `MigaUdpFunctionalLab` switch and is excluded from ordinary builds.
+
+For the offline MIGA-2.51 switch test, use the NetworkRuntimeTests compiler command below with an additional `/DMIGA_UDP_RUNTIME_TEST=1` and omit the NDISAPI implementation source `ndisapi.cpp`. Keep its SDK headers. The test binary provides the simulated table and adapter functions. Run `network-runtime-tests.exe --udp-switch` in a separate Build directory. This exercises live flow protection, DNS port opening, adapter changes, interrupted table updates, Full, diagnostics and fallback. It does not load a driver. Use the normal test build for the other routing suites.
+
+For MIGA-2.48 through MIGA-2.50, build the NetworkRuntimeTests target from `run-tests.cmd` with the standard client settings. Run `network-runtime-tests.exe --udp-coverage` and the default routing suite. The targeted suite covers server ownership and rollback, rejection of unprotected queued UDP, DNS, translation checksums, tunnel decoding and control. It uses simulated packet output. The Full routing fixture needs a local loopback socket and read access to the Windows UDP owner table. Run `RuntimeStateTests` with standard settings for the UDP lifetime cases. Build `UdpDnsCoverageTests.cpp` with the client and Shared include paths, C++20 and ws2_32.lib, and run it with standard settings and with `/DMIGA_LAB_TCP_ONLY=1`. The tests use simulated resolver lists and advance the expiry clock directly.
+
 ### Standard suite
 
 From an x64 Visual Studio Developer Command Prompt:

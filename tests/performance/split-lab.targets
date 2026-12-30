@@ -1,0 +1,17 @@
+<Project>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions Condition="'$(MigaLabVariant)' == 'A'">MIGA_LAB_NO_PASS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MigaLabVariant)' == 'B'">MIGA_LAB_TCP_ONLY=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
+      <AdditionalOptions>/Brepro %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="CheckLabBuild" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(MigaLabVariant)' != 'A' and '$(MigaLabVariant)' != 'B'" Text="Choose A or B." />
+    <Error Condition="'$(OutDir)' != '$(MigaBuildRoot)split-lab\$(MigaLabVariant)\$(MigaLabRun)\'" Text="Unexpected lab output directory." />
+    <Message Importance="high" Text="Split lab $(MigaLabVariant), MSVC $(VCToolsVersion), Windows SDK $(WindowsSDKVersion)" />
+  </Target>
+</Project>

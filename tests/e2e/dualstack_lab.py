@@ -62,10 +62,10 @@ def configure(server, peer):
 
 
 @contextmanager
-def start_server(ns, root, host, *, local_observer=False, require_ipv6=True):
+def start_server(ns, root, host, *, local_observer=False, require_ipv6=True, control_ports=(26010, 26019)):
     config = root / "fixture.json"
     settings = dict(protocol=2, host=host, interface="wan", virtual_subnet="10.82.0.0/16",
-                    control_ports=[26010, 26019], max_sessions=4, dns_server=DNS,
+                    control_ports=list(control_ports), max_sessions=4, dns_server=DNS,
                     state_directory=str(root / "state"))
     if os.getenv("MIGA_TEST_V3") != "default":
         settings["enable_transport_3"] = os.getenv("MIGA_TEST_V3") == "1"

@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "MigaClient.h"
+#include "ClientInstance.h"
 #include "ServiceManager.h"
 #include "ProtocolProfiles.h"
 #include "ProtocolCatalog.h"
@@ -102,6 +103,19 @@ int main(int argc, char* argv[]) {
             PrintHelp();
             return 1;
         }
+    }
+
+    ClientInstance instance;
+    if (instance.Error() == ERROR_ALREADY_EXISTS) {
+        constexpr wchar_t message[] = L"\u041a\u043b\u0438\u0435\u043d\u0442 MIGA \u0443\u0436\u0435 \u0437\u0430\u043f\u0443\u0449\u0435\u043d\r\n";
+        DWORD written = 0;
+        if (!WriteConsoleW(GetStdHandle(STD_ERROR_HANDLE), message, _countof(message) - 1, &written, nullptr))
+            cerr << reinterpret_cast<const char*>(u8"\u041a\u043b\u0438\u0435\u043d\u0442 MIGA \u0443\u0436\u0435 \u0437\u0430\u043f\u0443\u0449\u0435\u043d") << endl;
+        return 1;
+    }
+    if (instance.Error() != ERROR_SUCCESS) {
+        cerr << "client_instance_check_failed error=" << instance.Error() << endl;
+        return 1;
     }
 
     CMigaClient client;

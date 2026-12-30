@@ -31,6 +31,7 @@ namespace MIGA_Agent.ViewModels
         private string _maxProtocolVersion = "auto";
 
         private string _savedTunnelMaxMss = "1400";
+        private bool _savedKernelRules = true;
         private bool _savedDnsResolverEnabled = true;
         private string _savedRoutingMode = "split";
         private string _savedFullRoutingProfileId = "";
@@ -47,6 +48,9 @@ namespace MIGA_Agent.ViewModels
         private bool _dnsResolverEnabled = true;
 
         [ObservableProperty]
+        private bool _kernelRules = true;
+
+        [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(IsFullRouting))]
         [NotifyPropertyChangedFor(nameof(CanEditRules))]
         private string _routingMode = "split";
@@ -59,8 +63,9 @@ namespace MIGA_Agent.ViewModels
         private string FullRoutingProfileId => IsFullRouting ? FullRoutingServer?.ProfileId ?? "" : "";
 
         public bool IsDirty => MaxProtocolVersion != _savedMaxProtocolVersion || LogLevel != _savedLogLevel || TunnelMaxMss != _savedTunnelMaxMss ||
-            DnsResolverEnabled != _savedDnsResolverEnabled || RoutingMode != _savedRoutingMode || FullRoutingProfileId != _savedFullRoutingProfileId || PrimaryProfileId != _savedPrimaryProfileId;
+            KernelRules != _savedKernelRules || DnsResolverEnabled != _savedDnsResolverEnabled || RoutingMode != _savedRoutingMode || FullRoutingProfileId != _savedFullRoutingProfileId || PrimaryProfileId != _savedPrimaryProfileId;
 
+        partial void OnKernelRulesChanged(bool value) => NotifyPendingSettingsChanged();
         partial void OnDnsResolverEnabledChanged(bool value) => NotifyPendingSettingsChanged();
         partial void OnRoutingModeChanged(string value) => NotifyClientSettingsChanged();
         partial void OnFullRoutingServerChanged(ServerTabViewModel? value) => NotifyClientSettingsChanged();
@@ -223,6 +228,7 @@ namespace MIGA_Agent.ViewModels
                 Servers.Add(CreateServerTab());
 
             SelectedServer = Servers.FirstOrDefault();
+            KernelRules = config.KernelRules;
             DnsResolverEnabled = config.DnsResolverEnabled;
             RoutingMode = config.RoutingMode;
             FullRoutingServer = Servers.FirstOrDefault(tab => tab.CanUseForFullRouting && tab.ProfileId == config.FullRoutingProfileId);
@@ -380,6 +386,7 @@ namespace MIGA_Agent.ViewModels
                 LogLevel = LogLevel,
                 MaxProtocolVersion = validateMss ? MaxProtocolVersion : _effectiveConfig?.MaxProtocolVersion ?? "auto",
                 TunnelMaxMss = validateMss ? int.Parse(TunnelMaxMss) : _effectiveConfig?.TunnelMaxMss ?? 1400,
+                KernelRules = KernelRules,
                 DnsResolverEnabled = DnsResolverEnabled,
                 RoutingMode = RoutingMode,
                 FullRoutingProfileId = FullRoutingProfileId,

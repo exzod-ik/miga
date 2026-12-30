@@ -54,8 +54,18 @@ struct Packet {
     bool fromTunnel = false;
     const char* failure = nullptr;
     PacketStages stages{};
+#ifndef MIGA_LAB_NO_PASS
+    struct {
+        uint64_t generation = 0;
+        int64_t ownerSince = 0;
+        const char* reason = nullptr;
+    } conflict;
+#endif
 };
 struct SocketActivity {
+#ifndef MIGA_LAB_NO_PASS
+    Clock::time_point tcpCloseTime = (Clock::time_point::max)();
+#endif
     std::atomic<int64_t> lastSeen{0};
     std::atomic<int64_t> closed{0};
     std::atomic<int64_t> retired{0};

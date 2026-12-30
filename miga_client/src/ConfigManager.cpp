@@ -190,6 +190,11 @@ bool ConfigManager::Load(const string& configPath) {
         }
         auto revision = ConfigRevision(bytes);
 
+        const auto kernelRules = config.find("experimental_kernel_rules");
+        if (kernelRules != config.end() && !kernelRules->is_boolean()) {
+            m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid field=experimental_kernel_rules expected=boolean");
+            return false;
+        }
         const auto dnsResolver = config.find("dns_resolver_enabled");
         if (dnsResolver != config.end() && !dnsResolver->is_boolean()) {
             m_Logger->log(LOGGER_LEVEL_ERROR, "config_invalid field=dns_resolver_enabled expected=boolean");
@@ -286,6 +291,7 @@ bool ConfigManager::Load(const string& configPath) {
         m_Servers = move(newServers);
         m_TunnelMaxMss = tunnelMaxMss;
         m_FullRoutingProfileId = std::move(fullProfileId);
+        m_KernelRules = kernelRules == config.end() || kernelRules->get<bool>();
         m_DnsResolverEnabled = dnsResolverEnabled && m_FullRoutingProfileId.empty() && !m_Servers.empty();
         m_ConfigPath = std::move(loadedPath);
         m_Revision = std::move(revision);

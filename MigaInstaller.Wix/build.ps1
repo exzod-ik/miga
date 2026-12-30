@@ -89,13 +89,14 @@ try {
     & (Join-Path $repoRoot 'dependencies\build-windows.ps1') -MSBuild $msbuild
     if ($LASTEXITCODE -ne 0) { throw 'Protocol v2 static dependency build failed.' }
     $clientPublishDir = Join-Path $payload 'Client'
-    $publishOptions = @('--configuration', 'Release', '--runtime', 'win-x64', '--self-contained', 'false', '/p:PublishSingleFile=true', '/p:IncludeNativeLibrariesForSelfExtract=true', '/p:EnableCompressionInSingleFile=false', '/p:AppHostDotNetSearch=AppRelative', '/p:AppHostRelativeDotNet=Runtime', "/p:RuntimeFrameworkVersion=$DotNetRuntimeVersion")
+    $publishOptions = @('--configuration', 'Release', "/p:Version=$ProductVersion", "/p:FileVersion=$ProductVersion.0", "/p:AssemblyVersion=$ProductVersion.0", '--runtime', 'win-x64', '--self-contained', 'false', '/p:PublishSingleFile=true', '/p:IncludeNativeLibrariesForSelfExtract=true', '/p:EnableCompressionInSingleFile=false', '/p:AppHostDotNetSearch=AppRelative', '/p:AppHostRelativeDotNet=Runtime', "/p:RuntimeFrameworkVersion=$DotNetRuntimeVersion")
     & dotnet publish (Join-Path $repoRoot 'MIGA Agent\MIGA Agent.csproj') @publishOptions /p:PublishReadyToRun=true "/p:SolutionDir=$repoRoot\" --output $clientPublishDir
     if ($LASTEXITCODE -ne 0) { throw 'Client publication failed.' }
     $diagnosticsPublishDir = Join-Path $payload 'Diagnostics'
     & dotnet publish (Join-Path $repoRoot 'miga_diagnostics\miga_diagnostics.csproj') @publishOptions --output $diagnosticsPublishDir
     if ($LASTEXITCODE -ne 0) { throw 'Diagnostics publication failed.' }
-    & $msbuild (Join-Path $repoRoot 'miga_client\miga_client.vcxproj') /t:Build /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 "/p:SolutionDir=$repoRoot\" /m
+    $stamp = New-MigaClientVersionTargets -Directory $work -ProductVersion $ProductVersion
+    & $msbuild (Join-Path $repoRoot 'miga_client\miga_client.vcxproj') "/p:ForceImportBeforeCppTargets=$stamp" /t:Build /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 "/p:SolutionDir=$repoRoot\" /m
     if ($LASTEXITCODE -ne 0) { throw 'Client build failed.' }
     $clientOutput = Join-Path $env:MigaOutputRoot 'miga_client\bin\x64\Release'
     Copy-Item -LiteralPath (Join-Path $clientOutput 'miga_client.exe') -Destination $payload

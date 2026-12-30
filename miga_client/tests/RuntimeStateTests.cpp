@@ -44,7 +44,445 @@ static void TestDelayedConnect(uint64_t parent, bool sameProcess, bool ambiguous
     assert(result.route.kind == FlowRoute::Kind::Direct && result.owner == reused);
 }
 
+#ifndef MIGA_LAB_NO_PASS
+static void TestDirectCloseCapacity() {
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    auto process = std::make_shared<const ProcessIdentity>(100, [] {return true;}, [] {return "direct.exe";});
+    const auto start = Clock::now();
+    for (uint32_t i = 0; i <= 65536; ++i) {
+        const auto now = start + std::chrono::milliseconds(i * 10);
+        if (i % 100 == 0) {
+            directory->Cleanup(now);
+            flows.Cleanup(now);
+        }
+        PacketView packet;
+        packet.tuple = {6, 1, static_cast<uint16_t>(49000 + i % 16000), 2 + i / 16000, 443};
+        packet.syn = true;
+        packet.tcp = {100 + i, 0, 2};
+        const int64_t ts = 100 + 10 * i;
+        auto owner = directory->Observe(packet.tuple, std::make_shared<const SocketOwner>(
+            SocketOwner{process, i + 1, ts, false, SocketOrigin::Connect}), now);
+        assert(owner);
+        assert(flows.Commit(packet, ts + 1, {{}, owner}, now));
+        packet.syn = false;
+        packet.tcp.flags = 17;
+        assert(flows.Lookup(packet, ts + 2, now).action == FlowTable::Action::Send);
+        directory->Close(packet.tuple, i + 1, 100, ts + 3, now);
+    }
+    assert(flows.Size() == 24036);
+    PacketView extra;
+    extra.tuple = {6, 1, 50000, 20, 443};
+    extra.syn = true;
+    const auto end = start + std::chrono::seconds(656);
+    assert(flows.Commit(extra, 700000, {{FlowRoute::Kind::Tunnel, 1}, {}}, end));
+    ++extra.tuple.remoteIp;
+    assert(flows.Commit(extra, 700001, {{FlowRoute::Kind::Direct, 0, 22}, {}}, end));
+}
+
+static void TestCloseBacklog() {
+    using namespace std::chrono_literals;
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    const auto now = Clock::now();
+    auto process = std::make_shared<const ProcessIdentity>(100, [] {return true;}, [] {return "app.exe";});
+    PacketView syn;
+    syn.syn = true;
+    syn.tcp = {42, 0, 2};
+    for (uint32_t i = 0; i <= SocketDirectory::Capacity; ++i) {
+        syn.tuple = {6, 1, 50000, 2 + i, 443};
+        auto owner = directory->Observe(syn.tuple, std::make_shared<const SocketOwner>(
+            SocketOwner{process, i + 1, 100}), now);
+        assert(owner);
+        if (i == 0 || i == SocketDirectory::Capacity)
+            assert(flows.Commit(syn, 110, {{}, owner}, now));
+        directory->Close(syn.tuple, i + 1, 100, 120, now);
+    }
+    assert(flows.Size() == 2);
+    flows.Cleanup(now + 4min, 1);
+    assert(flows.Size() == 1);
+    flows.Cleanup(now + 4min, 1);
+    assert(flows.Size() == 0);
+    ++syn.tuple.remoteIp;
+    auto owner = directory->Observe(syn.tuple, std::make_shared<const SocketOwner>(
+        SocketOwner{process, 20000, 200}), now + 5min);
+    directory->Close(syn.tuple, 20000, 100, 220, now + 5min);
+    flows.Cleanup(now + 5min);
+    assert(owner && flows.Commit(syn, 210, {{}, owner}, now + 5min + 1s));
+    flows.Cleanup(now + 9min);
+    assert(flows.Size() == 0);
+}
+
+static void TestDirectCloseGeneration() {
+    using namespace std::chrono_literals;
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    const auto start = Clock::now();
+    const auto close = start + 10s;
+    const auto due = close + 4min;
+    PacketView syn;
+    syn.tuple = {6, 1, 50000, 2, 443};
+    syn.syn = true;
+    syn.tcp = {321, 0, 2};
+    const auto observe = [&](uint32_t pid, int64_t timestamp) {
+        auto process = std::make_shared<const ProcessIdentity>(pid, [] {return true;}, [] {return "app.exe";});
+        return directory->Observe(syn.tuple, std::make_shared<const SocketOwner>(
+            SocketOwner{process, pid, timestamp, false, SocketOrigin::Connect}), start);
+    };
+    auto old = observe(100, 100);
+    assert(flows.Commit(syn, 110, {{}, old}, start));
+    const auto id = flows.Lookup(syn, 111, start).generation;
+    auto release = syn.tuple;
+    release.remoteIp = release.remotePort = 0;
+    directory->Close(release, 100, 100, 120, close);
+    directory->Close(syn.tuple, 100, 100, 125, close + 1s);
+    flows.Cleanup(close + 2s);
+    Packet ack;
+    ack.view = syn;
+    ack.view.syn = false;
+    ack.view.tcp.flags = 16;
+    ack.address.Timestamp = 130;
+    assert(flows.LookupQueued(ack, close + 3s).generation == id);
+    auto next = observe(200, 140);
+    ack.address.Timestamp = 150;
+    assert(flows.LookupQueued(ack, close + 4s).action == FlowTable::Action::Wait);
+    flows.Cleanup(due - 1ms);
+    assert(flows.Size() == 1);
+    flows.Cleanup(due, 0);
+    assert(flows.Size() == 1);
+    flows.Cleanup(due, 1);
+    assert(flows.Size() == 0);
+    assert(!flows.CommitQueued(ack, {{}, next}, due, nullptr));
+    assert(flows.ExpireQueued(ack, due).action == FlowTable::Action::Drop);
+    ++syn.tcp.sequence;
+    assert(flows.Commit(syn, 160, {{}, next}, due));
+    directory->Close(syn.tuple, 200, 200, 170, due + 1s);
+    auto newer = observe(300, 180);
+    ++syn.tcp.sequence;
+    assert(flows.Commit(syn, 190, {{}, newer}, due + 2s));
+    directory->Close(syn.tuple, 200, 200, 200, due + 3s);
+    directory->Close(syn.tuple, 300, 300, 175, due + 4s);
+    flows.Cleanup(due + 5min);
+    assert(flows.Size() == 1 && flows.Lookup(syn, 201, due + 5min).owner == newer);
+}
+
+static void TestDirectIdle() {
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    const auto now = Clock::now();
+    const auto idle = now + std::chrono::minutes(124);
+    PacketView syn;
+    syn.tuple = {6, 1, 51111, 2, 443};
+    syn.syn = true;
+    syn.tcp = {42, 0, 2};
+    auto process = std::make_shared<const ProcessIdentity>(101, [] {return true;}, [] {return "direct.exe";});
+    auto owner = directory->Observe(syn.tuple, std::make_shared<const SocketOwner>(SocketOwner{process, 11, 100}), now);
+    std::vector<FlowTable::Probe> probes;
+    flows.SetProbeHandler([&](auto batch) {probes = std::move(batch); return true;});
+    assert(flows.Commit(syn, 110, {{}, owner}, now));
+    const auto generation = flows.Lookup(syn, 111, now).generation;
+    auto inbound = syn;
+    inbound.tuple = syn.IncomingTuple();
+    inbound.syn = false;
+    inbound.tcp.flags = 4;
+    flows.Inbound(inbound, 112, 0, now + std::chrono::minutes(1));
+    flows.Cleanup(idle - std::chrono::seconds(1));
+    assert(probes.empty() && flows.Size() == 1);
+    flows.Cleanup(idle);
+    assert(probes.size() == 1 && probes.front().id == generation);
+    flows.Probed(probes.front(), std::nullopt, idle);
+    auto ack = syn;
+    ack.syn = false;
+    ack.tcp.flags = 16;
+    const auto pinned = flows.Lookup(ack, 120, idle + std::chrono::seconds(1));
+    assert(pinned.action == FlowTable::Action::Send && pinned.generation == generation);
+    flows.Probed(probes.front(), false, idle + std::chrono::seconds(2));
+    assert(flows.Size() == 1);
+    const auto next = idle + std::chrono::minutes(125);
+    flows.Cleanup(next);
+    flows.Probed(probes.front(), true, next);
+    assert(flows.Size() == 1);
+    probes.clear();
+    flows.Cleanup(next + std::chrono::seconds(59));
+    assert(probes.empty());
+    flows.Cleanup(next + std::chrono::minutes(1));
+    assert(probes.size() == 1);
+    flows.Probed(probes.front(), false, next + std::chrono::minutes(1));
+    assert(flows.Size() == 0);
+}
+
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+static void TestUdpCoverage() {
+    using namespace std::chrono_literals;
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    const auto now = Clock::time_point(1h);
+    auto process = std::make_shared<const ProcessIdentity>(42, [] {return true;}, [] {return "client.exe";});
+    PacketView wire;
+    wire.tuple = {17, 1, 52100, 0xcb007101, 443};
+    auto logical = wire;
+    logical.tuple.remoteIp = 0xc6120001;
+    auto owner = directory->Observe(wire.tuple, std::make_shared<const SocketOwner>(SocketOwner{process, 11, 100}), now);
+    RouteDecision translated{{FlowRoute::Kind::Direct, 0, wire.tuple.remoteIp}, owner};
+    RouteDecision direct{{}, owner};
+    RouteDecision tunnel{{FlowRoute::Kind::Tunnel, 7, wire.tuple.remoteIp}, owner};
+    auto other = wire;
+    ++other.tuple.remoteIp;
+    std::unordered_map<uint32_t, int> refs;
+    bool reject = true;
+    int attempts = 0;
+    flows.SetUdpCoverage([&](uint32_t ip) {
+        ++attempts;
+        if (attempts <= 2) assert(!flows.Reverse(wire.tuple, 0, 150, now));
+        if (reject) return false;
+        ++refs[ip];
+        return true;
+    }, [&](uint32_t ip) {assert(--refs[ip] >= 0);});
+    FlowTable::CommitFailure failure;
+    assert(!flows.Commit(logical, 110, translated, now, &failure));
+    assert(failure.action == FlowTable::FailureAction::Drop);
+    assert(std::string_view(failure.detail) == "udp_capture_unconfirmed" && !flows.Size());
+    reject = false;
+    assert(flows.Commit(logical, 110, translated, now));
+    assert(!flows.Commit(wire, 111, direct, now));
+    auto collision = logical;
+    ++collision.tuple.remoteIp;
+    assert(!flows.Commit(collision, 112, translated, now));
+    assert(flows.Commit(logical, 113, translated, now));
+    assert(attempts == 2 && refs[wire.tuple.remoteIp] == 1);
+    auto peer = logical;
+    ++peer.tuple.remotePort;
+    assert(flows.Commit(peer, 114, translated, now));
+    assert(refs[wire.tuple.remoteIp] == 2);
+    auto reply = wire;
+    reply.tuple = wire.IncomingTuple();
+    assert(!flows.Inbound(reply, 111, 0, now, true));
+    assert(!flows.Inbound(reply, 120, 7, now, true));
+    assert(flows.Inbound(reply, 120, 0, now, true) == logical.tuple.remoteIp);
+    ++reply.tuple.localPort;
+    assert(flows.Inbound(reply, 120, 0, now, true) == peer.tuple.remoteIp);
+    ++reply.tuple.localPort;
+    assert(!flows.Inbound(reply, 120, 0, now, true));
+    translated.route.translatedIp = other.tuple.remoteIp;
+    reject = true;
+    assert(!flows.Commit(logical, 125, translated, now));
+    assert(flows.Reverse(wire.tuple, 0, 130, now) == logical.tuple.remoteIp);
+    assert(!flows.Reverse(other.tuple, 0, 130, now) && refs[wire.tuple.remoteIp] == 2);
+    reject = false;
+    assert(flows.Commit(logical, 125, translated, now));
+    assert(!flows.Reverse(wire.tuple, 0, 130, now));
+    assert(refs[wire.tuple.remoteIp] == 1 && refs[other.tuple.remoteIp] == 1);
+    assert(flows.Commit(peer, 130, tunnel, now));
+    assert(!refs[wire.tuple.remoteIp]);
+    assert(flows.Commit(wire, 135, direct, now));
+    assert(!refs[wire.tuple.remoteIp]);
+    flows.ApplyPolicy(true);
+    assert(flows.Lookup(wire, 140, now).action == FlowTable::Action::Classify);
+    assert(flows.Reverse(other.tuple, 0, 140, now) == logical.tuple.remoteIp);
+    directory->Close(wire.tuple, 11, 42, 150, now);
+    assert(flows.Lookup(logical, 160, now).action != FlowTable::Action::Send);
+    assert(flows.Reverse(other.tuple, 0, 160, now + 20min - 1ms));
+    assert(!flows.Reverse(other.tuple, 0, 160, now + 20min));
+    flows.Cleanup(now + 20min);
+    assert(!refs[other.tuple.remoteIp] && !flows.Size());
+
+    reject = true;
+    const auto denied = flows.Expire(wire, 180, now + 21min);
+    assert(denied.action == FlowTable::Action::Drop && std::string_view(denied.reason) == "udp_capture_unconfirmed");
+    assert(!flows.Size());
+    reject = false;
+    assert(flows.Expire(wire, 180, now + 21min).action == FlowTable::Action::Send);
+    assert(refs[wire.tuple.remoteIp] == 1);
+    reply.tuple = wire.IncomingTuple();
+    flows.Inbound(reply, 190, 0, now + 40min);
+    flows.Cleanup(now + 41min);
+    assert(flows.Lookup(wire, 200, now + 41min).action == FlowTable::Action::Send);
+    flows.ApplyPolicy(false);
+    flows.ApplyPolicy(true);
+    assert(refs[wire.tuple.remoteIp] == 1);
+    flows.Clear();
+    assert(!refs[wire.tuple.remoteIp] && !flows.Size());
+}
+#endif
+
+static void TestDirectCacheBoundaries() {
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    auto now = Clock::now();
+    auto process = std::make_shared<const ProcessIdentity>(42, [] {return true;}, [] {return "client.exe";});
+    PacketView native;
+    native.tuple = {17, 1, 52100, 2, 443};
+    const auto owner = directory->Observe(native.tuple,
+        std::make_shared<const SocketOwner>(SocketOwner{process, 11, 100}), now);
+    auto logical = native;
+    logical.tuple.remoteIp = 0xc6120001;
+    const RouteDecision translated{{FlowRoute::Kind::Direct, 0, native.tuple.remoteIp}, owner};
+    const RouteDecision tunnel{{FlowRoute::Kind::Tunnel, 7, 0}, owner};
+    const RouteDecision direct{{}, owner};
+    assert(flows.Commit(native, 110, direct, now));
+    assert(!flows.Commit(logical, 120, translated, now));
+    auto peer = native;
+    ++peer.tuple.remotePort;
+    assert(flows.Commit(peer, 130, direct, now));
+    auto reply = native;
+    reply.tuple = native.IncomingTuple();
+    flows.Inbound(reply, 140, 0, now + std::chrono::minutes(19));
+    owner->activity->Touch(Millis(now + std::chrono::minutes(19)));
+    now += std::chrono::minutes(20);
+    flows.Cleanup(now);
+    assert(flows.Size() == 0);
+    assert(flows.Commit(logical, 150, translated, now));
+    assert(!flows.Commit(native, 150, direct, now));
+    assert(flows.Commit(native, 160, tunnel, now));
+    assert(flows.Commit(peer, 160, direct, now));
+    flows.ApplyPolicy(true);
+    assert(flows.Inbound(reply, 170, 0, now, true) == logical.tuple.remoteIp);
+    assert(flows.Lookup(logical, 170, now).route.translatedIp == native.tuple.remoteIp);
+    assert(flows.Lookup(native, 170, now).route.serverId == 7);
+    assert(flows.Lookup(peer, 170, now).action == FlowTable::Action::Classify);
+    assert(flows.Expire(peer, 170, now).action == FlowTable::Action::Drop);
+    assert(flows.Commit(peer, 180, tunnel, now));
+    assert(flows.Lookup(peer, 190, now).route.serverId == 7 && flows.Size() == 3);
+    assert(flows.Commit(peer, 200, direct, now));
+    assert(flows.Lookup(peer, 201, now).route.kind == FlowRoute::Kind::Direct && flows.Size() == 3);
+    directory->Close(peer.tuple, 11, 42, 210, now);
+    assert(flows.Lookup(peer, 220, now).action == FlowTable::Action::Classify);
+    flows.Clear();
+    assert(!flows.Size() && !flows.Reverse(native.tuple, 0, 230, now));
+}
+
+static void TestQueuedGeneration() {
+    auto sockets = std::make_unique<SocketDirectory>();
+    FlowTable flows(*sockets);
+    const auto now = Clock::now();
+    Packet packet;
+    packet.view.tuple = {6, 1, 57759, 2, 443};
+    packet.address.Timestamp = 200;
+    const auto owner = [&](uint32_t pid, int64_t timestamp, const SocketTuple& tuple) {
+        auto process = std::make_shared<const ProcessIdentity>(pid, [] {return true;}, [] {return "app.exe";});
+        return sockets->Observe(tuple, std::make_shared<const SocketOwner>(
+            SocketOwner{process, static_cast<uint64_t>(timestamp), timestamp, false, SocketOrigin::Connect}), now);
+    };
+    const auto& tuple = packet.view.tuple;
+    auto old = owner(100, 100, tuple);
+    auto syn = packet.view;
+    syn.syn = true;
+    syn.tcp = {321, 0, 2};
+    assert(flows.Commit(syn, 110, {{FlowRoute::Kind::Tunnel, 1, 0}, old}, now));
+    flows.RememberConflict(packet, now);
+    assert(!packet.conflict.generation);
+    const auto first = flows.Lookup(packet.view, 120, now).generation;
+    auto other = tuple;
+    ++other.remotePort;
+    auto unrelated = owner(4, 130, other);
+    assert(unrelated && sockets->Find(other, 140, true, now) == unrelated);
+    assert(!owner(4, 140, tuple));
+    sockets->Close(tuple, 100, 100, 150, now);
+    auto late = owner(4, 160, tuple);
+    assert(late);
+    const auto preserved = flows.Lookup(packet.view, 170, now);
+    assert(preserved.action == FlowTable::Action::Send && preserved.generation == first && preserved.route.serverId == 1);
+    assert(!flows.Commit(packet.view, 170, {{}, late}, now));
+    assert(!flows.Commit(syn, 170, {{}, late}, now));
+    auto next = owner(200, 180, tuple);
+    assert(next);
+    auto delayed = packet;
+    assert(!flows.CommitQueued(delayed, {{}, next}, now, nullptr));
+    assert(delayed.conflict.generation == first);
+    assert(flows.LookupQueued(packet, now).action == FlowTable::Action::Wait);
+    assert(packet.conflict.generation == first);
+    const auto later = now + std::chrono::minutes(125);
+    flows.Cleanup(later);
+    assert(flows.Size() == 0);
+    assert(!flows.CommitQueued(packet, {{}, next}, later, nullptr));
+    assert(flows.ExpireQueued(packet, later).action == FlowTable::Action::Drop);
+    assert(flows.ExpireQueued(delayed, later).action == FlowTable::Action::Drop);
+    assert(flows.Size() == 0);
+    assert(flows.Commit(packet.view, 190, {}, later));
+    assert(flows.LookupQueued(packet, later).action == FlowTable::Action::Wait);
+    assert(flows.ExpireQueued(packet, later).action == FlowTable::Action::Drop);
+    Packet fresh;
+    fresh.view = syn;
+    fresh.view.tuple = other;
+    fresh.address.Timestamp = 220;
+    assert(flows.CommitQueued(fresh, {{}, unrelated}, now, nullptr));
+    assert(flows.LookupQueued(fresh, now).owner == unrelated);
+    ++fresh.view.tuple.localPort;
+    auto direct = flows.ExpireQueued(fresh, now);
+    assert(direct.action == FlowTable::Action::Send && std::string_view(direct.reason) == "owner_deadline_direct");
+    ++fresh.view.tcp.sequence;
+    ++fresh.address.Timestamp;
+    flows.RememberConflict(fresh, now);
+    assert(fresh.conflict.generation == direct.generation);
+    flows.Cleanup(later);
+    assert(flows.ExpireQueued(fresh, later).action == FlowTable::Action::Drop);
+    fresh.conflict = {};
+    ++fresh.view.tuple.localPort;
+    fresh.view.syn = false;
+    direct = flows.ExpireQueued(fresh, now);
+    assert(direct.action == FlowTable::Action::Send && std::string_view(direct.reason) == "owner_deadline_direct");
+}
+#endif
+
+static void TestCloseScope() {
+    using namespace std::chrono_literals;
+    const auto now = Clock::now();
+    const auto process = std::make_shared<const ProcessIdentity>(100, [] {return true;}, [] {return "direct.exe";});
+    auto directory = std::make_unique<SocketDirectory>();
+    FlowTable flows(*directory);
+    const auto add = [&](uint16_t port, FlowRoute route, bool reset, bool snapshot) {
+        PacketView syn;
+        syn.tuple = {6, 1, port, 2, 443};
+        syn.syn = true;
+        syn.tcp = {10, 0, 2};
+        auto owner = directory->Observe(syn.tuple, std::make_shared<const SocketOwner>(
+            SocketOwner{process, port, 100, snapshot}), now);
+        assert(owner && flows.Commit(syn, 110, {route, owner}, now));
+        if (reset) {
+            syn.syn = false;
+            syn.tcp.flags = 4;
+            assert(flows.Lookup(syn, 115, now).action == FlowTable::Action::Send);
+        }
+        directory->Close(syn.tuple, snapshot ? 123 : port, 100, 120, now + 1s);
+    };
+    add(50001, {}, false, false);
+    add(50002, {}, true, false);
+    add(50003, {FlowRoute::Kind::Tunnel, 1}, false, false);
+    add(50004, {FlowRoute::Kind::Direct, 0, 3}, false, false);
+    add(50005, {FlowRoute::Kind::Direct, 0, 0, true}, false, false);
+    add(50006, {}, false, true);
+    PacketView udp;
+    udp.tuple = {17, 1, 50007, 2, 443};
+    auto owner = directory->Observe(udp.tuple, std::make_shared<const SocketOwner>(
+        SocketOwner{process, 50007, 100}), now);
+    assert(owner && flows.Commit(udp, 110, {{}, owner}, now));
+    directory->Close(udp.tuple, 50007, 100, 120, now + 1s);
+    flows.Cleanup(now + 4min);
+    assert(flows.Size() == 6);
+    flows.Cleanup(now + 4min + 1s);
+#ifndef MIGA_LAB_NO_PASS
+    assert(flows.Size() == 5);
+#else
+    assert(flows.Size() == 6);
+#endif
+    const auto before = flows.Size();
+    flows.Cleanup(now + 20min);
+    assert(flows.Size() == before - 1);
+}
+
 int main() {
+    TestCloseScope();
+#ifndef MIGA_LAB_NO_PASS
+    TestDirectCloseCapacity();
+    TestCloseBacklog();
+    TestDirectCloseGeneration();
+    TestDirectIdle();
+    TestDirectCacheBoundaries();
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    TestUdpCoverage();
+#endif
+    TestQueuedGeneration();
+#endif
     TestDelayedConnect(0, true, false);
     TestDelayedConnect(145541, true, false);
     TestDelayedConnect(123, true, false);
@@ -165,6 +603,47 @@ int main() {
     {
         auto owners = std::make_unique<SocketDirectory>();
         FlowTable routes(*owners);
+#ifndef MIGA_LAB_NO_PASS
+        {
+            PacketView request;
+            request.tuple = {6, 0xc0000201, 7480, 0xc6120001, 443};
+            request.syn = true;
+            auto reply = request;
+            reply.syn = false;
+            reply.tuple.remoteIp = 0xcb007101;
+            const auto real = reply.tuple.remoteIp;
+            const RouteDecision translated{{FlowRoute::Kind::Direct, 0, real}, {}};
+            const RouteDecision replacement{{FlowRoute::Kind::Tunnel, 7, real + 1}, {}};
+            bool allow = false;
+            unsigned attempts = 0;
+            std::vector<uint32_t> held;
+            routes.SetTcpCoverage([&](uint32_t ip) {
+                ++attempts;
+                assert(!routes.Reverse(reply.tuple, 0, 100, now) == (ip == real));
+                if (allow) held.push_back(ip);
+                return allow;
+            }, [&](uint32_t ip) {
+                assert(!held.empty() && held.front() == ip);
+                held.erase(held.begin());
+            });
+            assert(!routes.Commit(request, 100, translated, now) && !routes.Size());
+            allow = true;
+            assert(routes.Commit(request, 100, translated, now));
+            auto incoming = reply;
+            incoming.tuple = reply.IncomingTuple();
+            assert(routes.Inbound(incoming, 100, 0, now, true) == request.tuple.remoteIp);
+            assert(routes.Commit(request, 100, translated, now) && attempts == 2);
+            allow = false;
+            assert(!routes.Commit(request, 101, replacement, now));
+            assert(routes.Reverse(reply.tuple, 0, 101, now) == request.tuple.remoteIp);
+            allow = true;
+            assert(routes.Commit(request, 101, replacement, now));
+            assert(held.size() == 1 && held.front() == real + 1);
+            routes.Clear();
+            assert(held.empty());
+            routes.SetTcpCoverage({}, {});
+        }
+#endif
         PacketView logical; logical.tuple = {17, 0xc0000201, 7400, 0xc6120001, 443};
         PacketView native = logical; native.tuple.remoteIp = 0xcb007101;
         auto alternate = logical; ++alternate.tuple.remoteIp;

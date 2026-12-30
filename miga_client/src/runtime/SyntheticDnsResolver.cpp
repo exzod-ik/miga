@@ -1,4 +1,7 @@
 #include "runtime/SyntheticDnsResolver.h"
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+#include "../../../tests/performance/UdpEvents.h"
+#endif
 #include <sodium/randombytes.h>
 #include "LogFormat.h"
 #include <iphlpapi.h>
@@ -339,11 +342,20 @@ void SyntheticDnsResolver::Response(const Packet& packet, size_t server, const C
     const auto wire = Payload(packet);
     if (wire.size() < 12 || wire.size() > upstreamUdpSize || (Read16(wire.data() + 2) & 0xf800) != 0x8000) return;
     const auto found = queries_.find(Read16(wire.data()));
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    if (found == queries_.end() || found->second.expires <= now)
+        miga::runtime::lab253::Event("dns-stale", packet.view.tuple.localIp, Read16(wire.data()));
+    else if (found->second.key.server != server || !Exact(found->second.tuple, packet.view.IncomingTuple()))
+        miga::runtime::lab253::Event("dns-foreign", packet.view.tuple.localIp, Read16(wire.data()));
+#endif
     if (found == queries_.end()) return;
     auto& state = found->second;
     if (state.expires <= now || state.key.server != server || !Exact(state.tuple, packet.view.IncomingTuple())) return;
     const auto message = ReadSyntheticDnsResponse(wire);
     if (!message || message->name != state.key.name) return;
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    miga::runtime::lab253::Event("dns-answer", packet.view.tuple.localIp, Read16(wire.data()));
+#endif
     Answer answer;
     answer.responseCode = message->truncated ? 2 : message->responseCode;
     answer.ttl = message->negativeTtl;

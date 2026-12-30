@@ -11,6 +11,8 @@
 #include "runtime/RuntimeMailbox.h"
 #include "WinDivertPacketIo.h"
 #include "WinpkFilter.h"
+#include "UdpServerCoverage.h"
+#include "UdpDnsCoverage.h"
 #include "TunnelDatagram.h"
 #include "RouteQueue.h"
 #include "WindowsProcessIdentity.h"
@@ -48,6 +50,9 @@ struct NetworkRuntime::Impl {
         uint64_t readyGeneration = 0;
         bool readyQueued = false;
         bool retryQueued = false;
+#ifndef MIGA_LAB_NO_PASS
+        uint32_t protectedIp = 0;
+#endif
     };
     using ReloadResult = std::optional<std::string>;
     using ReloadCompletion = std::shared_ptr<std::promise<ReloadResult>>;
@@ -60,6 +65,7 @@ struct NetworkRuntime::Impl {
         uint32_t reservedThrough;
         std::string revision;
         std::shared_ptr<const Configuration> previous;
+        bool kernelRules = true;
     };
     void ReadReload(const std::string& path, const ReloadCompletion& completion);
     void PrepareReload(const ReloadInput& input, const ReloadCompletion& completion);
@@ -99,18 +105,69 @@ struct NetworkRuntime::Impl {
         void Record(std::span<const AsyncTunnelSender::Timing> packets, Clock::time_point submitted);
     } outboundDelay, inboundDelay;
     WinpkFilter filter{[this] {
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+        if (captureLost || captureUncertain.load()) return UINT64_MAX;
+#endif
         const auto current = windowsRoutes.Revision();
         return current == bindingsRevision.load() ? current : UINT64_MAX;
-    }};
+    }, [this] { Drop("winpkfilter_route_changed"); }};
     std::mutex bindingsMutex;
     std::atomic<uint64_t> bindingsRevision{0};
     CaptureState startupFailure = CaptureState::Healthy;
+#ifndef MIGA_LAB_NO_PASS
+    bool captureManaged = false;
+    bool splitReady = false;
+    bool resumeAfterDiagnostics = false;
+    bool captureLost = false;
+    std::atomic<bool> captureUncertain{false};
+    bool CaptureFailure();
+    bool SetPassLocked(bool enable);
+    bool RequireTcp(uint32_t ip);
+    void ReleaseTcp(uint32_t ip);
+    void ProtectWaiting(Waiting& group, const SocketTuple& tuple);
+    void ClearWaitingCoverage();
+    void MaintainCapture();
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+    UdpServerCoverage udpServers;
+    UdpDnsCoverage udpDns;
+    bool udpDnsReady = false;
+    bool OpenResolverPort();
+    bool RequireUdp(uint32_t ip);
+    void ReleaseUdp(uint32_t ip);
+    bool OnNetwork(std::function<bool()> work);
+    WinpkFilter::UdpPorts DnsPorts() const { return {config->hasDomainRules, syntheticDns.Port()}; }
+#endif
+#endif
     PacketOutput packetOutput = [this](const IpBatch& batch, AsyncTunnelSender::Completion completion) {
+#ifndef MIGA_LAB_NO_PASS
+        if (captureLost || captureUncertain.load() ||
+            (captureManaged && batch.address.Outbound && !config->fullRoutingServerId &&
+             batch.size >= 20 && (batch.data[0] >> 4) == 4 && batch.data[9] == IPPROTO_TCP &&
+             bindingsRevision.load() != windowsRoutes.Revision() && filter.RequiresTcp(Read32(batch.data + 16)))) {
+            if (completion) completion(false);
+            return false;
+        }
+#endif
         if (batch.path && bindingsRevision.load() != windowsRoutes.Revision()) {
             if (completion) completion(false);
             Drop("winpkfilter_route_changed");
             return false;
         }
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+        if (captureManaged && batch.address.Outbound && batch.size >= 20 &&
+            (batch.data[0] >> 4) == 4 && batch.data[9] == IPPROTO_UDP) {
+            if ((filter.PassingUdp() && bindingsRevision.load() != windowsRoutes.Revision()) ||
+                (!batch.path && !udpDns.RequirePacket(batch.data, batch.size, Clock::now(), *this))) {
+                if (completion) completion(false);
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+                lab253::Event("held", (unsigned(batch.data[16]) << 24) | (unsigned(batch.data[17]) << 16) |
+                    (unsigned(batch.data[18]) << 8) | batch.data[19], 0);
+#endif
+                Drop("udp_capture_unconfirmed");
+                return false;
+            }
+        }
+#endif
         const bool ok = filter.Submit(batch, std::move(completion));
         if (ok && batch.timing)
             (batch.path ? outboundDelay : inboundDelay).Record({batch.timing, 1}, Clock::now());
@@ -131,6 +188,7 @@ struct NetworkRuntime::Impl {
     std::atomic<std::shared_ptr<const PreparingSessions>> preparingSessions;
     std::atomic<uint64_t> bootstrapDnsTuple{0};
     std::mutex bootstrapDnsMutex;
+    bool restartKernelRules = true;
     int restartLogLevel = LOGGER_LEVEL_WARNING;
     DnsClassifier dns;
     SyntheticDnsResolver syntheticDns;

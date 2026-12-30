@@ -37,6 +37,7 @@ struct Configuration {
     std::shared_ptr<ProcessHistory> history;
     bool hasDomainRules = false;
     size_t fullRoutingServerId = 0;
+    bool kernelRules = true;
     void Index();
     static std::string Lower(std::string value);
     const Server* Process(const std::string& name) const;
@@ -46,11 +47,23 @@ struct Configuration {
 struct RoutingTransition {
     bool resetFlows;
     bool resetPending;
+    bool invalidateUdp;
+    static bool SamePolicy(const Server& a, const Server& b) {
+        const auto& left = a.rules;
+        const auto& right = b.rules;
+        return a.transport == b.transport && left.profileId == right.profileId &&
+            left.processRules == right.processRules && left.childProcesses == right.childProcesses &&
+            left.staticIPRule.ipRanges == right.staticIPRule.ipRanges &&
+            left.domainRules == right.domainRules && left.wildcardDomainSuffixes == right.wildcardDomainSuffixes;
+    }
     static RoutingTransition Between(const Configuration& current, const Configuration& next) {
         const bool modeChanged = current.fullRoutingServerId != next.fullRoutingServerId;
         const bool dnsChanged = current.dnsResolverReserveRange != next.dnsResolverReserveRange ||
                                 current.dnsResolverEnabled != next.dnsResolverEnabled;
-        return {modeChanged, modeChanged || dnsChanged};
+        const bool invalidateUdp = modeChanged || dnsChanged || current.hasDomainRules != next.hasDomainRules ||
+            current.dnsResolverReservedThrough != next.dnsResolverReservedThrough ||
+            !std::equal(current.servers.begin(), current.servers.end(), next.servers.begin(), next.servers.end(), SamePolicy);
+        return {modeChanged, modeChanged || dnsChanged, invalidateUdp};
     }
 };
 bool PrivateIpv4(uint32_t ip);

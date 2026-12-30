@@ -1,4 +1,8 @@
 #pragma once
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+#include "../../tests/performance/UdpEvents.h"
+#include "../../tests/performance/UdpReference.h"
+#endif
 
 #include "WinDivertPacketIo.h"
 #include "CaptureState.h"
@@ -9,6 +13,10 @@
 #include <iphlpapi.h>
 #include <Common.h>
 #include <ndisapi.h>
+#ifndef MIGA_LAB_NO_PASS
+#include "WinpkRedirects.h"
+#include <optional>
+#endif
 
 namespace miga::runtime {
 struct WinpkReadStats {
@@ -70,6 +78,7 @@ class WinpkChannel {
     bool borrowed = false, readRetry = false;
     uint64_t unconfirmed = 0;
     std::function<uint64_t()> currentRevision;
+    std::function<void()> revisionDrop;
     std::array<uint64_t, Capacity> routeRevisions{};
 
     bool Send(Batch& batch) {
@@ -81,6 +90,7 @@ class WinpkChannel {
             DWORD kept = 0;
             for (DWORD i = 0; i < count; ++i) {
                 if (routeRevisions[i] && (routeRevisions[i] != current || current == UINT64_MAX)) {
+                    if (revisionDrop) revisionDrop();
                     if (auto callback = std::move(batch.callbacks[i])) callback(false);
                     continue;
                 }
@@ -164,6 +174,9 @@ public:
             if (!lso && (length < (ipv6 ? 40u : 20u) || length > frame.m_Length - 14)) continue;
             PacketContext context{};
             context.Network.IfIdx = index;
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+            if (!ipv6) lab253::Capture(ip, frame.m_Length - 14, index, frame.m_dwDeviceFlags == PACKET_FLAG_ON_SEND);
+#endif
             context.Timestamp = timestamp.QuadPart;
             context.IPv6 = ipv6;
             context.Outbound = context.ethernet.outbound = frame.m_dwDeviceFlags == PACKET_FLAG_ON_SEND;
@@ -182,7 +195,7 @@ public:
         return true;
     }
 
-    bool Submit(const IpBatch& packet, AsyncTunnelSender::Completion completion) {
+    bool Submit(const IpBatch& packet, AsyncTunnelSender::Completion completion, uint64_t requiredRevision) {
         if (!packet.path && packet.count == 1 && !packet.address.IPv6 && packet.size > mtu) {
             std::vector<v2::Bytes> parts;
             v2::Bytes icmp;
@@ -194,8 +207,8 @@ public:
                 IpBatch part = packet;
                 part.data = bytes.data();
                 part.size = bytes.size();
-                if (&bytes == &parts.back()) return Submit(part, std::move(completion));
-                if (!Submit(part, {})) {
+                if (&bytes == &parts.back()) return Submit(part, std::move(completion), requiredRevision);
+                if (!Submit(part, {}, requiredRevision)) {
                     if (completion) completion(false);
                     return false;
                 }
@@ -224,7 +237,7 @@ public:
             part.count = 1;
             for (size_t i = 0; i < packet.count; ++i) {
                 part.size = lengths[i];
-                if (!Submit(part, {})) {
+                if (!Submit(part, {}, requiredRevision)) {
                     outbound.request.dwPacketsNumber -= static_cast<DWORD>(i);
                     if (completion) completion(false);
                     return false;
@@ -280,7 +293,7 @@ public:
         }
         if (frame == active) borrowed = true;
         frame->m_Length = static_cast<DWORD>(packet.size + 14);
-        if (context.Outbound) routeRevisions[count] = packet.path && currentRevision ? currentRevision() : 0;
+        if (context.Outbound) routeRevisions[count] = requiredRevision;
         batch.request.EthPacket[count].Buffer = frame;
         batch.callbacks[count++] = std::move(completion);
         return true;
@@ -312,6 +325,42 @@ private:
     std::vector<std::unique_ptr<WinpkChannel>> channels;
     size_t next = 0;
     std::function<uint64_t()> currentRevision;
+    std::function<void()> revisionDrop;
+
+#ifndef MIGA_LAB_NO_PASS
+public:
+    struct UdpPorts {
+        bool domainRules;
+        uint16_t resolver;
+        bool operator==(const UdpPorts&) const = default;
+    };
+
+private:
+    using Protocol = WinpkRedirects::Protocol;
+    using Target = std::pair<Protocol, uint32_t>;
+    std::optional<UdpPorts> udpPass;
+    struct Dependency {
+        size_t references = 0;
+        std::vector<WinpkRedirects::Lease> leases;
+    };
+    std::map<Target, Dependency> dependencies;
+    std::unique_ptr<WinpkRedirects> redirects;
+
+    bool ModesConfirmed() const {
+        if (!installed || channels.empty() || channels.size() != bindings.size()) return false;
+        for (const auto& channel : channels) {
+            ADAPTER_MODE mode{channel->adapter, 0};
+            if (!channel->capturing || !GetAdapterMode(driver, &mode) || mode.dwFlags != Capture) return false;
+        }
+        return true;
+    }
+
+    void ForgetLeases() {
+        redirects.reset();
+        udpPass.reset();
+        for (auto& [ip, dependency] : dependencies) dependency.leases.clear();
+    }
+#endif
 
     struct Filters {
         STATIC_FILTER_TABLE table{};
@@ -346,6 +395,13 @@ private:
     };
 
     bool OwnFilters(HANDLE session) const {
+#ifndef MIGA_LAB_NO_PASS
+        if (redirects) return redirects->MatchesInstalled(session);
+#endif
+        return StandardFilters(session);
+    }
+
+    bool StandardFilters(HANDLE session) const {
         DWORD count = 0;
         Filters actual(bindings), expected(bindings);
         if (!GetPacketFilterTableSize(session, &count) || count != expected.table.m_TableSize ||
@@ -386,6 +442,7 @@ private:
     bool Add(const Binding& device) {
         auto& channel = *channels.emplace_back(std::make_unique<WinpkChannel>());
         channel.currentRevision = currentRevision;
+        channel.revisionDrop = revisionDrop;
         channel.driver = driver;
         channel.adapter = device.adapter;
         channel.index = device.index;
@@ -533,7 +590,8 @@ private:
     }
 
 public:
-    explicit WinpkFilter(std::function<uint64_t()> revision = {}) : currentRevision(std::move(revision)) {}
+    explicit WinpkFilter(std::function<uint64_t()> revision = {}, std::function<void()> onRevisionDrop = {})
+        : currentRevision(std::move(revision)), revisionDrop(std::move(onRevisionDrop)) {}
     WinpkFilter(const WinpkFilter&) = delete;
     WinpkFilter& operator=(const WinpkFilter&) = delete;
     ~WinpkFilter() { Close(); }
@@ -573,7 +631,200 @@ public:
         return state;
     }
 
+#ifndef MIGA_LAB_NO_PASS
+    bool PassingTcp() const { return redirects != nullptr; }
+    bool PassingUdp() const { return udpPass.has_value(); }
+    bool RequiresTcp(uint32_t ip) const { return dependencies.contains({Protocol::Tcp, ip}); }
+    bool RequiresUdp(uint32_t ip) const { return dependencies.contains({Protocol::Udp, ip}); }
+
+    [[nodiscard]] bool RestoreCapture(bool forceWrite = false, [[maybe_unused]] bool testFailure = false) {
+        if (!ModesConfirmed()) return false;
+        if (forceWrite || !StandardFilters(driver)) {
+            Filters standard(bindings);
+            SetPacketFilterTable(driver, &standard.table);
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+            if (testFailure && lab253::Fault("capture-lost")) return false;
+#endif
+            if (!StandardFilters(driver) || !ModesConfirmed()) return false;
+        }
+        ForgetLeases();
+        return true;
+    }
+
+    [[nodiscard]] bool EnableTcpPass() { return EnablePass(std::nullopt); }
+
+    [[nodiscard]] bool EnableSplitPass(UdpPorts ports) {
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+        return EnablePass(ports);
+#else
+        (void)ports;
+        return false;
+#endif
+    }
+
+private:
+    static STATIC_FILTER ReceiveRule(HANDLE adapter, Protocol protocol) {
+        STATIC_FILTER rule{};
+        rule.m_Adapter.QuadPart = reinterpret_cast<uintptr_t>(adapter);
+        rule.m_dwDirectionFlags = PACKET_FLAG_ON_RECEIVE;
+        rule.m_FilterAction = FILTER_PACKET_PASS;
+        rule.m_ValidFields = NETWORK_LAYER_VALID;
+        rule.m_NetworkFilter.m_dwUnionSelector = IPV4;
+        auto& ip = rule.m_NetworkFilter.m_IPv4;
+        ip.m_ValidFields = IP_V4_FILTER_PROTOCOL;
+        ip.m_Protocol = static_cast<uint8_t>(protocol);
+        return rule;
+    }
+
+    static STATIC_FILTER PortRedirect(HANDLE adapter, DWORD field, uint16_t port) {
+        auto rule = ReceiveRule(adapter, Protocol::Udp);
+        rule.m_FilterAction = FILTER_PACKET_REDIRECT;
+        rule.m_ValidFields |= TRANSPORT_LAYER_VALID;
+        rule.m_TransportFilter.m_dwUnionSelector = TCPUDP;
+        auto& udp = rule.m_TransportFilter.m_TcpUdp;
+        udp.m_ValidFields = field;
+        auto& range = field == TCPUDP_SRC_PORT ? udp.m_SourcePort : udp.m_DestPort;
+        range = {port, port};
+        return rule;
+    }
+
+    [[nodiscard]] bool EnablePass(std::optional<UdpPorts> udp) {
+        if (!ModesConfirmed()) return false;
+        if (redirects && udpPass == udp) return redirects->Verify() || RestoreCapture();
+        if (redirects && !RestoreCapture()) return false;
+        Filters standard(bindings);
+        const std::span<const STATIC_FILTER> original{standard.table.m_StaticFilters, standard.table.m_TableSize};
+        redirects = std::make_unique<WinpkRedirects>(driver, original);
+        if (!redirects->Healthy()) return RestoreCapture(true);
+        std::vector<STATIC_FILTER> base;
+        base.reserve(original.size() + bindings.size() * (udp ? 4 : 1));
+        if (udp) {
+            for (const auto& device : bindings) {
+                if (udp->domainRules) base.push_back(PortRedirect(device.adapter, TCPUDP_SRC_PORT, 53));
+                if (udp->resolver) base.push_back(PortRedirect(device.adapter, TCPUDP_DEST_PORT, udp->resolver));
+            }
+        }
+        for (const auto& device : bindings) {
+            base.push_back(ReceiveRule(device.adapter, Protocol::Tcp));
+            if (udp) base.push_back(ReceiveRule(device.adapter, Protocol::Udp));
+        }
+        base.insert(base.end(), original.begin(), original.end());
+        std::vector<WinpkRedirects::Initial> required;
+        for (auto& [target, dependency] : dependencies) {
+            if (target.first == Protocol::Udp && !udp) continue;
+            dependency.leases.resize(bindings.size());
+            for (size_t i = 0; i < bindings.size(); ++i)
+                required.push_back({bindings[i].adapter, htonl(target.second), &dependency.leases[i], target.first});
+        }
+        if (!redirects->Install(base, required) || !ModesConfirmed()) return RestoreCapture();
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        if (lab253::Fault("mode-failure")) return RestoreCapture();
+#endif
+        udpPass = udp;
+        return true;
+    }
+
+    [[nodiscard]] bool Require(Target target) {
+        if (!target.second || !installed) return false;
+        auto& dependency = dependencies[target];
+        if (!dependency.references) {
+            bool covered = ModesConfirmed();
+            bool failRecovery = false;
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+            failRecovery = covered && udpPass && target.first == Protocol::Udp &&
+                target.second == 0xc63364e6u && lab253::Requested("capture-lost");
+            if (failRecovery) covered = false;
+#endif
+            if (covered && redirects && target.first == Protocol::Udp && !udpPass) {
+                covered = redirects->Verify();
+            } else if (covered && redirects) {
+                for (const auto& binding : bindings) {
+                    if (!redirects->Acquire(binding.adapter, htonl(target.second), dependency.leases.emplace_back(), target.first)) {
+                        covered = false;
+                        break;
+                    }
+                }
+            } else if (covered) covered = StandardFilters(driver);
+            if (!covered && !RestoreCapture(false, failRecovery)) {
+                dependencies.erase(target);
+                return false;
+            }
+        }
+        ++dependency.references;
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        if (target.first == Protocol::Udp) lab253::Event("require", target.second, unsigned(dependency.references));
+#endif
+        return true;
+    }
+
+    [[nodiscard]] bool Release(Target target) {
+        const auto found = dependencies.find(target);
+        if (found == dependencies.end()) return false;
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        if (target.first == Protocol::Udp) lab253::Event("release", target.second, unsigned(found->second.references - 1));
+#endif
+        if (--found->second.references) return true;
+        bool released = true;
+        if (redirects) for (auto& lease : found->second.leases)
+            released &= redirects->Release(lease);
+        dependencies.erase(found);
+        return released || RestoreCapture();
+    }
+
+public:
+    [[nodiscard]] bool RequireTcp(uint32_t ip) { return Require({Protocol::Tcp, ip}); }
+    [[nodiscard]] bool RequireUdp(uint32_t ip) { return Require({Protocol::Udp, ip}); }
+    [[nodiscard]] bool ReleaseTcp(uint32_t ip) { return Release({Protocol::Tcp, ip}); }
+    [[nodiscard]] bool ReleaseUdp(uint32_t ip) { return Release({Protocol::Udp, ip}); }
+
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+    lab253::Reference labReference;
+
+    bool LabReferences(unsigned op, bool on) {
+        constexpr unsigned direct = 0xc058630a;
+        constexpr unsigned first = 0xc6336446;
+        constexpr unsigned urgent = first + 32;
+        constexpr unsigned sharedDns = 0xc633642d;
+        const auto address = [=](unsigned n) {
+            if (n == 7) return sharedDns;
+            return n == 3 ? first : n == 4 ? urgent : direct;
+        };
+        if (!on) {
+            if (op != 5 && !(op == 1 ? ReleaseTcp(direct) : ReleaseUdp(address(op)))) return false;
+            lab253::Event("fixture-off", address(op), op);
+            return true;
+        }
+        if (op == 3 || op == 4) {
+            for (unsigned ip = first; ip < urgent; ++ip)
+                if (!RequireUdp(ip)) return false;
+            for (unsigned ip = first; ip < urgent; ++ip)
+                if (!ReleaseUdp(ip)) return false;
+            lab253::Event("pending", address(op), 32);
+        }
+        if (!(op == 1 ? RequireTcp(direct) : RequireUdp(address(op)))) return false;
+        if (op == 5 && !ReleaseUdp(direct)) return false;
+        if (op == 6 && (!RequireUdp(direct) || !ReleaseUdp(direct))) return false;
+        lab253::Event("fixture-on", address(op), op);
+        return true;
+    }
+
+#endif
+    [[nodiscard]] bool MaintainTcp(WinpkRedirects::Clock::time_point now) {
+        if (!redirects) return true;
+#if defined(MIGA_UDP_FUNCTIONAL_LAB) && MIGA_UDP_FUNCTIONAL_LAB
+        labReference.Poll([this](unsigned op, bool on) { return LabReferences(op, on); });
+        if (!redirects) return false;
+#endif
+        const auto result = redirects->Maintenance(now);
+        return result == WinpkRedirects::Result::Ready || result == WinpkRedirects::Result::RetryCleanup ||
+            RestoreCapture();
+    }
+#endif
+
     bool Refresh(const std::vector<Binding>& devices) {
+#ifndef MIGA_LAB_NO_PASS
+        if (redirects && !RestoreCapture()) return false;
+#endif
         if (!installed || devices.empty() || devices.size() > ADAPTER_LIST_SIZE || !OwnFilters(driver)) return false;
         bool changed = devices.size() != channels.size();
         for (const auto& device : devices) {
@@ -661,8 +912,14 @@ public:
 
     bool Submit(const IpBatch& packet, AsyncTunnelSender::Completion completion) {
         const auto index = packet.path ? packet.path->index : packet.address.Network.IfIdx;
+        bool checkRevision = packet.path != nullptr;
+#if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
+        if (PassingUdp() && packet.address.Outbound && packet.size >= 20 &&
+            (packet.data[0] >> 4) == 4 && packet.data[9] == IPPROTO_UDP) checkRevision = true;
+#endif
+        const auto revision = checkRevision && currentRevision ? currentRevision() : 0;
         for (const auto& channel : channels)
-            if (channel->index == index) return channel->Submit(packet, std::move(completion));
+            if (channel->index == index) return channel->Submit(packet, std::move(completion), revision);
         if (completion) completion(false);
         return false;
     }
@@ -697,7 +954,16 @@ public:
         for (const auto& channel : channels) {
             Release(channel);
         }
-        if (installed && OwnFilters(driver)) ResetPacketFilterTable(driver);
+        if (installed) {
+            bool owned = OwnFilters(driver);
+#ifndef MIGA_LAB_NO_PASS
+            if (!owned && redirects) owned = StandardFilters(driver);
+#endif
+            if (owned) ResetPacketFilterTable(driver);
+        }
+#ifndef MIGA_LAB_NO_PASS
+        ForgetLeases();
+#endif
         if (monitor) CloseFilterDriver(std::exchange(monitor, nullptr));
         if (driver) CloseFilterDriver(driver);
         driver = nullptr;

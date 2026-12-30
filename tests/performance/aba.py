@@ -13,13 +13,13 @@ RATES = ('txMbps', 'rxMbps', 'txPPS', 'rxPPS')
 COUNTERS = (('udpLost', 'udpSent'), ('tcpRetrans', 'tcpSent'))
 
 
-def connection(a, b, c):
+def connection(a, b, c, counters=COUNTERS):
     issues = set()
     for ref in (a, c):
         for key in RATES:
             if abs(b[key] - ref[key]) * 50 > ref[key]:
                 issues.add(key)
-        for loss, total in COUNTERS:
+        for loss, total in counters:
             if b[loss] / b[total] - ref[loss] / ref[total] > Fraction(1, 1000):
                 issues.add(loss)
     excess = {}

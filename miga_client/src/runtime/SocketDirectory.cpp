@@ -18,9 +18,16 @@ OwnerRecord SocketDirectory::Observe(SocketTuple tuple, std::shared_ptr<const So
         if (owner->snapshot) for (const auto& record : found->second)
             if (!record->owner->snapshot && record->lastEvent >= owner->timestamp && Matches(record->tuple, tuple)) return {};
         if (owner->process->pid == 4) {
-            for (const auto& record : found->second)
+            for (const auto& record : found->second) {
+#ifndef MIGA_LAB_NO_PASS
+                if (tuple.protocol == 6 && owner->origin == SocketOrigin::Connect) {
+                    const auto closed = record->activity->closed.load();
+                    if (!Matches(record->tuple, tuple) || (closed && closed < owner->timestamp)) continue;
+                }
+#endif
                 if (record->owner->process->pid != 4 && (Due(*record) > Millis(now) ||
                     (record->tuple.protocol == 6 && !record->activity->closed.load() && !record->activity->cutoff.load()))) return {};
+            }
         }
         for (auto& record : found->second) {
             if (record->owner->endpointId != owner->endpointId || record->owner->snapshot != owner->snapshot) continue;
@@ -72,6 +79,19 @@ void SocketDirectory::Close(const SocketTuple& tuple, uint64_t endpoint, uint32_
         if (record->owner->endpointId != endpoint &&
             !(record->owner->snapshot && record->owner->process->pid == pid && Exact(record->tuple, tuple))) continue;
         if (record->lastEvent > timestamp || record->activity->closed.load()) continue;
+#ifndef MIGA_LAB_NO_PASS
+        if (tuple.protocol == 6 && !tuple.ipv6 && endpoint && timestamp && !record->owner->snapshot &&
+            record->owner->process->pid == pid &&
+            !record->tuple.ipv6 && record->tuple.remotePort && record->tuple.remoteIp &&
+            ((!tuple.remotePort && !tuple.remoteIp) || Matches(record->tuple, tuple))) {
+            record->activity->tcpCloseTime = now;
+            auto closed = record->tuple;
+            if (!closed.localIp) closed.localIp = tuple.localIp;
+            if (tcpClosures_.keys.size() < Capacity && closed.localIp)
+                tcpClosures_.keys.push_back(FlowKey::From(closed));
+            else tcpClosures_.overflow = true;
+        }
+#endif
         record->activity->retired.store(Millis(now));
         record->activity->closed.store(timestamp);
         deadlines_.Set(record->id, now + std::chrono::seconds(30));
@@ -79,6 +99,15 @@ void SocketDirectory::Close(const SocketTuple& tuple, uint64_t endpoint, uint32_
     }
     ++revisions_[PortKey(tuple)];
 }
+
+#ifndef MIGA_LAB_NO_PASS
+SocketDirectory::TcpClosures SocketDirectory::TakeTcpClosures() {
+    std::unique_lock lock(mutex_);
+    TcpClosures batch;
+    std::swap(batch, tcpClosures_);
+    return batch;
+}
+#endif
 
 OwnerRecord SocketDirectory::Find(const SocketTuple& tuple, int64_t timestamp, bool syn, Clock::time_point now) const {
     std::shared_lock lock(mutex_);
@@ -148,6 +177,9 @@ void SocketDirectory::Probed(const Probe& probe, std::optional<bool> present, Cl
 
 void SocketDirectory::Clear() {
     std::unique_lock lock(mutex_);
+#ifndef MIGA_LAB_NO_PASS
+    tcpClosures_ = {};
+#endif
     for (const auto& item : records_) item.second->activity->present.store(false);
     records_.clear(); ports_.clear(); deadlines_.Clear(); retired_.Clear();
     for (auto& revision : revisions_) ++revision;

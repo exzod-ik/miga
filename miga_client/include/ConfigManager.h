@@ -18,6 +18,7 @@ struct IPRange {
     uint32_t startIP;
     uint32_t endIP;
 
+    bool operator==(const IPRange&) const = default;
     bool contains(uint32_t ip) const;
 };
 
@@ -61,6 +62,7 @@ private:
     int m_LogLevel;
     uint16_t m_TunnelMaxMss = 1400;
     std::string m_FullRoutingProfileId;
+    bool m_KernelRules = true;
     bool m_DnsResolverEnabled = false;
     std::string m_ConfigPath;
     std::string m_Revision;
@@ -80,6 +82,7 @@ public:
 
     int GetLogLevel() const;
     uint16_t GetTunnelMaxMss() const;
+    bool GetKernelRules() const { return m_KernelRules; }
     bool GetDnsResolverEnabled() const { return m_DnsResolverEnabled; }
     const std::string& GetRevision() const { return m_Revision; }
     const std::string& GetConfigPath() const { return m_ConfigPath; }

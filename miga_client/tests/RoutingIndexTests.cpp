@@ -176,6 +176,15 @@ int main() {
         Require(!config.Load(path) && config.GetServers()[0].controlVersion == "2.1",
             "invalid version changed the active configuration");
     }
+    Require(config.GetKernelRules(), "missing setting enables kernel rules");
+    { std::ofstream file(path); file << R"({"protocol":2,"experimental_kernel_rules":false,"servers":[]})"; }
+    Require(config.Load(path) && !config.GetKernelRules(), "explicit opt-out");
+    { std::ofstream file(path); file << R"({"protocol":2,"experimental_kernel_rules":"false","servers":[]})"; }
+    Require(!config.Load(path) && !config.GetKernelRules(), "invalid setting changed the active configuration");
+    writeFixture(false);
+    Require(config.Load(path) && config.GetKernelRules(), "missing key on reload restores default");
+    { std::ofstream file(path); file << R"({"protocol":2,"experimental_kernel_rules":true,"servers":[]})"; }
+    Require(config.Load(path) && config.GetKernelRules(), "explicit opt-in");
     std::filesystem::remove(path);
     std::cout << "Routing index tests passed\n";
 }

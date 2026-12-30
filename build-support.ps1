@@ -1,3 +1,22 @@
+function New-MigaClientVersionTargets {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$ProductVersion
+    )
+    $resource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'miga_client\miga_client.rc'))
+    $numeric = $ProductVersion.Replace('.', ',') + ',0'
+    $resource = $resource -replace '(?m)^(\s*(?:FILEVERSION|PRODUCTVERSION)\s+)\d+,\d+,\d+,\d+', ('${1}' + $numeric)
+    $resource = $resource -replace '(VALUE "(?:FileVersion|ProductVersion)", ")\d+\.\d+\.\d+\.\d+"', ('${1}' + $ProductVersion + '.0"')
+    if ([regex]::Matches($resource, '(?m)^\s*(?:FILEVERSION|PRODUCTVERSION)\s+' + $numeric + '\s*$').Count -ne 2 -or
+        [regex]::Matches($resource, 'VALUE "(?:FileVersion|ProductVersion)", "' + [regex]::Escape($ProductVersion) + '\.0"').Count -ne 2) {
+        throw 'Unexpected client version resource format.'
+    }
+    [IO.File]::WriteAllText("$Directory\miga_client.rc", $resource, [Text.Encoding]::Unicode)
+    $stamp = Join-Path $Directory 'client-version.targets'
+    [IO.File]::WriteAllText($stamp, '<Project><ItemGroup><ResourceCompile Remove="miga_client.rc"/><ResourceCompile Include="$(MSBuildThisFileDirectory)miga_client.rc"><AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ResourceCompile></ItemGroup></Project>')
+    return $stamp
+}
+
 function New-MigaBuildWorkspace([string]$RepositoryRoot) {
     $build = Join-Path $RepositoryRoot 'Build'
     $parent = Join-Path $build '.work'
