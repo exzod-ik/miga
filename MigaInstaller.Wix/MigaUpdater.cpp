@@ -155,7 +155,7 @@ int Run(int count, wchar_t** args) {
     launch.lpVerb = L"open";
     launch.lpFile = path.c_str();
     launch.lpDirectory = system;
-    launch.lpParameters = L"/install /norestart";
+    launch.lpParameters = L"/install /norestart -migaUpdate";
     launch.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&launch)) return static_cast<int>(InstallerResult::Failed(GetLastError()).code);
     Handle installer(launch.hProcess);
@@ -166,13 +166,9 @@ int Run(int count, wchar_t** args) {
     file.reset();
     if (result.Installed()) {
         DeleteFileW(path.c_str());
-        if (result.NeedsReboot()) {
-            MessageBoxW(nullptr,L"Для завершения обновления перезагрузите компьютер.",L"M.I.G.A.",MB_ICONINFORMATION);
-            return static_cast<int>(code);
-        }
-    } else if (code != ERROR_INSTALL_USEREXIT && code != ERROR_CANCELLED) {
-        std::wstring message = L"Не удалось обновить M.I.G.A. Код установщика: " + std::to_wstring(code);
-        MessageBoxW(nullptr,message.c_str(),L"M.I.G.A.",MB_ICONERROR);
+        if (result.NeedsReboot()) return static_cast<int>(code);
+    } else if (!result.completed) {
+        MessageBoxW(nullptr,L"Не удалось дождаться завершения обновления. Проверьте окно установки.",L"M.I.G.A.",MB_ICONERROR);
     }
     if (result.completed && WaitForSingleObject(parent.get(),30000) == WAIT_OBJECT_0 &&
         reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",client,nullptr,nullptr,SW_SHOWNORMAL)) <= 32)

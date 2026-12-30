@@ -33,7 +33,7 @@ try {
     $wix = Join-Path $env:USERPROFILE '.nuget\packages\wixtoolset.sdk\7.0.0\tools\net472\x64\wix.exe'
     & $wix build "$PSScriptRoot\Bundle.wxs" -arch x64 -intermediateFolder "$work\burn" -o "$work\MIGA-Setup.exe" `
         -d "Wizard=$wizard" -d "ClientMsi=$ClientMsi" -d "DriverMsi=$driver" -d "DriverLicense=$license" `
-        -d "MigaLicense=$root\MigaInstaller.Wix\License.rtf"
+        -d "MigaLicense=$root\MigaInstaller.Wix\License.rtf" -d "MigaIcon=$root\MIGA Agent\Icon.ico"
     if ($LASTEXITCODE) { throw 'Bundle build failed.' }
     if (Test-Path -LiteralPath "$env:USERPROFILE\.miga\windows-release\signing-key.dpapi") {
         if (!$Updater -or !(Test-Path -LiteralPath $Updater -PathType Leaf)) { throw 'Missing MigaUpdater.exe for signed bundle verification.' }

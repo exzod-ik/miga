@@ -1,6 +1,9 @@
-﻿param([switch]$ExpectUnknownDriver, [switch]$ExpectSharedDriver, [switch]$RemoveDriver, [switch]$Uninstall, [switch]$InstallAndAcceptBothLicenses, [switch]$Upgrade, [switch]$ExpectRollback, [switch]$ReuseDriver, [switch]$ExpectRecoveryWarning)
+param([switch]$ExpectUnknownDriver, [switch]$ExpectSharedDriver, [switch]$RemoveDriver, [switch]$Uninstall, [switch]$InstallAndAcceptBothLicenses, [switch]$Upgrade, [switch]$ExpectRollback, [switch]$ReuseDriver, [switch]$ExpectRecoveryWarning, [switch]$VerifyLaunch)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($VerifyLaunch -and (!$InstallAndAcceptBothLicenses -or $Upgrade -or $Uninstall -or (Get-Process MIGA -ErrorAction SilentlyContinue))) {
+    throw 'Launch verification requires a clean installation with no running client.'
+}
 if ($Upgrade) {
     $priorState = (Get-Service MigaClient).Status
     $priorClient = (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash
@@ -15,7 +18,9 @@ public static class Ui {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string type, string title);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder name, int length);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int SendMessage(IntPtr h, int m, int w, StringBuilder text);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
     public static IntPtr Window(string title) { return FindWindow(null,title); }
     public static IntPtr Child(IntPtr parent, IntPtr after, string title) { return FindWindowEx(parent,after,null,String.IsNullOrEmpty(title) ? null : title); }
     public static int Send(IntPtr h, int message, int arg) { return SendMessage(h,message,arg,null); }
@@ -39,6 +44,7 @@ $setup = Start-Process "$PSScriptRoot\MIGA-Setup.exe" -ArgumentList "$action /lo
 $window = [IntPtr]::Zero
 for ($i=0; $i -lt 40 -and !$setup.HasExited; $i++) {
     $window = [Ui]::Window($title)
+    if ($Upgrade -and !$Uninstall -and !$window.ToInt64()) { $window = [Ui]::Window('Обновление M.I.G.A.') }
     if ($window.ToInt64()) { break }
     Start-Sleep -Milliseconds 500
 }
@@ -85,80 +91,122 @@ if ($Uninstall) {
     'Client removed, driver preserved.'
     return
 }
-$apply = Find-Control 'Установить'
-$miga = Find-Control 'Я принимаю лицензию M.I.G.A.'
-$driver = Find-Control 'Я принимаю лицензию WinpkFilter 3.6.2.1'
-$licenses = @()
-$child = [IntPtr]::Zero
-while (($child = [Ui]::Child($window,$child,$null)).ToInt64()) {
-    $buffer = [Text.StringBuilder]::new(32000)
-    [void][Ui]::GetClassName($child,$buffer,32000)
-    if ($buffer.ToString() -notmatch 'RichEdit') { continue }
-    [void][Ui]::SendMessage($child,13,32000,$buffer)
-    $licenses += $buffer.ToString().Replace("`r",'').Replace("`n",'').Replace([char]160,[char]32)
-    [void][Ui]::Send($child,277,7)
-    if ([Ui]::Send($child,206,0) -le 0) { throw 'License does not scroll.' }
-}
-if ($licenses.Count -ne 2) { throw 'Expected two scrolling license texts.' }
-foreach ($file in 'License.rtf','WinpkFilter.rtf') {
+function Assert-LicensePage([string]$file, [string]$consent) {
+    $check = Find-Control $consent
+    if (![Ui]::IsWindowVisible($check) -or [Ui]::Send($check,240,0)) { throw "Expected visible unchecked $consent" }
+    $licenses = @()
+    $child = [IntPtr]::Zero
+    while (($child = [Ui]::Child($window,$child,$null)).ToInt64()) {
+        if (![Ui]::IsWindowVisible($child)) { continue }
+        $buffer = [Text.StringBuilder]::new(32000)
+        [void][Ui]::GetClassName($child,$buffer,32000)
+        if ($buffer.ToString() -notmatch 'RichEdit') { continue }
+        [void][Ui]::SendMessage($child,13,32000,$buffer)
+        $licenses += $buffer.ToString().Replace("`r",'').Replace("`n",'').Replace([char]160,[char]32)
+        [void][Ui]::Send($child,277,7)
+        if ([Ui]::Send($child,206,0) -le 0) { throw 'License does not scroll.' }
+    }
+    if ($licenses.Count -ne 1) { throw 'Expected one visible license.' }
     $box = [Windows.Forms.RichTextBox]::new()
     $box.LoadFile("$PSScriptRoot\$file")
-    if ($box.Text.Replace("`r",'').Replace("`n",'').Replace([char]160,[char]32) -cnotin $licenses) { throw "Incomplete: $file" }
+    if ($box.Text.Replace("`r",'').Replace("`n",'').Replace([char]160,[char]32) -cne $licenses[0]) { throw "Incomplete: $file" }
     $box.Dispose()
+    return $check
 }
-if ([Ui]::Send($miga,240,0) -or [Ui]::Send($driver,240,0)) { throw 'Consent preselected.' }
-Assert-Ready $false
-Invoke-Click $miga
-Assert-Ready $false
-Invoke-Click $driver
+
 if ($ExpectUnknownDriver) {
-    Assert-Ready $false
-    [void](Find-Control 'Не удалось проверить WinpkFilter. После удаления запустите мастер от имени администратора. Неизвестные файлы драйвера блокируют установку.')
+    for ($i=0; $i -lt 40 -and ![Ui]::Child($window,0,'Закрыть').ToInt64(); $i++) { Start-Sleep -Milliseconds 250 }
+    [void](Find-Control 'Не удалось подтвердить совместимость WinpkFilter. Проверьте версию и файлы драйвера, затем повторите установку.')
     Invoke-Click (Find-Control 'Закрыть')
     if (!$setup.WaitForExit(30000) -or $setup.ExitCode -ne 1638) { throw 'Expected unverified driver rejection.' }
     'Unverified driver rejected.'
     return
 }
-if ($ReuseDriver) {
-    Assert-Ready $false
-    $reuse = [Ui]::Child($window,0,'Я согласен использовать установленный WinpkFilter без его замены')
-    if (!$reuse.ToInt64() -or [Ui]::Send($reuse,240,0)) {
-        [void][Ui]::Send($window,16,0)
-        throw 'Expected separate driver consent.'
-    }
-    if (!$InstallAndAcceptBothLicenses) {
-        Invoke-Click (Find-Control 'Отмена')
-        if (!$setup.WaitForExit(30000) -or $setup.ExitCode -ne 1602) { throw 'Expected cancellation.' }
-        if ((Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash -ne $priorDriver -or
-            (Get-Service MigaClient).Status -ne $priorState -or
-            (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash -ne $priorClient) { throw 'Changes without consent.' }
-        'Declined existing driver.'
-        return
-    }
-    Invoke-Click $reuse
+for ($i=0; $i -lt 60; $i++) {
+    $apply = [Ui]::Child($window,0,'Далее')
+    if (($apply.ToInt64() -and [Ui]::IsWindowVisible($apply)) -or [Ui]::Child($window,0,'Обновить').ToInt64()) { break }
+    Start-Sleep -Milliseconds 250
 }
+$verb = if ($Upgrade) { 'Обновить' } else { 'Установить' }
+if ($apply.ToInt64()) {
+    Assert-Ready $true
+    Invoke-Click $apply
+    $count = 0
+    foreach ($item in @(
+        @{File='License.rtf'; Text='Я принимаю условия лицензии M.I.G.A.'}
+        @{File='WinpkFilter.rtf'; Text='Я принимаю условия лицензии WinpkFilter'}
+    )) {
+        $check = [Ui]::Child($window,0,$item.Text)
+        if ($Upgrade -and (!$check.ToInt64() -or ![Ui]::IsWindowVisible($check))) { continue }
+        $check = Assert-LicensePage $item.File $item.Text
+        $apply = Find-Control 'Далее'
+        Assert-Ready $false
+        Invoke-Click $check
+        Assert-Ready $true
+        Invoke-Click (Find-Control 'Назад')
+        Invoke-Click (Find-Control 'Далее')
+        Assert-Ready $true
+        Invoke-Click $check
+        Assert-Ready $false
+        Invoke-Click $check
+        Invoke-Click $apply
+        $count++
+    }
+    if (!$Upgrade) {
+        if ($count -ne 2) { throw 'Expected both licenses.' }
+        [void](Find-Control 'Параметры установки')
+        $shortcut = Find-Control 'Создать ярлык на рабочем столе'
+        if (![Ui]::Send($shortcut,240,0)) { throw 'Expected desktop shortcut by default.' }
+        Invoke-Click (Find-Control 'Далее')
+    }
+}
+$apply = Find-Control $verb
 Assert-Ready $true
-Invoke-Click $miga
-Assert-Ready $false
-'Both license texts, scroll and separate consent passed.'
 if (!$InstallAndAcceptBothLicenses) {
-    Invoke-Click (Find-Control 'Отмена')
+    [void][Ui]::PostMessage((Find-Control 'Отмена'),245,0,0)
+    for ($i=0; $i -lt 40; $i++) {
+        $dialog = [Ui]::Window($(if ($Upgrade) {'Обновление M.I.G.A.'} else {'Установка M.I.G.A.'}))
+        if ($dialog.ToInt64() -and $dialog -ne $window) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (!$dialog.ToInt64() -or $dialog -eq $window) { throw 'Expected cancellation prompt.' }
+    [void][Ui]::PostMessage($dialog,273,6,0)
     if (!$setup.WaitForExit(30000) -or $setup.ExitCode -ne 1602) { throw 'Expected cancellation.' }
     if ($Upgrade) {
         if ((Get-Service MigaClient).Status -ne $priorState -or
             (Get-FileHash "$env:ProgramFiles\M.I.G.A.\miga_client.exe").Hash -ne $priorClient) { throw 'Changed prior installation.' }
     } elseif (Get-Service MigaClient, ndisrd -ErrorAction SilentlyContinue) { throw 'Unexpected installation.' }
+    if ($ReuseDriver -and (Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash -ne $priorDriver) { throw 'Driver changed on cancellation.' }
     'Cancellation passed.'
     return
 }
-Invoke-Click $miga
 Invoke-Click $apply
 for ($i=0; $i -lt 300; $i++) {
     Start-Sleep -Seconds 1
+    $restart = [Ui]::Window('Необходимо перезагрузить компьютер')
+    if ($restart.ToInt64()) {
+        Invoke-Click ([Ui]::Child($restart,0,'Перезагрузить позже'))
+        break
+    }
+    $done = [Ui]::Child($window,0,'Готово')
+    if ($done.ToInt64()) {
+        $launch = [Ui]::Child($window,0,'Запустить M.I.G.A.')
+        if ($VerifyLaunch) {
+            if (!$launch.ToInt64() -or ![Ui]::IsWindowVisible($launch)) { throw 'Missing launch option.' }
+        } elseif ($launch.ToInt64() -and [Ui]::Send($launch,240,0)) { Invoke-Click $launch }
+        Invoke-Click $done
+        break
+    }
     $close = [Ui]::Child($window,0,'Закрыть')
     if ($close.ToInt64()) {
-        $warning = [Ui]::Child($window,0,'Не удалось подтвердить откат M.I.G.A. Проверьте клиент и службу MigaClient перед подключением.')
-        $restored = [Ui]::Child($window,0,'Установка не выполнена. Прежняя версия M.I.G.A. и состояние службы восстановлены.')
+        $child = [IntPtr]::Zero
+        $warning = $restored = [IntPtr]::Zero
+        while (($child = [Ui]::Child($window,$child,$null)).ToInt64()) {
+            $text = [Text.StringBuilder]::new(2048)
+            [void][Ui]::SendMessage($child,13,2048,$text)
+            if ($text.ToString().Contains('Не удалось подтвердить откат')) { $warning = $child }
+            if ($text.ToString().Contains('состояние службы восстановлены')) { $restored = $child }
+        }
         Invoke-Click $close
         break
     }
@@ -178,6 +226,20 @@ if ($ExpectRollback) {
     return
 }
 if (!$setup.WaitForExit(30000) -or $setup.ExitCode -notin 0,3010) { throw "Install failed: $($setup.ExitCode)" }
+if ($VerifyLaunch) {
+    if ($setup.ExitCode -eq 3010) { throw 'Restart required. Launch not verified.' }
+    $expected = Join-Path $env:ProgramFiles 'M.I.G.A\MIGA.exe'
+    for ($i=0; $i -lt 30; $i++) {
+        $client = Get-Process MIGA -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $expected -and $_.Responding } | Select-Object -First 1
+        if ($client) { break }
+        Start-Sleep -Seconds 1
+    }
+    if (!$client) { throw 'Setup finished without launching the installed client.' }
+    Start-Sleep -Seconds 5
+    $client.Refresh()
+    if ($client.HasExited -or !$client.Responding) { throw 'Client exited or stopped responding after launch.' }
+    "Client launched: $($client.Path)"
+}
 if ($ReuseDriver -and ((Get-FileHash "$env:windir\System32\drivers\ndisrd.sys").Hash -ne $priorDriver -or
     (Get-Service ndisrd).Status -ne 'Running' -or (Select-String 'Applying execute package: Driver,' "$PSScriptRoot\burn.log"))) {
     throw 'Driver was modified.'

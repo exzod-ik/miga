@@ -1,5 +1,5 @@
 using System;
-using System.Drawing;
+using System.Linq;
 using System.IO;
 using System.Windows.Forms;
 using WixToolset.BootstrapperApplicationApi;
@@ -33,60 +33,44 @@ internal sealed partial class Wizard : BootstrapperApplication
             engine.Quit(exitCode);
             return;
         }
-        if (command.Display != Display.Full || command.Action != LaunchAction.Install)
+        if (command.Display != Display.Full || (command.Action != LaunchAction.Install && command.Action != LaunchAction.Modify))
         {
             engine.Quit(1602);
             return;
         }
 
         Application.EnableVisualStyles();
-        using (var form = new Form
+        string version = DisplayVersion(engine.GetVariableVersion("WixBundleVersion").ToString());
+        bool fromApp = (command.CommandLine ?? "").Split(' ').Contains("-migaUpdate");
+        using (var form = new SetupWindow(version, fromApp, engine.GetVariableString("WixBundleLog")))
         {
-            Text = "Установка M.I.G.A.",
-            StartPosition = FormStartPosition.CenterScreen,
-            ClientSize = new Size(740, 580),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
-            Font = SystemFonts.MessageBoxFont,
-            BackColor = Color.White
-        })
-        {
-            var miga = AddLicense(form, 16, "License.rtf", "Я принимаю лицензию M.I.G.A.");
-            var driver = AddLicense(form, 224, "WinpkFilter.rtf", "Я принимаю лицензию WinpkFilter 3.6.2.1");
-            var reuse = new CheckBox
-            {
-                Bounds = new Rectangle(20, 432, 700, 28),
-                Text = "Я согласен использовать установленный WinpkFilter без его замены",
-                Visible = false
-            };
-            var status = new Label { Bounds = new Rectangle(20, 472, 700, 42), Text = "Проверка системы…" };
-            var install = new Button { Bounds = new Rectangle(448, 526, 136, 34), Text = "Установить", Enabled = false };
-            var cancel = new Button { Bounds = new Rectangle(594, 526, 126, 34), Text = "Отмена" };
-            form.Controls.AddRange(new Control[] { reuse, status, install, cancel });
-            form.CancelButton = cancel;
-            bool ready = false;
-            bool applying = false;
-            bool supported = true;
-            string previousClient = null;
+            string blocked = null, previousClient = null, previousVersion = null, diagnostic = null;
             ClientSnapshot before = null;
             Version existingDriver = null;
             bool driverUnavailable = false;
-            Action update = () => install.Enabled = ready && miga.Checked && driver.Checked &&
-                (existingDriver == null || reuse.Checked);
-            reuse.CheckedChanged += (s, e) => update();
             Action<int, string> finish = (code, message) =>
             {
                 exitCode = code;
-                applying = false;
-                status.Text = message;
-                cancel.Text = "Закрыть";
-                cancel.Enabled = true;
+                form.Finish(code, message, diagnostic);
             };
-            Action<int> fail = code => finish(code, $"Установка не выполнена. Код ошибки 0x{code:X8}.");
-            miga.CheckedChanged += (s, e) => update();
-            driver.CheckedChanged += (s, e) => update();
-            cancel.Click += (s, e) => form.Close();
-            form.FormClosing += (s, e) => e.Cancel = applying;
+            Action<int> fail = code =>
+            {
+                string reason;
+                switch (code & 0xffff)
+                {
+                    case 112: case 39: reason = "Недостаточно свободного места. Освободите место на диске и повторите установку."; break;
+                    case 5: case 740: reason = "Нет доступа к файлам. Проверьте права на папку установки и повторите попытку."; break;
+                    case 1223: case 1602: reason = "Установка прервана. Запустите мастер повторно и подтвердите запрос Windows."; break;
+                    case 1618: reason = "Windows устанавливает другую программу. Дождитесь завершения и повторите попытку."; break;
+                    case 32: reason = "Файлы заняты. Закройте M.I.G.A. и повторите попытку."; break;
+                    default: reason = "Windows не завершила установку. Повторите попытку. Если ошибка повторится, откройте журнал установки."; break;
+                }
+                if (before != null)
+                    reason += "\r\n\r\n" + (before.Matches()
+                        ? "Прежняя версия M.I.G.A. и состояние службы восстановлены."
+                        : "Не удалось подтвердить откат M.I.G.A. Проверьте клиент и службу MigaClient перед подключением.");
+                finish(code, reason);
+            };
             form.Shown += (s, e) =>
             {
                 engine.CloseSplashScreen();
@@ -100,55 +84,71 @@ internal sealed partial class Wizard : BootstrapperApplication
                         existingDriver = DriverCompatibility.Bundled;
                     else if (e.State != PackageState.Absent &&
                         !((e.State == PackageState.Obsolete || e.State == PackageState.Superseded) && existingDriver != null))
-                        supported = false;
+                        blocked = blocked ?? "Не удалось определить версию WinpkFilter. Проверьте установку драйвера в приложениях Windows.";
                 }
-                else if (e.State != PackageState.Absent) supported = false;
+                else if (e.State != PackageState.Absent && blocked == null)
+                    blocked = e.State == PackageState.Present
+                        ? $"M.I.G.A. {version} уже установлена. Повторная установка не требуется."
+                        : "Обнаружена другая установка M.I.G.A. Проверьте версию клиента в приложениях Windows.";
             };
             DetectRelatedMsiPackage += (s, e) =>
             {
                 if (e.PackageId == "Driver" && e.PerMachine && existingDriver == null &&
-                    Version.TryParse(e.Version, out var version) && version >= DriverCompatibility.Bundled)
-                    existingDriver = version;
+                    Version.TryParse(e.Version, out var driverVersion) && driverVersion >= DriverCompatibility.Bundled)
+                    existingDriver = driverVersion;
                 else if (e.PackageId == "Client" && e.PerMachine && e.Operation == RelatedOperation.MajorUpgrade && previousClient == null)
+                {
                     previousClient = e.ProductCode;
-                else supported = false;
+                    previousVersion = DisplayVersion(e.Version);
+                    if (previousVersion == version)
+                        blocked = $"M.I.G.A. {version} уже установлена. Повторная установка не требуется.";
+                }
+                else if (e.PackageId == "Client" && e.Operation == RelatedOperation.Downgrade)
+                    blocked = $"Установлена M.I.G.A. {DisplayVersion(e.Version)}. Версию {version} нельзя установить поверх более новой. Используйте установленную версию.";
+                else if (blocked == null)
+                    blocked = e.PackageId == "Driver"
+                        ? $"Нельзя использовать установленный WinpkFilter {e.Version}. Нужна одна совместимая версия от {DriverCompatibility.Bundled} для всех пользователей."
+                        : "Нельзя обновить M.I.G.A. Проверьте, что клиент установлен один раз для всех пользователей.";
             };
-            DetectComplete += (s, e) => form.BeginInvoke(new Action(() =>
+            DetectComplete += (s, e) =>
             {
-                if (e.Status < 0) fail(e.Status);
-                else if (!supported || ServiceExists("MigaClient") != (previousClient != null))
-                    finish(1638, "Нет проверенного пути обновления для установленной версии клиента или драйвера. Изменения не внесены.");
+                if (!form.IsHandleCreated) return;
+                form.BeginInvoke(new Action(() => ShowDetected(e.Status)));
+            };
+            void ShowDetected(int status)
+            {
+                if (status < 0) fail(status);
+                else if (blocked != null) finish(1638, blocked);
+                else if (command.Action == LaunchAction.Modify)
+                    finish(1638, $"M.I.G.A. {version} уже установлена. Повторная установка не требуется.");
+                else if (ServiceExists("MigaClient") != (previousClient != null))
+                    finish(1638, previousClient != null
+                        ? "Клиент M.I.G.A. установлен, но служба MigaClient отсутствует. Восстановите установленную версию."
+                        : "Служба MigaClient найдена, но Windows не видит установленный клиент. Восстановите прежнюю установку M.I.G.A.");
                 else if (!DriverProbe.Matches(existingDriver))
-                    finish(1638, "Не удалось проверить WinpkFilter. После удаления запустите мастер от имени администратора. Неизвестные файлы драйвера блокируют установку.");
+                    finish(1638, "Не удалось подтвердить совместимость WinpkFilter. Проверьте версию и файлы драйвера, затем повторите установку.");
                 else
                 {
-                    reuse.Visible = existingDriver != null;
-                    ready = true;
-                    status.Text = existingDriver != null
-                        ? $"WinpkFilter {existingDriver} может использоваться другими программами. Для продолжения нужны оба согласия с лицензиями и разрешение использовать этот драйвер."
-                        : "Для установки клиента и драйвера примите обе лицензии. Может потребоваться перезагрузка.";
-                    update();
+                    form.Begin(previousVersion);
                 }
-            }));
-            install.Click += (s, e) =>
+            }
+            form.Install += () =>
             {
-                if (!install.Enabled) return;
                 if (!DriverProbe.Matches(existingDriver))
                 {
-                    ready = install.Enabled = false;
                     finish(1638, "Состояние WinpkFilter изменилось. Запустите мастер заново.");
                     return;
                 }
-                if (previousClient != null && (before = ClientSnapshot.Capture(previousClient)) == null)
+                if (previousClient != null && (before = ClientSnapshot.Capture(previousClient, out var problem)) == null)
                 {
-                    ready = install.Enabled = false;
-                    finish(1638, "Не удалось проверить установленный клиент и службу. Обновление отменено.");
+                    finish(1638, problem);
                     return;
                 }
-                ready = false;
-                applying = true;
-                reuse.Enabled = miga.Enabled = driver.Enabled = cancel.Enabled = install.Enabled = false;
-                status.Text = "Подготовка к установке…";
+                if (previousClient == null)
+                    engine.SetVariableString("ClientFolder", form.Destination, false);
+                bool desktop = previousClient == null ? form.CreateShortcut :
+                    File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "MIGA.lnk"));
+                engine.SetVariableString("DesktopChoice", desktop ? "1" : "0", false);
                 engine.SetVariableString("DriverOwner", existingDriver == null ? "unknown" : "external", false);
                 engine.Plan(LaunchAction.Install, BundleScope.PerMachine);
             };
@@ -158,6 +158,10 @@ internal sealed partial class Wizard : BootstrapperApplication
             };
             ExecutePackageBegin += (s, e) =>
             {
+                string activity = !e.ShouldExecute ? "Отмена изменений…" :
+                    e.PackageId == "Driver" ? "Установка сетевого драйвера…" :
+                    previousClient == null ? "Установка программы…" : "Обновление программы…";
+                form.BeginInvoke(new Action(() => form.Report(activity, null)));
                 if (!e.ShouldExecute) return;
                 if (e.PackageId == "Driver" ? !DriverProbe.Matches(null, true)
                     : !DriverProbe.Matches(existingDriver ?? DriverCompatibility.Bundled))
@@ -165,6 +169,7 @@ internal sealed partial class Wizard : BootstrapperApplication
             };
             ExecutePackageComplete += (s, e) =>
             {
+                if (e.Status < 0) diagnostic = $"{e.PackageId} · 0x{e.Status:X8}";
                 if (e.PackageId == "Driver" && e.Status >= 0 && existingDriver == null)
                     engine.SetVariableString("DriverOwner", DriverRemoval.Identity() ?? "unknown", false);
             };
@@ -174,7 +179,7 @@ internal sealed partial class Wizard : BootstrapperApplication
                 else engine.Apply(form.Handle);
             }));
             Progress += (s, e) => form.BeginInvoke(new Action(() =>
-                status.Text = $"Установка M.I.G.A. и WinpkFilter… {e.OverallPercentage}%"));
+                form.Report(null, e.OverallPercentage)));
             ApplyComplete += (s, e) =>
             {
                 e.Action = BOOTSTRAPPER_APPLYCOMPLETE_ACTION.None;
@@ -182,16 +187,13 @@ internal sealed partial class Wizard : BootstrapperApplication
                 {
                     if (driverUnavailable)
                         finish(1638, "WinpkFilter недоступен или изменился. Клиент не заменён. Проверьте драйвер и перезагрузите Windows.");
-                    else if (e.Status < 0 && before != null)
-                        finish(e.Status, before.Matches()
-                            ? "Установка не выполнена. Прежняя версия M.I.G.A. и состояние службы восстановлены."
-                            : "Не удалось подтвердить откат M.I.G.A. Проверьте клиент и службу MigaClient перед подключением.");
                     else if (e.Status < 0) fail(e.Status);
-                    else if (e.Restart != ApplyRestart.None) finish(3010, "Установка завершена. Перезагрузите Windows.");
-                    else finish(0, "Установка завершена.");
+                    else finish(e.Restart != ApplyRestart.None ? 3010 : 0, null);
                 }));
             };
             Application.Run(form);
+            if (form.LaunchClient)
+                form.RunProgram(before?.GuiPath ?? Path.Combine(form.Destination, "MIGA.exe"), "");
         }
         engine.Quit(exitCode);
     }
@@ -202,19 +204,9 @@ internal sealed partial class Wizard : BootstrapperApplication
             return key != null;
     }
 
-    private static CheckBox AddLicense(Form form, int y, string file, string consent)
+    private static string DisplayVersion(string value)
     {
-        var text = new RichTextBox
-        {
-            Bounds = new Rectangle(20, y, 700, 166),
-            ReadOnly = true,
-            DetectUrls = false,
-            ScrollBars = RichTextBoxScrollBars.ForcedVertical,
-            BackColor = Color.White
-        };
-        text.LoadFile(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, file));
-        var check = new CheckBox { Bounds = new Rectangle(20, y + 172, 700, 28), Text = consent };
-        form.Controls.AddRange(new Control[] { text, check });
-        return check;
+        return Version.TryParse(value, out var parsed) && parsed.Build >= 0 && parsed.Revision <= 0
+            ? parsed.ToString(3) : value;
     }
 }

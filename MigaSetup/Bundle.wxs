@@ -1,7 +1,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Bundle Name="M.I.G.A." Manufacturer="Exzod" Version="!(bind.packageVersion.Client)"
+  <Bundle Name="M.I.G.A." Manufacturer="Exzod" Version="!(bind.packageVersion.Client)" IconSourceFile="$(var.MigaIcon)"
           UpgradeCode="B25D92E2-4633-4896-8B3C-5B72F22F47F8" Compressed="yes">
     <Variable Name="DriverOwner" Type="string" Value="unknown" Persisted="yes" />
+    <Variable Name="ClientFolder" Type="string" Value="" />
+    <Variable Name="DesktopChoice" Type="string" Value="1" />
     <BootstrapperApplication SourceFile="$(var.Wizard)\Wizard.exe">
       <Payload SourceFile="$(var.Wizard)\Wizard.exe.config" />
       <Payload SourceFile="$(var.Wizard)\WixToolset.BootstrapperApplicationApi.dll" />
@@ -11,7 +13,10 @@
     </BootstrapperApplication>
     <Chain>
       <MsiPackage Id="Driver" SourceFile="$(var.DriverMsi)" Permanent="yes" Visible="yes" />
-      <MsiPackage Id="Client" SourceFile="$(var.ClientMsi)" />
+      <MsiPackage Id="Client" SourceFile="$(var.ClientMsi)">
+        <MsiProperty Name="INSTALLFOLDER" Value="[ClientFolder]" Condition="ClientFolder" />
+        <MsiProperty Name="CREATEDESKTOPSHORTCUT" Value="[DesktopChoice]" />
+      </MsiPackage>
     </Chain>
   </Bundle>
 </Wix>
