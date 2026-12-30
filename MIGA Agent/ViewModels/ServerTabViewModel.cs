@@ -116,29 +116,26 @@ namespace MIGA_Agent.ViewModels
         [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator), nameof(ConnectionDetails))]
         private ProfileSessionStatus? _sessionStatus;
 
-        private (string Text, string Color) ConnectionDisplay =>
-            ConnectionStatus is { } setup ? (setup, "Yellow") :
-            !Enabled ? ("Отключено в настройках", "Gray") :
+        private (string Text, string Indicator) ConnectionDisplay =>
+            ConnectionStatus is { } setup ? (setup, "Pending") :
+            !Enabled ? ("Отключено в настройках", "Inactive") :
             SessionStatus?.State switch
             {
-                "unused" => ("Не используется", "Gray"),
-                "stopped" => ("Служба остановлена", "Gray"),
-                "ready" => ("Подключено", "Green"),
-                "connecting" => ("Подключение…", "Yellow"),
-                "recovering" => ("Восстановление…", "Yellow"),
-                "unavailable" => ("Недоступно", "Red"),
-                _ => ("Нет данных", "Yellow")
+                "unused" => ("Не используется", "Inactive"),
+                "stopped" => ("Служба остановлена", "Inactive"),
+                "ready" => ("Подключено", "Ready"),
+                "connecting" => ("Подключение…", "Pending"),
+                "recovering" => ("Восстановление…", "Pending"),
+                "unavailable" => ("Недоступно", "Unavailable"),
+                _ => ("Нет данных", "Pending")
             };
 
-        private string ConfirmedProtocol => ConnectionStatus != null || !Enabled ? "—" : SessionStatus switch
-        {
-            { State: "ready" or "recovering", Protocol: "2.0" or "2.1" } => SessionStatus.Protocol,
-            { State: "ready" or "recovering", Protocol: "3.0", Generation: > 0 } => SessionStatus.Protocol,
-            _ => "—"
-        };
+        private string ConfirmedProtocol => Enabled && ConnectionStatus == null && SessionStatus is { } status
+            ? ProtocolCatalog.Current.Transport(status.Protocol)?.ConfirmedVersion(status.State, status.Generation) ?? "—"
+            : "—";
 
         public string DisplayedConnectionStatus => $"{ConnectionDisplay.Text} · Протокол {ConfirmedProtocol}";
-        public string ConnectionIndicator => ConnectionDisplay.Color;
+        public string ConnectionIndicator => ConnectionDisplay.Indicator;
 
         public string? ConnectionDetails
         {
@@ -147,8 +144,13 @@ namespace MIGA_Agent.ViewModels
                 if (!Enabled || ConnectionStatus != null ||
                     SessionStatus is not { State: "connecting" or "recovering" or "unavailable" } status)
                     return null;
-                string? cause = status.Reason switch
+                string? cause = (status.Reason ?? status.TransportFailure) switch
                 {
+                    "encode" => "Не удалось сформировать запрос на подключение.",
+                    "invalid_identity" => "Не удалось сформировать данные для идентификации клиента.",
+                    "noise_start" => "Не удалось начать защищённое соединение.",
+                    "noise_reply" => "Не удалось проверить ответ сервера при установке защищённого соединения.",
+                    "resume_mismatch" => "Параметры восстановленного соединения не совпадают с прежними.",
                     "invitation_busy" or "invitation_limit" => "Достигнут лимит одновременных подключений по приглашению.",
                     "server_busy" or "server_limit" => "Достигнут лимит подключений к серверу.",
                     "allocate_denied" => "Сервер отказал в выделении ресурсов для подключения.",

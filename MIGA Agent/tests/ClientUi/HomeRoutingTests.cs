@@ -56,7 +56,7 @@ internal static class HomeRoutingTests
             ReadSession = id =>
             {
                 calls.Add(id);
-                return id == first.ProfileId ? new("ready") { Protocol = "2.0" } : status ?? throw new IOException();
+                return id == first.ProfileId ? new("ready") { Protocol = "2.1" } : status ?? throw new IOException();
             }
         };
         var service = new SimulatedRuntime(ServiceControllerStatus.Running);
@@ -64,12 +64,33 @@ internal static class HomeRoutingTests
         await model.Initialization;
         var a = model.Servers.Single(server => server.ProfileId == first.ProfileId);
         var b = model.Servers.Single(server => server.ProfileId == second.ProfileId);
-        Check(a.DisplayedConnectionStatus == "Подключено · Протокол 2.0" && b.DisplayedConnectionStatus == "Недоступно · Протокол —" &&
-            a.ConnectionIndicator == "Green" && b.ConnectionIndicator == "Red" && model.HomeSessionText == "Часть маршрутов недоступна", "independent split profile statuses and home summary");
+        Check(a.DisplayedConnectionStatus == "Подключено · Протокол 2.1" && b.DisplayedConnectionStatus == "Недоступно · Протокол —" &&
+            a.ConnectionIndicator == "Ready" && b.ConnectionIndicator == "Unavailable" && model.HomeSessionText == "Часть маршрутов недоступна", "independent split profile statuses and home summary");
         Check(model.Servers.Single(server => server.ProfileId == unused.ProfileId).DisplayedConnectionStatus == "Не используется · Протокол —", "unused split profile");
         Check(calls.Count == 2 && calls.Distinct().Count() == 2, "duplicate split status reads");
+        var window = new MainWindow(model, new NotificationCenter(), DispatchProxy.Create<IDialogService, TestDialogs>());
+        try
+        {
+            window.Show();
+            ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await LayoutAsync(window);
+            var table = (ScrollViewer)window.FindName("VpnTable");
+            var card = (ScrollViewer)window.FindName("VpnCard");
+            foreach (var server in new[] { a, b })
+            {
+                var color = server == a ? Colors.Green : Colors.Red;
+                CheckIndicator(table, server, color);
+                ServerButton(table, server).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await LayoutAsync(window);
+                CheckIndicator(card, server, color);
+                ((Button)window.FindName("ServersBack")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await LayoutAsync(window);
+            }
+        }
+        finally { window.Close(); }
         foreach (var (reply, text) in new (ProfileSessionStatus?, string)[]
         {
+            (new("ready") { Protocol = "2.0" }, "Подключено · Протокол 2.0"),
             (new("ready") { Protocol = "2.1", Generation = 1 }, "Подключено · Протокол 2.1"),
             (new("recovering") { Protocol = "2.1", Generation = 1 }, "Восстановление… · Протокол 2.1"),
             (new("ready") { Protocol = "3.0", Generation = 3, Stage = "ready" }, "Подключено · Протокол 3.0"),
@@ -86,8 +107,8 @@ internal static class HomeRoutingTests
             calls.Clear();
             status = reply;
             await model.RefreshHomeAsync();
-            Check(a.DisplayedConnectionStatus == "Подключено · Протокол 2.0" && b.DisplayedConnectionStatus == text, text);
-            Check(b.ConnectionIndicator == (reply?.State switch { "ready" => "Green", "unavailable" => "Red", _ => "Yellow" }), "profile indicator " + text);
+            Check(a.DisplayedConnectionStatus == "Подключено · Протокол 2.1" && b.DisplayedConnectionStatus == text, text);
+            Check(b.ConnectionIndicator == (reply?.State switch { "ready" => "Ready", "unavailable" => "Unavailable", _ => "Pending" }), "profile indicator " + text);
             Check(calls.Count == 2 && calls.Distinct().Count() == 2, "duplicate refresh reads");
         }
     }
@@ -126,12 +147,14 @@ internal static class HomeRoutingTests
             CheckIndicator(table, selected, Colors.Green);
             CheckIndicator(table, model.Servers.Single(server => server.ProfileId == second.ProfileId), Colors.Gray);
             CheckIndicator(table, model.Servers.Single(server => server.RequiresInvitation), Colors.Yellow);
-            var open = Visuals(table).OfType<Button>().Single(button => button.DataContext == selected &&
-                System.Windows.Automation.AutomationProperties.GetName(button) == selected.DisplayName);
+            var open = ServerButton(table, selected);
             open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await LayoutAsync(window);
             var card = (ScrollViewer)window.FindName("VpnCard");
             CheckIndicator(card, selected, Colors.Green);
+            window.Resources["MigaConnectionReadyBrush"] = Brushes.Blue;
+            await LayoutAsync(window);
+            CheckIndicator(card, selected, Colors.Blue);
             Check(calls.Count == 1, "opening card duplicated status poll");
             service.Stop();
             await WaitUntilAsync(() => selected.DisplayedConnectionStatus == "Служба остановлена · Протокол —");
@@ -141,6 +164,10 @@ internal static class HomeRoutingTests
         finally { window.Close(); }
         Check(selected.DisplayedConnectionStatus == "Служба остановлена · Протокол —" && calls.Count == 1, "stopped profile");
     }
+
+    private static Button ServerButton(ScrollViewer table, ServerTabViewModel server) =>
+        Visuals(table).OfType<Button>().Single(button => button.DataContext == server &&
+            System.Windows.Automation.AutomationProperties.GetName(button) == server.DisplayName);
 
     private static void CheckIndicator(DependencyObject root, ServerTabViewModel server, Color color)
     {
@@ -173,8 +200,7 @@ internal static class HomeRoutingTests
             ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await LayoutAsync(window);
             var table = (ScrollViewer)window.FindName("VpnTable");
-            var open = Visuals(table).OfType<Button>().Single(button => button.DataContext == a &&
-                System.Windows.Automation.AutomationProperties.GetName(button) == a.DisplayName);
+            var open = ServerButton(table, a);
             Check(!Visuals(table).OfType<TextBlock>().Any(block => block.IsVisible && block.Text.Contains("Повтор через")), "retry leaked into server list");
             const string details = "Достигнут лимит одновременных подключений по приглашению. Повтор через 2 с.";
             var tip = open.ToolTip as ToolTip ?? new ToolTip { Content = open.ToolTip };
@@ -197,6 +223,39 @@ internal static class HomeRoutingTests
             var card = (ScrollViewer)window.FindName("VpnCard");
             bool CardShows(string text) => Visuals(card).OfType<TextBlock>().Any(block => block.IsVisible && block.Text == text);
             Check(CardShows(details), "missing invitation retry in card");
+            var explanation = Visuals(card).OfType<TextBlock>().Single(block => block.Text == details);
+            foreach (var (width, height) in new[] { (1000d, 570d), (window.MinWidth, window.MinHeight) })
+            {
+                window.Width = width;
+                window.Height = height;
+                await LayoutAsync(window);
+                var bottom = explanation.TranslatePoint(new Point(0, explanation.ActualHeight), card).Y;
+                Check(bottom <= card.ViewportHeight, $"failure details below viewport {bottom} > {card.ViewportHeight}");
+            }
+            var toggle = Visuals(card).OfType<ToggleButton>().Single(button =>
+                System.Windows.Automation.AutomationProperties.GetName(button) == "Активный сервер");
+            var position = toggle.TranslatePoint(new Point(), card);
+            reply = new("unavailable");
+            await model.RefreshHomeAsync();
+            await LayoutAsync(window);
+            Check(toggle.TranslatePoint(new Point(), card) == position, "failure details moved server toggle");
+            var home = model.HomeSessionText;
+            foreach (var (reason, expected) in new[]
+            {
+                ("encode", "Не удалось сформировать запрос на подключение."),
+                ("invalid_identity", "Не удалось сформировать данные для идентификации клиента."),
+                ("noise_start", "Не удалось начать защищённое соединение."),
+                ("noise_reply", "Не удалось проверить ответ сервера при установке защищённого соединения."),
+                ("resume_mismatch", "Параметры восстановленного соединения не совпадают с прежними."),
+                ("unrecognized_failure", null)
+            })
+            {
+                reply = ProfileService.ParseSessionStatus(System.Text.Json.JsonSerializer.SerializeToElement(
+                    new { ok = true, state = "unavailable", protocol = "3.0", reason }));
+                await model.RefreshHomeAsync();
+                Check(a.ConnectionDetails == expected && (expected == null || CardShows(expected)) &&
+                    model.HomeSessionText == home, reason);
+            }
             Check(b.ConnectionDetails == "Сервер не ответил вовремя при входе.", "independent login timeout without retry");
             foreach (var (reason, expected) in new[]
             {

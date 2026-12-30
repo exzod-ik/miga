@@ -96,30 +96,38 @@ public sealed partial class ProfileService
         if (string.IsNullOrEmpty(profileId) || profileId.Length > 128 || profileId.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             throw new InvalidDataException("Неверная ссылка на профиль.");
         using var reply = await RequestAsync(JsonSerializer.Serialize(new { operation = "status", profile_id = profileId }), TimeSpan.FromSeconds(5), cancellationToken);
-        if (!reply.RootElement.GetProperty("ok").GetBoolean())
+        return ParseSessionStatus(reply.RootElement);
+    }
+
+    internal static ProfileSessionStatus ParseSessionStatus(JsonElement reply)
+    {
+        if (!reply.GetProperty("ok").GetBoolean())
             throw new ProfileNotPublishedException();
-        string state = reply.RootElement.GetProperty("state").GetString() ?? "";
+        string state = reply.GetProperty("state").GetString() ?? "";
         if (state is not ("ready" or "connecting" or "unavailable" or "recovering"))
             throw new IOException("Неизвестное состояние подключения.");
-        string? action = reply.RootElement.TryGetProperty("login_action", out var value) ? value.GetString() : null;
-        string? reason = reply.RootElement.TryGetProperty("reason", out var reasonValue) ? reasonValue.GetString() : null;
+        string? action = reply.TryGetProperty("login_action", out var value) ? value.GetString() : null;
+        string? reason = reply.TryGetProperty("reason", out var reasonValue) ? reasonValue.GetString() : null;
+        string? transportFailure = reason is "encode" or "invalid_identity" or "noise_start" or "noise_reply" or "resume_mismatch"
+            ? reason : null;
         if (reason is not ("server_busy" or "invitation_busy" or "allocate_denied" or "binding_denied" or
             "invitation_limit" or "server_limit" or "probe_timeout" or "login_timeout" or "commit_unknown" or
             "commit_expired" or "channel_expired" or "allocation_expired" or "renewal_timeout")) reason = null;
         uint retryAfterMs = 0;
-        if (reason is not null && reply.RootElement.TryGetProperty("retry_after_ms", out var retryValue) &&
+        if ((reason ?? transportFailure) is not null && reply.TryGetProperty("retry_after_ms", out var retryValue) &&
             retryValue.ValueKind == JsonValueKind.Number && retryValue.TryGetUInt32(out var parsedRetry) &&
             parsedRetry <= 300_000)
             retryAfterMs = parsedRetry;
-        string? protocol = reply.RootElement.TryGetProperty("protocol", out var version) ? version.GetString() : null;
+        string? protocol = reply.TryGetProperty("protocol", out var version) ? version.GetString() : null;
         var transport = ProtocolCatalog.Current.Transport(protocol);
         return new(state, action == "try_legacy" ? action : null, reason, retryAfterMs)
         {
+            TransportFailure = transportFailure,
             Protocol = transport?.Version,
-            Generation = reply.RootElement.TryGetProperty("generation", out var gen) && gen.TryGetUInt64(out var number) ? number : 0,
-            Ipv6 = reply.RootElement.TryGetProperty("ipv6", out var ipv6) && ipv6.ValueKind == JsonValueKind.True,
-            Stage = transport?.ReportsStage == true && reply.RootElement.TryGetProperty("stage", out var stage) ? stage.GetString() : null,
-            AdminReady = transport?.CanAdminister(state, reply.RootElement.TryGetProperty("session_admin_ready", out var admin) &&
+            Generation = reply.TryGetProperty("generation", out var gen) && gen.TryGetUInt64(out var number) ? number : 0,
+            Ipv6 = reply.TryGetProperty("ipv6", out var ipv6) && ipv6.ValueKind == JsonValueKind.True,
+            Stage = transport?.ReportsStage == true && reply.TryGetProperty("stage", out var stage) ? stage.GetString() : null,
+            AdminReady = transport?.CanAdminister(state, reply.TryGetProperty("session_admin_ready", out var admin) &&
                 admin.ValueKind == JsonValueKind.True) == true
         };
     }

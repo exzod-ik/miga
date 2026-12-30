@@ -1,5 +1,9 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <SolidColorBrush x:Key="MigaConnectionReadyBrush" Color="Green"/>
+    <SolidColorBrush x:Key="MigaConnectionPendingBrush" Color="Yellow"/>
+    <SolidColorBrush x:Key="MigaConnectionUnavailableBrush" Color="Red"/>
+    <SolidColorBrush x:Key="MigaConnectionInactiveBrush" Color="Gray"/>
     <SolidColorBrush x:Key="MigaBrandBrush" Color="#008CFF"/>
     <SolidColorBrush x:Key="MigaIconHoverBrush" Color="#261674C5"/>
     <SolidColorBrush x:Key="MigaServerRowHoverBrush" Color="#5270BBF9"/>

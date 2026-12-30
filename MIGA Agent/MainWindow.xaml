@@ -21,10 +21,21 @@
         </Style>
         <DataTemplate x:Key="VpnConnectionStatus">
             <DockPanel VerticalAlignment="Center">
-                <Ellipse Width="10" Height="10" Fill="{Binding ConnectionIndicator}" Stroke="{DynamicResource TextFillColorSecondaryBrush}"
-                         VerticalAlignment="Center" Margin="0,0,7,0"/>
+                <Ellipse x:Name="Indicator" Width="10" Height="10" Fill="{DynamicResource MigaConnectionInactiveBrush}"
+                         Stroke="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
                 <TextBlock Text="{Binding DisplayedConnectionStatus}" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
             </DockPanel>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding ConnectionIndicator}" Value="Ready">
+                    <Setter TargetName="Indicator" Property="Fill" Value="{DynamicResource MigaConnectionReadyBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ConnectionIndicator}" Value="Pending">
+                    <Setter TargetName="Indicator" Property="Fill" Value="{DynamicResource MigaConnectionPendingBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ConnectionIndicator}" Value="Unavailable">
+                    <Setter TargetName="Indicator" Property="Fill" Value="{DynamicResource MigaConnectionUnavailableBrush}"/>
+                </DataTrigger>
+            </DataTemplate.Triggers>
         </DataTemplate>
         <Geometry x:Key="TunnelPowerGeometry">M 12,0 V 12 M 5,4 A 10,10 0 1 0 19,4</Geometry>
         <BooleanToVisibilityConverter x:Key="BooleanVisibility"/>
@@ -566,7 +577,9 @@
                                 <StackPanel>
                                     <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Text="{Binding ServerIp}"/>
                                     <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource VpnConnectionStatus}" Margin="0,4,0,0"/>
-                                    <TextBlock Style="{StaticResource VpnConnectionDetails}"/>
+                                    <Border MinHeight="40">
+                                        <TextBlock Style="{StaticResource VpnConnectionDetails}"/>
+                                    </Border>
                                     <DockPanel Margin="0,8">
                                         <ToggleButton DockPanel.Dock="Right" Style="{StaticResource HomeSplitStyle}" IsChecked="{Binding Enabled}" IsEnabled="{Binding IsNotBusy}" AutomationProperties.Name="Активный сервер"/>
                                         <TextBlock Text="Активный сервер" VerticalAlignment="Center"/>

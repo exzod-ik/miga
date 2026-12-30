@@ -16,8 +16,12 @@ internal sealed record ProtocolDescriptor(string Prefix, IReadOnlyList<ServerPro
     Func<string, ProtocolInvitation> Parse, IReadOnlyList<SessionProtocol> Transports,
     Func<ServerProtocol, bool> IsNegotiatedUpgrade);
 
-internal sealed record SessionProtocol(string Version, bool SupportsAdministration, bool ReportsStage = false)
+internal sealed record SessionProtocol(string Version, bool SupportsAdministration, bool ReportsStage = false,
+    bool RequiresGeneration = false)
 {
+    internal string? ConfirmedVersion(string state, ulong generation) =>
+        state is "ready" or "recovering" && (!RequiresGeneration || generation > 0) ? Version : null;
+
     internal bool CanAdminister(string state, bool confirmed) =>
         SupportsAdministration && state == "ready" && confirmed;
 }
@@ -26,7 +30,7 @@ internal sealed class ProtocolCatalog
 {
     public static readonly ProtocolCatalog Current = new(
         new ProtocolDescriptor("miga2:", [ServerProtocol.Auto, ServerProtocol.V20, ServerProtocol.V21],
-            ProtocolV2Invitation.Parse, [new("2.0", false), new("2.1", true), new("3.0", true, true)],
+            ProtocolV2Invitation.Parse, [new("2.0", false), new("2.1", true), new("3.0", true, ReportsStage: true, RequiresGeneration: true)],
             version => version == ServerProtocol.V21));
 
     private readonly Dictionary<ServerProtocol, ProtocolDescriptor> versions = [];

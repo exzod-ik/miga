@@ -9,6 +9,7 @@ public sealed class ProfileNotPublishedException() : IOException("Профиль
 public sealed record ProfileSessionStatus(string State, string? CompatibilityAction = null,
     string? Reason = null, uint RetryAfterMs = 0)
 {
+    internal string? TransportFailure { get; init; }
     internal string? Protocol { get; init; }
     internal bool AdminReady { get; init; }
     internal string? Stage { get; init; }
