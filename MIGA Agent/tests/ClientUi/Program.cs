@@ -362,6 +362,8 @@ internal static class Program
         var file = JsonSerializer.Serialize(new { version = 2, host = "target.test", server_key = "key",
             old_ports = new[] { 10000, 15000 }, new_ports = new[] { 16000, 16001 }, proof = "delegated-to-service" });
         await target.StageControlPortUpdateAsync(file);
+        if (target.DisplayedConnectionStatus != "Новый диапазон ожидает применения изменений." || target.ConnectionIndicator != "Yellow")
+            throw new Exception("pending ports explanation missing");
         if (staged != targetId || target.ControlPortsStart != 16000 || target.ControlPortsEnd != 16001 || !target.IsDirty ||
             !other.IsDirty || other.RedirectProcesses.Single().Value != "draft.exe")
             throw new Exception("port import did not stage the expected profile edits");
@@ -929,6 +931,9 @@ internal static class Program
             throw new Exception("import did not add two profiles without starting the stopped service");
         var first = model.HomeProfiles.First();
         var second = model.HomeProfiles.Last();
+        await model.RefreshHomeAsync();
+        if (second.DisplayedConnectionStatus != "Приглашение будет добавлено после применения изменений." || second.ConnectionIndicator != "Yellow")
+            throw new Exception("pending invitation explanation missing after refresh");
         if (model.HomePrimary != first || model.HomeSplitEnabled || await model.SetHomeSplitAsync(true))
             throw new Exception("subsequent direct import changed the primary profile or allowed split mode without rules");
         first.RedirectProcesses.Add(new("one.exe"));

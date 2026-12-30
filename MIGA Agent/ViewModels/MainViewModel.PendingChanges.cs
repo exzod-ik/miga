@@ -329,7 +329,7 @@ public partial class MainViewModel
                         var saved = desired.Servers.FirstOrDefault(entry => entry.ProfileId == id);
                         tab.CredentialId = saved?.CredentialId;
                         tab.ProfileId = saved?.ProfileId ?? actual;
-                        tab.ConnectionStatus = "Подключение не проверено";
+                        tab.ConnectionStatus = null;
                     }
                     tab.MarkClean();
                 }

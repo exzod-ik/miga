@@ -9,6 +9,13 @@
         Icon="/MIGA;component/Icon.ico"
         WindowStartupLocation="CenterScreen">
     <Window.Resources>
+        <DataTemplate x:Key="VpnConnectionStatus">
+            <DockPanel VerticalAlignment="Center">
+                <Ellipse Width="10" Height="10" Fill="{Binding ConnectionIndicator}" Stroke="{DynamicResource TextFillColorSecondaryBrush}"
+                         VerticalAlignment="Center" Margin="0,0,7,0"/>
+                <TextBlock Text="{Binding DisplayedConnectionStatus}" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+            </DockPanel>
+        </DataTemplate>
         <Geometry x:Key="TunnelPowerGeometry">M 12,0 V 12 M 5,4 A 10,10 0 1 0 19,4</Geometry>
         <BooleanToVisibilityConverter x:Key="BooleanVisibility"/>
         <Style x:Key="ShellNavStyle" TargetType="RadioButton" BasedOn="{StaticResource MigaPageChoice}">
@@ -492,8 +499,8 @@
                                                                 <TextBlock Grid.Column="1" Text="{Binding DisplayName}" ToolTip="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                                                                            VerticalAlignment="Center" Margin="22,0,12,0"/>
                                                                 <TextBlock Grid.Column="2" Text="{Binding ServerIp}" ToolTip="{Binding ServerIp}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                                                                <TextBlock Grid.Column="3" Text="{Binding DisplayedConnectionStatus}" ToolTip="{Binding DisplayedConnectionStatus}" TextWrapping="Wrap"
-                                                                           VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,22,0"/>
+                                                                <ContentPresenter Grid.Column="3" Content="{Binding}" ContentTemplate="{StaticResource VpnConnectionStatus}"
+                                                                                  VerticalAlignment="Center" Margin="0,0,22,0"/>
                                             <TextBlock Grid.Column="3" Text="›" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="20" Margin="0,0,6,0"/>
                                                                 <Button Grid.Column="4" Panel.ZIndex="2" Content="Поделиться" IsEnabled="{Binding CanUseForFullRouting}" Click="ShareUserPackage_Click"
                                                                         Padding="10,3" Margin="0,0,8,0" ToolTip="Поделиться доступом"/>
@@ -544,7 +551,8 @@
                             </Grid>
                             <Border Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" CornerRadius="6" Padding="12,10">
                                 <StackPanel>
-                                    <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"><Run Text="{Binding ServerIp, Mode=OneWay}"/> · <Run Text="{Binding DisplayedConnectionStatus, Mode=OneWay}"/></TextBlock>
+                                    <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Text="{Binding ServerIp}"/>
+                                    <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource VpnConnectionStatus}" Margin="0,4,0,0"/>
                                     <DockPanel Margin="0,8">
                                         <ToggleButton DockPanel.Dock="Right" Style="{StaticResource HomeSplitStyle}" IsChecked="{Binding Enabled}" IsEnabled="{Binding IsNotBusy}" AutomationProperties.Name="Активный сервер"/>
                                         <TextBlock Text="Активный сервер" VerticalAlignment="Center"/>

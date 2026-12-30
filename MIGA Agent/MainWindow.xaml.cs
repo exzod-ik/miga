@@ -79,10 +79,15 @@ namespace MIGA_Agent.Views
                 if (e.PropertyName == nameof(MainViewModel.ServiceStatus) && _adminPanel != null)
                     _ = _adminPanel.RefreshSelectedAdminAccessAsync();
             };
+            VpnServersPane.IsVisibleChanged += (_, _) =>
+            {
+                if (VpnServersPane.IsVisible && viewModel.Initialization.IsCompletedSuccessfully)
+                    _ = viewModel.RefreshHomeAsync();
+            };
             _homeRefreshTimer.Tick += async (_, _) =>
             {
                 if (!viewModel.Initialization.IsCompletedSuccessfully) return;
-                if (HomePanel.IsVisible) await viewModel.RefreshHomeAsync();
+                if (HomePanel.IsVisible || VpnServersPane.IsVisible) await viewModel.RefreshHomeAsync();
                 else if (ManagedServersPane.IsVisible && _adminPanel != null)
                     await _adminPanel.RefreshSelectedAdminAccessAsync(vpnOnly: true);
             };

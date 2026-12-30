@@ -71,7 +71,7 @@ internal static class UnifiedServersTests
                 var hit = vpnRow.InputHitTest(action.TranslatePoint(point, vpnRow)) as DependencyObject;
                 Check(hit != null && (hit == action || action.IsAncestorOf(hit)), "Opening a VPN card overlaps a row action");
             }
-            foreach (var caption in new[] { "По приглашению", "vpn.example.org", "Подключение не проверено", "›" })
+            foreach (var caption in new[] { "По приглашению", "vpn.example.org", "Служба остановлена", "›" })
             {
                 var cell = Descendants(vpnTable).OfType<TextBlock>().First(t => t.IsVisible && t.Text == caption);
                 var position = cell.TranslatePoint(new Point(cell.ActualWidth / 2, cell.ActualHeight / 2), window);

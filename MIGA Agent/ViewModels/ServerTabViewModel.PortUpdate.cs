@@ -27,7 +27,7 @@ public partial class ServerTabViewModel
         ControlPortsStart = newPorts.Start;
         ControlPortsEnd = newPorts.End;
         MarkDirty();
-        ConnectionStatus = "Новый диапазон ожидает применения изменений.";
+        ConnectionStatus = PendingPortsText;
     }
 
     internal void ObserveControlPorts(int start, int end)

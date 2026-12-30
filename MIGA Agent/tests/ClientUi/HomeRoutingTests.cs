@@ -25,6 +25,8 @@ internal static class HomeRoutingTests
         resources.Add(pages);
         try
         {
+            await CheckServerStatusesAsync(directory);
+            await CheckFullStatusesAsync(directory);
             await CheckStartupSessionAsync(directory);
             await CheckCardAsync(directory, 0);
             await CheckCardAsync(directory, 1);
@@ -36,6 +38,100 @@ internal static class HomeRoutingTests
             resources.Remove(pages);
             resources.Remove(fluent);
         }
+    }
+
+    private static async Task CheckServerStatusesAsync(string directory)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, "server-statuses.json"));
+        var first = Profile('a', "First");
+        var second = Profile('b', "Second");
+        first.ServerIp = second.ServerIp = "192.0.2.10";
+        var unused = new ServerEntry { ProfileId = new string('c', 32), ServerIp = "unused.example.org" };
+        await storage.SaveAsync(new ClientConfig { RoutingMode = "split", PrimaryProfileId = first.ProfileId!, Servers = [first, second, unused] });
+        var calls = new List<string>();
+        string? state = "unavailable";
+        var profiles = new Profiles(id =>
+        {
+            calls.Add(id);
+            return Task.FromResult(id == first.ProfileId ? "ready" : state ?? throw new IOException());
+        });
+        var service = new SimulatedRuntime(ServiceControllerStatus.Running);
+        var model = new MainViewModel(service, storage, DispatchProxy.Create<IDialogService, TestDialogs>(), profiles);
+        await model.Initialization;
+        var a = model.Servers.Single(server => server.ProfileId == first.ProfileId);
+        var b = model.Servers.Single(server => server.ProfileId == second.ProfileId);
+        Check(a.DisplayedConnectionStatus == "Подключено" && b.DisplayedConnectionStatus == "Недоступно" &&
+            a.ConnectionIndicator == "Green" && b.ConnectionIndicator == "Red" && model.HomeSessionText == "Часть маршрутов недоступна", "independent split profile statuses and home summary");
+        Check(model.Servers.Single(server => server.ProfileId == unused.ProfileId).DisplayedConnectionStatus == "Не используется", "unused split profile");
+        Check(calls.Count == 2 && calls.Distinct().Count() == 2, "duplicate split status reads");
+        foreach (var (reply, text) in new[] { ("connecting", "Подключение…"), ("recovering", "Восстановление…"),
+            (null, "Нет данных"), ("ready", "Подключено") })
+        {
+            calls.Clear();
+            state = reply;
+            await model.RefreshHomeAsync();
+            Check(a.DisplayedConnectionStatus == "Подключено" && b.DisplayedConnectionStatus == text, text);
+            Check(b.ConnectionIndicator == (reply == "ready" ? "Green" : "Yellow"), "profile indicator " + text);
+            Check(calls.Count == 2 && calls.Distinct().Count() == 2, "duplicate refresh reads");
+        }
+    }
+
+    private static async Task CheckFullStatusesAsync(string directory)
+    {
+        var storage = new ClientConfigService(Path.Combine(directory, "full-statuses.json"));
+        var first = Profile('a', "First");
+        var second = Profile('b', "Second");
+        var disabled = Profile('c', "Disabled");
+        disabled.Enabled = false;
+        var incomplete = new ServerEntry { ServerIp = "export.example.org", Enabled = false, RequiresInvitation = true };
+        await storage.SaveAsync(new ClientConfig { RoutingMode = "full", FullRoutingProfileId = first.ProfileId!,
+            PrimaryProfileId = first.ProfileId!, Servers = [first, second, disabled, incomplete] });
+        var calls = new List<string>();
+        var service = new SimulatedRuntime(ServiceControllerStatus.Running);
+        var model = new MainViewModel(service, storage, DispatchProxy.Create<IDialogService, TestDialogs>(),
+            new Profiles(id => { calls.Add(id); return Task.FromResult("ready"); }));
+        await model.Initialization;
+        var selected = model.Servers.Single(server => server.ProfileId == first.ProfileId);
+        Check(selected.DisplayedConnectionStatus == "Подключено" && calls.SequenceEqual([first.ProfileId!]), "full routing poll");
+        Check(model.Servers.Single(server => server.ProfileId == second.ProfileId).DisplayedConnectionStatus == "Не используется", "inactive full profile");
+        Check(model.Servers.Single(server => server.ProfileId == disabled.ProfileId).DisplayedConnectionStatus == "Отключено в настройках", "disabled profile");
+        Check(model.Servers.Single(server => server.RequiresInvitation).DisplayedConnectionStatus == "Не настроен: добавьте приглашение", "missing invitation");
+        var window = new MainWindow(model, new NotificationCenter(), DispatchProxy.Create<IDialogService, TestDialogs>());
+        try
+        {
+            window.Show();
+            await LayoutAsync(window);
+            calls.Clear();
+            ((RadioButton)window.FindName("NavServers")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await LayoutAsync(window);
+            await WaitUntilAsync(() => calls.Count > 0);
+            Check(calls.SequenceEqual([first.ProfileId!]), "opening servers must refresh one active profile");
+            var table = (ScrollViewer)window.FindName("VpnTable");
+            CheckIndicator(table, selected, Colors.Green);
+            CheckIndicator(table, model.Servers.Single(server => server.ProfileId == second.ProfileId), Colors.Gray);
+            CheckIndicator(table, model.Servers.Single(server => server.RequiresInvitation), Colors.Yellow);
+            var open = Visuals(table).OfType<Button>().Single(button => button.DataContext == selected &&
+                System.Windows.Automation.AutomationProperties.GetName(button) == selected.DisplayName);
+            open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await LayoutAsync(window);
+            var card = (ScrollViewer)window.FindName("VpnCard");
+            CheckIndicator(card, selected, Colors.Green);
+            Check(calls.Count == 1, "opening card duplicated status poll");
+            service.Stop();
+            await WaitUntilAsync(() => selected.DisplayedConnectionStatus == "Служба остановлена");
+            await LayoutAsync(window);
+            CheckIndicator(card, selected, Colors.Gray);
+        }
+        finally { window.Close(); }
+        Check(selected.DisplayedConnectionStatus == "Служба остановлена" && calls.Count == 1, "stopped profile");
+    }
+
+    private static void CheckIndicator(DependencyObject root, ServerTabViewModel server, Color color)
+    {
+        Check(Visuals(root).OfType<System.Windows.Shapes.Ellipse>().Any(dot => dot.IsVisible && dot.DataContext == server &&
+            dot.ActualWidth == 10 && dot.ActualHeight == 10 && dot.Fill is SolidColorBrush fill && fill.Color == color) &&
+            Visuals(root).OfType<TextBlock>().Any(block => block.IsVisible && block.DataContext == server &&
+                block.Text == server.DisplayedConnectionStatus), "status indicator: " + server.DisplayedConnectionStatus);
     }
 
     private static async Task CheckStartupSessionAsync(string directory)

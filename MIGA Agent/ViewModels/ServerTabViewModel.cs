@@ -83,12 +83,15 @@ namespace MIGA_Agent.ViewModels
 
         public Task ApplyInvitationAsync(string value) => _stageInvitation(this, value);
 
+        internal const string PendingInvitationText = "Приглашение будет добавлено после применения изменений.";
+        internal const string PendingPortsText = "Новый диапазон ожидает применения изменений.";
+
         internal void SetInvitationForEditing(string id, ProtocolInvitation invitation)
         {
             ProfileId = id;
             _protocol = invitation.Protocol;
             RequiresInvitation = false;
-            ConnectionStatus = "Приглашение будет добавлено после применения изменений.";
+            ConnectionStatus = PendingInvitationText;
             ServerIp = invitation.Host;
             ControlPortsStart = invitation.FirstPort;
             ControlPortsEnd = invitation.LastPort;
@@ -106,10 +109,29 @@ namespace MIGA_Agent.ViewModels
         private bool _requiresInvitation;
 
         [ObservableProperty]
-        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus))]
-        private string _connectionStatus = "Не настроен: добавьте приглашение";
+        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator))]
+        private string? _connectionStatus = "Не настроен: добавьте приглашение";
 
-        public string DisplayedConnectionStatus => Enabled ? ConnectionStatus : "Подключение отключено в настройках";
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator))]
+        private ProfileSessionStatus? _sessionStatus;
+
+        private (string Text, string Color) ConnectionDisplay =>
+            ConnectionStatus is { } setup ? (setup, "Yellow") :
+            !Enabled ? ("Отключено в настройках", "Gray") :
+            SessionStatus?.State switch
+            {
+                "unused" => ("Не используется", "Gray"),
+                "stopped" => ("Служба остановлена", "Gray"),
+                "ready" => ("Подключено", "Green"),
+                "connecting" => ("Подключение…", "Yellow"),
+                "recovering" => ("Восстановление…", "Yellow"),
+                "unavailable" => ("Недоступно", "Red"),
+                _ => ("Нет данных", "Yellow")
+            };
+
+        public string DisplayedConnectionStatus => ConnectionDisplay.Text;
+        public string ConnectionIndicator => ConnectionDisplay.Color;
 
         /// <summary>Вкладка просит удалить сервер (вкладку).</summary>
         public event EventHandler? RemoveRequested;
@@ -152,7 +174,7 @@ namespace MIGA_Agent.ViewModels
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(TabTitle))]
         [NotifyPropertyChangedFor(nameof(CanUseForFullRouting))]
-        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus))]
+        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator))]
         private bool _enabled = true;
 
         [ObservableProperty]
@@ -273,7 +295,7 @@ namespace MIGA_Agent.ViewModels
                 SharedId = entry.SharedId;
                 _packageImportSources = entry.PackageImportSources?.ToList();
                 RequiresInvitation = entry.RequiresInvitation;
-                ConnectionStatus = RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Не настроен: добавьте приглашение" : "Подключение не проверено";
+                ConnectionStatus = RequiresInvitation || string.IsNullOrWhiteSpace(ProfileId) ? "Не настроен: добавьте приглашение" : null;
                 ConnectionName = entry.ConnectionName;
                 ServerIp = entry.ServerIp;
                 ControlPortsStart = entry.ControlPorts.Start;

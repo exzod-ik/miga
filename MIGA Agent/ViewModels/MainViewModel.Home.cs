@@ -226,21 +226,31 @@ public partial class MainViewModel
 
     private async Task RefreshHomeSessionAsync()
     {
-        if (_capture != CaptureState.Healthy || _localState != ServiceControllerStatus.Running || _serviceTransitionInProgress || _exchangeNeedsReload || HomeSelectionPending || ReconnectRequired ||
-            HomePrimary?.ProfileId is not { } id) return;
-
+        if (_effectiveConfig is not { } active) return;
+        var id = HomePrimary?.ProfileId;
+        var ids = active.Servers.Where(server => UsesProfile(active, server)).Select(server => server.ProfileId!)
+            .Distinct(StringComparer.Ordinal).ToArray();
+        var indices = ids.Select((key, index) => (key, index)).ToDictionary(pair => pair.key, pair => pair.index);
+        bool canPoll = _capture == CaptureState.Healthy && _localState == ServiceControllerStatus.Running &&
+            !_serviceTransitionInProgress && !_exchangeNeedsReload;
+        foreach (var server in Servers)
+        {
+            if (server.ProfileId == null || !indices.ContainsKey(server.ProfileId))
+                server.SessionStatus = new("unused");
+            else if (!canPoll)
+                server.SessionStatus = _localState == ServiceControllerStatus.Stopped ? new("stopped") : null;
+        }
+        if (!canPoll || ids.Length == 0) return;
         long sequence = ++_homeSequence;
-        var active = _effectiveConfig;
-        string[] ids = active is { RoutingMode: "split" }
-            ? active.Servers.Where(server => UsesProfile(active, server)).Select(server => server.ProfileId!)
-                .Distinct(StringComparer.Ordinal).ToArray()
-            : [id];
-        if (ids.Length == 0) return;
         bool firstPoll = _homeSessionState == null;
         var statuses = await Task.WhenAll(ids.Select(ReadStateAsync));
         if (sequence != _homeSequence || !ReferenceEquals(active, _effectiveConfig) ||
             _localState != ServiceControllerStatus.Running || _serviceTransitionInProgress ||
-            HomePrimary?.ProfileId != id || HomeSelectionPending) return;
+            HomePrimary?.ProfileId != id) return;
+        foreach (var server in Servers)
+            if (server.ProfileId != null && indices.TryGetValue(server.ProfileId, out int index))
+                server.SessionStatus = statuses[index];
+        if (id == null || HomeSelectionPending || ReconnectRequired) return;
         _homeBusyText = statuses.Where(status => status.State == "unavailable" && status.Reason is not null)
             .Select(BusyStatusText).FirstOrDefault();
         var primaryIndex = Array.IndexOf(ids, id);

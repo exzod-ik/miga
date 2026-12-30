@@ -220,6 +220,11 @@ namespace MIGA_Agent.ViewModels
             {
                 var tab = CreateServerTab();
                 tab.LoadFrom(entry);
+                if (entry.ProfileId is { } id)
+                {
+                    if (_pendingPortUpdates.ContainsKey(id)) tab.ConnectionStatus = ServerTabViewModel.PendingPortsText;
+                    else if (_pendingInvitations.ContainsKey(id)) tab.ConnectionStatus = ServerTabViewModel.PendingInvitationText;
+                }
                 Servers.Add(tab);
             }
 
