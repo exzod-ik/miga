@@ -109,11 +109,11 @@ namespace MIGA_Agent.ViewModels
         private bool _requiresInvitation;
 
         [ObservableProperty]
-        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator))]
+        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator), nameof(ConnectionDetails))]
         private string? _connectionStatus = "Не настроен: добавьте приглашение";
 
         [ObservableProperty]
-        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator))]
+        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator), nameof(ConnectionDetails))]
         private ProfileSessionStatus? _sessionStatus;
 
         private (string Text, string Color) ConnectionDisplay =>
@@ -132,6 +132,34 @@ namespace MIGA_Agent.ViewModels
 
         public string DisplayedConnectionStatus => ConnectionDisplay.Text;
         public string ConnectionIndicator => ConnectionDisplay.Color;
+
+        public string? ConnectionDetails
+        {
+            get
+            {
+                if (!Enabled || ConnectionStatus != null ||
+                    SessionStatus is not { State: "connecting" or "recovering" or "unavailable" } status)
+                    return null;
+                string? cause = status.Reason switch
+                {
+                    "invitation_busy" or "invitation_limit" => "Достигнут лимит одновременных подключений по приглашению.",
+                    "server_busy" or "server_limit" => "Достигнут лимит подключений к серверу.",
+                    "allocate_denied" => "Сервер отказал в выделении ресурсов для подключения.",
+                    "binding_denied" => "Сервер отклонил привязку канала.",
+                    "probe_timeout" => "Сервер не ответил вовремя при проверке связи.",
+                    "login_timeout" => "Сервер не ответил вовремя при входе.",
+                    "commit_unknown" => "Не удалось подтвердить установку соединения.",
+                    "commit_expired" => "Истёк срок подтверждения соединения.",
+                    "channel_expired" => "Истёк срок действия канала.",
+                    "allocation_expired" => "Истёк срок выделения ресурсов для подключения.",
+                    "renewal_timeout" => "Сервер не ответил вовремя при продлении соединения.",
+                    _ => null
+                };
+                return cause != null && status.RetryAfterMs > 0
+                    ? $"{cause} Повтор через {Math.Ceiling(status.RetryAfterMs / 1000.0)} с."
+                    : cause;
+            }
+        }
 
         /// <summary>Вкладка просит удалить сервер (вкладку).</summary>
         public event EventHandler? RemoveRequested;
@@ -174,7 +202,7 @@ namespace MIGA_Agent.ViewModels
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(TabTitle))]
         [NotifyPropertyChangedFor(nameof(CanUseForFullRouting))]
-        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator))]
+        [NotifyPropertyChangedFor(nameof(DisplayedConnectionStatus), nameof(ConnectionIndicator), nameof(ConnectionDetails))]
         private bool _enabled = true;
 
         [ObservableProperty]

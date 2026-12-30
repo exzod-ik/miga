@@ -9,6 +9,16 @@
         Icon="/MIGA;component/Icon.ico"
         WindowStartupLocation="CenterScreen">
     <Window.Resources>
+        <Style x:Key="VpnConnectionDetails" TargetType="TextBlock">
+            <Setter Property="Text" Value="{Binding ConnectionDetails}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,4,0,0"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ConnectionDetails}" Value="{x:Null}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
         <DataTemplate x:Key="VpnConnectionStatus">
             <DockPanel VerticalAlignment="Center">
                 <Ellipse Width="10" Height="10" Fill="{Binding ConnectionIndicator}" Stroke="{DynamicResource TextFillColorSecondaryBrush}"
@@ -483,11 +493,14 @@
                                                                         HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="0"
                                                                         AutomationProperties.Name="{Binding DisplayName}" Background="Transparent" BorderThickness="0">
                                                                     <Button.ToolTip>
-                                                                        <StackPanel>
-                                                                            <TextBlock Text="{Binding DisplayName}"/>
-                                                                            <TextBlock Text="{Binding ServerIp}"/>
-                                                                            <TextBlock Text="{Binding DisplayedConnectionStatus}"/>
-                                                                        </StackPanel>
+                                                                        <ToolTip DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                                                                            <StackPanel MaxWidth="360">
+                                                                                <TextBlock Text="{Binding DisplayName}" TextWrapping="Wrap"/>
+                                                                                <TextBlock Text="{Binding ServerIp}" TextWrapping="Wrap"/>
+                                                                                <TextBlock Text="{Binding DisplayedConnectionStatus}" TextWrapping="Wrap"/>
+                                                                                <TextBlock Style="{StaticResource VpnConnectionDetails}"/>
+                                                                            </StackPanel>
+                                                                        </ToolTip>
                                                                     </Button.ToolTip>
                                                                     <Button.Template>
                                                                         <ControlTemplate TargetType="Button">
@@ -553,6 +566,7 @@
                                 <StackPanel>
                                     <TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Text="{Binding ServerIp}"/>
                                     <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource VpnConnectionStatus}" Margin="0,4,0,0"/>
+                                    <TextBlock Style="{StaticResource VpnConnectionDetails}"/>
                                     <DockPanel Margin="0,8">
                                         <ToggleButton DockPanel.Dock="Right" Style="{StaticResource HomeSplitStyle}" IsChecked="{Binding Enabled}" IsEnabled="{Binding IsNotBusy}" AutomationProperties.Name="Активный сервер"/>
                                         <TextBlock Text="Активный сервер" VerticalAlignment="Center"/>
