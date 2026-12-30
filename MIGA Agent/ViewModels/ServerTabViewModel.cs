@@ -130,7 +130,14 @@ namespace MIGA_Agent.ViewModels
                 _ => ("Нет данных", "Yellow")
             };
 
-        public string DisplayedConnectionStatus => ConnectionDisplay.Text;
+        private string ConfirmedProtocol => ConnectionStatus != null || !Enabled ? "—" : SessionStatus switch
+        {
+            { State: "ready" or "recovering", Protocol: "2.0" or "2.1" } => SessionStatus.Protocol,
+            { State: "ready" or "recovering", Protocol: "3.0", Generation: > 0 } => SessionStatus.Protocol,
+            _ => "—"
+        };
+
+        public string DisplayedConnectionStatus => $"{ConnectionDisplay.Text} · Протокол {ConfirmedProtocol}";
         public string ConnectionIndicator => ConnectionDisplay.Color;
 
         /// <summary>Вкладка просит удалить сервер (вкладку).</summary>

@@ -49,29 +49,44 @@ internal static class HomeRoutingTests
         var unused = new ServerEntry { ProfileId = new string('c', 32), ServerIp = "unused.example.org" };
         await storage.SaveAsync(new ClientConfig { RoutingMode = "split", PrimaryProfileId = first.ProfileId!, Servers = [first, second, unused] });
         var calls = new List<string>();
-        string? state = "unavailable";
-        var profiles = new Profiles(id =>
+        ProfileSessionStatus? status = new("unavailable");
+        var profiles = new Profiles
         {
-            calls.Add(id);
-            return Task.FromResult(id == first.ProfileId ? "ready" : state ?? throw new IOException());
-        });
+            ReadSession = id =>
+            {
+                calls.Add(id);
+                return id == first.ProfileId ? new("ready") { Protocol = "2.0" } : status ?? throw new IOException();
+            }
+        };
         var service = new SimulatedRuntime(ServiceControllerStatus.Running);
         var model = new MainViewModel(service, storage, DispatchProxy.Create<IDialogService, TestDialogs>(), profiles);
         await model.Initialization;
         var a = model.Servers.Single(server => server.ProfileId == first.ProfileId);
         var b = model.Servers.Single(server => server.ProfileId == second.ProfileId);
-        Check(a.DisplayedConnectionStatus == "Подключено" && b.DisplayedConnectionStatus == "Недоступно" &&
+        Check(a.DisplayedConnectionStatus == "Подключено · Протокол 2.0" && b.DisplayedConnectionStatus == "Недоступно · Протокол —" &&
             a.ConnectionIndicator == "Green" && b.ConnectionIndicator == "Red" && model.HomeSessionText == "Часть маршрутов недоступна", "independent split profile statuses and home summary");
-        Check(model.Servers.Single(server => server.ProfileId == unused.ProfileId).DisplayedConnectionStatus == "Не используется", "unused split profile");
+        Check(model.Servers.Single(server => server.ProfileId == unused.ProfileId).DisplayedConnectionStatus == "Не используется · Протокол —", "unused split profile");
         Check(calls.Count == 2 && calls.Distinct().Count() == 2, "duplicate split status reads");
-        foreach (var (reply, text) in new[] { ("connecting", "Подключение…"), ("recovering", "Восстановление…"),
-            (null, "Нет данных"), ("ready", "Подключено") })
+        foreach (var (reply, text) in new (ProfileSessionStatus?, string)[]
+        {
+            (new("ready") { Protocol = "2.1", Generation = 1 }, "Подключено · Протокол 2.1"),
+            (new("recovering") { Protocol = "2.1", Generation = 1 }, "Восстановление… · Протокол 2.1"),
+            (new("ready") { Protocol = "3.0", Generation = 3, Stage = "ready" }, "Подключено · Протокол 3.0"),
+            (new("recovering") { Protocol = "3.0", Generation = 3, Stage = "probe" }, "Восстановление… · Протокол 3.0"),
+            (new("recovering") { Protocol = "3.0", Stage = "probe" }, "Восстановление… · Протокол —"),
+            (new("connecting") { Protocol = "3.0", Stage = "commit" }, "Подключение… · Протокол —"),
+            (new("unavailable") { Protocol = "3.0", Stage = "failed" }, "Недоступно · Протокол —"),
+            (new("ready") { Protocol = "3.0", Generation = 4, Stage = "ready" }, "Подключено · Протокол 3.0"),
+            (null, "Нет данных · Протокол —"),
+            (new("ready") { Protocol = "2.1", Generation = 2 }, "Подключено · Протокол 2.1"),
+            (new("recovering"), "Восстановление… · Протокол —")
+        })
         {
             calls.Clear();
-            state = reply;
+            status = reply;
             await model.RefreshHomeAsync();
-            Check(a.DisplayedConnectionStatus == "Подключено" && b.DisplayedConnectionStatus == text, text);
-            Check(b.ConnectionIndicator == (reply == "ready" ? "Green" : "Yellow"), "profile indicator " + text);
+            Check(a.DisplayedConnectionStatus == "Подключено · Протокол 2.0" && b.DisplayedConnectionStatus == text, text);
+            Check(b.ConnectionIndicator == (reply?.State switch { "ready" => "Green", "unavailable" => "Red", _ => "Yellow" }), "profile indicator " + text);
             Check(calls.Count == 2 && calls.Distinct().Count() == 2, "duplicate refresh reads");
         }
     }
@@ -92,10 +107,10 @@ internal static class HomeRoutingTests
             new Profiles(id => { calls.Add(id); return Task.FromResult("ready"); }));
         await model.Initialization;
         var selected = model.Servers.Single(server => server.ProfileId == first.ProfileId);
-        Check(selected.DisplayedConnectionStatus == "Подключено" && calls.SequenceEqual([first.ProfileId!]), "full routing poll");
-        Check(model.Servers.Single(server => server.ProfileId == second.ProfileId).DisplayedConnectionStatus == "Не используется", "inactive full profile");
-        Check(model.Servers.Single(server => server.ProfileId == disabled.ProfileId).DisplayedConnectionStatus == "Отключено в настройках", "disabled profile");
-        Check(model.Servers.Single(server => server.RequiresInvitation).DisplayedConnectionStatus == "Не настроен: добавьте приглашение", "missing invitation");
+        Check(selected.DisplayedConnectionStatus == "Подключено · Протокол —" && calls.SequenceEqual([first.ProfileId!]), "full routing poll");
+        Check(model.Servers.Single(server => server.ProfileId == second.ProfileId).DisplayedConnectionStatus == "Не используется · Протокол —", "inactive full profile");
+        Check(model.Servers.Single(server => server.ProfileId == disabled.ProfileId).DisplayedConnectionStatus == "Отключено в настройках · Протокол —", "disabled profile");
+        Check(model.Servers.Single(server => server.RequiresInvitation).DisplayedConnectionStatus == "Не настроен: добавьте приглашение · Протокол —", "missing invitation");
         var window = new MainWindow(model, new NotificationCenter(), DispatchProxy.Create<IDialogService, TestDialogs>());
         try
         {
@@ -118,12 +133,12 @@ internal static class HomeRoutingTests
             CheckIndicator(card, selected, Colors.Green);
             Check(calls.Count == 1, "opening card duplicated status poll");
             service.Stop();
-            await WaitUntilAsync(() => selected.DisplayedConnectionStatus == "Служба остановлена");
+            await WaitUntilAsync(() => selected.DisplayedConnectionStatus == "Служба остановлена · Протокол —");
             await LayoutAsync(window);
             CheckIndicator(card, selected, Colors.Gray);
         }
         finally { window.Close(); }
-        Check(selected.DisplayedConnectionStatus == "Служба остановлена" && calls.Count == 1, "stopped profile");
+        Check(selected.DisplayedConnectionStatus == "Служба остановлена · Протокол —" && calls.Count == 1, "stopped profile");
     }
 
     private static void CheckIndicator(DependencyObject root, ServerTabViewModel server, Color color)
@@ -621,6 +636,9 @@ internal static class HomeRoutingTests
 
     private sealed class Profiles(Func<string, Task<string>>? readStatus = null) : IClientProfileAccess
     {
+        public Func<string, ProfileSessionStatus>? ReadSession { get; init; }
+        public async Task<ProfileSessionStatus> GetSessionStatusAsync(string profileId) =>
+            ReadSession?.Invoke(profileId) ?? new(await GetStatusAsync(profileId));
         public Task<string> GetStatusAsync(string profileId) => readStatus?.Invoke(profileId) ?? Task.FromResult("ready");
         public Task<string> ImportNewAsync(string invitation, IReadOnlyList<string> existingProfiles) => throw new InvalidOperationException();
     }
