@@ -83,7 +83,7 @@ internal static class DriverRemoval
                 "/x " + Product + " /qn /norestart") { UseShellExecute = false }))
             {
                 process.WaitForExit();
-                if (process.ExitCode == 0 && !DriverProbe.Matches(null) && !DriverProbe.RememberRemoval(original))
+                if (process.ExitCode == 0 && !DriverProbe.ConfirmRemoval(original))
                     return 1603;
                 return process.ExitCode;
             }

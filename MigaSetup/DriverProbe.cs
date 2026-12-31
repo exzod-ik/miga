@@ -82,10 +82,15 @@ internal static class DriverProbe
                 QueryDosDevice("NDISRD", new char[512], 512) == 0 && Marshal.GetLastWin32Error() == 2;
     }
 
-    public static bool RememberRemoval(string original)
+    public static bool ConfirmRemoval(string original)
     {
         try
         {
+            if (!File.Exists(DriverPath))
+            {
+                using (var service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\ndisrd"))
+                    return service == null;
+            }
             if (original == null || !Inactive() || original != FileIdentity()) return false;
             using (var key = Registry.LocalMachine.CreateSubKey(ReceiptKey))
                 key.SetValue(Receipt, original);
@@ -96,11 +101,15 @@ internal static class DriverProbe
 
     private static bool IsRemovedFile(bool consume)
     {
-        if (!Inactive() || !DriverRemoval.Administrator()) return false;
-        using (var key = Registry.LocalMachine.OpenSubKey(ReceiptKey, consume))
+        if (!Inactive()) return false;
+        var identity = FileIdentity();
+        if (identity == null) return false;
+        bool administrator = DriverRemoval.Administrator();
+        using (var key = Registry.LocalMachine.OpenSubKey(ReceiptKey, consume && administrator))
         {
-            var original = key?.GetValue(Receipt) as string;
-            if (original == null || original != FileIdentity()) return false;
+            var original = key?.GetValue(Receipt);
+            if (original == null) return true;
+            if (!administrator || !identity.Equals(original)) return false;
             if (consume) key.DeleteValue(Receipt);
             return true;
         }
