@@ -1286,6 +1286,8 @@ void NetworkRuntime::Impl::Defer(const uint8_t* bytes, size_t size, const Packet
     auto& group = position->second;
     group.packets.push_back({buffers.Copy(bytes, size), address, view, Clock::now(), timing.received, timing.waitedForRoute});
 #ifndef MIGA_LAB_NO_PASS
+    if (!created && key.proto == 17)
+        group.packets.back().conflict.udpPolicyPending = group.packets.front().conflict.udpPolicyPending;
     flows.RememberConflict(group.packets.back(), group.packets.back().received);
     if (group.packets.back().conflict.generation) ProtectWaiting(group, view.tuple);
 #endif
@@ -1965,7 +1967,15 @@ void NetworkRuntime::Impl::ApplyPrepared() {
     ApplyRoutes(*config, std::move(prepared->routes));
     if (transition.resetFlows) flows.Clear();
 #ifndef MIGA_LAB_NO_PASS
-    if (transition.invalidateUdp) flows.ApplyPolicy(!config->fullRoutingServerId);
+    if (transition.invalidateUdp) {
+        flows.ApplyPolicy(!config->fullRoutingServerId);
+        if (!transition.resetPending) {
+            const auto now = Clock::now();
+            for (auto& [key, group] : waiting)
+                if (key.proto == 17)
+                    for (auto& packet : group.packets) flows.RememberConflict(packet, now);
+        }
+    }
 #endif
     if (transition.resetPending) {
 #ifndef MIGA_LAB_NO_PASS

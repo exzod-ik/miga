@@ -247,6 +247,13 @@ bool FlowTable::Commit(const PacketView& packet, int64_t timestamp, const RouteD
 
 #ifndef MIGA_LAB_NO_PASS
 void FlowTable::RememberConflict(Packet& packet, Clock::time_point now) {
+    if (packet.view.tuple.protocol == 17) {
+        if (packet.conflict.udpPolicyPending || !direct_.split) return;
+        const auto key = FlowKey::From(packet.view.tuple);
+        auto* flow = Find(key);
+        packet.conflict.udpPolicyPending = flow && direct_.Stale(key, *flow);
+        return;
+    }
     if (packet.view.tuple.protocol != 6 || packet.conflict.generation) return;
     auto* found = Find(FlowKey::From(packet.view.tuple));
     if (!found) return;
@@ -302,6 +309,11 @@ bool FlowTable::CommitQueued(Packet& packet, const RouteDecision& decision, Cloc
 FlowTable::Decision FlowTable::ExpireQueued(Packet& packet, Clock::time_point now) {
 #ifndef MIGA_LAB_NO_PASS
     RememberConflict(packet, now);
+    if (packet.conflict.udpPolicyPending) {
+        auto decision = Lookup(packet.view, packet.address.Timestamp, now);
+        if (decision.action == Action::Send || decision.action == Action::Drop) return decision;
+        return {Action::Drop, {}, decision.generation, {}, "udp_policy_unresolved"};
+    }
     if (packet.conflict.generation) {
         auto decision = LookupQueued(packet, now);
         if (decision.action == Action::Send || decision.action == Action::Drop) return decision;

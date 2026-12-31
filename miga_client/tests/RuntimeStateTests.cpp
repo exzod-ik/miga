@@ -351,6 +351,54 @@ static void TestDirectCacheBoundaries() {
     assert(!flows.Size() && !flows.Reverse(native.tuple, 0, 230, now));
 }
 
+static void TestQueuedUdpPolicy() {
+    using namespace std::chrono_literals;
+    auto sockets = std::make_unique<SocketDirectory>();
+    FlowTable flows(*sockets);
+    const auto now = Clock::now();
+    Packet first;
+    first.view.tuple = {17, 1, 57759, 0x08080808, 443};
+    first.address.Timestamp = 200;
+    auto process = std::make_shared<const ProcessIdentity>(42, [] {return true;}, [] {return "app.exe";});
+    auto owner = sockets->Observe(first.view.tuple, std::make_shared<const SocketOwner>(
+        SocketOwner{process, 11, 100, false, SocketOrigin::Connect}), now);
+    assert(owner && flows.Commit(first.view, 120, {{}, owner}, now));
+    flows.ApplyPolicy(true);
+    const auto arrival = now + 20min - 1s;
+    assert(std::string_view(flows.Lookup(first.view, 200, arrival).reason) == "udp_policy_changed");
+    Packet second = first;
+    second.address.Timestamp = 201;
+    flows.RememberConflict(first, arrival);
+    flows.RememberConflict(second, arrival + 1ms);
+    const auto deadline = arrival + 5s;
+    auto unresolved = [&](Packet packet) {
+        auto result = flows.ExpireQueued(packet, deadline);
+        assert(result.action == FlowTable::Action::Drop && std::string_view(result.reason) == "udp_policy_unresolved");
+    };
+    unresolved(first);
+    flows.Cleanup(now + 20min + 1s);
+    assert(!flows.Size());
+    unresolved(first);
+    flows.ApplyPolicy(true);
+    unresolved(second);
+    assert(!flows.Size());
+    Packet other;
+    other.view = first.view;
+    ++other.view.tuple.remotePort;
+    assert(std::string_view(flows.ExpireQueued(other, deadline).reason) == "owner_deadline_direct");
+    RouteDecision decision;
+    decision.ownerIndependent = true;
+    assert(flows.CommitQueued(first, decision, deadline - 2s, nullptr));
+    auto direct = flows.ExpireQueued(second, deadline);
+    assert(direct.action == FlowTable::Action::Send && direct.route.kind == FlowRoute::Kind::Direct);
+    flows.ApplyPolicy(true);
+    unresolved(second);
+    decision.route = {FlowRoute::Kind::Tunnel, 7};
+    assert(flows.CommitQueued(first, decision, deadline - 1s, nullptr));
+    auto tunnel = flows.ExpireQueued(second, deadline);
+    assert(tunnel.action == FlowTable::Action::Send && tunnel.route.serverId == 7);
+}
+
 static void TestQueuedGeneration() {
     auto sockets = std::make_unique<SocketDirectory>();
     FlowTable flows(*sockets);
@@ -481,6 +529,7 @@ int main() {
 #if !defined(MIGA_LAB_NO_PASS) && !defined(MIGA_LAB_TCP_ONLY)
     TestUdpCoverage();
 #endif
+    TestQueuedUdpPolicy();
     TestQueuedGeneration();
 #endif
     TestDelayedConnect(0, true, false);

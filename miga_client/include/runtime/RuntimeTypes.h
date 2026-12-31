@@ -59,6 +59,7 @@ struct Packet {
         uint64_t generation = 0;
         int64_t ownerSince = 0;
         const char* reason = nullptr;
+        bool udpPolicyPending = false;
     } conflict;
 #endif
 };

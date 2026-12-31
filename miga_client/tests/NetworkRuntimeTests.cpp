@@ -677,6 +677,25 @@ struct NetworkRuntimeTests {
         runtime->Classified(key, decision, false, {}, {}, {}, {});
         assert(!runtime->waiting.contains(key) && !runtime->pendingPackets && !runtime->pendingBytes);
         assert(!runtime->flows.Size() && submissions.size() == before);
+
+        runtime->flows.SetUdpCoverage({}, {});
+        const auto lastActivity = Clock::now() - std::chrono::minutes(20);
+        const auto udpOwner = runtime->directory.Observe(udp.view.tuple,
+            std::make_shared<const SocketOwner>(SocketOwner{Identity(100, "app.exe"), 10, 100}), lastActivity);
+        assert(runtime->flows.Commit(udp.view, 110, {{}, udpOwner}, lastActivity));
+        runtime->flows.ApplyPolicy(true);
+        runtime->Defer(udp.bytes->data(), udp.view.length, udp.address, udp.view, {});
+        runtime->flows.Cleanup(Clock::now());
+        assert(!runtime->flows.Size());
+        runtime->Defer(udp.bytes->data(), udp.view.length, udp.address, udp.view, {});
+        for (auto& packet : runtime->waiting.at(key).packets) packet.received -= std::chrono::seconds(6);
+        runtime->waitingDeadlines.Set(key, Clock::now());
+        logger.setLevel(LOGGER_LEVEL_WARNING);
+        runtime->ExpireWaiting();
+        logger.setLevel(LOGGER_LEVEL_NONE);
+        assert(runtime->dropSamples.at("udp_policy_unresolved").count == 2);
+        assert(runtime->waiting.empty() && !runtime->pendingPackets && !runtime->pendingBytes);
+        assert(!runtime->flows.Size() && submissions.size() == before);
     }
 #endif
 
