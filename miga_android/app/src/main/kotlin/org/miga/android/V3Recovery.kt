@@ -11,6 +11,10 @@ internal class V3Recovery(now: Long) {
     var restart = false
         private set
 
+    fun screenOn(now: Long) {
+        if (!verifying && !restart) verifySince = now
+    }
+
     fun replied(now: Long) {
         lastCheck = now
         verifySince = null

@@ -19,6 +19,7 @@ internal interface ProtocolTransport : DatagramTransport, SessionCodec {
     fun readyPath3(): Pair<Network, Long>? = null
     fun updatePhysicalPath(target: Network, observed: PhysicalPath?): Boolean
     fun rebind(target: Network, path: PhysicalPath?)
+    fun screenOn()
     fun checkDataPath(now: Long): Boolean
     fun lease(): DatagramTransport
     fun setControlPorts(updated: ServerSession): Unit = throw UnsupportedOperationException()

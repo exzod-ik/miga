@@ -500,6 +500,10 @@ internal class ProtocolV2Transport(private val context: Context, initialNetwork:
             }
         }
     }
+    override fun screenOn() = synchronized(lock) {
+        if (!closed && confirmed && active3 != null) recovery3.screenOn(SystemClock.elapsedRealtime())
+    }
+
     override fun checkDataPath(now: Long): Boolean = synchronized(lock) {
         active3?.let {
             val generation = it.generation

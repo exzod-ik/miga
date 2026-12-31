@@ -7,6 +7,29 @@ import org.junit.Test
 import org.miga.android.V3Recovery.Action
 
 class V3RecoveryTest {
+    @Test fun screenOnChecksEvenWhenReceiveLoopKeptRunningDuringSleep() {
+        val recovery = V3Recovery(0)
+        repeat(380) { assertEquals(Action.NORMAL, recovery.check(it * 150L)) }
+        recovery.screenOn(57_000)
+        assertEquals(Action.PROBE, recovery.check(57_150))
+        recovery.probeSent()
+        recovery.screenOn(58_000)
+        assertEquals(Action.WAIT, recovery.check(58_150))
+        assertEquals(Action.RESTART, recovery.check(59_250))
+    }
+
+    @Test fun screenOnPreservesRepliesAndOngoingResume() {
+        val recovery = V3Recovery(0)
+        recovery.screenOn(45_000)
+        recovery.replied(45_100)
+        assertEquals(Action.NORMAL, recovery.check(48_000))
+        recovery.resuming(49_000)
+        recovery.screenOn(50_000)
+        assertEquals(Action.WAIT, recovery.check(61_000))
+        recovery.resumed(62_000)
+        assertEquals(Action.NORMAL, recovery.check(63_000))
+    }
+
     @Test fun checksAfterSleepWithoutWaitingForUserTraffic() {
         val recovery = V3Recovery(0)
         repeat(200) { assertEquals(Action.NORMAL, recovery.check(it * 5_000L)) }

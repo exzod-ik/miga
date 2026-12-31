@@ -4,7 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
@@ -137,8 +140,15 @@ class MigaVpnService : VpnService() {
         VpnState.applied(installed?.source)
     }
 
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_ON) transports.values.forEach { it.screenOn() }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
         current = this
     }
 
@@ -595,6 +605,7 @@ class MigaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(screenReceiver)
         if (current === this) current = null
         if (!shutdownState.stopping) shutdown(Phase.STOPPED, "VPN stopped")
         super.onDestroy()
