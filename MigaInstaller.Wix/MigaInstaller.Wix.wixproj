@@ -5,7 +5,7 @@
     <SuppressIces>$(SuppressIces);ICE43;ICE57</SuppressIces>
     <InstallerPlatform>x64</InstallerPlatform>
     <Cultures>ru-RU</Cultures>
-    <ProductVersion Condition="'$(ProductVersion)' == ''">1.4.0</ProductVersion>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">1.4.1</ProductVersion>
     <OutputName>MIGA-$(ProductVersion)-x64</OutputName>
     <WixStage Condition="'$(PayloadDir)' == ''">$(MigaWorkRoot)MigaInstaller.Wix\stage-$([System.Guid]::NewGuid().ToString('N'))</WixStage>
     <OutputPath Condition="'$(WixStage)' != ''">$(WixStage)\msi\</OutputPath>
