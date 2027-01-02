@@ -19,7 +19,7 @@ try {
     $env:MIGA_ANDROID_WORKSPACE = $work
     $gradleArgs = @('--offline', '--no-daemon', '--project-cache-dir', (Join-Path $work 'cache'),
         "-Pkotlin.project.persistent.dir=$work\kotlin", "-PmigaServerAssets=$assets", '-PmigaE2e=true',
-        ':devicechecks:assembleDebug', ':app:assembleDebug', ':app:assembleDebugAndroidTest', ':app:testDebugUnitTest')
+        ':devicechecks:assembleDebug', ':app:assembleSelfHostedDebug', ':app:assembleSelfHostedDebugAndroidTest', ':app:testSelfHostedDebugUnitTest')
     Push-Location -LiteralPath $android
     try {
         & (Join-Path $android 'gradlew.bat') @gradleArgs
@@ -29,8 +29,8 @@ try {
     }
     $output = Join-Path $repository ('Build/android/e2e/' + (Split-Path $work -Leaf))
     New-Item -ItemType Directory -Path $output | Out-Null
-    Copy-Item -LiteralPath (Join-Path $work 'app/outputs/apk/debug/app-debug.apk') -Destination $output
-    Copy-Item -LiteralPath (Join-Path $work 'app/outputs/apk/androidTest/debug/app-debug-androidTest.apk') -Destination $output
+    Copy-Item -LiteralPath (Join-Path $work 'app/outputs/apk/selfHosted/debug/app-selfHosted-debug.apk') -Destination (Join-Path $output 'app-debug.apk')
+    Copy-Item -LiteralPath (Join-Path $work 'app/outputs/apk/androidTest/selfHosted/debug/app-selfHosted-debug-androidTest.apk') -Destination (Join-Path $output 'app-debug-androidTest.apk')
     Copy-Item -LiteralPath (Join-Path $work 'devicechecks/outputs/apk/debug/devicechecks-debug.apk') -Destination $output
     Write-Output $output
 } finally {

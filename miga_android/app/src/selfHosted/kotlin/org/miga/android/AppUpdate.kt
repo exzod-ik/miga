@@ -20,6 +20,10 @@ import javax.net.ssl.HttpsURLConnection
 
 internal val Context.updatePrefs get() = getSharedPreferences("app_updates", Context.MODE_PRIVATE)
 
+internal fun Context.cancelUpdateResume() {
+    if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
+}
+
 internal data class AppUpdate(val version: String, val url: String, val size: Long, val hash: String, val changes: String) {
     companion object {
         private fun number(value: String): Long {

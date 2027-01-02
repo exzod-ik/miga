@@ -31,7 +31,7 @@ internal class DualStackTunnel(private val test: Instrumentation, private val po
     private val request = 1818L
 
     suspend fun socketCheck(mode: String, recover: Boolean, stage: (String) -> Unit) {
-        check(app.packageName == "org.miga.android.e2e" && mode in listOf("auto", "v2", "3.0"))
+        check(app.packageName == "org.miga.android.selfhosted.e2e" && mode in listOf("auto", "v2", "3.0"))
         stage("USB")
         val ticket = app.filesDir.resolve("dualstack.ticket").readText().trim()
         check(ticket.matches(Regex("[0-9a-f]{48}")))
@@ -124,7 +124,7 @@ internal class DualStackTunnel(private val test: Instrumentation, private val po
 
     suspend fun run(directServer: Boolean, maximum: String, stage: (String) -> Unit) {
         stage("VPN consent")
-        check(app.packageName == "org.miga.android.e2e" && VpnService.prepare(app) == null)
+        check(app.packageName == "org.miga.android.selfhosted.e2e" && VpnService.prepare(app) == null)
         val stop = app.filesDir.resolve("dualstack.stop")
         check(!stop.exists())
         stage(if (directServer) "public server" else "USB relay")

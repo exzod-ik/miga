@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $adbPath = (Get-Command $Adb -CommandType Application).Source
-$package = 'org.miga.android.e2e'
+$package = 'org.miga.android.selfhosted.e2e'
 $testPackage = "$package.test"
 $configPath = (Resolve-Path -LiteralPath $Config).Path
 $invitationPath = if ($Suite -eq 'transport') { (Resolve-Path -LiteralPath $Invitation).Path }

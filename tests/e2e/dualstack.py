@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 
-APP = "org.miga.android.e2e"
+APP = "org.miga.android.selfhosted.e2e"
 TUNNEL = APP + ".test/org.miga.android.EndToEndInstrumentation"
 PEER = "org.miga.android.devicechecks/.DualStackProbe"
 EXPECTED = {"dns-A", "dns-AAAA"} | {

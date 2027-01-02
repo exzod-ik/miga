@@ -48,6 +48,21 @@ if ($CreateKey) {
     return
 }
 
+if (!$RevealPassword) {
+    $approvedServerSha256 = '72419517cd3c790e17529965162ff65559cbfda78ebb5570740c385c8b530056'
+    if (!$ServerBinary) {
+        $ServerBinary = Join-Path $PSScriptRoot '../Build/miga_server/bin/x64/Release/miga_server'
+    }
+    if (!(Test-Path -LiteralPath $ServerBinary -PathType Leaf)) {
+        throw 'Supply the approved Linux x86-64 server with -ServerBinary.'
+    }
+    if (($ServerSha256 -and $ServerSha256 -ne $approvedServerSha256) -or
+        (Get-FileHash -LiteralPath $ServerBinary -Algorithm SHA256).Hash -ne $approvedServerSha256) {
+        throw "Unapproved Linux server. Expected release SHA-256 $approvedServerSha256."
+    }
+    $ServerSha256 = $approvedServerSha256
+}
+
 if (-not (Test-Path -LiteralPath $keyFile) -or -not (Test-Path -LiteralPath $passwordFile)) {
     throw 'Release key is missing. Run .\release.ps1 -CreateKey first.'
 }
@@ -75,16 +90,10 @@ try {
     $env:MIGA_RELEASE_STORE_PASSWORD = $password
     $env:MIGA_RELEASE_KEY_ALIAS = $keyAlias
     $env:MIGA_RELEASE_KEY_PASSWORD = $password
-    $tasks = @(':app:testDebugUnitTest', ':app:lintRelease', ':app:assembleRelease', ':app:bundleRelease')
+    $tasks = @(':app:testSelfHostedDebugUnitTest', ':app:testGooglePlayDebugUnitTest',
+        ':app:lintSelfHostedRelease', ':app:lintGooglePlayRelease',
+        ':app:assembleSelfHostedRelease', ':app:bundleGooglePlayRelease')
     if (-not $SkipCoreTests) { $tasks = @(':core:test') + $tasks }
-    if (!$ServerBinary) {
-        $ServerBinary = Join-Path $repoRoot 'Build/miga_server/bin/x64/Release/miga_server'
-        if (!(Test-Path -LiteralPath $ServerBinary -PathType Leaf)) {
-            throw 'Build the Linux server first or supply a Linux x86-64 ELF and its SHA-256.'
-        }
-        if (!$ServerSha256) { $ServerSha256 = (Get-FileHash -LiteralPath $ServerBinary -Algorithm SHA256).Hash }
-    }
-    if ($ServerSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Supply the expected SHA-256 for the Linux server ELF.' }
     $work = New-MigaBuildWorkspace $repoRoot
     $assets = Join-Path $work 'assets'
     & python (Join-Path $repoRoot 'miga_server/build-vpn-install-bundle.py') --server $ServerBinary --server-sha256 $ServerSha256 --assets-dir $assets

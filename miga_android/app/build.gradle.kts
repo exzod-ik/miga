@@ -29,6 +29,15 @@ android {
     namespace = "org.miga.android"
     compileSdk = 37
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("selfHosted") {
+            dimension = "distribution"
+            applicationIdSuffix = ".selfhosted"
+        }
+        create("googlePlay") { dimension = "distribution" }
+    }
+
     defaultConfig {
         applicationId = "org.miga.android"
         minSdk = 29
@@ -221,11 +230,11 @@ val verifyServerReleaseAssets = tasks.register("verifyServerReleaseAssets") {
     }
 }
 tasks.matching {
-    (it.name == "preReleaseBuild" && (!qaRelease || serverAssets.isPresent)) ||
-        (it.name == "preDebugBuild" && serverAssets.isPresent)
+    (it.name.endsWith("ReleaseBuild") && it.name.startsWith("pre") && (!qaRelease || serverAssets.isPresent)) ||
+        (it.name.endsWith("DebugBuild") && it.name.startsWith("pre") && serverAssets.isPresent)
 }.configureEach { dependsOn(verifyServerReleaseAssets) }
 
-tasks.matching { it.name == "packageDebug" || it.name == "packageRelease" }.configureEach {
+tasks.matching { it.name.matches(Regex("package(SelfHosted|GooglePlay)(Debug|Release)")) }.configureEach {
     dependsOn(":devicechecks:directTest")
 }
 
@@ -233,4 +242,4 @@ val prepareDirectDeviceTests = tasks.register<Sync>("prepareDirectDeviceTests") 
     from("../core/src/test/kotlin") { include("**/LocalDirectSocks*Test.kt") }
     into(layout.buildDirectory.dir("generated/directTests"))
 }
-tasks.matching { it.name == "preDebugAndroidTestBuild" }.configureEach { dependsOn(prepareDirectDeviceTests) }
+tasks.matching { it.name.endsWith("DebugAndroidTestBuild") && it.name.startsWith("pre") }.configureEach { dependsOn(prepareDirectDeviceTests) }

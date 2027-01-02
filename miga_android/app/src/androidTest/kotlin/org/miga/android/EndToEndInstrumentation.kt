@@ -60,7 +60,7 @@ class EndToEndInstrumentation : Instrumentation() {
     override fun onStart() {
         val result = Bundle()
         val status = try {
-            check(targetContext.packageName == "org.miga.android.e2e")
+            check(targetContext.packageName == "org.miga.android.selfhosted.e2e")
             val localFixture = suite == "remove-admin-invitation" || suite == "copy-admin-invitation"
             val config = if (localFixture || suite == "import-admin-invitation" || suite in listOf("dualstack", "socket")) JSONObject() else
                 JSONObject(targetContext.filesDir.resolve("e2e.json").readText())

@@ -27,7 +27,7 @@ python3 -B tests/e2e/echo.py "$ECHO_ADDRESS" "$ECHO_PORT"
 
 ## Android и установка Linux
 
-Соберите два APK с отдельным идентификатором `org.miga.android.e2e`. В обоих сценариях управления используйте чистую одноразовую Linux-ВМ с SSH и учётной записью, у которой есть `sudo -n`. SHA‑256 SSH-ключа задаётся по данным консоли тестовой машины. На Android выберите русский язык для проверки экранов и оставьте устройство разблокированным.
+Соберите два APK с отдельным идентификатором `org.miga.android.selfhosted.e2e`. В обоих сценариях управления используйте чистую одноразовую Linux-ВМ с SSH и учётной записью, у которой есть `sudo -n`. SHA‑256 SSH-ключа задаётся по данным консоли тестовой машины. На Android выберите русский язык для проверки экранов и оставьте устройство разблокированным.
 
 ```powershell
 ./tests/e2e/build-android.ps1 -ServerBinary 'Build/miga_server/bin/x64/Release/miga_server'
@@ -51,7 +51,7 @@ sudo python3 -B tests/e2e/linux.py "$APK" "$SERVER_ADDRESS" "$INVITATION_DIR" --
 Для стенда с UDP-переадресацией добавьте `transportAddress` с IPv4 доступного телефону входа. Тестовый пакет использует этот адрес для UDP-сокетов, сохраняя ключ и диапазон портов из приглашения. Windows-ВМ может обращаться к адресу из приглашения по отдельному внутреннему сегменту.
 
 ```powershell
-adb -s $serial shell cmd appops set --user $testUser org.miga.android.e2e ACTIVATE_VPN allow
+adb -s $serial shell cmd appops set --user $testUser org.miga.android.selfhosted.e2e ACTIVATE_VPN allow
 ./tests/e2e/android.ps1 -Adb adb -Serial $serial -AndroidUser $testUser -Config $transportJson -Suite transport -Invitation "$inviteDir/android.miga"
 ```
 
@@ -67,7 +67,7 @@ $apkDir = ./tests/e2e/build-android.ps1 -ServerBinary $server | Select-Object -L
 adb -s $serial install -r -t "$apkDir/app-debug.apk"
 adb -s $serial install -r -t "$apkDir/app-debug-androidTest.apk"
 adb -s $serial install -r -t "$apkDir/devicechecks-debug.apk"
-adb -s $serial shell cmd appops set --user 0 org.miga.android.e2e ACTIVATE_VPN allow
+adb -s $serial shell cmd appops set --user 0 org.miga.android.selfhosted.e2e ACTIVATE_VPN allow
 python -B tests/e2e/dualstack.py --server $server --host $target --serial $serial
 ```
 
@@ -80,8 +80,8 @@ Device Checks проверяет адреса и маршруты VPN, зате�
 После тестов на выделенном устройстве удалите временные пакеты и восстановите прежнее подключение в обычной MIGA. Device Checks остаётся для штатных проверок.
 
 ```powershell
-adb -s $serial uninstall org.miga.android.e2e.test
-adb -s $serial uninstall org.miga.android.e2e
+adb -s $serial uninstall org.miga.android.selfhosted.e2e.test
+adb -s $serial uninstall org.miga.android.selfhosted.e2e
 ```
 
 ## Windows
@@ -133,7 +133,7 @@ python -B tests/e2e/windows_dualstack.py --server $server --host $target --ssh-p
 
 Для публичного прогона добавьте к обычной команде `dualstack.py --v3 --handover` параметр `--public-ip` с IPv4, назначенным одному интерфейсу Linux. Подключение SSH указывается отдельно через `--host`. На сервере нужны уже включённая пересылка IPv4, свободная подсеть `192.0.2.244/30`, разрешённая пересылка тестовых пакетов и свободные UDP-порты 26010–26019. Временный veth ведёт в отдельное сетевое пространство имён. На хосте добавляется одно правило DNAT для этих портов на выбранном адресе. Тестовые процессы запускаются с `nice -5`. При завершении проверьте удаление правила, veth и тестовых пространств имён. Политика firewall и системный параметр пересылки хоста не меняются.
 
-Сценарий автоматически передаёт приглашение и задаёт параметры инструментации. Для ручного подключения к внешнему стенду тестовая Android-инструментация `dualstack` принимает `-e directServer true`. Перед запуском передайте одноразовое приглашение miga2 в `files/dualstack.ticket` закрытого каталога `org.miga.android.e2e` через стандартный ввод `run-as`. Хранить приглашение в командной строке или журнале нельзя. Нужен отдельный стенд с диапазоном UDP 26010–26019, адресатами Device Checks из `dualstack_lab.py` и контролем активной сессии. При этом режиме сокеты работают через физическую сеть, USB-ретранслятор не открывается. Обычный запуск `dualstack.py --v3 --handover` по-прежнему использует локальный ретранслятор.
+Сценарий автоматически передаёт приглашение и задаёт параметры инструментации. Для ручного подключения к внешнему стенду тестовая Android-инструментация `dualstack` принимает `-e directServer true`. Перед запуском передайте одноразовое приглашение miga2 в `files/dualstack.ticket` закрытого каталога `org.miga.android.selfhosted.e2e` через стандартный ввод `run-as`. Хранить приглашение в командной строке или журнале нельзя. Нужен отдельный стенд с диапазоном UDP 26010–26019, адресатами Device Checks из `dualstack_lab.py` и контролем активной сессии. При этом режиме сокеты работают через физическую сеть, USB-ретранслятор не открывается. Обычный запуск `dualstack.py --v3 --handover` по-прежнему использует локальный ретранслятор.
 
 Для проверки границ и повторов на Linux выполните из корня `python3 -B miga_server/tests/run-v2-tests.py v3-shared v3-admission v3-channel protocol-negotiation`. Условия сборки и требования к буферам указаны в [описании серверных тестов](../../miga_server/tests/README.md).
 

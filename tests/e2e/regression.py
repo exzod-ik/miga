@@ -19,9 +19,9 @@ def dotnet(path, *arguments):
 def suites():
     python = [sys.executable, "-B"]
     android = r"miga_android\gradlew.bat" if os.name == "nt" else "miga_android/gradlew"
-    gradle = batch(android, "-p", "miga_android", ":core:test", ":app:testDebugUnitTest", "--offline") if os.name == "nt" else [
-        android, "-p", "miga_android", ":core:test", ":app:testDebugUnitTest", "--offline"
-    ]
+    tasks = ["-p", "miga_android", ":core:test", ":app:testSelfHostedDebugUnitTest",
+             ":app:testGooglePlayDebugUnitTest", "--offline"]
+    gradle = batch(android, *tasks) if os.name == "nt" else [android, *tasks]
     return {
         "android": [("Android profiles, packages, routes, DNS and runtime", gradle)],
         "linux": [

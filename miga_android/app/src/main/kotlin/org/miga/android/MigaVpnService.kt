@@ -600,7 +600,7 @@ class MigaVpnService : VpnService() {
             return
         }
         if (current !== this) return
-        if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
+        cancelUpdateResume()
         shutdown(Phase.REVOKED, "VPN permission revoked")
     }
 
@@ -612,7 +612,7 @@ class MigaVpnService : VpnService() {
     }
 
     private fun stopSession() {
-        if (updatePrefs.contains("resume")) updatePrefs.edit().remove("resume").apply()
+        cancelUpdateResume()
         shutdown(Phase.STOPPED, "Stopped by user")
     }
 
